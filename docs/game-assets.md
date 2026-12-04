@@ -1,0 +1,60 @@
+# Game asset extraction
+
+Use assets from an installed copy of Deadlock. The extraction and preparation tools read the archives and write to a work directory and Director's asset tree. A complete stage uses the Midtown map archive `maps/dl_midtown.vpk` and the main `pak01_dir.vpk` alongside its archive shards under `game/citadel`.
+
+## Export authored Midtown
+
+Use Source 2 Viewer CLI from commit `3c6de04c077234a69cd5ed9067ded5c099c33b43` with [the lightmap metadata patch](../tools/source2-viewer-lightmap.patch) for the documented map export. It annotates each primitive with the correct glTF lightmap UV channel. This matters because the source UV lands on different channels across material layouts. The observed dump had 15,517 tagged primitives, split into 6,157 using UV1 and 9,360 using UV2. The patched exporter was built with .NET 11.
+
+Set `$mapViewer`, `$midtownArchive`, `$texconv`, `$ffmpeg` and `$work` to your own tool and input paths. Use a fresh work directory with sufficient free disk space. Run these commands from the repository root in PowerShell 7.
+
+```powershell
+New-Item -ItemType Directory -Force $work | Out-Null
+npm install --prefix "$work/node-deps" sharp meshoptimizer gl-matrix
+& $mapViewer -i $midtownArchive -f maps/dl_midtown.vmap_c -o "$work/vrf-map/midtown.gltf" --gltf_export_format gltf --gltf_textures_adapt
+node tools/prepare-authored-midtown.mjs "$work/vrf-map/midtown.gltf" "$work/midtown" "$work/node-deps"
+node tools/compress-midtown-textures.mjs "$work/midtown/midtown.gltf" native/assets/midtown $texconv
+& $mapViewer -i $midtownArchive -f maps/dl_midtown/lightmaps/directional_irradiance_sh2_dc.vtex_c -d -o "$work/irradiance"
+node tools/prepare-director-lightmap.mjs "$work/irradiance/maps/dl_midtown/lightmaps/directional_irradiance_sh2_dc.exr" native/assets/midtown $ffmpeg $texconv
+node tools/prepare-director-preview-map.mjs native/assets/midtown/midtown.gltf "$work/midtown/textures" native/assets/preview $texconv
+```
+
+[Map preparation](../tools/prepare-authored-midtown.mjs) converts VRF coordinates and node transforms into the scene reference frame, including inverse-transpose normal transforms and the winding/tangent sign for reflected instances. It removes out-of-bounds surfaces, deduplicates raw geometry, preserves texture sampling inputs and tints, and batches compatible geometry by spatial region and material. Eligible opaque meshes use attribute-aware index simplification with boundary handling. Lightmapped primitives are tracked individually. The detailed output retains normal maps where exported, base-color factors, alpha and compatible secondary textures.
+
+[Texture conversion](../tools/compress-midtown-textures.mjs) produces mipmapped BC7 DDS maps, using sRGB for color and linear format for data maps. [Lightmap preparation](../tools/prepare-director-lightmap.mjs) reads the constant term of the authored directional irradiance, downsamples to 4096², scales the HDR values for Bevy's lighting units and encodes a BC6H atlas. The other spherical-harmonic terms and the full Source 2 baked shading response are outside this pipeline. A primitive with an occupied UV1 can also require the unlightmapped path when the coordinates cannot be remapped without replacing a secondary texture's UVs.
+
+[Preview map preparation](../tools/prepare-director-preview-map.mjs) consumes the detailed glTF and the intermediate PNGs. It produces `preview.gltf`, `preview.bin` and its DDS texture arrays. Keep those arrays alongside the glTF. The detailed stage files are `midtown.gltf`, `midtown.bin`, `textures/` and `lightmap.dds`. See [Rendering](rendering.md) for what differs between them.
+
+## Export authored heroes
+
+Use the compatible Source 2 Viewer CLI and the local main game archive. The successful hero export used Source 2 Viewer 21.2. The map viewer can also be supplied if it supports the same CLI flags and model version.
+
+```powershell
+./tools/export-authored-heroes.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkDirectory $work
+node tools/prepare-authored-heroes.mjs "$work/hero-exports" native/assets/heroes "$work/node-deps" "$work/groups"
+```
+
+[The export script](../tools/export-authored-heroes.ps1) matches the [hero ID and model path list](../web/data/heroes_models.json) to model resources actually present in the archive and skips the generic test model. It exports GLB geometry, selected game animation clips and a DATA dump of each model's authored mesh groups. The presence of a model in the lookup table alone does not establish that it is available in every game build.
+
+[Hero preparation](../tools/prepare-authored-heroes.mjs) reads the authored default mesh group using a 64-bit mask, keeps the intended visible geometry and separates geometry into skin palettes within the GPU joint limit. It normalizes the strongest four influences as needed, retains compatible bind pose and animation tracks, and embeds resized original textures. Output is `<hero-id>.glb`; optional additional arguments after the group directory select individual hero IDs for targeted iteration. The verified build had **50 hero GLBs**. The app maps their IDs to display labels through [hero-names.json](../native/assets/hero-names.json). Re-export changed hero IDs after game updates and check a representative motion clip as well as standing poses.
+
+## Export ziplines and camera collision
+
+These tools use the archives read by `map-extractor`. Its current [main function](../map-extractor/src/main.rs) contains machine-specific archive defaults. Adjust `map_vpk_path` and `pak_vpk_path` to the local game archives before building the extractor on another machine and pass explicit output paths as below.
+
+```powershell
+cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- export-director-ziplines native/assets/ziplines.json
+cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- export-phys "$work/midtown-camera-source.glb"
+node tools/prepare-director-map.mjs "$work/midtown-camera-source.glb" "$work/midtown-camera-scratch.glb" 1024 "" native/assets/camera-collision.bin
+```
+
+The zipline export scans entity lumps for `citadel_zipline_path`. For each curve it reads origin, yaw, lane, tint and control points, evaluates cubic segments, and writes sampled route points in Source coordinates. The tested Midtown bundle has three routes.
+
+The legacy physics export provides the single-primitive Source-space input for the collision writer. [The writer](../tools/prepare-director-map.mjs) stores the four-byte magic `DLC1`, a little-endian 32-bit triangle count and nine signed little-endian 16-bit coordinates per triangle. The intermediate physics GLB and the scratch GLB are local build outputs. Director uses only the collision binary for camera placement and draws the authored visual map from the separate map pipeline.
+
+## Historical tools
+
+- `map-extractor -- export` writes simplified worldnode geometry with averaged material colors. The browser prototype can use this GLB. The production preview uses the authored stage.
+- `map-extractor -- export-director-surfaces` and the optional surface-directory input to `prepare-director-map.mjs` belong to an older projected-material preview.
+- `export-director-heroes`, `export-heroes`, `normalize-hero-skins.mjs` and `prepare-director-skins.mjs` were earlier geometry and skin-preparation paths. The current authored export has its own mesh group and animation preparation.
+- See [the build guide](build-and-release.md#historical-browser-prototype) for the browser entry point.
