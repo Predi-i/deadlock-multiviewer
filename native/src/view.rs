@@ -1225,7 +1225,6 @@ pub(super) fn update_actors(
             let appearance = if director.assets.join(&model).is_file() {
                 commands
                     .spawn((
-                        SceneRoot(assets.load(GltfAssetLabel::Scene(0).from_asset(model.clone()))),
                         Transform::from_scale(base_scale),
                         crate::animation::Motion::new(assets.load(model), p.hero, base_scale),
                     ))
@@ -1495,11 +1494,10 @@ pub(super) fn update_cameras(
             rig.dist += (target_dist - rig.dist) * (1. - (-7.5 * dt).exp());
         }
         let dir_to_cam = (chosen - eye).normalize_or(-forward);
-        chosen = eye + dir_to_cam * rig.dist;
+        // Ease all the way to the eye in tight spaces without escaping the collision ray.
+        let near_eye = (rig.dist / 0.85).clamp(0., 1.);
+        chosen = eye + dir_to_cam * (rig.dist * near_eye * near_eye * (3. - 2. * near_eye));
         let use_eye = rig.dist < 0.55;
-        if use_eye {
-            chosen = eye;
-        }
         layers.set_if_neq(preview_layers(Some(slot), use_eye));
         let look_ahead = look_ahead * flat_forward.dot(forward).max(0.35);
         let focus_point = if is_grid {

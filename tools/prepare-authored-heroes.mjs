@@ -43,8 +43,9 @@ const clipNames = {
   crouch_back: ['weapon_crouch_run_s', 'item_crouch_run_s', 'weapon_crouch_run_cartoony_s', 'primary_crouch_walk_s'],
   crouch_left: ['weapon_crouch_run_w', 'item_crouch_run_w', 'weapon_crouch_run_cartoony_w', 'primary_crouch_walk_w'],
   crouch_right: ['weapon_crouch_run_e', 'item_crouch_run_e', 'weapon_crouch_run_cartoony_e', 'primary_crouch_walk_e'],
-  zipline: ['zipline_attached_loop', 'zipline_attached_boosted_loop', 'zipline_boosted_loop',
-    'zipline_latched_loop', 'zipline_crossbow_attached_loop', 'zipline_ride', 'zipline_loop'],
+  zipline: ['zipline_attached_loop', 'zipline_latched_loop', 'zipline_crossbow_attached_loop',
+    'zipline_ride', 'zipline_loop', 'zipline_attached_start'],
+  zipline_boosted: ['zipline_attached_boosted_loop', 'zipline_boosted_loop'],
   slide: ['slide_loop', 'slide_forward', 'slide_start', 'slide_intro', 'slide_getup'],
   wall_forward: ['wall_attach_forward', 'wallattach_forward'],
   wall_left: ['wall_attach_left', 'wallattach_left'],
@@ -239,11 +240,11 @@ async function prepare(file, data, { lod = false } = {}) {
     );
   }
 
-  function inPlacePelvis(sampler, basisRotation, state) {
+  function inPlaceOffset(sampler, basisRotation, state) {
     const values = table(sampler.output);
     const time = table(sampler.input);
     const count = values.accessor.count;
-    if (count < 2 || count !== time.accessor.count) return copyAccessor(sampler.output);
+    if (count < 2 || count !== time.accessor.count) return null;
     const toWorld = (i) => {
       const v = vec3.fromValues(values.value(i, 0), values.value(i, 1), values.value(i, 2));
       if (basisRotation) vec3.transformQuat(v, v, basisRotation);
@@ -254,15 +255,16 @@ async function prepare(file, data, { lod = false } = {}) {
     const dx = wLast[0] - w0[0];
     const dz = wLast[2] - w0[2];
     const duration = time.value(count - 1) - time.value(0);
-    const removeTravel = duration > 0 && Math.hypot(dx, dz) >= 0.30 && Math.hypot(w0[0], w0[2]) <= 0.25;
+    const action = state === 'death' || state === 'melee';
+    const removeTravel = duration > 0 && Math.hypot(dx, dz) >= 0.30
+      && (action || Math.hypot(w0[0], w0[2]) <= 0.25);
     const moving = /^(forward|back|left|right|crouch_(forward|back|left|right)|zipline|wall_|dash_|air)/.test(state);
-    if (!removeTravel && !moving) {
-      return copyAccessor(sampler.output);
-    }
-    const invBasis = basisRotation ? quat.invert(quat.create(), basisRotation) : null;
+    if (!removeTravel && !moving) return null;
     const output = Buffer.alloc(count * 12);
     for (let i = 0; i < count; ++i) {
       const w = toWorld(i);
+      const sourceX = w[0];
+      const sourceZ = w[2];
       if (removeTravel) {
         const progress = (time.value(i) - time.value(0)) / duration;
         w[0] -= dx * progress;
@@ -272,18 +274,16 @@ async function prepare(file, data, { lod = false } = {}) {
         // Match telemetry owns travel, including on boosted zipline clips that keep it on the hips.
         // Preserve the stride and stance offsets within the actor's footprint.
         const horizontal = Math.hypot(w[0], w[2]);
-        const limit = state === 'zipline' ? 0.45 : 0.60;
+        const limit = state.startsWith('zipline') ? 0.45 : 0.60;
         if (horizontal > limit) {
           w[0] *= limit / horizontal;
           w[2] *= limit / horizontal;
         }
       }
-      if (invBasis) vec3.transformQuat(w, w, invBasis);
-      output.writeFloatLE(w[0], i * 12);
-      output.writeFloatLE(w[1], i * 12 + 4);
-      output.writeFloatLE(w[2], i * 12 + 8);
+      output.writeFloatLE(w[0] - sourceX, i * 12);
+      output.writeFloatLE(w[2] - sourceZ, i * 12 + 8);
     }
-    return addAccessor(output, 5126, 'VEC3', count);
+    return { input: copyAccessor(sampler.input), output: addAccessor(output, 5126, 'VEC3', count) };
   }
 
   function influenceTables(attributes, vertexCount, jointCount) {
@@ -508,14 +508,16 @@ async function prepare(file, data, { lod = false } = {}) {
   }
 
   const head = originalNodes.findIndex((node) => /^head$/i.test(node.name));
-  const hands = originalNodes.flatMap((node, id) => /^hand_[LR]$/i.test(node.name) ? [id] : []);
-  function gripHeight(clip) {
-    if (head < 0 || !hands.length) return 0;
-    return Math.min(...[0.15, 0.4, 0.65, 0.9].map((progress) => {
-      const pose = samplePose(clip, progress);
-      const headY = pose(head)[13];
-      return Math.max(...hands.map((hand) => pose(hand)[13] - headY));
-    }));
+  const pelvis = originalNodes.findIndex((node) => /^pelvis$/i.test(node.name));
+  const knees = originalNodes.flatMap((node, id) => /^leg_lower_[LR]$/i.test(node.name) ? [id] : []);
+  function endsOnGround(clip) {
+    if (head < 0 || pelvis < 0) return false;
+    const start = samplePose(clip, 0);
+    const end = samplePose(clip, 1);
+    const height = start(head)[13];
+    return height > 0.1 && end(pelvis)[13] <= height * 0.32
+      && start(pelvis)[13] - end(pelvis)[13] >= height * 0.14
+      && Math.max(...[head, ...knees].map((joint) => end(joint)[13])) <= height * 0.46;
   }
 
   const clipsByName = new Map();
@@ -524,12 +526,17 @@ async function prepare(file, data, { lod = false } = {}) {
     if (!clipsByName.has(name)) clipsByName.set(name, clip);
   }
   const prefix = originalNodes[0].name.toLowerCase();
+  // Apply travel correction above the entire rig so separately animated props follow the body.
+  const sceneRoots = doc.scenes[0].nodes;
+  const actorRoot = doc.nodes.push({ name: 'DirectorPoseRoot', children: sceneRoots }) - 1;
+  doc.scenes[0].nodes = [actorRoot];
+  const zeroOffset = {
+    input: addAccessor(Buffer.alloc(4), 5126, 'SCALAR', 1, { min: [0], max: [0] }),
+    output: addAccessor(Buffer.alloc(12), 5126, 'VEC3', 1),
+  };
   doc.animations = Object.entries(clipNames).flatMap(([state, choices]) => {
     const candidates = choices.map((name) => clipsByName.get(name) ?? clipsByName.get(`${prefix}_${name}`)).filter(Boolean);
-    const clip = state === 'zipline' && candidates.length > 1
-      ? candidates.map((candidate) => [candidate, gripHeight(candidate)])
-        .sort((a, b) => b[1] - a[1])[0][0]
-      : candidates[0];
+    const clip = state === 'death' ? candidates.find(endsOnGround) ?? candidates[0] : candidates[0];
     if (!clip) return [];
     used.add(state);
     if (state === 'idle' || state === 'forward') {
@@ -548,6 +555,7 @@ async function prepare(file, data, { lod = false } = {}) {
     }
     const channels = [];
     const samplers = [];
+    let actorOffset = null;
     for (const c of clip.channels) {
       if (c.target.path === 'weights') continue;
       const s = clip.samplers[c.sampler];
@@ -559,14 +567,18 @@ async function prepare(file, data, { lod = false } = {}) {
       const root = target.name?.toLowerCase() === 'root_motion';
       if (root && c.target.path === 'translation') continue;
       const parent = nodeParents.get(c.target.node);
+      const underRootMotion = parent != null && doc.nodes[parent]?.name?.toLowerCase() === 'root_motion';
       const isPelvis = c.target.path === 'translation' && target.name === 'pelvis'
-        && (doc.scenes[0].nodes.includes(parent) || parent != null && doc.nodes[parent]?.name?.toLowerCase() === 'root_motion');
+        && (sceneRoots.includes(parent) || underRootMotion);
+      if (isPelvis) actorOffset = inPlaceOffset(s, underRootMotion ? rootBasis : null, state);
       const sampler = samplers.push({
         ...s, input: copyAccessor(s.input),
-        output: isPelvis ? inPlacePelvis(s, rootBasis, state) : copyAccessor(s.output),
+        output: copyAccessor(s.output),
       }) - 1;
       channels.push({ ...c, sampler });
     }
+    const sampler = samplers.push(actorOffset ?? zeroOffset) - 1;
+    channels.push({ sampler, target: { node: actorRoot, path: 'translation' } });
     return [{ name: state, channels, samplers }];
   });
   if (lod) {

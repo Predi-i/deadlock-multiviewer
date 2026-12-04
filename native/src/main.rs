@@ -54,6 +54,7 @@ struct Director {
     action_scores: [f32; SLOT_COUNT],
     ult_glow: [f32; SLOT_COUNT],
     deaths: [Option<Death>; SLOT_COUNT],
+    last_melee: [Option<i32>; SLOT_COUNT],
     last_shot: [Option<i32>; SLOT_COUNT],
     last_ability: [Option<(i32, Arc<str>)>; SLOT_COUNT],
     recommended: Option<usize>,
@@ -147,6 +148,7 @@ impl Director {
             action_scores: [0.; SLOT_COUNT],
             ult_glow: [0.; SLOT_COUNT],
             deaths: std::array::from_fn(|_| None),
+            last_melee: [None; SLOT_COUNT],
             last_shot: [None; SLOT_COUNT],
             last_ability: std::array::from_fn(|_| None),
             recommended: None,
@@ -193,6 +195,7 @@ impl Director {
         self.action_scores.fill(0.);
         self.ult_glow.fill(0.);
         self.deaths.fill_with(|| None);
+        self.last_melee.fill(None);
         self.last_shot.fill(None);
         self.last_ability.fill(None);
         self.recommended = None;
@@ -343,7 +346,16 @@ impl Director {
             if player.alive() || self.deaths[index].as_ref().is_some_and(|death| !death.player.same_player(player)) {
                 self.deaths[index] = None;
             }
-            if let Some(current) = self.shown[index].as_ref().filter(|current| current.same_player(player)) {
+            let current = self.shown[index].as_ref().filter(|current| current.same_player(player));
+            if !player.alive() || current.is_none_or(|current| !current.alive()) {
+                self.last_melee[index] = None;
+            }
+            if player.alive() && player.flags.melee
+                && current.is_none_or(|current| !current.alive() || !current.flags.melee)
+            {
+                self.last_melee[index] = Some(frame.tick);
+            }
+            if let Some(current) = current {
                 let drop = current.hp - player.hp;
                 if drop >= self.damage_threshold {
                     self.threats[index] = 1.6;
@@ -579,6 +591,7 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
                 d.pending_effects.clear();
                 d.shown.fill(None);
                 d.deaths.fill_with(|| None);
+                d.last_melee.fill(None);
                 d.last_shot.fill(None);
                 d.last_ability.fill(None);
             } else {
@@ -708,12 +721,15 @@ struct Benchmark {
     capture_tick: Option<i32>,
     captured_tick: Option<i32>,
     snapshot_taken: bool,
+    capture_complete: bool,
     ready_at: Option<f32>,
     sample_start: Option<f32>,
     steady_seconds: f32,
     rendered_slots: [u32; SLOT_COUNT],
     focused_frames: u32,
     selected_zipline_frames: u32,
+    previous_pose: [[Option<(Entity, Quat)>; 4]; SLOT_COUNT],
+    animated_pose_frames: [u32; SLOT_COUNT],
 }
 
 #[derive(Resource)]
@@ -723,11 +739,26 @@ struct ReadyCapture {
     saved: bool,
 }
 
-fn capture_window(commands: &mut Commands, path: PathBuf) {
+fn capture_window(commands: &mut Commands, path: PathBuf) -> Entity {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
     commands
         .spawn(Screenshot::primary_window())
-        .observe(save_to_disk(path));
+        .observe(save_to_disk(path))
+        .id()
+}
+
+fn capture_benchmark(commands: &mut Commands, path: PathBuf) {
+    let screenshot = capture_window(commands, path);
+    commands.entity(screenshot).observe(
+        |capture: On<bevy::render::view::screenshot::ScreenshotCaptured>, mut benchmark: ResMut<Benchmark>| {
+            // A minimized window can return a 1x1 surface instead of the scene.
+            benchmark.capture_complete = capture.image.width() > 1 && capture.image.height() > 1;
+            if !benchmark.capture_complete {
+                benchmark.snapshot_taken = false;
+                benchmark.captured_tick = None;
+            }
+        },
+    );
 }
 
 fn capture_when_ready(
@@ -765,6 +796,7 @@ fn benchmark(
     mut exit: MessageWriter<AppExit>,
     rigs: Query<(&animation::Motion, &ChildOf)>,
     actors: Query<&view::Actor>,
+    transforms: Query<&Transform>,
     ziplines: Query<&ziplines::Zipline>,
     map: Res<view::MidtownReady>,
     cameras: Query<(&view::Preview, &Camera)>,
@@ -782,7 +814,7 @@ fn benchmark(
         {
             benchmark.captured_tick = director.last_tick;
             benchmark.snapshot_taken = true;
-            capture_window(&mut commands, path);
+            capture_benchmark(&mut commands, path);
         }
         if benchmark.sample_start.is_none() {
             benchmark.steady_seconds = steady_elapsed(benchmark.steady_seconds, time.delta_secs());
@@ -806,6 +838,24 @@ fn benchmark(
             benchmark.first_tick = director.last_tick;
         }
         benchmark.frames.push(time.delta_secs() * 1000.);
+        for (rig, parent) in &rigs {
+            let Ok(actor) = actors.get(parent.parent()) else { continue };
+            if !actor.flags.alive || (director.focus && actor.slot != director.selected) {
+                benchmark.previous_pose[actor.slot] = [None; 4];
+                continue;
+            }
+            let pose = rig.pose_joints().map(|joint| {
+                let entity = joint?;
+                transforms.get(entity).ok().map(|transform| (entity, transform.rotation))
+            });
+            if pose.iter().zip(benchmark.previous_pose[actor.slot]).any(|(now, old)| {
+                let (Some((entity, rotation)), Some((previous, before))) = (now, old) else { return false };
+                *entity == previous && rotation.dot(before).abs() < 0.999_999
+            }) {
+                benchmark.animated_pose_frames[actor.slot] += 1;
+            }
+            benchmark.previous_pose[actor.slot] = pose;
+        }
         for (preview, camera) in &cameras {
             if camera.is_active {
                 if let Some(slot) = preview.output_slot {
@@ -821,7 +871,7 @@ fn benchmark(
         {
             if let Some(path) = benchmark.screenshot.clone() {
                 benchmark.captured_tick = director.last_tick;
-                capture_window(&mut commands, path);
+                capture_benchmark(&mut commands, path);
             }
             benchmark.snapshot_taken = true;
         }
@@ -829,8 +879,8 @@ fn benchmark(
     let finish = benchmark
         .sample_start
         .map_or(180., |start| start + benchmark.seconds);
-    if benchmark.elapsed < finish
-        || (benchmark.capture_tick.is_some() && !benchmark.snapshot_taken && benchmark.elapsed < 180.)
+    let awaiting_capture = benchmark.screenshot.is_some() && !benchmark.capture_complete;
+    if benchmark.elapsed < finish || (awaiting_capture && benchmark.elapsed < 180.)
     {
         return;
     }
@@ -868,10 +918,11 @@ fn benchmark(
         && active_live
         && map.ready_for_capture(&director)
         && rigs_ready == SLOT_COUNT
-        && (benchmark.capture_tick.is_none() || benchmark.snapshot_taken);
+        && !awaiting_capture;
     let report = serde_json::json!({"fps": fps, "p95FrameMs": p95, "samples": sample.len(), "passed": passed,
         "players": players, "firstTick": benchmark.first_tick, "latestTick": director.last_tick, "matchId": director.active_match,
         "animatedRigs": rigs_ready, "ziplineRoutes": ziplines.iter().count(),
+        "animatedPoseFrames": benchmark.animated_pose_frames,
         "mapReady": map.ready_for_capture(&director), "assetsReadySeconds": benchmark.ready_at,
         "steadyRenderSeconds": benchmark.sample_start, "previewHz": preview_hz,
         "previewDistance": director.preview_distance,
@@ -1132,12 +1183,15 @@ fn run() -> anyhow::Result<AppExit> {
             capture_tick,
             captured_tick: None,
             snapshot_taken: false,
+            capture_complete: false,
             ready_at: None,
             sample_start: None,
             steady_seconds: 0.,
             rendered_slots: [0; SLOT_COUNT],
             focused_frames: 0,
             selected_zipline_frames: 0,
+            previous_pose: [[None; 4]; SLOT_COUNT],
+            animated_pose_frames: [0; SLOT_COUNT],
         })
         .add_systems(Update, benchmark.after(view::update_cameras));
     } else if let Some(path) = screenshot {
@@ -1210,6 +1264,27 @@ mod tests {
         frame.players[0].hp = 100;
         director.latch(&frame);
         assert!(director.corpse(0).is_none());
+    }
+
+    #[test]
+    fn melee_start_survives_the_end_of_a_short_replay_flag() {
+        let mut director = Director::new(PathBuf::new(), Vec::new(), None);
+        let mut frame = Frame { tick: 112471, players: players(), effects: Vec::new(), objectives: Vec::new() };
+        director.latch(&frame);
+        frame.tick = 112472;
+        frame.players[11].flags.melee = true;
+        director.latch(&frame);
+        frame.tick = 112478;
+        director.latch(&frame);
+        frame.tick = 112479;
+        frame.players[11].flags.melee = false;
+        director.latch(&frame);
+        assert_eq!(director.last_melee[11], Some(112472));
+
+        frame.tick = 112480;
+        frame.players[11].hp = 0;
+        director.latch(&frame);
+        assert_eq!(director.last_melee[11], None);
     }
 
     #[test]

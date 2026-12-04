@@ -116,6 +116,7 @@ pub struct PlayerFlags {
     pub ground_dashing: bool,
     pub air_dashing: bool,
     pub ziplining: bool,
+    pub zipline_boosted: bool,
     pub sprinting: bool,
     pub melee: bool,
     pub stunned: bool,
@@ -137,6 +138,7 @@ impl Default for PlayerFlags {
             ground_dashing: false,
             air_dashing: false,
             ziplining: false,
+            zipline_boosted: false,
             sprinting: false,
             melee: false,
             stunned: false,
@@ -580,7 +582,8 @@ fn player_state(controller: &Entity, pawn: &Entity, tick: i32) -> Option<Player>
     let wall_sliding = modifier_bit(pawn, 73);
     let ground_dashing = modifier_bit(pawn, 42);
     let air_dashing = modifier_bit(pawn, 47);
-    let ziplining = modifier_bit(pawn, 89) || modifier_bit(pawn, 90);
+    let zipline_boosted = modifier_bit(pawn, 90);
+    let ziplining = modifier_bit(pawn, 89) || zipline_boosted;
     let sprinting = modifier_bit(pawn, 39);
     let melee = modifier_bit(pawn, 308);
     let stunned = modifier_bit(pawn, 20) || modifier_bit(pawn, 153) || modifier_bit(pawn, 205);
@@ -624,6 +627,7 @@ fn player_state(controller: &Entity, pawn: &Entity, tick: i32) -> Option<Player>
             ground_dashing,
             air_dashing,
             ziplining,
+            zipline_boosted,
             sprinting,
             melee,
             stunned,

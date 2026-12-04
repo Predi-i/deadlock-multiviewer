@@ -14,7 +14,7 @@ use super::Director;
 
 pub(super) const SOURCE_INCHES_PER_METER: f32 = 1. / 0.0254;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(super) enum Gait {
     Idle = 0,
@@ -28,6 +28,7 @@ pub(super) enum Gait {
     CrouchLeft,
     CrouchRight,
     Zipline,
+    ZiplineBoosted,
     Slide,
     WallForward,
     WallLeft,
@@ -45,7 +46,7 @@ pub(super) enum Gait {
     Death,
 }
 
-const CLIPS: [&str; 26] = [
+const CLIPS: [&str; 27] = [
     "idle",
     "forward",
     "back",
@@ -57,6 +58,7 @@ const CLIPS: [&str; 26] = [
     "crouch_left",
     "crouch_right",
     "zipline",
+    "zipline_boosted",
     "slide",
     "wall_forward",
     "wall_left",
@@ -114,9 +116,11 @@ pub(super) struct Motion {
     hero: u32,
     velocity: Vec3,
     gait: Gait,
-    rig: Option<(Entity, [AnimationNodeIndex; CLIPS.len()], [bool; CLIPS.len()])>,
+    rig: Option<Entity>,
+    melee_tick: Option<i32>,
     aim_bones: Vec<AimBoneChain>,
     muzzle: Option<Entity>,
+    pose_joints: [Option<Entity>; 4],
     hands: Vec<Vec<Entity>>,
     cable_grip: Option<Vec3>,
     cable_offset: Vec3,
@@ -136,8 +140,10 @@ impl Motion {
             velocity: Vec3::ZERO,
             gait: Gait::Idle,
             rig: None,
+            melee_tick: None,
             aim_bones: Vec::new(),
             muzzle: None,
+            pose_joints: [None; 4],
             hands: Vec::new(),
             cable_grip: None,
             cable_offset: Vec3::ZERO,
@@ -155,17 +161,22 @@ impl Motion {
     }
 
     pub(super) fn riding(&self) -> bool {
-        self.gait == Gait::Zipline
+        self.gait.is_zipline()
     }
 
     pub(super) fn muzzle(&self) -> Option<Entity> {
         self.muzzle
+    }
+
+    pub(super) fn pose_joints(&self) -> [Option<Entity>; 4] {
+        self.pose_joints
     }
 }
 
 pub(super) struct AnimationSet {
     graph: Handle<AnimationGraph>,
     indices: [AnimationNodeIndex; CLIPS.len()],
+    clips: [Handle<AnimationClip>; CLIPS.len()],
     present: [bool; CLIPS.len()],
 }
 
@@ -196,6 +207,7 @@ impl AnimationSet {
                     get(&[name, "crouch_forward", "forward"], forward)
                 }
                 "zipline" => get(&["zipline", "air", "idle"], idle),
+                "zipline_boosted" => get(&["zipline_boosted", "zipline", "air"], idle),
                 "slide" => get(&["slide", "crouch_forward", "crouch_idle", "forward"], forward),
                 "wall_forward" => get(&["wall_forward", "air", "idle"], idle),
                 "wall_left" => get(&["wall_left", "wall_forward", "air"], idle),
@@ -214,12 +226,24 @@ impl AnimationSet {
                 _ => idle.clone(),
             }
         });
-        let (graph, indices) = AnimationGraph::from_clips(clips);
+        let (graph, indices) = AnimationGraph::from_clips(clips.iter().cloned());
         Some(Self {
             graph: graphs.add(graph),
             indices: indices.try_into().ok()?,
+            clips,
             present,
         })
+    }
+}
+
+impl Gait {
+    fn is_zipline(self) -> bool {
+        matches!(self, Self::Zipline | Self::ZiplineBoosted)
+    }
+
+    fn is_stride(self) -> bool {
+        matches!(self, Self::Forward | Self::Back | Self::Left | Self::Right
+            | Self::CrouchForward | Self::CrouchBack | Self::CrouchLeft | Self::CrouchRight)
     }
 }
 
@@ -347,21 +371,34 @@ pub(super) fn animate(
     tracks: Res<crate::ziplines::Tracks>,
     stances: Res<HeroStances>,
     time: Res<Time>,
-    mut instances: Query<(Entity, &ChildOf, &mut Motion, &mut Transform)>,
+    mut instances: Query<(Entity, &ChildOf, &mut Motion, &mut Transform, Has<SceneRoot>)>,
     actors: Query<(&crate::view::Actor, &Transform, &Visibility), Without<Motion>>,
     children: Query<&Children>,
     names: Query<&Name>,
     parents: Query<&ChildOf>,
     models: Res<Assets<Gltf>>,
+    clips: Res<Assets<AnimationClip>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
 ) {
     let dt = time.delta_secs().clamp(0.0001, 0.1);
-    for (root, parent, mut motion, mut root_transform) in &mut instances {
+    for (root, parent, mut motion, mut root_transform, has_scene) in &mut instances {
         let Ok((actor, actor_transform, actor_vis)) = actors.get(parent.parent()) else {
             continue;
         };
+        if !has_scene {
+            // Loading a GLTF label separately can reload the file and replace the scene's entities.
+            if let Some(scene) = models.get(motion.model.id()).and_then(|model| model.scenes.first()) {
+                commands.entity(root).insert(SceneRoot(scene.clone()));
+            }
+            continue;
+        }
+        if motion.rig.is_some_and(|entity| !players.contains(entity)) {
+            motion.rig = None;
+            motion.gait = Gait::Idle;
+            motion.pose_joints = [None; 4];
+        }
         if motion.rig.is_none() {
             let Some(animation_root) = children
                 .iter_descendants(root)
@@ -398,6 +435,14 @@ pub(super) fn animate(
             motion.muzzle = children.iter_descendants(root).find(|&entity| {
                 names.get(entity).is_ok_and(|name| name.as_str() == "muzzle_fx")
             });
+            let pose_joints = ["hand_L", "hand_R", "leg_lower_L", "leg_lower_R"];
+            for entity in children.iter_descendants(root) {
+                if let Ok(name) = names.get(entity)
+                    && let Some(index) = pose_joints.iter().position(|joint| name.eq_ignore_ascii_case(joint))
+                {
+                    motion.pose_joints[index] = Some(entity);
+                }
+            }
             motion.hands = children.iter_descendants(root).filter_map(|entity| {
                 let name = names.get(entity).ok()?;
                 if !matches!(name.as_str(), "hand_L" | "hand_R") {
@@ -407,13 +452,17 @@ pub(super) fn animate(
                 path.push(entity);
                 Some(path)
             }).collect();
-            motion.rig = Some((animation_root, set.indices, set.present));
+            motion.rig = Some(animation_root);
             continue;
         }
 
-        let Some((entity, indices, present)) = motion.rig else {
+        let Some(entity) = motion.rig else {
             continue;
         };
+        let set = &sets[&motion.model.id()];
+        let duration = |gait: Gait| clips.get(&set.clips[gait as usize]).map_or(0., AnimationClip::duration);
+        let present = &set.present;
+        let indices = &set.indices;
         let Ok((mut player, Some(mut transitions))) = players.get_mut(entity) else {
             continue;
         };
@@ -431,17 +480,26 @@ pub(super) fn animate(
         let flags = actor.flags;
         let contact = tracks.grip(position, actor.velocity, motion.riding() || flags.ziplining);
         let riding_zip = flags.ziplining || contact.is_some();
+        let melee = director.last_melee[actor.slot].and_then(|tick| {
+            let elapsed = ((director.clock - f64::from(tick)) / super::TICKS_PER_SECOND) as f32 * 1.05;
+            (present[Gait::Melee as usize] && (0. ..duration(Gait::Melee)).contains(&elapsed))
+                .then_some((tick, elapsed))
+        });
 
         let locomotion = directional_gait(ground_velocity, speed, forward, motion.gait, flags.ducked);
         let wanted = if !flags.alive {
             Gait::Death
         } else if riding_zip {
-            Gait::Zipline
+            if flags.zipline_boosted && present[Gait::ZiplineBoosted as usize] {
+                Gait::ZiplineBoosted
+            } else {
+                Gait::Zipline
+            }
         } else if flags.stunned && present[Gait::Stun as usize] {
             Gait::Stun
         } else if (flags.ult_active || director.ult_glow[actor.slot] > 0.4) && present[Gait::Ult as usize] {
             Gait::Ult
-        } else if flags.melee && present[Gait::Melee as usize] {
+        } else if melee.is_some() {
             Gait::Melee
         } else if flags.sliding {
             Gait::Slide
@@ -460,27 +518,40 @@ pub(super) fn animate(
         };
 
         let node = indices[wanted as usize];
-        motion.cable_grip = if wanted == Gait::Zipline {
+        motion.cable_grip = if wanted.is_zipline() {
             contact.map(|point| actor_transform.rotation.inverse() * (point - position))
         } else {
             None
         };
-        if wanted != motion.gait {
+        let melee_tick = melee.map(|(tick, _)| tick);
+        if wanted != motion.gait || (wanted == Gait::Melee && motion.melee_tick != melee_tick) {
+            let stride_time = (motion.gait.is_stride() && wanted.is_stride())
+                .then(|| {
+                    let old_duration = duration(motion.gait);
+                    let current = player.animation(indices[motion.gait as usize])?;
+                    (old_duration > 0.).then(|| current.seek_time() / old_duration * duration(wanted))
+                })
+                .flatten();
             let fade_ms = match wanted {
                 Gait::Slide | Gait::DashGround | Gait::Melee | Gait::Ult => 75,
                 Gait::Air | Gait::DashAirForward | Gait::WallForward | Gait::WallLeft | Gait::WallRight => 90,
                 _ => 125,
             };
             let anim = transitions.play(&mut player, node, Duration::from_millis(fade_ms));
-            anim.replay();
             if !matches!(wanted, Gait::Death | Gait::DashGround | Gait::Melee
                 | Gait::DashAirForward | Gait::DashAirBack | Gait::DashAirLeft | Gait::DashAirRight) {
                 anim.repeat();
             }
-            if let Some(age) = actor.death_age {
-                anim.seek_to(age);
+            let start_time = match wanted {
+                Gait::Death => actor.death_age.map(|age| (age * 1.05).min(duration(wanted))),
+                Gait::Melee => melee.map(|(_, age)| age),
+                _ => stride_time,
+            };
+            if let Some(start_time) = start_time {
+                anim.seek_to(start_time);
             }
             motion.gait = wanted;
+            motion.melee_tick = melee_tick;
         }
         if let Some(active) = player.animation_mut(node) {
             let rate = match wanted {
@@ -488,7 +559,7 @@ pub(super) fn animate(
                 Gait::CrouchForward | Gait::CrouchBack | Gait::CrouchLeft | Gait::CrouchRight => {
                     (speed / 2.1).clamp(0.65, 1.5)
                 }
-                Gait::Slide | Gait::Zipline | Gait::Idle | Gait::CrouchIdle | Gait::Air => 1.0,
+                Gait::Slide | Gait::Zipline | Gait::ZiplineBoosted | Gait::Idle | Gait::CrouchIdle | Gait::Air => 1.0,
                 _ => 1.05,
             };
             active.set_speed(rate);
@@ -499,7 +570,7 @@ pub(super) fn animate(
         let clip_stance_deg = match wanted {
             Gait::Idle => stance.idle,
             Gait::Forward | Gait::Back | Gait::Left | Gait::Right => stance.forward,
-            Gait::Zipline | Gait::Slide | Gait::WallForward | Gait::WallLeft | Gait::WallRight => 0.,
+            Gait::Zipline | Gait::ZiplineBoosted | Gait::Slide | Gait::WallForward | Gait::WallLeft | Gait::WallRight => 0.,
             _ => stance.forward * 0.5,
         };
         let aim_delta_deg = angle_diff_deg(actor.aim_yaw, actor.body_yaw).clamp(-55., 55.);
@@ -544,7 +615,7 @@ pub(super) fn animate(
             Gait::DashAirLeft => (0.0, -0.24, 0.0),
             Gait::DashAirRight => (0.0, 0.24, 0.0),
             Gait::DashAirBack => (-0.22, 0.0, 0.0),
-            Gait::Zipline => {
+            Gait::Zipline | Gait::ZiplineBoosted => {
                 let bank = (ground_velocity.dot(forward.cross(Vec3::Y)) * 0.03).clamp(-0.22, 0.22);
                 (0.08, bank, 0.0)
             }
@@ -614,7 +685,7 @@ pub(super) fn apply_aim_layer(
         }
         if matches!(
             motion.gait,
-            Gait::Death | Gait::Stun | Gait::Zipline | Gait::Slide
+            Gait::Death | Gait::Stun | Gait::Zipline | Gait::ZiplineBoosted | Gait::Slide
         ) {
             continue;
         }
