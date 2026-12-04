@@ -48,4 +48,4 @@ For Sinner’s Sacrifice, first find a recording with the interaction and identi
 
 Keep both lightweight model checks and a dense reference fight with a map. Record camera refresh per tile, p95 frame time, readiness time and simultaneous OBS load. Compare synchronized frames against the official client for body orientation, hand and weapon alignment, effect identity and map visibility. Track actual joint movement across multiple cold starts. Those checks cover different failures than a count of loaded models or a single screenshot.
 
-See [current architecture](architecture.md), [telemetry](telemetry.md), [game assets](game-assets.md) and [verification](verification.md).
+See [current architecture](architecture.md), [telemetry](telemetry.md), [game assets](game-assets.md), [the ability-effects plan](ability-effects.md) and [verification](verification.md).

@@ -4,6 +4,7 @@
 | --- | --- |
 | [Architecture and operator flow](architecture.md) | Components, source selection, match timing, live-to-air signal path and cut safeguards |
 | [Expanding the replay renderer](rendering-expansion.md) | Target module boundaries, content catalog, fidelity limits and incremental migration |
+| [Replaying ability effects](ability-effects.md) | SourceTV particle signals, reference abilities, scaling, attachment and twelve-camera budgets |
 | [Match capture and telemetry](telemetry.md) | SourceTV fragments, entity state, field names, events, observed coverage, timing measurements and rehearsal format |
 | [Game asset extraction](game-assets.md) | Midtown, bake data, hero models and clips, camera collision, ziplines and historical browser viewer |
 | [Rendering](rendering.md) | Camera math, animation, GPU material batching, lightmap sharing, effects and quality modes |
