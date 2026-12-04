@@ -1,0 +1,28 @@
+# Generated build outputs and local dependencies
+target/
+/dist/
+node_modules/
+.env
+.env.*
+*.log
+Thumbs.db
+.DS_Store
+
+# Local match recordings and capture data
+/captures/
+/native/assets/demo/
+/web/data/match_frames.json
+*.dem
+*.ndjson
+
+# Game archives and generated render assets
+*.vpk
+/native/surfaces/
+/native/assets/midtown/
+/native/assets/preview/
+/native/assets/heroes/
+/native/assets/midtown.glb
+/native/assets/camera-collision.bin
+/native/assets/ziplines.json
+/web/data/*.glb
+/web/data/heroes/
