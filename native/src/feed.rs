@@ -9,18 +9,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use haste::bitreader::BitReader;
-use haste::broadcast::BroadcastHttp;
+use haste::broadcast::{BroadcastFile, BroadcastHttp};
 use haste::entities::{DeltaHeader, Entity, fkey_from_path};
 use haste::fieldvalue::FieldValue;
 use haste::fxhash;
 use haste::parser::{Context, Parser, Visitor};
 use haste::valveprotos::common::{CMsgQAngle, CMsgVector};
+use haste::valveprotos::deadlock::{CCitadelUserMessageDamage, CCitadelUserMsgHeroKilled};
 use prost::Message as _;
 use serde::Deserialize;
 
 const API: &str = "https://api.deadlock-api.com/v1/matches";
 const CONTROLLER: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
 const PAWN: u64 = fxhash::hash_bytes(b"CCitadelPlayerPawn");
+const NPC_GUARDIAN: u64 = fxhash::hash_bytes(b"CNPC_TrooperBoss");
+const NPC_WALKER: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier2");
+const NPC_PATRON: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier3");
+const NPC_PATRON_CORE: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier3Core");
+const NPC_MIDBOSS: u64 = fxhash::hash_bytes(b"CNPC_MidBoss");
+const PICKUP_IDOL: u64 = fxhash::hash_bytes(b"CCitadelItemPickupIdol");
+
 const SLOT: u64 = fkey_from_path(&["m_unLobbyPlayerSlot"]);
 const NAME: u64 = fkey_from_path(&["m_iszPlayerName"]);
 const TEAM: u64 = fkey_from_path(&["m_iTeamNum"]);
@@ -28,10 +36,29 @@ const HERO: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_nHeroID"]);
 const HANDLE: u64 = fkey_from_path(&["m_hHeroPawn"]);
 const GLOBAL_HP: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_iHealth"]);
 const GLOBAL_MAX_HP: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_iHealthMax"]);
+const ULT_TRAINED: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_bUltimateTrained"]);
+const ULT_CD_END: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_flUltimateCooldownEnd"]);
 const HP: u64 = fkey_from_path(&["m_iHealth"]);
 const MAX_HP: u64 = fkey_from_path(&["m_iMaxHealth"]);
 const CAMERA_ANGLES: u64 = fkey_from_path(&["m_angClientCamera"]);
 const EYE_ANGLES: u64 = fkey_from_path(&["m_angEyeAngles"]);
+const BODY_ROTATION: u64 = fkey_from_path(&["CBodyComponent", "m_skeletonInstance", "m_angRotation"]);
+const VEL_X: u64 = fkey_from_path(&["m_vecVelocity", "m_vecX"]);
+const VEL_Y: u64 = fkey_from_path(&["m_vecVelocity", "m_vecY"]);
+const VEL_Z: u64 = fkey_from_path(&["m_vecVelocity", "m_vecZ"]);
+const FLAGS: u64 = fkey_from_path(&["m_fFlags"]);
+const GROUND_ENTITY: u64 = fkey_from_path(&["m_hGroundEntity"]);
+const LIFE_STATE: u64 = fkey_from_path(&["m_lifeState"]);
+const DUCKED: u64 = fkey_from_path(&["m_pMovementServices", "m_bDucked"]);
+const IN_COMBAT_END: u64 = fkey_from_path(&["m_sInCombat", "m_flEndTime"]);
+const CHANNELLING_ABILITY: u64 =
+    fkey_from_path(&["m_CCitadelAbilityComponent", "m_hChannellingAbility"]);
+const CAST_DELAYING_ABILITY: u64 =
+    fkey_from_path(&["m_CCitadelAbilityComponent", "m_hCastDelayingAbility"]);
+const PRED_MASK_BASE: u64 =
+    fkey_from_path(&["m_pModifierProp", "m_bvEnabledPredictedStateMask"]);
+const ENABLED_MASK_BASE: u64 =
+    fkey_from_path(&["m_pModifierProp", "m_bvEnabledStateMask"]);
 const CELLS: [u64; 3] = [
     fkey_from_path(&[
         "CBodyComponent",
@@ -72,9 +99,55 @@ const OFFSETS: [u64; 3] = [
         "m_vecZ",
     ]),
 ];
-const FIRE_BULLETS: u32 = 450;
+const DAMAGE_MSG: u32 = 300;
+const HERO_KILLED_MSG: u32 = 319;
+const MELEE_HIT_MSG: u32 = 355;
 const IMPORTANT_ABILITY_USED: u32 = 365;
-const SAMPLE_INTERVAL: i32 = 4;
+const FIRE_BULLETS: u32 = 450;
+const SAMPLE_INTERVAL: i32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerFlags {
+    pub alive: bool,
+    pub on_ground: bool,
+    pub ducked: bool,
+    pub sliding: bool,
+    pub wall_sliding: bool,
+    pub ground_dashing: bool,
+    pub air_dashing: bool,
+    pub ziplining: bool,
+    pub sprinting: bool,
+    pub melee: bool,
+    pub stunned: bool,
+    pub casting: bool,
+    pub channeling: bool,
+    pub in_combat: bool,
+    pub ult_ready: bool,
+    pub ult_active: bool,
+}
+
+impl Default for PlayerFlags {
+    fn default() -> Self {
+        Self {
+            alive: true,
+            on_ground: true,
+            ducked: false,
+            sliding: false,
+            wall_sliding: false,
+            ground_dashing: false,
+            air_dashing: false,
+            ziplining: false,
+            sprinting: false,
+            melee: false,
+            stunned: false,
+            casting: false,
+            channeling: false,
+            in_combat: false,
+            ult_ready: false,
+            ult_active: false,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Player {
@@ -83,23 +156,54 @@ pub struct Player {
     pub team: u8,
     pub name: String,
     pub position: [f32; 3],
+    pub velocity: [f32; 3],
     pub pitch: f32,
     pub yaw: f32,
+    pub body_yaw: f32,
     pub hp: i32,
     pub max_hp: i32,
+    pub flags: PlayerFlags,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
     Shot,
     Ability,
+    Ultimate,
+    Hit,
+    Kill,
+    Melee,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Effect {
+    pub tick: i32,
     pub kind: EffectKind,
+    pub team: u8,
+    pub slot: Option<u8>,
+    pub target_slot: Option<u8>,
+    pub amount: i32,
     pub position: [f32; 3],
     pub angles: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectiveKind {
+    Guardian,
+    Walker,
+    Patron,
+    MidBoss,
+    Urn,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Objective {
+    pub entity_index: i32,
+    pub kind: ObjectiveKind,
+    pub team: u8,
+    pub position: [f32; 3],
+    pub hp: i32,
+    pub max_hp: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +211,7 @@ pub struct Frame {
     pub tick: i32,
     pub players: Vec<Player>,
     pub effects: Vec<Effect>,
+    pub objectives: Vec<Objective>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +227,8 @@ struct FireBullets {
     origin: Option<CMsgVector>,
     #[prost(message, optional, tag = "2")]
     angles: Option<CMsgQAngle>,
+    #[prost(int32, optional, tag = "5")]
+    shooter: Option<i32>,
     #[prost(bool, optional, tag = "10")]
     fired_from_gun: Option<bool>,
     #[prost(bool, tag = "25")]
@@ -134,32 +241,97 @@ struct ImportantAbilityUsed {
     player: Option<u32>,
     #[prost(uint32, optional, tag = "2")]
     caster: Option<u32>,
+    #[prost(string, optional, tag = "3")]
+    ability_name: Option<String>,
+}
+
+#[derive(prost::Message)]
+struct MeleeHitMsg {
+    #[prost(int32, optional, tag = "1", default = "-1")]
+    hit_entindex: Option<i32>,
+}
+
+enum FrameSink {
+    Channel {
+        tx: SyncSender<Message>,
+        stop: Arc<AtomicBool>,
+    },
+    Collect(Arc<std::sync::Mutex<Vec<Frame>>>),
+}
+
+impl FrameSink {
+    fn stopped(&self) -> bool {
+        match self {
+            Self::Channel { stop, .. } => stop.load(Ordering::Relaxed),
+            Self::Collect(_) => false,
+        }
+    }
+
+    fn push(&mut self, frame: Frame) -> bool {
+        match self {
+            Self::Channel { tx, stop } => send(tx, stop, Message::Frame(frame)),
+            Self::Collect(frames) => {
+                frames.lock().unwrap().push(frame);
+                true
+            }
+        }
+    }
 }
 
 struct LiveVisitor {
-    tx: SyncSender<Message>,
-    stop: Arc<AtomicBool>,
+    sink: FrameSink,
     controllers: BTreeSet<i32>,
+    objectives: BTreeMap<i32, ObjectiveKind>,
+    pawn_slots: HashMap<i32, (u8, u8)>,
     effects: Vec<Effect>,
     last_tick: Option<i32>,
 }
 
+fn classify_objective(entity: &Entity) -> Option<ObjectiveKind> {
+    if entity.serializer_name_heq(NPC_GUARDIAN) {
+        Some(ObjectiveKind::Guardian)
+    } else if entity.serializer_name_heq(NPC_WALKER) {
+        Some(ObjectiveKind::Walker)
+    } else if entity.serializer_name_heq(NPC_PATRON) || entity.serializer_name_heq(NPC_PATRON_CORE) {
+        Some(ObjectiveKind::Patron)
+    } else if entity.serializer_name_heq(NPC_MIDBOSS) {
+        Some(ObjectiveKind::MidBoss)
+    } else if entity.serializer_name_heq(PICKUP_IDOL) {
+        Some(ObjectiveKind::Urn)
+    } else {
+        None
+    }
+}
+
 impl Visitor for LiveVisitor {
     fn on_entity(&mut self, _: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
-        if delta != DeltaHeader::UPDATE && entity.serializer_name_heq(CONTROLLER) {
-            if delta == DeltaHeader::DELETE {
-                self.controllers.remove(&entity.index());
-            } else {
-                self.controllers.insert(entity.index());
+        if delta != DeltaHeader::UPDATE {
+            let idx = entity.index();
+            if entity.serializer_name_heq(CONTROLLER) {
+                if delta == DeltaHeader::DELETE {
+                    self.controllers.remove(&idx);
+                } else {
+                    self.controllers.insert(idx);
+                }
+            } else if let Some(kind) = classify_objective(entity) {
+                if delta == DeltaHeader::DELETE {
+                    self.objectives.remove(&idx);
+                } else {
+                    self.objectives.insert(idx, kind);
+                }
             }
         }
         Ok(())
     }
 
     fn on_packet(&mut self, ctx: &Context, kind: u32, data: &[u8]) -> Result<()> {
+        let tick = ctx.tick();
         let effect = match kind {
-            FIRE_BULLETS => shot_effect(data),
-            IMPORTANT_ABILITY_USED => ability_effect(ctx, data),
+            FIRE_BULLETS => shot_effect(tick, data, &self.pawn_slots),
+            IMPORTANT_ABILITY_USED => ability_effect(ctx, tick, data, &self.pawn_slots),
+            DAMAGE_MSG => damage_effect(tick, data, &self.pawn_slots),
+            HERO_KILLED_MSG => kill_effect(ctx, tick, data, &self.pawn_slots),
+            MELEE_HIT_MSG => melee_effect(ctx, tick, data, &self.pawn_slots),
             _ => None,
         };
         if let Some(effect) = effect {
@@ -180,10 +352,11 @@ impl Visitor for LiveVisitor {
         let Some(entities) = ctx.entities() else {
             return Ok(());
         };
-        if self.stop.load(Ordering::Relaxed) {
+        if self.sink.stopped() {
             bail!("Live input stopped");
         }
 
+        self.pawn_slots.clear();
         let mut players = Vec::with_capacity(12);
         for &index in &self.controllers {
             let Some(controller) = entities.get(&index) else {
@@ -192,26 +365,53 @@ impl Visitor for LiveVisitor {
             if !controller.serializer_name_heq(CONTROLLER) {
                 continue;
             }
-            let Some(pawn) = unsigned(controller, HANDLE)
-                .and_then(entity_index)
-                .and_then(|index| entities.get(&index))
+            let Some(pawn_idx) = unsigned(controller, HANDLE).and_then(entity_index) else {
+                continue;
+            };
+            let Some(pawn) = entities
+                .get(&pawn_idx)
                 .filter(|entity| entity.serializer_name_heq(PAWN))
             else {
                 continue;
             };
-            if let Some(player) = player_state(controller, pawn) {
+            if let Some(player) = player_state(controller, pawn, tick) {
+                self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
                 players.push(player);
             }
         }
         if !players.is_empty() {
             players.sort_unstable_by_key(|player| player.slot);
             self.last_tick = Some(tick);
+            let mut objectives = Vec::with_capacity(self.objectives.len());
+            for (&idx, &kind) in &self.objectives {
+                let Some(entity) = entities.get(&idx) else {
+                    continue;
+                };
+                let Some(position) = pawn_position(entity) else {
+                    continue;
+                };
+                let team = unsigned(entity, TEAM).unwrap_or(0) as u8;
+                let hp = signed(entity, HP).unwrap_or(1);
+                let max_hp = signed(entity, MAX_HP).unwrap_or(1).max(1);
+                if kind != ObjectiveKind::Urn && hp <= 0 {
+                    continue;
+                }
+                objectives.push(Objective {
+                    entity_index: idx,
+                    kind,
+                    team,
+                    position,
+                    hp,
+                    max_hp,
+                });
+            }
             let frame = Frame {
                 tick,
                 players,
                 effects: std::mem::take(&mut self.effects),
+                objectives,
             };
-            if !send(&self.tx, &self.stop, Message::Frame(frame)) {
+            if !self.sink.push(frame) {
                 bail!("Live input stopped");
             }
         } else {
@@ -225,12 +425,14 @@ fn unsigned(entity: &Entity, key: u64) -> Option<u32> {
     entity
         .get_value::<u32>(&key)
         .or_else(|| u32::try_from(entity.get_value::<i32>(&key)?).ok())
+        .or_else(|| entity.get_value::<u8>(&key).map(u32::from))
 }
 
 fn signed(entity: &Entity, key: u64) -> Option<i32> {
     entity
         .get_value::<i32>(&key)
         .or_else(|| i32::try_from(entity.get_value::<u32>(&key)?).ok())
+        .or_else(|| entity.get_value::<u8>(&key).map(i32::from))
 }
 
 fn lobby_slot(entity: &Entity) -> Option<u32> {
@@ -271,7 +473,46 @@ fn pawn_angles(pawn: &Entity) -> [f32; 2] {
     [pitch, yaw]
 }
 
-fn player_state(controller: &Entity, pawn: &Entity) -> Option<Player> {
+fn pawn_velocity(pawn: &Entity) -> [f32; 3] {
+    let vx = pawn.get_value::<f32>(&VEL_X).unwrap_or(0.);
+    let vy = pawn.get_value::<f32>(&VEL_Y).unwrap_or(0.);
+    let vz = pawn.get_value::<f32>(&VEL_Z).unwrap_or(0.);
+    if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+        [vx, vy, vz]
+    } else {
+        [0.; 3]
+    }
+}
+
+fn modifier_bit(pawn: &Entity, bit: usize) -> bool {
+    let word = bit / 32;
+    let mask = 1_u32 << (bit % 32);
+    if word >= 12 {
+        return false;
+    }
+    let idx_hash = fxhash::add_u64_to_hash(0, word as u64);
+    let pred_val = unsigned(pawn, fxhash::add_u64_to_hash(PRED_MASK_BASE, idx_hash)).unwrap_or(0);
+    let enabled_val =
+        unsigned(pawn, fxhash::add_u64_to_hash(ENABLED_MASK_BASE, idx_hash)).unwrap_or(0);
+    ((pred_val | enabled_val) & mask) != 0
+}
+
+fn is_ultimate_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "ultimate", "_ult", "singularity", "lasso", "barrage", "bullet_flurry",
+        "last_stand", "superslash", "paradoxical_swap", "guided_arrow",
+        "pigeon_assault", "reanimation", "goo_ball", "death_slam", "storm_cloud",
+        "telekinesis", "concussive_combustion", "life_exchange", "seismic_impact",
+        "laser_beam", "air_drop", "assassinate", "shadow_transformation",
+        "killing_blow", "affliction", "frozen_shelter", "darkness", "aftershock",
+        "combo", "afterburn",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+fn player_state(controller: &Entity, pawn: &Entity, tick: i32) -> Option<Player> {
     let team = u8::try_from(unsigned(controller, TEAM)?).ok()?;
     let hero = unsigned(controller, HERO)?;
     if !matches!(team, 2 | 3) || hero == 0 {
@@ -279,7 +520,13 @@ fn player_state(controller: &Entity, pawn: &Entity) -> Option<Player> {
     }
     let slot = lobby_slot(controller).filter(|slot| (1..=12).contains(slot))? as u8;
     let position = pawn_position(pawn)?;
+    let velocity = pawn_velocity(pawn);
     let [pitch, yaw] = pawn_angles(pawn);
+    let body_yaw = pawn
+        .get_value::<[f32; 3]>(&BODY_ROTATION)
+        .map(|rot| rot[1])
+        .filter(|value| value.is_finite())
+        .unwrap_or(yaw);
     let name = controller
         .get_value::<Box<[u8]>>(&NAME)
         .map(|bytes| {
@@ -295,20 +542,75 @@ fn player_state(controller: &Entity, pawn: &Entity) -> Option<Player> {
     let max_hp = signed(controller, GLOBAL_MAX_HP)
         .or_else(|| signed(pawn, MAX_HP))
         .unwrap_or(100);
+    let life_state = unsigned(pawn, LIFE_STATE).unwrap_or(if hp > 0 { 0 } else { 2 });
+    let alive = life_state == 0 && hp > 0;
+    let ent_flags = unsigned(pawn, FLAGS);
+    let ground_ent = unsigned(pawn, GROUND_ENTITY);
+    let on_ground = ent_flags
+        .map(|f| (f & 1) != 0)
+        .unwrap_or_else(|| ground_ent.is_none_or(|h| h != 0x00ff_ffff && h != u32::MAX));
+    let ducked = pawn.get_value::<bool>(&DUCKED).unwrap_or(false)
+        || ent_flags.is_some_and(|f| (f & 2) != 0);
+    let sliding = modifier_bit(pawn, 71) || modifier_bit(pawn, 72);
+    let wall_sliding = modifier_bit(pawn, 73);
+    let ground_dashing = modifier_bit(pawn, 42);
+    let air_dashing = modifier_bit(pawn, 47);
+    let ziplining = modifier_bit(pawn, 89) || modifier_bit(pawn, 90);
+    let sprinting = modifier_bit(pawn, 39);
+    let melee = modifier_bit(pawn, 308);
+    let stunned = modifier_bit(pawn, 20) || modifier_bit(pawn, 153) || modifier_bit(pawn, 205);
+    let channeling = unsigned(pawn, CHANNELLING_ABILITY)
+        .and_then(entity_index)
+        .is_some();
+    let casting = modifier_bit(pawn, 65)
+        || unsigned(pawn, CAST_DELAYING_ABILITY)
+            .and_then(entity_index)
+            .is_some();
+    let ult_active = modifier_bit(pawn, 128)
+        || modifier_bit(pawn, 222)
+        || modifier_bit(pawn, 227)
+        || modifier_bit(pawn, 275);
+    let in_combat = pawn
+        .get_value::<f32>(&IN_COMBAT_END)
+        .is_some_and(|end| end > (tick as f32 / 64.0) - 0.5);
+    let ult_trained = controller.get_value::<bool>(&ULT_TRAINED).unwrap_or(false);
+    let ult_cd_end = controller.get_value::<f32>(&ULT_CD_END).unwrap_or(0.);
+    let ult_ready = ult_trained && ult_cd_end <= (tick as f32 / 64.0);
+
     Some(Player {
         slot,
         hero,
         team,
         name,
         position,
+        velocity,
         pitch,
         yaw,
+        body_yaw,
         hp,
         max_hp,
+        flags: PlayerFlags {
+            alive,
+            on_ground,
+            ducked,
+            sliding,
+            wall_sliding,
+            ground_dashing,
+            air_dashing,
+            ziplining,
+            sprinting,
+            melee,
+            stunned,
+            casting,
+            channeling,
+            in_combat,
+            ult_ready,
+            ult_active,
+        },
     })
 }
 
-fn shot_effect(data: &[u8]) -> Option<Effect> {
+fn shot_effect(tick: i32, data: &[u8], pawn_slots: &HashMap<i32, (u8, u8)>) -> Option<Effect> {
     let shot = FireBullets::decode(data).ok()?;
     let origin = shot.origin?;
     let angles = shot.angles?;
@@ -317,33 +619,156 @@ fn shot_effect(data: &[u8]) -> Option<Effect> {
     if !position.into_iter().chain(angles).all(f32::is_finite) {
         return None;
     }
+    let shooter_idx = shot.shooter.and_then(|s| entity_index(s as u32));
+    let (slot, team) = shooter_idx
+        .and_then(|idx| pawn_slots.get(&idx).copied())
+        .map_or((None, 0), |(s, t)| (Some(s), t));
+    // Skip creep/tower tracer spam when we already have hero pawns mapped, so player gunfire stands out.
+    if !pawn_slots.is_empty() && slot.is_none() && !shot.ability_as_bullet {
+        return None;
+    }
     let kind = if shot.ability_as_bullet || shot.fired_from_gun == Some(false) {
         EffectKind::Ability
     } else {
         EffectKind::Shot
     };
     Some(Effect {
+        tick,
         kind,
+        team,
+        slot,
+        target_slot: None,
+        amount: 0,
         position,
         angles,
     })
 }
 
-fn ability_effect(ctx: &Context, data: &[u8]) -> Option<Effect> {
+fn ability_effect(
+    ctx: &Context,
+    tick: i32,
+    data: &[u8],
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+) -> Option<Effect> {
     let ability = ImportantAbilityUsed::decode(data).ok()?;
     let entities = ctx.entities()?;
+    let is_ult = ability
+        .ability_name
+        .as_deref()
+        .is_some_and(is_ultimate_name);
     for handle in [ability.caster, ability.player].into_iter().flatten() {
-        if let Some(pawn) = entity_index(handle).and_then(|index| entities.get(&index)) {
-            if let Some(position) = pawn_position(pawn) {
-                return Some(Effect {
-                    kind: EffectKind::Ability,
-                    position,
-                    angles: pawn_angles(pawn),
-                });
-            }
+        if let Some(idx) = entity_index(handle)
+            && let Some(pawn) = entities.get(&idx)
+            && let Some(position) = pawn_position(pawn)
+        {
+            let (slot, team) = pawn_slots
+                .get(&idx)
+                .copied()
+                .map_or((None, 0), |(s, t)| (Some(s), t));
+            return Some(Effect {
+                tick,
+                kind: if is_ult {
+                    EffectKind::Ultimate
+                } else {
+                    EffectKind::Ability
+                },
+                team,
+                slot,
+                target_slot: None,
+                amount: 0,
+                position,
+                angles: pawn_angles(pawn),
+            });
         }
     }
     None
+}
+
+fn damage_effect(tick: i32, data: &[u8], pawn_slots: &HashMap<i32, (u8, u8)>) -> Option<Effect> {
+    let dmg = CCitadelUserMessageDamage::decode(data).ok()?;
+    let amount = dmg.damage.unwrap_or(0);
+    if amount <= 0 {
+        return None;
+    }
+    let victim_idx = dmg.entindex_victim.and_then(|v| entity_index(v as u32));
+    let attacker_idx = dmg.entindex_attacker.and_then(|a| entity_index(a as u32));
+    let target_slot = victim_idx.and_then(|idx| pawn_slots.get(&idx).map(|&(s, _)| s));
+    let (slot, team) = attacker_idx
+        .and_then(|idx| pawn_slots.get(&idx).copied())
+        .map_or((None, 0), |(s, t)| (Some(s), t));
+    if slot.is_none() && target_slot.is_none() {
+        return None;
+    }
+    let origin = dmg.origin?;
+    let position = [origin.x(), origin.y(), origin.z()];
+    if !position.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(Effect {
+        tick,
+        kind: EffectKind::Hit,
+        team,
+        slot,
+        target_slot,
+        amount,
+        position,
+        angles: [0., 0.],
+    })
+}
+
+fn kill_effect(
+    ctx: &Context,
+    tick: i32,
+    data: &[u8],
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+) -> Option<Effect> {
+    let killed = CCitadelUserMsgHeroKilled::decode(data).ok()?;
+    let victim_idx = killed.entindex_victim.and_then(|v| entity_index(v as u32))?;
+    let attacker_idx = killed.entindex_attacker.and_then(|a| entity_index(a as u32));
+    let entities = ctx.entities()?;
+    let pawn = entities.get(&victim_idx)?;
+    let position = pawn_position(pawn)?;
+    let target_slot = pawn_slots.get(&victim_idx).map(|&(s, _)| s);
+    let (slot, team) = attacker_idx
+        .and_then(|idx| pawn_slots.get(&idx).copied())
+        .map_or((None, 0), |(s, t)| (Some(s), t));
+    Some(Effect {
+        tick,
+        kind: EffectKind::Kill,
+        team,
+        slot,
+        target_slot,
+        amount: 0,
+        position,
+        angles: [0., 0.],
+    })
+}
+
+fn melee_effect(
+    ctx: &Context,
+    tick: i32,
+    data: &[u8],
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+) -> Option<Effect> {
+    let hit = MeleeHitMsg::decode(data).ok()?;
+    let victim_idx = hit.hit_entindex.and_then(|v| entity_index(v as u32))?;
+    let entities = ctx.entities()?;
+    let pawn = entities.get(&victim_idx)?;
+    let position = pawn_position(pawn)?;
+    let (target_slot, team) = pawn_slots
+        .get(&victim_idx)
+        .copied()
+        .map_or((None, 0), |(s, t)| (Some(s), t));
+    Some(Effect {
+        tick,
+        kind: EffectKind::Melee,
+        team,
+        slot: None,
+        target_slot,
+        amount: 0,
+        position,
+        angles: [0., 0.],
+    })
 }
 
 fn send(tx: &SyncSender<Message>, stop: &AtomicBool, mut message: Message) -> bool {
@@ -442,9 +867,13 @@ pub fn run_live(match_id: u64, tx: SyncSender<Message>, stop: Arc<AtomicBool>) -
                 return Ok(());
             }
             let visitor = LiveVisitor {
-                tx: tx.clone(),
-                stop: stop.clone(),
+                sink: FrameSink::Channel {
+                    tx: tx.clone(),
+                    stop: stop.clone(),
+                },
                 controllers: BTreeSet::new(),
+                objectives: BTreeMap::new(),
+                pawn_slots: HashMap::new(),
                 effects: Vec::new(),
                 last_tick: None,
             };
@@ -602,7 +1031,7 @@ impl PawnSnapshot {
 
 enum CompatEffect {
     Point(Effect),
-    Player(i32),
+    Player(i32, bool),
 }
 
 enum CompatUpdate {
@@ -677,16 +1106,18 @@ fn raw_effects(mut fragment: &[u8]) -> Result<Vec<(i32, CompatEffect)>> {
             packet_buf.resize(length, 0);
             bits.read_bytes(&mut packet_buf);
             let effect = match kind {
-                FIRE_BULLETS => shot_effect(&packet_buf).map(CompatEffect::Point),
+                FIRE_BULLETS => shot_effect(tick, &packet_buf, &HashMap::new()).map(CompatEffect::Point),
                 IMPORTANT_ABILITY_USED => ImportantAbilityUsed::decode(packet_buf.as_slice())
                     .ok()
                     .and_then(|ability| {
+                        let is_ult = ability.ability_name.as_deref().is_some_and(is_ultimate_name);
                         ability
                             .caster
                             .and_then(entity_index)
                             .or_else(|| ability.player.and_then(entity_index))
+                            .map(|idx| (idx, is_ult))
                     })
-                    .map(CompatEffect::Player),
+                    .map(|(idx, is_ult)| CompatEffect::Player(idx, is_ult)),
                 _ => None,
             };
             if let Some(effect) = effect {
@@ -788,10 +1219,16 @@ impl CompatState {
                         .clone()
                         .unwrap_or_else(|| format!("Player {slot}")),
                     position: pawn.position()?,
+                    velocity: [0.; 3],
                     pitch,
                     yaw,
+                    body_yaw: yaw,
                     hp: pawn.hp,
                     max_hp: controller.max_hp.unwrap_or(pawn.max_hp).max(pawn.hp),
+                    flags: PlayerFlags {
+                        alive: pawn.hp > 0,
+                        ..Default::default()
+                    },
                 })
             })
             .collect();
@@ -812,10 +1249,19 @@ impl CompatState {
             }
             effects.extend(entries.into_iter().filter_map(|entry| match entry {
                 CompatEffect::Point(effect) => Some(effect),
-                CompatEffect::Player(index) => {
+                CompatEffect::Player(index, is_ult) => {
                     let pawn = self.pawns.get(&index)?;
                     Some(Effect {
-                        kind: EffectKind::Ability,
+                        tick: event_tick,
+                        kind: if is_ult {
+                            EffectKind::Ultimate
+                        } else {
+                            EffectKind::Ability
+                        },
+                        team: 0,
+                        slot: None,
+                        target_slot: None,
+                        amount: 0,
                         position: pawn.position()?,
                         angles: pawn.angles(),
                     })
@@ -826,6 +1272,7 @@ impl CompatState {
             tick,
             players,
             effects,
+            objectives: Vec::new(),
         })
     }
 }
@@ -1006,6 +1453,7 @@ struct CapturedShot {
     tick: i32,
     shoot_from: [f32; 3],
     angles: [f32; 3],
+    shooter: Option<i32>,
     #[serde(default = "yes")]
     from_gun: bool,
     #[serde(default)]
@@ -1024,6 +1472,11 @@ struct CapturedCombat {
     kind: String,
     caster_handle: Option<u32>,
     player_handle: Option<u32>,
+    ability_name: Option<String>,
+    damage: Option<i32>,
+    victim: Option<i32>,
+    attacker: Option<i32>,
+    origin: Option<[f32; 3]>,
 }
 
 fn json_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
@@ -1042,7 +1495,49 @@ fn json_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     Ok(records)
 }
 
+fn replay_broadcast_bin(bin_path: &Path) -> Result<Vec<Frame>> {
+    let reader = BufReader::new(
+        File::open(bin_path).with_context(|| format!("Opening {}", bin_path.display()))?,
+    );
+    let stream = BroadcastFile::start_reading(reader);
+    let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let visitor = LiveVisitor {
+        sink: FrameSink::Collect(Arc::clone(&collected)),
+        controllers: BTreeSet::new(),
+        objectives: BTreeMap::new(),
+        pawn_slots: HashMap::new(),
+        effects: Vec::new(),
+        last_tick: None,
+    };
+    let mut parser = Parser::from_stream_with_visitor(stream, visitor)?;
+    parser.run_to_end()?;
+    drop(parser);
+    let frames = Arc::try_unwrap(collected)
+        .map_err(|_| anyhow::anyhow!("Broadcast frame buffer still shared"))?
+        .into_inner()
+        .unwrap();
+    if frames.is_empty() {
+        bail!("Broadcast replay {} produced no player frames", bin_path.display());
+    }
+    Ok(frames)
+}
+
 pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
+    if path.extension().is_some_and(|ext| ext == "bin") && path.is_file() {
+        return replay_broadcast_bin(path);
+    }
+    let broadcast_candidate = if path.is_dir() {
+        path.join("broadcast.bin")
+    } else {
+        path.parent()
+            .map(|dir| dir.join("broadcast.bin"))
+            .unwrap_or_default()
+    };
+    if (path.is_dir() || path.file_name().is_some_and(|n| n == "player-poses.ndjson"))
+        && broadcast_candidate.is_file()
+    {
+        return replay_broadcast_bin(&broadcast_candidate);
+    }
     let path = if path.is_dir() {
         path.join("player-poses.ndjson")
     } else {
@@ -1063,25 +1558,21 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
     } else {
         Vec::new()
     };
-    let combat: Vec<CapturedCombat> = if combat_path.is_file() {
+    let mut combat: Vec<CapturedCombat> = if combat_path.is_file() {
         json_lines(&combat_path)?
     } else {
         Vec::new()
     };
     shots.sort_unstable_by_key(|shot| shot.tick);
-    let mut abilities: Vec<_> = combat
-        .into_iter()
-        .filter(|row| row.kind == "importantAbility")
-        .collect();
-    abilities.sort_unstable_by_key(|ability| ability.tick);
+    combat.sort_unstable_by_key(|row| row.tick);
     let first = captured[0].tick;
     let mut shot_iter = shots
         .into_iter()
         .skip_while(|shot| shot.tick < first)
         .peekable();
-    let mut ability_iter = abilities
+    let mut combat_iter = combat
         .into_iter()
-        .skip_while(|ability| ability.tick < first)
+        .skip_while(|row| row.tick < first)
         .peekable();
     let mut replay = Vec::with_capacity(captured.len());
     for frame in captured {
@@ -1093,32 +1584,93 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
         let mut effects = Vec::new();
         while shot_iter.peek().is_some_and(|shot| shot.tick <= frame.tick) {
             let shot = shot_iter.next().unwrap();
+            let shooter = shot.shooter.and_then(|idx| pawns.get(&idx));
+            if shooter.is_none() && shot.from_gun && !shot.ability_as_bullet {
+                continue;
+            }
             effects.push(Effect {
+                tick: shot.tick,
                 kind: if shot.ability_as_bullet || !shot.from_gun {
                     EffectKind::Ability
                 } else {
                     EffectKind::Shot
                 },
+                team: shooter.map_or(0, |p| p.team),
+                slot: shooter.map(|p| p.slot),
+                target_slot: None,
+                amount: 0,
                 position: shot.shoot_from,
                 angles: [shot.angles[0], shot.angles[1]],
             });
         }
-        while ability_iter
+        while combat_iter
             .peek()
-            .is_some_and(|ability| ability.tick <= frame.tick)
+            .is_some_and(|row| row.tick <= frame.tick)
         {
-            let row = ability_iter.next().unwrap();
-            let player = [row.caster_handle, row.player_handle]
-                .into_iter()
-                .flatten()
-                .filter_map(entity_index)
-                .find_map(|index| pawns.get(&index));
-            if let Some(player) = player {
-                effects.push(Effect {
-                    kind: EffectKind::Ability,
-                    position: player.position,
-                    angles: [player.eye_angles[0], player.eye_angles[1]],
-                });
+            let row = combat_iter.next().unwrap();
+            match row.kind.as_str() {
+                "importantAbility" => {
+                    let player = [row.caster_handle, row.player_handle]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(entity_index)
+                        .find_map(|index| pawns.get(&index));
+                    if let Some(player) = player {
+                        let is_ult = row.ability_name.as_deref().is_some_and(is_ultimate_name);
+                        effects.push(Effect {
+                            tick: row.tick,
+                            kind: if is_ult {
+                                EffectKind::Ultimate
+                            } else {
+                                EffectKind::Ability
+                            },
+                            team: player.team,
+                            slot: Some(player.slot),
+                            target_slot: None,
+                            amount: 0,
+                            position: player.position,
+                            angles: [player.eye_angles[0], player.eye_angles[1]],
+                        });
+                    }
+                }
+                "damage" => {
+                    let amount = row.damage.unwrap_or(0);
+                    if amount > 0
+                        && let Some(origin) = row.origin
+                    {
+                        let attacker = row.attacker.and_then(|id| pawns.get(&id));
+                        let victim = row.victim.and_then(|id| pawns.get(&id));
+                        if attacker.is_some() || victim.is_some() {
+                            effects.push(Effect {
+                                tick: row.tick,
+                                kind: EffectKind::Hit,
+                                team: attacker.map_or(0, |p| p.team),
+                                slot: attacker.map(|p| p.slot),
+                                target_slot: victim.map(|p| p.slot),
+                                amount,
+                                position: origin,
+                                angles: [0., 0.],
+                            });
+                        }
+                    }
+                }
+                "heroKilled" => {
+                    let victim = row.victim.and_then(|id| pawns.get(&id));
+                    let attacker = row.attacker.and_then(|id| pawns.get(&id));
+                    if let Some(victim) = victim {
+                        effects.push(Effect {
+                            tick: row.tick,
+                            kind: EffectKind::Kill,
+                            team: attacker.map_or(0, |p| p.team),
+                            slot: attacker.map(|p| p.slot),
+                            target_slot: Some(victim.slot),
+                            amount: 0,
+                            position: victim.position,
+                            angles: [0., 0.],
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         let mut players: Vec<_> = frame
@@ -1132,10 +1684,16 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                     .hero
                     .unwrap_or_else(|| format!("Player {}", player.slot)),
                 position: player.position,
+                velocity: [0.; 3],
                 pitch: player.camera_angles[0],
                 yaw: player.camera_angles[1],
+                body_yaw: player.eye_angles[1],
                 hp: player.hp,
                 max_hp: player.max_hp,
+                flags: PlayerFlags {
+                    alive: player.hp > 0,
+                    ..Default::default()
+                },
             })
             .collect();
         players.sort_unstable_by_key(|player| player.slot);
@@ -1143,7 +1701,102 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
             tick: frame.tick,
             players,
             effects,
+            objectives: Vec::new(),
         });
     }
     Ok(replay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_bin_extracts_64hz_states_and_effects() {
+        let bin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/demo/broadcast.bin");
+        if !bin_path.is_file() {
+            return;
+        }
+        let frames = replay_frames(&bin_path).expect("broadcast.bin should parse");
+        assert!(frames.len() > 200, "expected >200 frames, got {}", frames.len());
+        let tick_span = frames.last().unwrap().tick - frames.first().unwrap().tick;
+        assert!(tick_span > 0);
+        let avg_tick_step = tick_span as f32 / (frames.len() - 1) as f32;
+        assert!(
+            avg_tick_step <= 1.5,
+            "expected ~64Hz frame cadence (step ~1), got {avg_tick_step}"
+        );
+
+        let mut sliding = 0usize;
+        let mut wall_sliding = 0usize;
+        let mut ground_dashing = 0usize;
+        let mut air_dashing = 0usize;
+        let mut ziplining = 0usize;
+        let mut ducked = 0usize;
+        let mut in_combat = 0usize;
+        let mut ult_active = 0usize;
+        let mut melee = 0usize;
+        let mut moving_vel = 0usize;
+        let mut shots = 0usize;
+        let mut hits = 0usize;
+        let mut abilities = 0usize;
+        let mut ultimates = 0usize;
+        let mut kills = 0usize;
+        let mut max_objectives = 0usize;
+
+        for f in &frames {
+            max_objectives = max_objectives.max(f.objectives.len());
+            for p in &f.players {
+                if p.flags.sliding { sliding += 1; }
+                if p.flags.wall_sliding { wall_sliding += 1; }
+                if p.flags.ground_dashing { ground_dashing += 1; }
+                if p.flags.air_dashing { air_dashing += 1; }
+                if p.flags.ziplining { ziplining += 1; }
+                if p.flags.ducked { ducked += 1; }
+                if p.flags.in_combat { in_combat += 1; }
+                if p.flags.ult_active { ult_active += 1; }
+                if p.flags.melee { melee += 1; }
+                if p.velocity[0].hypot(p.velocity[1]) > 10.0 { moving_vel += 1; }
+            }
+            for e in &f.effects {
+                match e.kind {
+                    EffectKind::Shot => shots += 1,
+                    EffectKind::Hit => hits += 1,
+                    EffectKind::Ability => abilities += 1,
+                    EffectKind::Ultimate => ultimates += 1,
+                    EffectKind::Kill => kills += 1,
+                    EffectKind::Melee => {}
+                }
+            }
+        }
+        eprintln!(
+            "broadcast.bin: frames={} avg_step={:.2} vel={} slide={} wall={} gdash={} adash={} zip={} duck={} combat={} ult_state={} melee={} shots={} hits={} abil={} ults={} kills={} obj={}",
+            frames.len(),
+            avg_tick_step,
+            moving_vel,
+            sliding,
+            wall_sliding,
+            ground_dashing,
+            air_dashing,
+            ziplining,
+            ducked,
+            in_combat,
+            ult_active,
+            melee,
+            shots,
+            hits,
+            abilities,
+            ultimates,
+            kills,
+            max_objectives
+        );
+        assert!(moving_vel > 100, "expected velocity updates");
+        assert!(shots > 100, "expected shots, got {shots}");
+        assert!(hits > 10, "expected hits, got {hits}");
+        assert!(
+            sliding + wall_sliding + ground_dashing + air_dashing + ziplining > 0,
+            "expected movement modifier states to decode"
+        );
+    }
 }

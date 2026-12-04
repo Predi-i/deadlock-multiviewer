@@ -118,13 +118,23 @@ for (const material of original.materials) {
   const key = albedoUri(material);
   if (albedo.has(key)) continue;
   const current = join(dirname(input), key);
-  const dds = await readFile(current);
-  const info = ddsInfo(dds, current);
-  if (info.width === size && info.height === size && info.mips === mipLevels) {
-    albedo.set(key, { dds });
+  let dds = null;
+  try {
+    dds = await readFile(current);
+  } catch {
+    // Allow reading directly from PNG folder when running from tactical midtown staging.
+  }
+  if (dds) {
+    const info = ddsInfo(dds, current);
+    if (info.width === size && info.height === size && info.mips === mipLevels) {
+      albedo.set(key, { dds });
+    } else {
+      const source = resolve(pngFolder, basename(key, '.dds') + '.png');
+      albedo.set(key, { source, flat: info.width === 1 && info.height === 1 });
+    }
   } else {
-    const source = resolve(pngFolder, basename(key, '.dds') + '.png');
-    albedo.set(key, { source, flat: info.width === 1 && info.height === 1 });
+    const source = resolve(pngFolder, basename(key, '.dds').replace(/\.png$/i, '') + '.png');
+    albedo.set(key, { source, flat: false });
   }
 }
 
@@ -237,71 +247,93 @@ function addStream(data, type, componentType, pending, details = {}) {
 }
 
 try {
-  for (const [key, chunks] of batches) {
-    const vertexCount = chunks.reduce((sum, { primitive }) => sum + original.accessors[primitive.attributes.POSITION].count, 0);
-    const indexCount = chunks.reduce((sum, { primitive }) => sum + original.accessors[primitive.indices].count, 0);
-    const position = new Float32Array(vertexCount * 3);
-    const normals = new Float32Array(vertexCount * 3);
-    const uv = new Float32Array(vertexCount * 2);
-    const lightUv = new Float32Array(vertexCount * 2);
-    const colors = new Uint8Array(vertexCount * 4).fill(255);
-    const surfaces = new Float32Array(vertexCount * 4);
-    const range = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
-    const short = vertexCount <= 65535;
-    const indices = new (short ? Uint16Array : Uint32Array)(indexCount);
-    let vertex = 0;
-    let index = 0;
-    for (const { primitive, layer, cutoff, lightmapped, unlit } of chunks) {
-      const { POSITION, NORMAL, TEXCOORD_0, TEXCOORD_1, COLOR_0 } = primitive.attributes;
-      const geometry = original.accessors[POSITION];
-      position.set(accessor(POSITION), vertex * 3);
-      if (NORMAL != null) normals.set(accessor(NORMAL), vertex * 3);
-      else for (let i = vertex * 3 + 1; i < (vertex + geometry.count) * 3; i += 3) normals[i] = 1;
-      if (TEXCOORD_0 != null) uv.set(accessor(TEXCOORD_0), vertex * 2);
-      if (TEXCOORD_1 != null) lightUv.set(accessor(TEXCOORD_1), vertex * 2);
-      if (COLOR_0 != null) {
-        const color = original.accessors[COLOR_0];
-        if (color.componentType !== 5121 || !color.normalized || color.type !== 'VEC4') {
-          throw new Error(`Preview expected normalized RGBA8 for accessor ${COLOR_0}`);
-        }
-        colors.set(accessor(COLOR_0), vertex * 4);
+  for (const [key, groupChunks] of batches) {
+    // Split oversized cells so every preview batch stays within Uint16 index limits.
+    const subBatches = [];
+    let currentChunks = [];
+    let currentVerts = 0;
+    for (const chunk of groupChunks) {
+      const count = original.accessors[chunk.primitive.attributes.POSITION].count;
+      if (currentChunks.length && currentVerts + count > 65535) {
+        subBatches.push(currentChunks);
+        currentChunks = [];
+        currentVerts = 0;
       }
-      for (let corner = 0; corner < 3; corner++) {
-        range.min[corner] = Math.min(range.min[corner], geometry.min[corner]);
-        range.max[corner] = Math.max(range.max[corner], geometry.max[corner]);
-      }
-      for (let i = vertex * 4; i < (vertex + geometry.count) * 4; i += 4) {
-        surfaces[i] = layer;
-        surfaces[i + 1] = cutoff;
-        surfaces[i + 2] = Number(lightmapped);
-        surfaces[i + 3] = Number(unlit);
-      }
-      const sourceIndices = accessor(primitive.indices);
-      if ((primitive.mode ?? 4) !== 4 || sourceIndices.length % 3 !== 0) {
-        throw new Error(`Invalid triangles for preview primitive ${primitive.indices}`);
-      }
-      for (const sourceIndex of sourceIndices) {
-        if (sourceIndex >= geometry.count) throw new Error(`Out-of-bounds index in primitive ${primitive.indices}`);
-        indices[index++] = sourceIndex + vertex;
-      }
-      vertex += geometry.count;
+      currentChunks.push(chunk);
+      currentVerts += count;
     }
-    const pending = [];
-    const primitive = {
-      material: chunks[0].material,
-      attributes: {
-        POSITION: addStream(position, 'VEC3', 5126, pending, range),
-        NORMAL: addStream(normals, 'VEC3', 5126, pending),
-        TEXCOORD_0: addStream(uv, 'VEC2', 5126, pending),
-        TEXCOORD_1: addStream(lightUv, 'VEC2', 5126, pending),
-        COLOR_0: addStream(colors, 'VEC4', 5121, pending, { normalized: true }),
-        _DIRECTOR_SURFACE: addStream(surfaces, 'VEC4', 5126, pending),
-      },
-      indices: addStream(indices, 'SCALAR', short ? 5123 : 5125, pending),
-    };
-    const mesh = result.meshes.push({ primitives: [primitive] }) - 1;
-    result.scenes[0].nodes.push(result.nodes.push({ mesh, name: key }) - 1);
-    await binary.writeFile(pending);
+    if (currentChunks.length) subBatches.push(currentChunks);
+
+    for (const [subIndex, chunks] of subBatches.entries()) {
+      const vertexCount = chunks.reduce((sum, { primitive }) => sum + original.accessors[primitive.attributes.POSITION].count, 0);
+      const indexCount = chunks.reduce((sum, { primitive }) => sum + original.accessors[primitive.indices].count, 0);
+      const position = new Float32Array(vertexCount * 3);
+      const normals = new Float32Array(vertexCount * 3);
+      const uv = new Float32Array(vertexCount * 2);
+      const lightUv = new Float32Array(vertexCount * 2);
+      const colors = new Uint8Array(vertexCount * 4).fill(255);
+      const surfaces = new Uint8Array(vertexCount * 4);
+      const range = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+      const short = vertexCount <= 65535;
+      const indices = new (short ? Uint16Array : Uint32Array)(indexCount);
+      let vertex = 0;
+      let index = 0;
+      for (const { primitive, layer, cutoff, lightmapped, unlit } of chunks) {
+        const { POSITION, NORMAL, TEXCOORD_0, TEXCOORD_1, COLOR_0 } = primitive.attributes;
+        const geometry = original.accessors[POSITION];
+        position.set(accessor(POSITION), vertex * 3);
+        if (NORMAL != null) normals.set(accessor(NORMAL), vertex * 3);
+        else for (let i = vertex * 3 + 1; i < (vertex + geometry.count) * 3; i += 3) normals[i] = 1;
+        if (TEXCOORD_0 != null) uv.set(accessor(TEXCOORD_0), vertex * 2);
+        if (TEXCOORD_1 != null) lightUv.set(accessor(TEXCOORD_1), vertex * 2);
+        if (COLOR_0 != null) {
+          const color = original.accessors[COLOR_0];
+          if (color.componentType !== 5121 || !color.normalized || color.type !== 'VEC4') {
+            throw new Error(`Preview expected normalized RGBA8 for accessor ${COLOR_0}`);
+          }
+          colors.set(accessor(COLOR_0), vertex * 4);
+        }
+        for (let corner = 0; corner < 3; corner++) {
+          range.min[corner] = Math.min(range.min[corner], geometry.min[corner]);
+          range.max[corner] = Math.max(range.max[corner], geometry.max[corner]);
+        }
+        const cutoffByte = Math.round(Math.min(1, Math.max(0, cutoff)) * 255);
+        const lightByte = lightmapped ? 1 : 0;
+        const unlitByte = unlit ? 1 : 0;
+        for (let i = vertex * 4; i < (vertex + geometry.count) * 4; i += 4) {
+          surfaces[i] = layer;
+          surfaces[i + 1] = cutoffByte;
+          surfaces[i + 2] = lightByte;
+          surfaces[i + 3] = unlitByte;
+        }
+        const sourceIndices = accessor(primitive.indices);
+        if ((primitive.mode ?? 4) !== 4 || sourceIndices.length % 3 !== 0) {
+          throw new Error(`Invalid triangles for preview primitive ${primitive.indices}`);
+        }
+        for (const sourceIndex of sourceIndices) {
+          if (sourceIndex >= geometry.count) throw new Error(`Out-of-bounds index in primitive ${primitive.indices}`);
+          indices[index++] = sourceIndex + vertex;
+        }
+        vertex += geometry.count;
+      }
+      const pending = [];
+      const primitive = {
+        material: chunks[0].material,
+        attributes: {
+          POSITION: addStream(position, 'VEC3', 5126, pending, range),
+          NORMAL: addStream(normals, 'VEC3', 5126, pending),
+          TEXCOORD_0: addStream(uv, 'VEC2', 5126, pending),
+          TEXCOORD_1: addStream(lightUv, 'VEC2', 5126, pending),
+          COLOR_0: addStream(colors, 'VEC4', 5121, pending, { normalized: true }),
+          _DIRECTOR_SURFACE: addStream(surfaces, 'VEC4', 5121, pending),
+        },
+        indices: addStream(indices, 'SCALAR', short ? 5123 : 5125, pending),
+      };
+      const mesh = result.meshes.push({ primitives: [primitive] }) - 1;
+      const nodeName = subBatches.length > 1 ? `${key}:${subIndex}` : key;
+      result.scenes[0].nodes.push(result.nodes.push({ mesh, name: nodeName }) - 1);
+      await binary.writeFile(pending);
+    }
   }
 } finally {
   await binary.close();

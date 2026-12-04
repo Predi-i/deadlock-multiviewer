@@ -12,7 +12,7 @@ use bevy::{
 
 pub(super) const PREVIEW_ASSET: &str = "preview/preview.gltf";
 pub(super) const SURFACE_ATTRIBUTE: MeshVertexAttribute =
-    MeshVertexAttribute::new("DirectorSurface", 1084503171, VertexFormat::Float32x4);
+    MeshVertexAttribute::new("DirectorSurface", 1084503171, VertexFormat::Uint8x4);
 
 const PREVIEW_SHADER: Handle<Shader> = uuid_handle!("6fb8f045-01ae-4cdc-b32a-227e66a0eb18");
 
@@ -127,7 +127,7 @@ pub(super) fn load_albedo(assets: &AssetServer, path: String) -> Handle<Image> {
         settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
             address_mode_u: ImageAddressMode::Repeat,
             address_mode_v: ImageAddressMode::Repeat,
-            anisotropy_clamp: 4,
+            anisotropy_clamp: 1,
             ..ImageSamplerDescriptor::linear()
         });
     })

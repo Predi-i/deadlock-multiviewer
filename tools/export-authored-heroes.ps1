@@ -18,12 +18,38 @@ if ($LASTEXITCODE -ne 0 -or $available.Count -eq 0) { throw 'Unable to list the 
 $exports = (New-Item -ItemType Directory -Force -Path (Join-Path $WorkDirectory 'hero-exports')).FullName
 $groups = (New-Item -ItemType Directory -Force -Path (Join-Path $WorkDirectory 'groups')).FullName
 $clips = @(
+    # Stand idle & run
     'primary_stand_idle', 'weapon_stand_idle', 'item_stand_idle', 'primary_idle', 'stand_idle', 'hideout_stand_idle',
     'primary_run_n', 'primary_run_s', 'primary_run_w', 'primary_run_e', 'primary_run_center',
     'weapon_run_n', 'weapon_run_s', 'weapon_run_w', 'weapon_run_e', 'weapon_run_center',
     'item_run_n', 'item_run_s', 'item_run_w', 'item_run_e', 'item_run_center',
-    'run_n', 'run_s', 'run_w', 'run_e', 'zipline_attached_loop', 'zipline_ride',
-    'zipline_loop', 'zipline_attached_boosted_loop'
+    'run_n', 'run_s', 'run_w', 'run_e',
+    # Crouch
+    'weapon_crouch_idle', 'item_crouch_idle', 'crouch_idle',
+    'weapon_crouch_run_n', 'weapon_crouch_run_s', 'weapon_crouch_run_w', 'weapon_crouch_run_e', 'weapon_crouch_run_center',
+    # Zipline
+    'zipline_attached_loop', 'zipline_attached_boosted_loop', 'zipline_ride', 'zipline_loop',
+    # Slide
+    'slide_loop', 'slide_start', 'slide_getup',
+    # Wall attach / bounce
+    'wall_attach_forward', 'wall_attach_left', 'wall_attach_right',
+    'wallattach_forward', 'wallattach_left', 'wallattach_right',
+    # Dash / Air dash
+    'dash_ground', 'dash_air_forward', 'dash_air_back', 'dash_air_left', 'dash_air_right',
+    # Jump / Air
+    'in_air_loop_apex', 'jump_in_air_loop', 'in_air_loop', 'in_air_loop_down', 'jump_ground', 'jump_air',
+    # Melee / Cast / Channel / Ult / Stun / Death
+    'melee_dash', 'melee_quick_1', 'melee_start', 'melee_in_air_dash',
+    'cast_loop', 'cast_start', 'cast_end', 'cast_channeling_loop',
+    'generic_cast_loop', 'generic_cast_start', 'generic_cast_channeling_loop',
+    'ability_ult_intro', 'ability_ult_level_flight', 'ability_ult_fly_up_loop', 'ability_ult_fly_towards_ground_loop',
+    'ability_superslash_ult_dash', 'ability_superslash_ult_start', 'ability_pigeon_assault_channeling_loop',
+    'ability_last_stand_casting_loop', 'ability_last_stand_idle', 'ability_vacuum_alt_loop', 'ability_vacuum_alt_start',
+    'ability_bullet_flurry', 'ability_bullet_flurry_intro', 'ability_goo_ball_intro',
+    'lasso_cast', 'lasso_idle', 'ability_hook_cast', 'ability_paradoxical_swap_cast',
+    'ability_guided_arrow_missile_channel', 'ability_bounce_pad', 'ability_flame_dash',
+    'knockdown_large_loop', 'knockdown_medium_loop', 'sleep_idle', 'sleep_stand_idle',
+    'death_idle_01', 'death_in_air'
 ) -join ','
 
 $rows = $models.GetEnumerator() | Where-Object { $_.Value -notlike '*/gen_man.vmdl_c' -and $available.Contains($_.Value) }

@@ -3,9 +3,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
-const [input, output, dependencies] = process.argv.slice(2);
+const flags = new Set(process.argv.slice(2).filter((arg) => arg.startsWith('--')));
+const positional = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
+const [input, output, dependencies] = positional;
+const tactical = flags.has('--tactical');
+const skipTextures = flags.has('--skip-textures');
 if (!input || !output || !dependencies) {
-  throw new Error('Usage: node tools/prepare-authored-midtown.mjs <VRF .gltf> <output folder> <folder with sharp and meshoptimizer installed>');
+  throw new Error('Usage: node tools/prepare-authored-midtown.mjs <VRF .gltf> <output folder> <folder with sharp and meshoptimizer installed> [--tactical] [--skip-textures]');
 }
 const require = createRequire(join(resolve(dependencies), 'package.json'));
 const sharp = require('sharp');
@@ -65,26 +69,30 @@ function packMaterial(id) {
   const params = vmat?.IntParams;
   const depthBias = vmat?.ShaderName === 'citadel_overlay.vfx'
     || params?.F_DEPTHBIAS === 1 || params?.F_DEPTH_BIAS === 1;
+  const effectiveAlphaMode = tactical && source.alphaMode === 'BLEND' ? 'MASK' : source.alphaMode;
+  const effectiveCutoff = tactical && source.alphaMode === 'BLEND'
+    ? 0.25
+    : (effectiveAlphaMode === 'MASK' && source.alphaCutoff !== 0.5 ? source.alphaCutoff : undefined);
   const data = {
-    ...(source.alphaMode && source.alphaMode !== 'OPAQUE' ? {
-      alphaMode: source.alphaMode,
-      alphaCutoff: source.alphaMode === 'MASK' && source.alphaCutoff !== 0.5 ? source.alphaCutoff : undefined,
+    ...(effectiveAlphaMode && effectiveAlphaMode !== 'OPAQUE' ? {
+      alphaMode: effectiveAlphaMode,
+      alphaCutoff: effectiveCutoff,
     } : {}),
     ...(source.doubleSided ? { doubleSided: true } : {}),
     ...(source.emissiveFactor ? { emissiveFactor: source.emissiveFactor } : {}),
     ...(source.extensions?.KHR_materials_unlit ? { extensions: { KHR_materials_unlit: {} } } : {}),
     ...(depthBias ? { extras: { directorDepthBias: 64 } } : {}),
-    normalTexture: packTexture(source.normalTexture, false),
+    normalTexture: tactical ? undefined : packTexture(source.normalTexture, false),
     emissiveTexture: packTexture(source.emissiveTexture, true),
     pbrMetallicRoughness: {
       ...pbr,
       baseColorFactor: undefined,
       baseColorTexture: packTexture(pbr.baseColorTexture, true),
-      metallicRoughnessTexture: packTexture(pbr.metallicRoughnessTexture, false),
+      metallicRoughnessTexture: tactical ? undefined : packTexture(pbr.metallicRoughnessTexture, false),
     },
   };
   // Keep the existing sort boundaries for transparent surfaces.
-  const key = JSON.stringify([data, source.alphaMode === 'BLEND' ? source.name : null]);
+  const key = JSON.stringify([data, effectiveAlphaMode === 'BLEND' ? source.name : null]);
   if (!materials.has(key)) materials.set(key, result.materials.push({ name: source.name, ...data }) - 1);
   return materials.get(key);
 }
@@ -133,6 +141,12 @@ function include(node, primitive) {
   const shader = material?.extras?.vmat?.ShaderName ?? '';
   // These volumes require the game's own shaders and obscure solid geometry as generic PBR.
   if (!material || /^(cosmic_veil|fog|volumetric|particle|sprite|water_depth)/.test(shader)) return;
+  if (tactical && material.alphaMode === 'BLEND') {
+    return;
+  }
+  if (tactical && /^(ghosts_passive|pigeon|candle_1_simple|chimney_smoke|ivy_wall_leaves|park_tree_leaves|hideout_vertex_color|backdrop_building_facade)/i.test(material.name ?? '')) {
+    return;
+  }
   const key = JSON.stringify([
     primitive.attributes, primitive.material, primitive.extras?.directorLightmapTexCoord, node.matrix,
   ]);
@@ -146,7 +160,7 @@ for (const node of original.nodes) {
   for (const primitive of original.meshes[node.mesh].primitives) include(node, primitive);
 }
 
-const cellSize = 18;
+const cellSize = tactical ? 24 : 18;
 const transformScale = 0.01 / 0.0254;
 // VRF writes [Source Y, Source Z, Source X] in meters. Director uses [X,Z,-Y].
 function frame(data, vertex, matrix, direction = false) {
@@ -208,7 +222,7 @@ for (const { node, primitive, indices } of groups.values()) {
     && (!secondaryTexture || lightmapKey === 'TEXCOORD_1');
   const uv1Id = lightmapped ? attr[lightmapKey] : attr.TEXCOORD_1;
   const uv1 = uv1Id == null ? null : readAccessor(uv1Id);
-  const withTangent = !!(tangent && m.normalTexture);
+  const withTangent = !tactical && !!(tangent && m.normalTexture);
   const vertices = new Map();
   function point(index) {
     if (!vertices.has(index)) vertices.set(index, frame(position, index, matrix));
@@ -227,7 +241,11 @@ for (const { node, primitive, indices } of groups.values()) {
       const y = (p[1] + q[1] + r[1]) / 3;
       const z = (p[2] + q[2] + r[2]) / 3;
       // Keep the playable world and its skyline. Discard geometry from separate distant rooms.
-      if (Math.abs(x) > 160 || Math.abs(z) > 145 || y < -28 || y > 115) continue;
+      if (tactical) {
+        if (Math.abs(x) > 135 || Math.abs(z) > 125 || y < -2 || y > 44) continue;
+      } else if (Math.abs(x) > 160 || Math.abs(z) > 145 || y < -28 || y > 115) {
+        continue;
+      }
       if (!unique.has(a)) unique.set(a, new Set());
       const pair = b * 16_777_216 + c;
       const edges = unique.get(a);
@@ -250,14 +268,22 @@ for (const { node, primitive, indices } of groups.values()) {
   });
   const pos = Float32Array.from(list.flatMap(point));
   const normals = normal ? Float32Array.from(list.flatMap((id) => frame(normal, id, normalsMatrix.matrix, true))) : null;
+  if (tactical && normals && result.materials[material]?.extras?.directorDepthBias) {
+    for (let v = 0; v < list.length; v++) {
+      pos[v * 3] += normals[v * 3] * 0.025;
+      pos[v * 3 + 1] += normals[v * 3 + 1] * 0.025;
+      pos[v * 3 + 2] += normals[v * 3 + 2] * 0.025;
+    }
+  }
   const uv = tex ? Float32Array.from(list.flatMap((id) => [tex[id*2], tex[id*2+1]])) : null;
   const colors = packVertexColors(primitive, list, m);
   let selected = localIndices;
   // Simplify each source surface before partitioning it for culling.
   // Independent simplification of cells can pull shared triangles apart.
-  if (uv && normals && localIndices.length >= 240 && (m.alphaMode ?? 'OPAQUE') === 'OPAQUE') {
-    const weights = [0.15, 0.15, 0.2, 0.2, 0.2];
-    if (lightmapped) weights.push(8, 8);
+  if (uv && normals && localIndices.length >= (tactical ? 90 : 240)
+    && (tactical || (m.alphaMode ?? 'OPAQUE') === 'OPAQUE')) {
+    const weights = tactical ? [0.08, 0.08, 0.15, 0.15, 0.15] : [0.15, 0.15, 0.2, 0.2, 0.2];
+    if (lightmapped) weights.push(...(tactical ? [1.5, 1.5] : [8, 8]));
     if (colors) weights.push(0.35, 0.35, 0.35);
     const stride = weights.length;
     const attrib = new Float32Array(list.length * stride);
@@ -276,9 +302,11 @@ for (const { node, primitive, indices } of groups.values()) {
         attrib[next + 2] = colors[v * 4 + 2] / 255;
       }
     }
+    const target = Math.max(24, Math.floor(localIndices.length * (tactical ? 0.08 : 0.10) / 3) * 3);
+    const error = tactical ? 0.14 : 0.065;
+    const flags = tactical ? ['Permissive', 'ErrorAbsolute'] : opaqueSimplifyFlags;
     [selected] = MeshoptSimplifier.simplifyWithAttributes(
-      localIndices, pos, 3, attrib, stride, weights, null,
-      Math.floor(localIndices.length * 0.10 / 3) * 3, 0.065, opaqueSimplifyFlags,
+      localIndices, pos, 3, attrib, stride, weights, null, target, error, flags,
     );
   }
   const cells = new Map();
@@ -408,13 +436,15 @@ await mkdir(join(output, 'textures'), { recursive: true });
 await writeFile(join(output, 'midtown.gltf'), JSON.stringify(result));
 await writeFile(join(output, 'midtown.bin'), buffers);
 const images = [...imageIds.values()];
-for (let i = 0; i < images.length; i += 12) {
-  await Promise.all(images.slice(i, i + 12).map(async ({ name, uri, size }) => {
-    const path = join(output, 'textures', name);
-    if (await access(path).then(() => true, () => false)) return;
-    await sharp(join(dirname(input), decodeURIComponent(uri))).resize({
-      width: size, height: size, fit: 'inside', withoutEnlargement: true,
-    }).png({ compressionLevel: 5 }).toFile(path);
-  }));
+if (!skipTextures) {
+  for (let i = 0; i < images.length; i += 12) {
+    await Promise.all(images.slice(i, i + 12).map(async ({ name, uri, size }) => {
+      const path = join(output, 'textures', name);
+      if (await access(path).then(() => true, () => false)) return;
+      await sharp(join(dirname(input), decodeURIComponent(uri))).resize({
+        width: size, height: size, fit: 'inside', withoutEnlargement: true,
+      }).png({ compressionLevel: 5 }).toFile(path);
+    }));
+  }
 }
 console.log(`${batches.size} render batches, ${result.materials.length} materials, ${images.length} actual texture bindings, ${Math.round(length / 1e6)} MB geometry`);

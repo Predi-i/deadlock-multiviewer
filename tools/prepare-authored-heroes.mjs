@@ -1,15 +1,28 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-const [source, destination, dependencies, metadata, ...only] = process.argv.slice(2);
+const args = process.argv.slice(2);
+let lodDir = null;
+let stancesPath = null;
+const positional = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--lod' && args[i + 1]) lodDir = args[++i];
+  else if (args[i] === '--stances' && args[i + 1]) stancesPath = args[++i];
+  else positional.push(args[i]);
+}
+const [source, destination, dependencies, metadata, ...only] = positional;
 if (!source || !destination || !dependencies || !metadata) {
-  throw new Error('Usage: node tools/prepare-authored-heroes.mjs <VRF GLB folder> <output folder> <npm folder with gl-matrix and sharp> <VRF model DATA dumps by hero ID>');
+  throw new Error('Usage: node tools/prepare-authored-heroes.mjs <VRF GLB folder> <output folder> <npm folder with gl-matrix, sharp, meshoptimizer> <VRF model DATA dumps> [hero ids...] [--lod <lod folder>] [--stances <json path>]');
 }
 const require = createRequire(join(resolve(dependencies), 'package.json'));
 const { mat4, quat, vec3 } = require('gl-matrix');
 const sharp = require('sharp');
+const { MeshoptSimplifier } = await import(pathToFileURL(require.resolve('meshoptimizer/simplifier')));
+await MeshoptSimplifier.ready;
 await mkdir(destination, { recursive: true });
+if (lodDir) await mkdir(lodDir, { recursive: true });
 
 const widths = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
 const sizes = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
@@ -25,7 +38,35 @@ const clipNames = {
   back: ['primary_run_s', 'weapon_run_s', 'item_run_s', 'run_s'],
   left: ['primary_run_w', 'weapon_run_w', 'item_run_w', 'run_w'],
   right: ['primary_run_e', 'weapon_run_e', 'item_run_e', 'run_e'],
-  zipline: ['zipline_attached_loop', 'zipline_ride', 'zipline_loop', 'zipline_attached_boosted_loop'],
+  crouch_idle: ['weapon_crouch_idle', 'item_crouch_idle', 'crouch_idle'],
+  crouch_forward: ['weapon_crouch_run_n', 'weapon_crouch_run_center'],
+  crouch_back: ['weapon_crouch_run_s'],
+  crouch_left: ['weapon_crouch_run_w'],
+  crouch_right: ['weapon_crouch_run_e'],
+  zipline: ['zipline_attached_loop', 'zipline_attached_boosted_loop', 'zipline_ride', 'zipline_loop'],
+  slide: ['slide_loop', 'slide_start', 'slide_getup'],
+  wall_forward: ['wall_attach_forward', 'wallattach_forward'],
+  wall_left: ['wall_attach_left', 'wallattach_left'],
+  wall_right: ['wall_attach_right', 'wallattach_right'],
+  dash_ground: ['dash_ground'],
+  dash_air_forward: ['dash_air_forward', 'dash_ground'],
+  dash_air_back: ['dash_air_back', 'dash_air_forward', 'dash_ground'],
+  dash_air_left: ['dash_air_left', 'dash_air_forward', 'dash_ground'],
+  dash_air_right: ['dash_air_right', 'dash_air_forward', 'dash_ground'],
+  air: ['in_air_loop_apex', 'jump_in_air_loop', 'in_air_loop', 'in_air_loop_down', 'jump_air', 'jump_ground'],
+  melee: ['melee_dash', 'melee_quick_1', 'melee_start', 'melee_in_air_dash'],
+  cast: ['cast_loop', 'cast_start', 'generic_cast_loop', 'generic_cast_start', 'cast_channeling_loop', 'generic_cast_channeling_loop', 'cast_end'],
+  ult: [
+    'ability_ult_intro', 'ability_ult_level_flight', 'ability_ult_fly_up_loop', 'ability_ult_fly_towards_ground_loop',
+    'ability_superslash_ult_dash', 'ability_superslash_ult_start', 'ability_pigeon_assault_channeling_loop',
+    'ability_last_stand_casting_loop', 'ability_last_stand_idle', 'ability_vacuum_alt_loop', 'ability_vacuum_alt_start',
+    'ability_bullet_flurry', 'ability_bullet_flurry_intro', 'ability_goo_ball_intro',
+    'lasso_cast', 'lasso_idle', 'ability_hook_cast', 'ability_paradoxical_swap_cast',
+    'ability_guided_arrow_missile_channel', 'ability_bounce_pad', 'ability_flame_dash',
+    'cast_channeling_loop', 'cast_loop',
+  ],
+  stun: ['knockdown_large_loop', 'knockdown_medium_loop', 'sleep_idle', 'sleep_stand_idle'],
+  death: ['death_idle_01', 'death_in_air', 'knockdown_large_loop'],
 };
 
 function anchorCloth(nodes) {
@@ -90,7 +131,7 @@ function defaultMeshes(data, meshes) {
   return visible;
 }
 
-async function prepare(file, data) {
+async function prepare(file, data, { lod = false } = {}) {
   const jsonLength = file.readUInt32LE(12);
   const doc = JSON.parse(file.toString('utf8', 20, 20 + jsonLength));
   const binary = file.subarray(28 + jsonLength);
@@ -116,6 +157,7 @@ async function prepare(file, data) {
   let maxPalette = 0;
   let lostWeight = 0;
   let weightedVertices = 0;
+  let totalTriangles = 0;
   const alignment = Buffer.alloc(3);
 
   function addView(data, properties = {}) {
@@ -194,22 +236,36 @@ async function prepare(file, data) {
     );
   }
 
-  function inPlacePelvis(sampler) {
+  function inPlacePelvis(sampler, basisRotation = null) {
     const values = table(sampler.output);
     const time = table(sampler.input);
     const count = values.accessor.count;
     if (count < 2 || count !== time.accessor.count) return copyAccessor(sampler.output);
-    const last = count - 1;
-    const x = values.value(last, 0) - values.value(0, 0);
-    const z = values.value(last, 2) - values.value(0, 2);
-    const duration = time.value(last) - time.value(0);
-    if (duration <= 0 || Math.hypot(x, z) < 0.30) return copyAccessor(sampler.output);
+    const toWorld = (i) => {
+      const v = vec3.fromValues(values.value(i, 0), values.value(i, 1), values.value(i, 2));
+      if (basisRotation) vec3.transformQuat(v, v, basisRotation);
+      return v;
+    };
+    const w0 = toWorld(0);
+    const wLast = toWorld(count - 1);
+    const dx = wLast[0] - w0[0];
+    const dz = wLast[2] - w0[2];
+    const duration = time.value(count - 1) - time.value(0);
+    // Only remove monotonic forward/sideways root displacement (not centered lunges like dash_ground).
+    if (duration <= 0 || Math.hypot(dx, dz) < 0.30 || Math.hypot(w0[0], w0[2]) > 0.25) {
+      return copyAccessor(sampler.output);
+    }
+    const invBasis = basisRotation ? quat.invert(quat.create(), basisRotation) : null;
     const output = Buffer.alloc(count * 12);
     for (let i = 0; i < count; ++i) {
       const progress = (time.value(i) - time.value(0)) / duration;
-      output.writeFloatLE(values.value(i, 0) - x * progress, i * 12);
-      output.writeFloatLE(values.value(i, 1), i * 12 + 4);
-      output.writeFloatLE(values.value(i, 2) - z * progress, i * 12 + 8);
+      const w = toWorld(i);
+      w[0] -= dx * progress;
+      w[2] -= dz * progress;
+      if (invBasis) vec3.transformQuat(w, w, invBasis);
+      output.writeFloatLE(w[0], i * 12);
+      output.writeFloatLE(w[1], i * 12 + 4);
+      output.writeFloatLE(w[2], i * 12 + 8);
     }
     return addAccessor(output, 5126, 'VEC3', count);
   }
@@ -241,16 +297,43 @@ async function prepare(file, data) {
     });
   }
 
-  function batches(primitive, influence) {
+  function simplifyIndices(primitive, vertexCount) {
+    const rawIndices = primitive.indices == null
+      ? Uint32Array.from({ length: vertexCount }, (_, i) => i)
+      : (() => {
+          const idxTable = table(primitive.indices);
+          const out = new Uint32Array(idxTable.accessor.count);
+          for (let i = 0; i < out.length; i++) out[i] = idxTable.value(i);
+          return out;
+        })();
+    if (!lod || rawIndices.length < 1800) return rawIndices;
+    const posTable = table(primitive.attributes.POSITION);
+    const pos = new Float32Array(vertexCount * 3);
+    for (let i = 0; i < vertexCount; i++) {
+      pos[i * 3] = posTable.value(i, 0);
+      pos[i * 3 + 1] = posTable.value(i, 1);
+      pos[i * 3 + 2] = posTable.value(i, 2);
+    }
+    const srcTris = rawIndices.length / 3;
+    const targetTris = Math.min(2600, Math.max(Math.min(srcTris, 600), Math.floor(srcTris * 0.08)));
+    const targetCount = targetTris * 3;
+    let [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.04, ['LockBorder']);
+    if (simplified.length > rawIndices.length * 0.55) {
+      [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.08, []);
+    }
+    return simplified;
+  }
+
+  function batches(primitive, influence, overrideIndices = null) {
     if ((primitive.mode ?? 4) !== 4) throw new Error('Expected triangle lists');
-    const indices = primitive.indices == null ? null : table(primitive.indices);
-    const count = indices?.accessor.count ?? influence.length;
+    const indices = overrideIndices ? null : (primitive.indices == null ? null : table(primitive.indices));
+    const count = overrideIndices ? overrideIndices.length : (indices?.accessor.count ?? influence.length);
     if (count % 3 !== 0) throw new Error('Incomplete triangle');
     const output = [];
     let palette = new Set();
     let triangles = [];
     for (let n = 0; n < count; n += 3) {
-      const triangle = [0, 1, 2].map((c) => indices?.value(n + c) ?? n + c);
+      const triangle = [0, 1, 2].map((c) => overrideIndices ? overrideIndices[n + c] : (indices?.value(n + c) ?? n + c));
       const joints = new Set(triangle.flatMap((vertex) => influence[vertex].map(([joint]) => joint)));
       const additions = [...joints].filter((joint) => !palette.has(joint)).length;
       if (palette.size + additions > maxJoints) {
@@ -270,7 +353,7 @@ async function prepare(file, data) {
     const vertices = [...new Set(triangles)];
     const vertexSlots = new Map(vertices.map((vertex, i) => [vertex, i]));
     const attrs = Object.fromEntries(Object.entries(primitive.attributes)
-      .filter(([name]) => !/^(?:JOINTS|WEIGHTS)_/.test(name))
+      .filter(([name]) => !/^(?:JOINTS|WEIGHTS)_/.test(name) && (!lod || /^(?:POSITION|NORMAL|TEXCOORD_0|COLOR_0)$/.test(name)))
       .map(([name, id]) => [name, gather(id, vertices)]));
     const jointData = Buffer.alloc(vertices.length * 8);
     const weightData = Buffer.alloc(vertices.length * 16);
@@ -291,15 +374,17 @@ async function prepare(file, data) {
       ...primitive, attributes: attrs,
       indices: addAccessor(indexData, indexType, 'SCALAR', triangles.length),
     };
-    if (part.targets) part.targets = part.targets.map((target) => Object.fromEntries(
+    if (lod) delete part.targets;
+    else if (part.targets) part.targets = part.targets.map((target) => Object.fromEntries(
       Object.entries(target).map(([name, id]) => [name, gather(id, vertices)]),
     ));
+    totalTriangles += triangles.length / 3;
     const paletteSkin = { ...skin, joints: palette.map((joint) => skin.joints[joint]) };
     if (skin.inverseBindMatrices != null) paletteSkin.inverseBindMatrices = gather(skin.inverseBindMatrices, palette);
     maxPalette = Math.max(maxPalette, palette.length);
     const mesh = doc.meshes.push({ name: originalMeshes[parent.mesh].name, primitives: [part] }) - 1;
     const skinId = doc.skins.push(paletteSkin) - 1;
-    const child = doc.nodes.push({ mesh, skin: skinId, weights: parent.weights }) - 1;
+    const child = doc.nodes.push({ mesh, skin: skinId, weights: lod ? undefined : parent.weights }) - 1;
     (parent.children ??= []).push(child);
   }
 
@@ -317,9 +402,10 @@ async function prepare(file, data) {
         const primitives = inputMesh.primitives.map((primitive) => ({
           ...primitive,
           attributes: Object.fromEntries(Object.entries(primitive.attributes)
+            .filter(([name]) => !lod || /^(?:POSITION|NORMAL|TEXCOORD_0|COLOR_0)$/.test(name))
             .map(([name, id]) => [name, copyAccessor(id)])),
           indices: primitive.indices == null ? undefined : copyAccessor(primitive.indices),
-          targets: primitive.targets?.map((target) => Object.fromEntries(
+          targets: lod ? undefined : primitive.targets?.map((target) => Object.fromEntries(
             Object.entries(target).map(([name, id]) => [name, copyAccessor(id)]),
           )),
         }));
@@ -333,7 +419,10 @@ async function prepare(file, data) {
       if (/border_jitter|^viscous_outline$/i.test(doc.materials[primitive.material]?.name)) continue;
       const vertexCount = originalAccessors[primitive.attributes.POSITION].count;
       const influence = influenceTables(primitive.attributes, vertexCount, skin.joints.length);
-      for (const batch of batches(primitive, influence)) appendPart(node, primitive, skin, influence, batch);
+      const overrideIndices = lod ? simplifyIndices(primitive, vertexCount) : null;
+      for (const batch of batches(primitive, influence, overrideIndices)) {
+        appendPart(node, primitive, skin, influence, batch);
+      }
     }
     delete node.mesh;
     delete node.skin;
@@ -342,11 +431,70 @@ async function prepare(file, data) {
 
   const originalClips = doc.animations ?? [];
   const used = new Set();
+  const stance = {};
+  function computeStanceYaw(clip) {
+    const pose = originalNodes.map((n) => ({
+      t: n.translation ? [...n.translation] : [0, 0, 0],
+      r: n.rotation ? [...n.rotation] : [0, 0, 0, 1],
+      s: n.scale ? [...n.scale] : [1, 1, 1],
+    }));
+    for (const c of clip.channels) {
+      if (c.target.path === 'weights') continue;
+      const target = originalNodes[c.target.node];
+      if (target?.name?.toLowerCase() === 'root_motion' && c.target.path === 'translation') continue;
+      const s = clip.samplers[c.sampler];
+      const val = table(s.output);
+      const w = widths[val.accessor.type];
+      const row = Array.from({ length: w }, (_, k) => val.value(0, k));
+      if (c.target.path === 'translation') pose[c.target.node].t = row;
+      else if (c.target.path === 'rotation') pose[c.target.node].r = row;
+      else if (c.target.path === 'scale') pose[c.target.node].s = row;
+    }
+    const world = new Map();
+    const getW = (id) => {
+      if (world.has(id)) return world.get(id);
+      const node = originalNodes[id];
+      const local = node.matrix
+        ? mat4.clone(node.matrix)
+        : mat4.fromRotationTranslationScale(mat4.create(), pose[id].r, pose[id].t, pose[id].s);
+      const par = nodeParents.get(id);
+      const res = par == null ? local : mat4.mul(mat4.create(), getW(par), local);
+      world.set(id, res);
+      return res;
+    };
+    const leftId = originalNodes.findIndex((n) => /^clavicle_L$/i.test(n.name))
+      >= 0 ? originalNodes.findIndex((n) => /^clavicle_L$/i.test(n.name))
+      : originalNodes.findIndex((n) => /^arm_upper_L$/i.test(n.name));
+    const rightId = originalNodes.findIndex((n) => /^clavicle_R$/i.test(n.name))
+      >= 0 ? originalNodes.findIndex((n) => /^clavicle_R$/i.test(n.name))
+      : originalNodes.findIndex((n) => /^arm_upper_R$/i.test(n.name));
+    if (leftId < 0 || rightId < 0) return 0;
+    const pL = mat4.getTranslation(vec3.create(), getW(leftId));
+    const pR = mat4.getTranslation(vec3.create(), getW(rightId));
+    const lx = pL[0] - pR[0], lz = pL[2] - pR[2];
+    const fx = -lz, fz = lx;
+    return Number((Math.atan2(fx, fz) * 180 / Math.PI).toFixed(2));
+  }
+
   doc.animations = Object.entries(clipNames).flatMap(([state, choices]) => {
     const clip = choices.map((name) => originalClips.find((clip) => clip.name.split('/').at(-1) === name))
       .find(Boolean);
     if (!clip) return [];
     used.add(state);
+    if (state === 'idle' || state === 'forward') {
+      stance[state] = computeStanceYaw(clip);
+    }
+    let rootBasis = null;
+    for (const c of clip.channels) {
+      if (c.target.path === 'rotation' && doc.nodes[c.target.node]?.name?.toLowerCase() === 'root_motion') {
+        const s = clip.samplers[c.sampler];
+        const v = table(s.output);
+        if (v.accessor.count > 0) {
+          rootBasis = quat.fromValues(v.value(0, 0), v.value(0, 1), v.value(0, 2), v.value(0, 3));
+        }
+        break;
+      }
+    }
     const channels = [];
     const samplers = [];
     for (const c of clip.channels) {
@@ -360,27 +508,65 @@ async function prepare(file, data) {
       const root = target.name?.toLowerCase() === 'root_motion';
       if (root && c.target.path === 'translation') continue;
       const parent = nodeParents.get(c.target.node);
-      const embeddedTrajectory = c.target.path === 'translation' && target.name === 'pelvis'
-        && doc.scenes[0].nodes.includes(parent);
+      const isPelvis = c.target.path === 'translation' && target.name === 'pelvis'
+        && (doc.scenes[0].nodes.includes(parent) || parent != null && doc.nodes[parent]?.name?.toLowerCase() === 'root_motion');
       const sampler = samplers.push({
         ...s, input: copyAccessor(s.input),
-        output: embeddedTrajectory ? inPlacePelvis(s) : copyAccessor(s.output),
+        output: isPelvis ? inPlacePelvis(s, rootBasis) : copyAccessor(s.output),
       }) - 1;
       channels.push({ ...c, sampler });
     }
     return [{ name: state, channels, samplers }];
   });
+  if (lod) {
+    for (const material of doc.materials ?? []) {
+      delete material.normalTexture;
+      delete material.occlusionTexture;
+      if (material.pbrMetallicRoughness) {
+        delete material.pbrMetallicRoughness.metallicRoughnessTexture;
+        material.pbrMetallicRoughness.metallicFactor = 0;
+        material.pbrMetallicRoughness.roughnessFactor = 0.82;
+      }
+    }
+  }
   const detail = new Set((doc.materials ?? []).flatMap((material) => [
     material.pbrMetallicRoughness?.baseColorTexture,
     material.emissiveTexture,
   ]).filter(Boolean).map(({ index }) => doc.textures[index].source));
+  const usedImages = new Set((doc.materials ?? []).flatMap((material) => [
+    material.pbrMetallicRoughness?.baseColorTexture,
+    material.pbrMetallicRoughness?.metallicRoughnessTexture,
+    material.normalTexture,
+    material.occlusionTexture,
+    material.emissiveTexture,
+  ]).filter(Boolean).map(({ index }) => doc.textures[index].source));
+  const tinyPng = lod
+    ? await sharp({ create: { width: 4, height: 4, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 1 } } }).png().toBuffer()
+    : null;
   for (const [index, img] of (doc.images ?? []).entries()) {
-    if (img.bufferView != null) img.bufferView = copyView(img.bufferView);
-    if (img.uri) {
-      const size = detail.has(index) ? 768 : 384;
+    if (lod && !usedImages.has(index)) {
+      img.bufferView = addView(tinyPng);
+      img.mimeType = 'image/png';
+      delete img.uri;
+      continue;
+    }
+    const maxDim = lod ? (detail.has(index) ? 192 : 96) : (detail.has(index) ? 768 : 384);
+    if (img.bufferView != null) {
+      if (lod) {
+        const view = originalViews[img.bufferView];
+        const off = view.byteOffset ?? 0;
+        const resized = await sharp(binary.subarray(off, off + view.byteLength))
+          .resize({ width: maxDim, height: maxDim, fit: 'inside', withoutEnlargement: true })
+          .png({ compressionLevel: 7 })
+          .toBuffer();
+        img.bufferView = addView(resized);
+      } else {
+        img.bufferView = copyView(img.bufferView);
+      }
+    } else if (img.uri) {
       const png = await sharp(join(source, decodeURIComponent(img.uri)))
-        .resize({ width: size, height: size, fit: 'inside', withoutEnlargement: true })
-        .png({ compressionLevel: 5 })
+        .resize({ width: maxDim, height: maxDim, fit: 'inside', withoutEnlargement: true })
+        .png({ compressionLevel: lod ? 7 : 5 })
         .toBuffer();
       img.bufferView = addView(png);
       img.mimeType = 'image/png';
@@ -404,23 +590,33 @@ async function prepare(file, data) {
     output: Buffer.concat([header, gltf, jsonPadding, binHeader, ...buffers, binaryPadding]),
     stats: {
       maxPalette, partitions: doc.skins.length, clothJoints,
+      triangles: totalTriangles,
       hiddenMeshes: visibleMeshes.filter((visible) => !visible).length,
       meanDiscardedWeight: lostWeight / weightedVertices, clips: [...used],
+      stance,
     },
   };
 }
 
 const audit = {};
+const stances = {};
 for (const name of (await readdir(source)).filter((name) =>
   /^\d+\.glb$/.test(name) && (!only.length || only.includes(name.replace(/\.glb$/, ''))))) {
   try {
+    const heroId = name.replace(/\.glb$/, '');
     const [file, data] = await Promise.all([
       readFile(join(source, name)), readFile(join(metadata, name.replace(/\.glb$/, '.txt')), 'utf8'),
     ]);
-    const { output, stats } = await prepare(file, data);
+    const { output, stats } = await prepare(file, data, { lod: false });
     await writeFile(join(destination, name), output);
+    stances[heroId] = stats.stance;
+    if (lodDir) {
+      const lodRes = await prepare(file, data, { lod: true });
+      await writeFile(join(lodDir, name), lodRes.output);
+      stats.lodTriangles = lodRes.stats.triangles;
+    }
     audit[name] = stats;
-    console.log(name, stats.maxPalette, stats.partitions, stats.clips.join(','));
+    console.log(name, stats.triangles, lodDir ? `-> ${stats.lodTriangles} lod` : '', stats.clips.length, 'clips');
   } catch (error) {
     console.error(name, error.message);
     audit[name] = { error: error.message };
@@ -430,3 +626,7 @@ for (const name of (await readdir(source)).filter((name) =>
 const auditPath = join(destination, 'audit.json');
 const previous = only.length ? await readFile(auditPath, 'utf8').then(JSON.parse, () => ({})) : {};
 await writeFile(auditPath, JSON.stringify({ ...previous, ...audit }, null, 2));
+if (stancesPath) {
+  const prevStances = only.length ? await readFile(stancesPath, 'utf8').then(JSON.parse, () => ({})) : {};
+  await writeFile(stancesPath, JSON.stringify({ ...prevStances, ...stances }, null, 2));
+}

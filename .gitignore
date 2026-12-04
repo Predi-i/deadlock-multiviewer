@@ -21,6 +21,8 @@ Thumbs.db
 /native/assets/midtown/
 /native/assets/preview/
 /native/assets/heroes/
+/native/assets/heroes-lod/
+/native/assets/hero-stances.json
 /native/assets/midtown.glb
 /native/assets/camera-collision.bin
 /native/assets/ziplines.json

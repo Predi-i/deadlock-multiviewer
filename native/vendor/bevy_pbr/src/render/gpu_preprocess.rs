@@ -522,6 +522,12 @@ impl Node for ClearIndirectParametersMetadataNode {
         render_context: &mut RenderContext<'w>,
         world: &'w World,
     ) -> Result<(), NodeRunError> {
+        if world
+            .get_resource::<BuildIndirectParametersBindGroups>()
+            .is_none_or(|groups| groups.is_empty())
+        {
+            return Ok(());
+        }
         let Some(indirect_parameters_buffers) = world.get_resource::<IndirectParametersBuffers>()
         else {
             return Ok(());
@@ -529,30 +535,30 @@ impl Node for ClearIndirectParametersMetadataNode {
 
         // Clear out each indexed and non-indexed GPU-side buffer.
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values() {
-            if let Some(indexed_gpu_metadata_buffer) = phase_indirect_parameters_buffers
-                .indexed
-                .gpu_metadata_buffer()
+            let indexed_count = phase_indirect_parameters_buffers.indexed.batch_count();
+            if indexed_count > 0
+                && let Some(indexed_gpu_metadata_buffer) = phase_indirect_parameters_buffers
+                    .indexed
+                    .gpu_metadata_buffer()
             {
                 render_context.command_encoder().clear_buffer(
                     indexed_gpu_metadata_buffer,
                     0,
-                    Some(
-                        phase_indirect_parameters_buffers.indexed.batch_count() as u64
-                            * size_of::<IndirectParametersGpuMetadata>() as u64,
-                    ),
+                    Some(indexed_count as u64 * size_of::<IndirectParametersGpuMetadata>() as u64),
                 );
             }
 
-            if let Some(non_indexed_gpu_metadata_buffer) = phase_indirect_parameters_buffers
-                .non_indexed
-                .gpu_metadata_buffer()
+            let non_indexed_count = phase_indirect_parameters_buffers.non_indexed.batch_count();
+            if non_indexed_count > 0
+                && let Some(non_indexed_gpu_metadata_buffer) = phase_indirect_parameters_buffers
+                    .non_indexed
+                    .gpu_metadata_buffer()
             {
                 render_context.command_encoder().clear_buffer(
                     non_indexed_gpu_metadata_buffer,
                     0,
                     Some(
-                        phase_indirect_parameters_buffers.non_indexed.batch_count() as u64
-                            * size_of::<IndirectParametersGpuMetadata>() as u64,
+                        non_indexed_count as u64 * size_of::<IndirectParametersGpuMetadata>() as u64,
                     ),
                 );
             }
@@ -1044,6 +1050,9 @@ fn run_build_indirect_parameters_node(
     else {
         return Ok(());
     };
+    if build_indirect_params_bind_groups.is_empty() {
+        return Ok(());
+    }
 
     let diagnostics = render_context.diagnostic_recorder();
 
@@ -1883,6 +1892,8 @@ pub fn prepare_preprocess_bind_groups(
             current_input_buffer,
             &indirect_parameters_buffers,
         );
+    } else {
+        commands.remove_resource::<BuildIndirectParametersBindGroups>();
     }
 }
 

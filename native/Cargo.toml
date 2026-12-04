@@ -17,7 +17,8 @@ tokio = { version = "1", features = ["rt", "time", "net"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [profile.release]
-codegen-units = 8
+codegen-units = 1
+lto = "thin"
 strip = "debuginfo"
 
 [patch.crates-io]

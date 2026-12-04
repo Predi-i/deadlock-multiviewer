@@ -17,7 +17,7 @@ struct Vertex {
     @location(2) albedo_uv: vec2<f32>,
     @location(3) lighting_uv: vec2<f32>,
     @location(4) tint: vec4<f32>,
-    @location(5) surface: vec4<f32>,
+    @location(5) surface: vec4<u32>,
 }
 
 struct Raster {
@@ -27,7 +27,7 @@ struct Raster {
     @location(2) albedo_uv: vec2<f32>,
     @location(3) lighting_uv: vec2<f32>,
     @location(4) tint: vec4<f32>,
-    @location(5) @interpolate(flat) surface: vec4<f32>,
+    @location(5) @interpolate(flat) surface: vec4<u32>,
 }
 
 @vertex
@@ -48,25 +48,29 @@ fn vertex(in: Vertex) -> Raster {
 fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let source = textureSample(albedo_atlas, albedo_sampler, in.albedo_uv, i32(in.surface.x)) * in.tint;
 #ifdef DIRECTOR_MASK
-    if source.a < in.surface.y {
+    if source.a < (f32(in.surface.y) / 255.0) {
         discard;
     }
 #endif
-    let sun = max(dot(normalize(in.normal), vec3<f32>(-0.35, 0.73, 0.586)), 0.0);
-    var illumination = vec3<f32>(0.31 + sun * 0.40);
-    if in.surface.z > 0.5 {
+    let n = normalize(in.normal);
+    let sun = max(dot(n, vec3<f32>(-0.35, 0.73, 0.586)), 0.0);
+    let hemi = n.y * 0.12 + 0.88;
+    var illumination = vec3<f32>((0.34 + sun * 0.42) * hemi);
+    if in.surface.z != 0u {
         let irradiance = textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb;
-        illumination = vec3<f32>(0.065 + sun * 0.09) + irradiance * view.exposure * 0.68;
+        illumination = vec3<f32>(0.08 + sun * 0.10) + irradiance * view.exposure * 0.72;
     }
-    if in.surface.w > 0.5 {
+    if in.surface.w != 0u {
         illumination = vec3<f32>(1.0);
     }
-    let linear = source.rgb * illumination;
-    // Keep detail in bright baked areas without leaving dark interiors uniformly gray.
-    let shaded = linear / (vec3<f32>(0.66) + linear * 0.65);
+    // Slightly desaturate noisy world surfaces so colorful heroes, rings and tracers pop.
+    let luma = dot(source.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let clean_albedo = mix(vec3<f32>(luma), source.rgb, 0.78);
+    let linear = clean_albedo * illumination;
+    let shaded = linear / (vec3<f32>(0.64) + linear * 0.62);
     let distance = length(view.world_position - in.world_position);
-    let fog = clamp((distance - fog_range.x) / (fog_range.y - fog_range.x), 0.0, 1.0);
-    let sky = vec3<f32>(0.047, 0.078, 0.113);
+    let fog = clamp((distance - fog_range.x) / max(fog_range.y - fog_range.x, 0.001), 0.0, 1.0);
+    let sky = vec3<f32>(0.055, 0.088, 0.125);
 #ifdef DIRECTOR_OPAQUE
     return vec4<f32>(mix(shaded, sky, fog), 1.0);
 #else

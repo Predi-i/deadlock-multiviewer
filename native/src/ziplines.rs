@@ -69,10 +69,12 @@ pub(super) fn spawn(
                 3 => [218., 112., 255.],
                 _ => [98., 151., 255.],
             });
-        let tint = tint.map(|value| 0.27 + value.clamp(0., 255.) * 0.73 / 255.);
+        let tint = tint.map(|value| 0.35 + value.clamp(0., 255.) * 0.65 / 255.);
         let color = Color::srgb(tint[0], tint[1], tint[2]);
+        let linear = color.to_linear();
         let material = materials.add(StandardMaterial {
             base_color: color,
+            emissive: LinearRgba::new(linear.red * 0.55, linear.green * 0.55, linear.blue * 0.55, 1.),
             unlit: true,
             ..default()
         });
@@ -96,7 +98,7 @@ pub(super) fn spawn(
 
 fn tube(points: &[Vec3]) -> Mesh {
     const SIDES: usize = 6;
-    const RADIUS: f32 = 0.025;
+    const RADIUS: f32 = 0.032;
     let mut positions = Vec::<[f32; 3]>::with_capacity(points.len() * SIDES);
     let mut normals = Vec::<[f32; 3]>::with_capacity(points.len() * SIDES);
     let mut faces = Vec::with_capacity(points.len() * SIDES * 6);

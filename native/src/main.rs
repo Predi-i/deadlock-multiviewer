@@ -15,7 +15,7 @@ use bevy::{
     prelude::*,
     window::{PresentMode, WindowResolution},
 };
-use feed::{Frame, Message, Player};
+use feed::{Effect, EffectKind, Frame, Message, Objective, Player};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -42,9 +42,16 @@ struct Director {
     receiver: Option<Mutex<mpsc::Receiver<Message>>>,
     stop: Option<Arc<AtomicBool>>,
     shown: [Option<Player>; SLOT_COUNT],
+    objectives: Vec<Objective>,
     threats: [f32; SLOT_COUNT],
+    action_scores: [f32; SLOT_COUNT],
+    hit_flash: [f32; SLOT_COUNT],
+    ult_glow: [f32; SLOT_COUNT],
+    last_killer: [Option<usize>; SLOT_COUNT],
+    recommended: Option<usize>,
     damage_threshold: i32,
-    effects: Vec<feed::Effect>,
+    pending_effects: VecDeque<Effect>,
+    effects: Vec<Effect>,
     clock: f64,
     replay_index: usize,
     last_tick: Option<i32>,
@@ -124,8 +131,15 @@ impl Director {
             receiver: None,
             stop: None,
             shown: std::array::from_fn(|_| None),
+            objectives: Vec::new(),
             threats: [0.; SLOT_COUNT],
+            action_scores: [0.; SLOT_COUNT],
+            hit_flash: [0.; SLOT_COUNT],
+            ult_glow: [0.; SLOT_COUNT],
+            last_killer: [None; SLOT_COUNT],
+            recommended: None,
             damage_threshold: 100,
+            pending_effects: VecDeque::new(),
             effects: Vec::new(),
             clock: 0.,
             replay_index: 0,
@@ -142,7 +156,7 @@ impl Director {
             roster_valid: false,
             focus: false,
             visual_audit: false,
-            preview_distance: 45.,
+            preview_distance: 58.,
             preview_atlas: false,
             view_rate: ViewRate::Balanced,
             paused: false,
@@ -162,7 +176,14 @@ impl Director {
         self.receiver = None;
         self.buffer.clear();
         self.shown.fill(None);
+        self.objectives.clear();
         self.threats.fill(0.);
+        self.action_scores.fill(0.);
+        self.hit_flash.fill(0.);
+        self.ult_glow.fill(0.);
+        self.last_killer.fill(None);
+        self.recommended = None;
+        self.pending_effects.clear();
         self.effects.clear();
         self.clock = 0.;
         self.replay_index = 0;
@@ -226,6 +247,13 @@ impl Director {
             self.cut_status = "Enable camera cuts after testing the bindings in Deadlock".into();
             return;
         }
+        if self.shown[self.selected]
+            .as_ref()
+            .is_some_and(|p| p.hp <= 0 || !p.flags.alive)
+        {
+            self.cut_status = format!("Player {} is eliminated — select a live camera", self.selected + 1);
+            return;
+        }
         match hotkeys::take(self.selected as u8 + 1) {
             Ok(()) => {
                 self.taken = Some(self.selected);
@@ -238,6 +266,12 @@ impl Director {
                 self.armed = false;
                 self.cut_status = error.into();
             }
+        }
+    }
+
+    fn pick_best(&mut self) {
+        if let Some(best) = self.recommended {
+            self.selected = best;
         }
     }
 
@@ -294,25 +328,108 @@ impl Director {
                 continue;
             };
             if let Some(current) = &self.shown[index] {
-                if current.hp - player.hp >= self.damage_threshold {
-                    self.threats[index] = 1.35;
+                let drop = current.hp - player.hp;
+                if drop >= self.damage_threshold {
+                    self.threats[index] = 1.6;
+                    self.action_scores[index] += 2.2;
+                } else if drop > 5 {
+                    self.action_scores[index] += (drop as f32 / 120.0).min(1.0);
+                    self.hit_flash[index] = self.hit_flash[index].max(0.18);
+                }
+                if !player.flags.alive && current.flags.alive {
+                    self.last_killer[index] = None;
                 }
             }
             next[index] = Some(player.clone());
         }
+        for effect in &frame.effects {
+            if let Some(target_slot) = effect.target_slot.and_then(|s| s.checked_sub(1)).map(usize::from).filter(|&i| i < SLOT_COUNT) {
+                match effect.kind {
+                    EffectKind::Hit => {
+                        self.hit_flash[target_slot] = 0.25;
+                        let score = (effect.amount as f32 / 140.0).clamp(0.1, 1.5);
+                        self.action_scores[target_slot] += score;
+                        if effect.amount >= 30 {
+                            self.threats[target_slot] = self.threats[target_slot].max(0.85);
+                        }
+                    }
+                    EffectKind::Kill => {
+                        self.action_scores[target_slot] += 1.5;
+                        if let Some(killer) = effect.slot.and_then(|s| s.checked_sub(1)).map(usize::from).filter(|&i| i < SLOT_COUNT) {
+                            self.last_killer[target_slot] = Some(killer);
+                            self.action_scores[killer] += 2.5;
+                            self.threats[killer] = self.threats[killer].max(1.2);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(src_slot) = effect.slot.and_then(|s| s.checked_sub(1)).map(usize::from).filter(|&i| i < SLOT_COUNT) {
+                match effect.kind {
+                    EffectKind::Ultimate => {
+                        self.ult_glow[src_slot] = 1.6;
+                        self.action_scores[src_slot] += 3.0;
+                        self.threats[src_slot] = self.threats[src_slot].max(1.6);
+                    }
+                    EffectKind::Ability | EffectKind::Melee => {
+                        self.action_scores[src_slot] += 0.45;
+                    }
+                    EffectKind::Hit => {
+                        self.action_scores[src_slot] += (effect.amount as f32 / 180.0).clamp(0.05, 1.0);
+                    }
+                    _ => {}
+                }
+            }
+            self.pending_effects.push_back(*effect);
+        }
         for (index, player) in next.iter().enumerate() {
-            let Some(player) = player.as_ref().filter(|player| player.hp > 0) else {
+            let Some(player) = player.as_ref().filter(|p| p.hp > 0 && p.flags.alive) else {
                 continue;
             };
-            if next.iter().flatten().any(|other| {
-                other.team != player.team
-                    && other.hp > 0
-                    && world(player.position).distance_squared(world(other.position))
-                        < 4.5_f32.powi(2)
-            }) {
-                self.threats[index] = self.threats[index].max(0.35);
+            let pos = world(player.position);
+            let vel = world(player.velocity);
+            let mut nearby_enemies = 0.0_f32;
+            let mut predictive_closing = false;
+            for other in next.iter().flatten().filter(|o| o.team != player.team && o.hp > 0 && o.flags.alive) {
+                let opos = world(other.position);
+                let delta = opos - pos;
+                let dist_sq = delta.length_squared();
+                if dist_sq < 12.0 * 12.0 {
+                    let dist = dist_sq.sqrt();
+                    nearby_enemies += (1.0 - dist / 14.0).max(0.25);
+                    if dist < 5.5 {
+                        self.threats[index] = self.threats[index].max(0.45);
+                    }
+                }
+                if dist_sq < 16.0 * 16.0 && dist_sq > 1.0 {
+                    let rel_vel = vel - world(other.velocity);
+                    if rel_vel.dot(delta.normalize()) > 2.0 {
+                        predictive_closing = true;
+                    }
+                }
+            }
+            if nearby_enemies > 0.0 {
+                let hp_frac = player.hp as f32 / player.max_hp.max(1) as f32;
+                let clutch = if hp_frac < 0.35 { 1.35 } else { 0.0 };
+                let ult_bonus = if player.flags.ult_active { 1.4 } else { 0.0 };
+                self.action_scores[index] += (nearby_enemies * 0.14 + clutch * 0.06 + ult_bonus * 0.08).min(0.6);
+                if predictive_closing || nearby_enemies >= 1.2 {
+                    self.threats[index] = self.threats[index].max(0.35);
+                }
             }
         }
+        self.recommended = next
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.as_ref()
+                    .filter(|p| p.hp > 0 && p.flags.alive)
+                    .map(|_| (i, self.action_scores[i]))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, score)| *score > 0.4)
+            .map(|(i, _)| i);
+
         self.roster_valid = frame.players.len() == SLOT_COUNT
             && next.iter().enumerate().all(|(index, player)| {
                 player.as_ref().is_some_and(|player| {
@@ -337,7 +454,7 @@ impl Director {
                 "Roster changed. Check all camera slots before re-enabling cuts.".into();
         }
         self.shown = next;
-        self.effects.extend(frame.effects.iter().cloned());
+        self.objectives = frame.objectives.clone();
         self.last_tick = Some(frame.tick);
     }
 }
@@ -360,8 +477,18 @@ fn aim(pitch: f32, yaw: f32) -> Vec3 {
 
 fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut<Director>) {
     let d = &mut *director;
+    let dt = time.delta_secs();
     for threat in &mut d.threats {
-        *threat = (*threat - time.delta_secs()).max(0.);
+        *threat = (*threat - dt).max(0.);
+    }
+    for score in &mut d.action_scores {
+        *score = (*score * (-0.65 * dt).exp()).max(0.);
+    }
+    for flash in &mut d.hit_flash {
+        *flash = (*flash - dt).max(0.);
+    }
+    for glow in &mut d.ult_glow {
+        *glow = (*glow - dt).max(0.);
     }
     let mut disconnected = false;
     if let Some(receiver) = &mut d.receiver {
@@ -399,6 +526,7 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
         d.armed = false;
         d.taken = None;
         d.buffer.clear();
+        d.pending_effects.clear();
         d.cut_status = "Feed ended. Cuts disabled. Connect to resume.".into();
     }
     if d.armed && !d.signal_ok() {
@@ -426,6 +554,7 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
             if d.clock < f64::from(first.tick) || d.clock > f64::from(last.tick) {
                 d.clock = f64::from(first.tick);
                 d.replay_index = 0;
+                d.pending_effects.clear();
             } else {
                 d.clock += time.delta_secs_f64() * TICKS_PER_SECOND;
             }
@@ -443,12 +572,15 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
             let (Some(first), Some(last)) = (d.buffer.front(), d.buffer.back()) else {
                 return;
             };
-            if d.clock == 0. || d.clock < f64::from(first.tick) - 5. * TICKS_PER_SECOND {
-                d.clock = (f64::from(last.tick) - 2. * TICKS_PER_SECOND).max(f64::from(first.tick));
+            let first_tick = f64::from(first.tick);
+            let last_tick = f64::from(last.tick);
+            // SourceTV HTTP fragments arrive every 3 seconds; keep a 3.5s jitter buffer with gentle rate control.
+            let target_lag = 3.5 * TICKS_PER_SECOND;
+            if d.clock == 0. || d.clock < first_tick - 5. * TICKS_PER_SECOND {
+                d.clock = (last_tick - target_lag).max(first_tick);
             }
-            let last = f64::from(last.tick);
-            if last - d.clock > 6. * TICKS_PER_SECOND {
-                let recover_at = last - 2. * TICKS_PER_SECOND;
+            if last_tick - d.clock > 6.8 * TICKS_PER_SECOND {
+                let recover_at = last_tick - target_lag;
                 while d
                     .buffer
                     .front()
@@ -458,7 +590,17 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
                 }
                 d.clock = recover_at;
             }
-            d.clock = (d.clock + time.delta_secs_f64() * TICKS_PER_SECOND).min(last);
+            let lag = last_tick - d.clock;
+            let rate = if lag > target_lag + 40. {
+                1.05
+            } else if lag < target_lag - 48. && lag > 0. {
+                0.95
+            } else {
+                1.0
+            };
+            // Allow up to 7.5 ticks (~117ms) of smooth damped extrapolation if a 3s HTTP fragment arrives late.
+            d.clock = (d.clock + time.delta_secs_f64() * TICKS_PER_SECOND * rate)
+                .min(last_tick + 7.5);
             while d
                 .buffer
                 .front()
@@ -468,6 +610,16 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
                     d.latch(&frame);
                 }
             }
+        }
+    }
+    let clock_tick = d.clock.ceil() as i32;
+    while d
+        .pending_effects
+        .front()
+        .is_some_and(|effect| effect.tick <= clock_tick)
+    {
+        if let Some(effect) = d.pending_effects.pop_front() {
+            d.effects.push(effect);
         }
     }
 }
@@ -488,6 +640,16 @@ impl Director {
             return 0.;
         };
         ((self.clock - f64::from(last)) / f64::from(next.tick - last)).clamp(0., 1.) as f32
+    }
+
+    fn extrapolate_secs(&self) -> f32 {
+        if self.next_frame().is_some() {
+            return 0.;
+        }
+        let Some(last) = self.last_tick else {
+            return 0.;
+        };
+        ((self.clock - f64::from(last)).clamp(0., 7.5) / TICKS_PER_SECOND) as f32
     }
 }
 
@@ -691,7 +853,7 @@ fn run() -> anyhow::Result<AppExit> {
     let mut screenshot = None;
     let mut replay_file = None;
     let mut visual_audit = false;
-    let mut preview_distance = 45.;
+    let mut preview_distance = 58.;
     let mut preview_atlas = None;
     let mut uncapped = false;
     let mut focus_slot = None;
@@ -792,12 +954,21 @@ fn run() -> anyhow::Result<AppExit> {
         !visual_audit || replay_file.is_some(),
         "Visual audit requires a replay file"
     );
-    let replay_path = replay_file.unwrap_or_else(|| assets.join("demo/player-poses.ndjson"));
+    let default_replay = {
+        let broadcast = assets.join("demo/broadcast.bin");
+        if broadcast.is_file() {
+            broadcast
+        } else {
+            assets.join("demo/player-poses.ndjson")
+        }
+    };
+    let replay_path = replay_file.unwrap_or(default_replay);
     let (replay, replay_error) = match feed::replay_frames(&replay_path) {
         Ok(frames) => (frames, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
     let camera_clip = camera_clip::CameraClip::load(&assets.join("camera-collision.bin"))?;
+    let hero_stances = animation::HeroStances::load(&assets);
     let mut director = Director::new(assets.clone(), replay, replay_error);
     director.view_rate = view_rate.unwrap_or(if preview_atlas {
         ViewRate::Full
@@ -852,6 +1023,7 @@ fn run() -> anyhow::Result<AppExit> {
     ))
     .insert_resource(ClearColor(Color::srgb_u8(12, 16, 21)))
     .insert_resource(camera_clip)
+    .insert_resource(hero_stances)
     .insert_resource(director)
     .add_systems(Startup, view::setup)
     .add_systems(
@@ -865,10 +1037,17 @@ fn run() -> anyhow::Result<AppExit> {
             animation::animate,
             view::update_cameras,
             view::update_effects,
+            view::update_objectives,
             view::refresh_screen,
             view::style_fonts,
         )
             .chain(),
+    )
+    .add_systems(
+        PostUpdate,
+        animation::apply_aim_layer
+            .after(bevy::app::AnimationSystems)
+            .before(bevy::transform::TransformSystems::Propagate),
     );
     if let Some(path) = report {
         app.insert_resource(Benchmark {
@@ -924,10 +1103,13 @@ mod tests {
                 hero: u32::from(slot),
                 name: format!("Player {slot}"),
                 position: [0.; 3],
+                velocity: [0.; 3],
                 pitch: 0.,
                 yaw: 0.,
+                body_yaw: 0.,
                 hp: 100,
                 max_hp: 100,
+                flags: feed::PlayerFlags::default(),
             })
             .collect()
     }
@@ -943,6 +1125,7 @@ mod tests {
             tick: 100,
             players: players(),
             effects: Vec::new(),
+            objectives: Vec::new(),
         });
         assert!(director.cut_ready());
         director.match_text = "43".into();
@@ -966,6 +1149,7 @@ mod tests {
             tick: 100,
             players: roster,
             effects: Vec::new(),
+            objectives: Vec::new(),
         });
         assert!(!director.roster_valid);
         let mut roster = players();
@@ -974,6 +1158,7 @@ mod tests {
             tick: 104,
             players: roster,
             effects: Vec::new(),
+            objectives: Vec::new(),
         });
         assert!(!director.roster_valid);
     }
@@ -985,6 +1170,7 @@ mod tests {
             tick: 100,
             players: players(),
             effects: Vec::new(),
+            objectives: Vec::new(),
         });
         director.arm_current_roster();
         let mut roster = players();
@@ -993,6 +1179,7 @@ mod tests {
             tick: 104,
             players: roster,
             effects: Vec::new(),
+            objectives: Vec::new(),
         });
         assert!(director.roster_valid);
         assert!(!director.armed);

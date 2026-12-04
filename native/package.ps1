@@ -15,6 +15,12 @@ $assetFolders = @('midtown', 'heroes', 'demo', 'fonts')
 $assetFiles = @('ziplines.json', 'hero-names.json', 'camera-collision.bin')
 $requiredAssets = $assetFiles + @('midtown\midtown.gltf', 'midtown\midtown.bin',
     'midtown\textures', 'heroes', 'demo\player-poses.ndjson', 'fonts\Barlow-Regular.ttf')
+if (Test-Path -LiteralPath (Join-Path $AssetSource 'heroes-lod')) {
+    $assetFolders += 'heroes-lod'
+}
+if (Test-Path -LiteralPath (Join-Path $AssetSource 'hero-stances.json')) {
+    $assetFiles += 'hero-stances.json'
+}
 if (Test-Path -LiteralPath (Join-Path $AssetSource 'preview')) {
     $assetFolders += 'preview'
     $requiredAssets += @('midtown\lightmap.dds', 'preview\preview.gltf', 'preview\preview.bin')

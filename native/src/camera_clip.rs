@@ -72,9 +72,27 @@ impl CameraClip {
             return desired;
         }
         let direction = offset / length;
+        let mut nearest = self.cast_ray(origin, direction, length + CLEARANCE);
+        // Whisker rays prevent the camera near-plane from clipping corners, doorways, or ivy.
+        let right = direction.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(direction).normalize_or(Vec3::Y);
+        let whisker = 0.34;
+        for spread in [right * whisker, -right * whisker, up * whisker, -up * whisker] {
+            let whisker_offset = offset + spread;
+            let whisker_len = whisker_offset.length();
+            if whisker_len > 0.02 {
+                let hit = self.cast_ray(origin, whisker_offset / whisker_len, length + CLEARANCE);
+                nearest = nearest.min(hit);
+            }
+        }
+        origin + direction * (nearest - CLEARANCE).clamp(0., length)
+    }
+
+    fn cast_ray(&self, origin: Vec3, direction: Vec3, limit: f32) -> f32 {
+        let desired = origin + direction * limit;
         let start = cell(origin.min(desired));
         let stop = cell(origin.max(desired));
-        let mut nearest = length + CLEARANCE;
+        let mut nearest = limit;
         for index in &self.large {
             if let Some(distance) = hit(self.triangles[*index as usize], origin, direction, nearest)
             {
@@ -94,7 +112,7 @@ impl CameraClip {
                 }
             }
         }
-        origin + direction * (nearest - CLEARANCE).clamp(0., length)
+        nearest
     }
 }
 

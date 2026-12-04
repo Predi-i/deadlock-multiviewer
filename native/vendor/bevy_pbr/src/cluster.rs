@@ -292,46 +292,92 @@ pub fn prepare_clusters(
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
-    views: Query<(Entity, &ExtractedClusterableObjects)>,
+    mut views: Query<(
+        Entity,
+        &ExtractedClusterableObjects,
+        Option<&mut ViewClusterBindings>,
+    )>,
 ) {
     let render_device = render_device.into_inner();
     let supports_storage_buffers = matches!(
         mesh_pipeline.clustered_forward_buffer_binding_type,
         BufferBindingType::Storage { .. }
     );
-    for (entity, extracted_clusters) in &views {
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
-        view_clusters_bindings.clear();
-
-        for record in &extracted_clusters.data {
-            match record {
-                ExtractedClusterableObjectElement::ClusterHeader(counts) => {
-                    let offset = view_clusters_bindings.n_indices();
-                    view_clusters_bindings.push_offset_and_counts(offset, counts);
-                }
-                ExtractedClusterableObjectElement::ClusterableObjectEntity(entity) => {
-                    if let Some(clusterable_object_index) =
-                        global_clusterable_object_meta.entity_to_index.get(entity)
-                    {
-                        if view_clusters_bindings.n_indices() >= ViewClusterBindings::MAX_INDICES
-                            && !supports_storage_buffers
-                        {
-                            warn!(
-                                "Clusterable object index lists are full! The clusterable \
-                                 objects in the view are present in too many clusters."
-                            );
-                            break;
-                        }
-                        view_clusters_bindings.push_index(*clusterable_object_index);
-                    }
-                }
+    for (entity, extracted_clusters, existing_bindings) in &mut views {
+        // Fast path: if there are no clusterable objects in the world and we already have
+        // initialized empty buffers for the same cluster header count, reuse them as-is.
+        if global_clusterable_object_meta.entity_to_index.is_empty() {
+            let header_count = extracted_clusters
+                .data
+                .iter()
+                .filter(|record| matches!(record, ExtractedClusterableObjectElement::ClusterHeader(_)))
+                .count();
+            if let Some(existing) = existing_bindings.as_ref()
+                && existing.n_indices == 0
+                && existing.n_offsets == header_count
+                && existing.clusterable_object_index_lists_binding().is_some()
+                && existing.offsets_and_counts_binding().is_some()
+            {
+                continue;
             }
         }
 
-        view_clusters_bindings.write_buffers(render_device, &render_queue);
+        if let Some(mut existing) = existing_bindings {
+            existing.n_indices = 0;
+            existing.n_offsets = 0;
+            existing.clear();
+            fill_view_cluster_bindings(
+                &mut existing,
+                extracted_clusters,
+                &global_clusterable_object_meta,
+                supports_storage_buffers,
+            );
+            existing.write_buffers(render_device, &render_queue);
+        } else {
+            let mut view_clusters_bindings =
+                ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+            view_clusters_bindings.clear();
+            fill_view_cluster_bindings(
+                &mut view_clusters_bindings,
+                extracted_clusters,
+                &global_clusterable_object_meta,
+                supports_storage_buffers,
+            );
+            view_clusters_bindings.write_buffers(render_device, &render_queue);
+            commands.entity(entity).insert(view_clusters_bindings);
+        }
+    }
+}
 
-        commands.entity(entity).insert(view_clusters_bindings);
+fn fill_view_cluster_bindings(
+    view_clusters_bindings: &mut ViewClusterBindings,
+    extracted_clusters: &ExtractedClusterableObjects,
+    global_clusterable_object_meta: &GlobalClusterableObjectMeta,
+    supports_storage_buffers: bool,
+) {
+    for record in &extracted_clusters.data {
+        match record {
+            ExtractedClusterableObjectElement::ClusterHeader(counts) => {
+                let offset = view_clusters_bindings.n_indices();
+                view_clusters_bindings.push_offset_and_counts(offset, counts);
+            }
+            ExtractedClusterableObjectElement::ClusterableObjectEntity(entity) => {
+                if let Some(clusterable_object_index) =
+                    global_clusterable_object_meta.entity_to_index.get(entity)
+                {
+                    if view_clusters_bindings.n_indices() >= ViewClusterBindings::MAX_INDICES
+                        && !supports_storage_buffers
+                    {
+                        warn!(
+                            "Clusterable object index lists are full! The clusterable \
+                             objects in the view are present in too many clusters."
+                        );
+                        break;
+                    }
+                    view_clusters_bindings.push_index(*clusterable_object_index);
+                }
+            }
+        }
     }
 }
 
