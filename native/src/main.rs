@@ -31,6 +31,12 @@ use std::{
 const SLOT_COUNT: usize = 12;
 const TICKS_PER_SECOND: f64 = 64.0;
 const SCALE: f32 = 0.01;
+const DEATH_VIEW_TICKS: f64 = 5. * TICKS_PER_SECOND;
+
+struct Death {
+    tick: i32,
+    player: Player,
+}
 
 #[derive(Resource)]
 struct Director {
@@ -38,6 +44,7 @@ struct Director {
     replay: Vec<Frame>,
     replay_error: Option<String>,
     hero_names: HashMap<u32, String>,
+    ability_names: HashMap<String, String>,
     buffer: VecDeque<Frame>,
     receiver: Option<Mutex<mpsc::Receiver<Message>>>,
     stop: Option<Arc<AtomicBool>>,
@@ -45,9 +52,10 @@ struct Director {
     objectives: Vec<Objective>,
     threats: [f32; SLOT_COUNT],
     action_scores: [f32; SLOT_COUNT],
-    hit_flash: [f32; SLOT_COUNT],
     ult_glow: [f32; SLOT_COUNT],
-    last_killer: [Option<usize>; SLOT_COUNT],
+    deaths: [Option<Death>; SLOT_COUNT],
+    last_shot: [Option<i32>; SLOT_COUNT],
+    last_ability: [Option<(i32, Arc<str>)>; SLOT_COUNT],
     recommended: Option<usize>,
     damage_threshold: i32,
     pending_effects: VecDeque<Effect>,
@@ -122,11 +130,14 @@ impl Director {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let ability_names = std::fs::read(assets.join("combat/ability-names.json"))
+            .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         let mut director = Self {
             assets,
             replay,
             replay_error,
             hero_names,
+            ability_names,
             buffer: VecDeque::new(),
             receiver: None,
             stop: None,
@@ -134,9 +145,10 @@ impl Director {
             objectives: Vec::new(),
             threats: [0.; SLOT_COUNT],
             action_scores: [0.; SLOT_COUNT],
-            hit_flash: [0.; SLOT_COUNT],
             ult_glow: [0.; SLOT_COUNT],
-            last_killer: [None; SLOT_COUNT],
+            deaths: std::array::from_fn(|_| None),
+            last_shot: [None; SLOT_COUNT],
+            last_ability: std::array::from_fn(|_| None),
             recommended: None,
             damage_threshold: 100,
             pending_effects: VecDeque::new(),
@@ -179,9 +191,10 @@ impl Director {
         self.objectives.clear();
         self.threats.fill(0.);
         self.action_scores.fill(0.);
-        self.hit_flash.fill(0.);
         self.ult_glow.fill(0.);
-        self.last_killer.fill(None);
+        self.deaths.fill_with(|| None);
+        self.last_shot.fill(None);
+        self.last_ability.fill(None);
         self.recommended = None;
         self.pending_effects.clear();
         self.effects.clear();
@@ -327,17 +340,25 @@ impl Director {
             else {
                 continue;
             };
-            if let Some(current) = &self.shown[index] {
+            if player.alive() || self.deaths[index].as_ref().is_some_and(|death| !death.player.same_player(player)) {
+                self.deaths[index] = None;
+            }
+            if let Some(current) = self.shown[index].as_ref().filter(|current| current.same_player(player)) {
                 let drop = current.hp - player.hp;
                 if drop >= self.damage_threshold {
                     self.threats[index] = 1.6;
                     self.action_scores[index] += 2.2;
                 } else if drop > 5 {
                     self.action_scores[index] += (drop as f32 / 120.0).min(1.0);
-                    self.hit_flash[index] = self.hit_flash[index].max(0.18);
                 }
-                if !player.flags.alive && current.flags.alive {
-                    self.last_killer[index] = None;
+                if !player.alive() && current.alive() {
+                    let mut corpse = current.clone();
+                    // A dead pawn can jump to an observer target on the same tick.
+                    if world(current.position).distance_squared(world(player.position)) < 4. {
+                        corpse.position = player.position;
+                    }
+                    corpse.flags.alive = false;
+                    self.deaths[index] = Some(Death { tick: frame.tick, player: corpse });
                 }
             }
             next[index] = Some(player.clone());
@@ -346,7 +367,6 @@ impl Director {
             if let Some(target_slot) = effect.target_slot.and_then(|s| s.checked_sub(1)).map(usize::from).filter(|&i| i < SLOT_COUNT) {
                 match effect.kind {
                     EffectKind::Hit => {
-                        self.hit_flash[target_slot] = 0.25;
                         let score = (effect.amount as f32 / 140.0).clamp(0.1, 1.5);
                         self.action_scores[target_slot] += score;
                         if effect.amount >= 30 {
@@ -356,7 +376,6 @@ impl Director {
                     EffectKind::Kill => {
                         self.action_scores[target_slot] += 1.5;
                         if let Some(killer) = effect.slot.and_then(|s| s.checked_sub(1)).map(usize::from).filter(|&i| i < SLOT_COUNT) {
-                            self.last_killer[target_slot] = Some(killer);
                             self.action_scores[killer] += 2.5;
                             self.threats[killer] = self.threats[killer].max(1.2);
                         }
@@ -365,7 +384,11 @@ impl Director {
                 }
             }
             if let Some(src_slot) = effect.slot.and_then(|s| s.checked_sub(1)).map(usize::from).filter(|&i| i < SLOT_COUNT) {
+                if let Some(name) = &effect.ability_name {
+                    self.last_ability[src_slot] = Some((effect.tick, name.clone()));
+                }
                 match effect.kind {
+                    EffectKind::Shot => self.last_shot[src_slot] = Some(effect.tick),
                     EffectKind::Ultimate => {
                         self.ult_glow[src_slot] = 1.6;
                         self.action_scores[src_slot] += 3.0;
@@ -380,7 +403,9 @@ impl Director {
                     _ => {}
                 }
             }
-            self.pending_effects.push_back(*effect);
+            if effect.kind == EffectKind::Shot {
+                self.pending_effects.push_back(effect.clone());
+            }
         }
         for (index, player) in next.iter().enumerate() {
             let Some(player) = player.as_ref().filter(|p| p.hp > 0 && p.flags.alive) else {
@@ -484,9 +509,6 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
     for score in &mut d.action_scores {
         *score = (*score * (-0.65 * dt).exp()).max(0.);
     }
-    for flash in &mut d.hit_flash {
-        *flash = (*flash - dt).max(0.);
-    }
     for glow in &mut d.ult_glow {
         *glow = (*glow - dt).max(0.);
     }
@@ -555,6 +577,10 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
                 d.clock = f64::from(first.tick);
                 d.replay_index = 0;
                 d.pending_effects.clear();
+                d.shown.fill(None);
+                d.deaths.fill_with(|| None);
+                d.last_shot.fill(None);
+                d.last_ability.fill(None);
             } else {
                 d.clock += time.delta_secs_f64() * TICKS_PER_SECOND;
             }
@@ -625,6 +651,24 @@ fn read_feed(time: Res<Time>, map: Res<view::MidtownReady>, mut director: ResMut
 }
 
 impl Director {
+    fn corpse(&self, slot: usize) -> Option<(&Player, f32)> {
+        let death = self.deaths[slot].as_ref()?;
+        let age = self.clock - f64::from(death.tick);
+        (0. .. DEATH_VIEW_TICKS)
+            .contains(&age)
+            .then_some((&death.player, (age / TICKS_PER_SECOND) as f32))
+    }
+
+    fn shooting(&self, slot: usize) -> bool {
+        self.last_shot[slot].is_some_and(|tick| self.clock - f64::from(tick) < 15.)
+    }
+
+    fn ability_label(&self, slot: usize) -> Option<&str> {
+        let (tick, name) = self.last_ability[slot].as_ref()?;
+        (self.clock - f64::from(*tick) < 1.5 * TICKS_PER_SECOND)
+            .then(|| self.ability_names.get(name.as_ref()).map_or("Ability", String::as_str))
+    }
+
     fn next_frame(&self) -> Option<&Frame> {
         match self.source {
             Source::Demo => self.replay.get(self.replay_index),
@@ -661,6 +705,8 @@ struct Benchmark {
     frames: Vec<f32>,
     first_tick: Option<i32>,
     screenshot: Option<PathBuf>,
+    capture_tick: Option<i32>,
+    captured_tick: Option<i32>,
     snapshot_taken: bool,
     ready_at: Option<f32>,
     sample_start: Option<f32>,
@@ -728,7 +774,16 @@ fn benchmark(
     if director.last_tick.is_some() && map.ready_for_capture(&director) && rigs_ready == SLOT_COUNT
     {
         let elapsed = benchmark.elapsed;
-        benchmark.ready_at.get_or_insert(elapsed);
+        let ready_at = *benchmark.ready_at.get_or_insert(elapsed);
+        if !benchmark.snapshot_taken
+            && elapsed - ready_at >= 0.25
+            && benchmark.capture_tick.zip(director.last_tick).is_some_and(|(target, actual)| actual >= target)
+            && let Some(path) = benchmark.screenshot.clone()
+        {
+            benchmark.captured_tick = director.last_tick;
+            benchmark.snapshot_taken = true;
+            capture_window(&mut commands, path);
+        }
         if benchmark.sample_start.is_none() {
             benchmark.steady_seconds = steady_elapsed(benchmark.steady_seconds, time.delta_secs());
             if benchmark.steady_seconds >= 2.5 {
@@ -760,11 +815,12 @@ fn benchmark(
                 }
             }
         }
-        if !benchmark.snapshot_taken
+        if !benchmark.snapshot_taken && benchmark.capture_tick.is_none()
             && benchmark.elapsed >= start + 2.
             && (!director.focus || selected_riding || benchmark.elapsed >= start + 3.)
         {
             if let Some(path) = benchmark.screenshot.clone() {
+                benchmark.captured_tick = director.last_tick;
                 capture_window(&mut commands, path);
             }
             benchmark.snapshot_taken = true;
@@ -773,7 +829,9 @@ fn benchmark(
     let finish = benchmark
         .sample_start
         .map_or(180., |start| start + benchmark.seconds);
-    if benchmark.elapsed < finish {
+    if benchmark.elapsed < finish
+        || (benchmark.capture_tick.is_some() && !benchmark.snapshot_taken && benchmark.elapsed < 180.)
+    {
         return;
     }
     benchmark.frames.sort_by(f32::total_cmp);
@@ -809,7 +867,8 @@ fn benchmark(
         && ziplines.iter().count() > 0
         && active_live
         && map.ready_for_capture(&director)
-        && rigs_ready == SLOT_COUNT;
+        && rigs_ready == SLOT_COUNT
+        && (benchmark.capture_tick.is_none() || benchmark.snapshot_taken);
     let report = serde_json::json!({"fps": fps, "p95FrameMs": p95, "samples": sample.len(), "passed": passed,
         "players": players, "firstTick": benchmark.first_tick, "latestTick": director.last_tick, "matchId": director.active_match,
         "animatedRigs": rigs_ready, "ziplineRoutes": ziplines.iter().count(),
@@ -817,7 +876,7 @@ fn benchmark(
         "steadyRenderSeconds": benchmark.sample_start, "previewHz": preview_hz,
         "previewDistance": director.preview_distance,
         "previewAtlas": director.preview_atlas,
-        "selectedZiplineFrames": benchmark.selected_zipline_frames,
+        "selectedZiplineFrames": benchmark.selected_zipline_frames, "screenshotTick": benchmark.captured_tick,
         "view": if director.focus { "Single view" } else { director.view_rate.label() },
         "status": director.status});
     if let Err(error) = std::fs::write(&benchmark.path, format!("{report:#}\n")) {
@@ -851,6 +910,7 @@ fn run() -> anyhow::Result<AppExit> {
     let mut live = None;
     let mut report = None;
     let mut screenshot = None;
+    let mut capture_tick = None;
     let mut replay_file = None;
     let mut visual_audit = false;
     let mut preview_distance = 58.;
@@ -886,6 +946,9 @@ fn run() -> anyhow::Result<AppExit> {
                     })?))
             }
             "--screenshot" => screenshot = arguments.next().map(PathBuf::from),
+            "--screenshot-tick" => {
+                capture_tick = Some(arguments.next().ok_or_else(|| anyhow::anyhow!("Missing screenshot tick"))?.parse()?);
+            }
             "--replay-file" => {
                 replay_file = Some(PathBuf::from(
                     arguments
@@ -967,6 +1030,12 @@ fn run() -> anyhow::Result<AppExit> {
         Ok(frames) => (frames, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
+    if let Some(tick) = capture_tick {
+        anyhow::ensure!(report.is_some() && screenshot.is_some() && live.is_none(),
+            "Screenshot tick requires a rehearsal benchmark and screenshot");
+        anyhow::ensure!(replay.first().zip(replay.last()).is_some_and(|(first, last)| (first.tick..=last.tick).contains(&tick)),
+            "Screenshot tick is outside the rehearsal");
+    }
     let camera_clip = camera_clip::CameraClip::load(&assets.join("camera-collision.bin"))?;
     let hero_stances = animation::HeroStances::load(&assets);
     let mut director = Director::new(assets.clone(), replay, replay_error);
@@ -1045,9 +1114,12 @@ fn run() -> anyhow::Result<AppExit> {
     )
     .add_systems(
         PostUpdate,
-        animation::apply_aim_layer
-            .after(bevy::app::AnimationSystems)
-            .before(bevy::transform::TransformSystems::Propagate),
+        (
+            animation::restore_aim_layer.before(bevy::app::AnimationSystems),
+            animation::apply_aim_layer
+                .after(bevy::app::AnimationSystems)
+                .before(bevy::transform::TransformSystems::Propagate),
+        ),
     );
     if let Some(path) = report {
         app.insert_resource(Benchmark {
@@ -1057,6 +1129,8 @@ fn run() -> anyhow::Result<AppExit> {
             frames: Vec::new(),
             first_tick: None,
             screenshot,
+            capture_tick,
+            captured_tick: None,
             snapshot_taken: false,
             ready_at: None,
             sample_start: None,
@@ -1106,12 +1180,36 @@ mod tests {
                 velocity: [0.; 3],
                 pitch: 0.,
                 yaw: 0.,
+                eye_angles: [0.; 2],
                 body_yaw: 0.,
                 hp: 100,
                 max_hp: 100,
                 flags: feed::PlayerFlags::default(),
             })
             .collect()
+    }
+
+    #[test]
+    fn death_camera_keeps_its_own_corpse_until_base_or_respawn() {
+        let mut director = Director::new(PathBuf::new(), Vec::new(), None);
+        let mut frame = Frame { tick: 100, players: players(), effects: Vec::new(), objectives: Vec::new() };
+        frame.players[6].hp = 0;
+        director.latch(&frame);
+        director.clock = 100.;
+        assert!(director.corpse(6).is_none());
+        frame.tick = 110;
+        frame.players[0].hp = 0;
+        frame.players[0].position = [1200., 7000., 1000.];
+        director.latch(&frame);
+        director.clock = 110. + DEATH_VIEW_TICKS - 1.;
+        assert_eq!(director.corpse(0).unwrap().0.position, [0.; 3]);
+        director.clock += 1.;
+        assert!(director.corpse(0).is_none());
+        director.clock = 111.;
+        frame.tick = 111;
+        frame.players[0].hp = 100;
+        director.latch(&frame);
+        assert!(director.corpse(0).is_none());
     }
 
     #[test]

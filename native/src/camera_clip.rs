@@ -88,7 +88,7 @@ impl CameraClip {
         origin + direction * (nearest - CLEARANCE).clamp(0., length)
     }
 
-    fn cast_ray(&self, origin: Vec3, direction: Vec3, limit: f32) -> f32 {
+    pub(super) fn cast_ray(&self, origin: Vec3, direction: Vec3, limit: f32) -> f32 {
         let desired = origin + direction * limit;
         let start = cell(origin.min(desired));
         let stop = cell(origin.max(desired));

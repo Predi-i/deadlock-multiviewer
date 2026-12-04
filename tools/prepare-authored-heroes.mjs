@@ -34,39 +34,42 @@ const maxJoints = 256;
 
 const clipNames = {
   idle: ['primary_stand_idle', 'weapon_stand_idle', 'item_stand_idle', 'primary_idle', 'stand_idle', 'hideout_stand_idle'],
-  forward: ['primary_run_n', 'weapon_run_n', 'item_run_n', 'run_n', 'primary_run_center', 'weapon_run_center', 'item_run_center'],
-  back: ['primary_run_s', 'weapon_run_s', 'item_run_s', 'run_s'],
-  left: ['primary_run_w', 'weapon_run_w', 'item_run_w', 'run_w'],
-  right: ['primary_run_e', 'weapon_run_e', 'item_run_e', 'run_e'],
-  crouch_idle: ['weapon_crouch_idle', 'item_crouch_idle', 'crouch_idle'],
-  crouch_forward: ['weapon_crouch_run_n', 'weapon_crouch_run_center'],
-  crouch_back: ['weapon_crouch_run_s'],
-  crouch_left: ['weapon_crouch_run_w'],
-  crouch_right: ['weapon_crouch_run_e'],
-  zipline: ['zipline_attached_loop', 'zipline_attached_boosted_loop', 'zipline_ride', 'zipline_loop'],
-  slide: ['slide_loop', 'slide_start', 'slide_getup'],
+  forward: ['primary_run_n', 'weapon_run_n', 'item_run_n', 'run_n', 'out_of_combat_run_n', 'primary_run_center', 'weapon_run_center', 'item_run_center'],
+  back: ['primary_run_s', 'weapon_run_s', 'item_run_s', 'run_s', 'out_of_combat_run_s'],
+  left: ['primary_run_w', 'weapon_run_w', 'item_run_w', 'run_w', 'out_of_combat_run_w'],
+  right: ['primary_run_e', 'weapon_run_e', 'item_run_e', 'run_e', 'out_of_combat_run_e'],
+  crouch_idle: ['weapon_crouch_idle', 'primary_crouch_idle', 'item_crouch_idle', 'crouch_idle'],
+  crouch_forward: ['weapon_crouch_run_n', 'item_crouch_run_n', 'weapon_crouch_run_cartoony_n', 'primary_crouch_walk_n', 'weapon_crouch_run_center'],
+  crouch_back: ['weapon_crouch_run_s', 'item_crouch_run_s', 'weapon_crouch_run_cartoony_s', 'primary_crouch_walk_s'],
+  crouch_left: ['weapon_crouch_run_w', 'item_crouch_run_w', 'weapon_crouch_run_cartoony_w', 'primary_crouch_walk_w'],
+  crouch_right: ['weapon_crouch_run_e', 'item_crouch_run_e', 'weapon_crouch_run_cartoony_e', 'primary_crouch_walk_e'],
+  zipline: ['zipline_attached_loop', 'zipline_attached_boosted_loop', 'zipline_boosted_loop',
+    'zipline_latched_loop', 'zipline_crossbow_attached_loop', 'zipline_ride', 'zipline_loop'],
+  slide: ['slide_loop', 'slide_forward', 'slide_start', 'slide_intro', 'slide_getup'],
   wall_forward: ['wall_attach_forward', 'wallattach_forward'],
   wall_left: ['wall_attach_left', 'wallattach_left'],
   wall_right: ['wall_attach_right', 'wallattach_right'],
-  dash_ground: ['dash_ground'],
-  dash_air_forward: ['dash_air_forward', 'dash_ground'],
-  dash_air_back: ['dash_air_back', 'dash_air_forward', 'dash_ground'],
-  dash_air_left: ['dash_air_left', 'dash_air_forward', 'dash_ground'],
-  dash_air_right: ['dash_air_right', 'dash_air_forward', 'dash_ground'],
-  air: ['in_air_loop_apex', 'jump_in_air_loop', 'in_air_loop', 'in_air_loop_down', 'jump_air', 'jump_ground'],
+  dash_ground: ['dash_ground', 'ground_dash'],
+  dash_air_forward: ['dash_air_forward', 'air_dash_forward', 'primary_airdash_n', 'primary_airdash'],
+  dash_air_back: ['dash_air_back', 'dash_air_backward', 'air_dash_back', 'primary_airdash_s', 'primary_airdash_bkward'],
+  dash_air_left: ['dash_air_left', 'air_dash_left', 'primary_airdash_w', 'primary_airdash_left'],
+  dash_air_right: ['dash_air_right', 'air_dash_right', 'primary_airdash_e', 'primary_airdash_right'],
+  air: ['in_air_loop_apex', 'jump_apex_loop', 'jump_in_air_loop', 'in_air_loop', 'in_air_loop_down', 'jump_downwards_loop', 'jump_air', 'jump_ground'],
   melee: ['melee_dash', 'melee_quick_1', 'melee_start', 'melee_in_air_dash'],
   cast: ['cast_loop', 'cast_start', 'generic_cast_loop', 'generic_cast_start', 'cast_channeling_loop', 'generic_cast_channeling_loop', 'cast_end'],
   ult: [
-    'ability_ult_intro', 'ability_ult_level_flight', 'ability_ult_fly_up_loop', 'ability_ult_fly_towards_ground_loop',
+    'ability_ult_loop', 'ability_ult_start', 'ability_ult_intro', 'ability_ult_level_flight', 'ability_ult_fly_up_loop', 'ability_ult_fly_towards_ground_loop',
+    'ability_heavybarrage_fire', 'ability_heavybarrage_idle',
+    'ability_ult_throw', 'ability_ult_windup', 'airdrop_pitch_center', 'stone_form_cast', 'ability_bearer_idle',
     'ability_superslash_ult_dash', 'ability_superslash_ult_start', 'ability_pigeon_assault_channeling_loop',
     'ability_last_stand_casting_loop', 'ability_last_stand_idle', 'ability_vacuum_alt_loop', 'ability_vacuum_alt_start',
     'ability_bullet_flurry', 'ability_bullet_flurry_intro', 'ability_goo_ball_intro',
-    'lasso_cast', 'lasso_idle', 'ability_hook_cast', 'ability_paradoxical_swap_cast',
-    'ability_guided_arrow_missile_channel', 'ability_bounce_pad', 'ability_flame_dash',
-    'cast_channeling_loop', 'cast_loop',
+    'lasso_cast', 'lasso_idle', 'ability_paradoxical_swap_cast',
+    'ability_guided_arrow_missile_channel',
   ],
-  stun: ['knockdown_large_loop', 'knockdown_medium_loop', 'sleep_idle', 'sleep_stand_idle'],
-  death: ['death_idle_01', 'death_in_air', 'knockdown_large_loop'],
+  stun: ['knockdown_large_loop', 'knockdown_large_loop_on_ground', 'knockdown_medium_loop', 'sleep_idle', 'sleep_stand_idle'],
+  death: ['death_01', 'death_static_1', 'death_generic', 'death_in_air', 'death_running_2', 'death_idle_01',
+    'knockdown_large_intro', 'knockdown_large_start', 'knockdown_large', 'knockdown_large_loop', 'knockdown_large_loop_on_ground'],
 };
 
 function anchorCloth(nodes) {
@@ -236,7 +239,7 @@ async function prepare(file, data, { lod = false } = {}) {
     );
   }
 
-  function inPlacePelvis(sampler, basisRotation = null) {
+  function inPlacePelvis(sampler, basisRotation, state) {
     const values = table(sampler.output);
     const time = table(sampler.input);
     const count = values.accessor.count;
@@ -251,17 +254,30 @@ async function prepare(file, data, { lod = false } = {}) {
     const dx = wLast[0] - w0[0];
     const dz = wLast[2] - w0[2];
     const duration = time.value(count - 1) - time.value(0);
-    // Only remove monotonic forward/sideways root displacement (not centered lunges like dash_ground).
-    if (duration <= 0 || Math.hypot(dx, dz) < 0.30 || Math.hypot(w0[0], w0[2]) > 0.25) {
+    const removeTravel = duration > 0 && Math.hypot(dx, dz) >= 0.30 && Math.hypot(w0[0], w0[2]) <= 0.25;
+    const moving = /^(forward|back|left|right|crouch_(forward|back|left|right)|zipline|wall_|dash_|air)/.test(state);
+    if (!removeTravel && !moving) {
       return copyAccessor(sampler.output);
     }
     const invBasis = basisRotation ? quat.invert(quat.create(), basisRotation) : null;
     const output = Buffer.alloc(count * 12);
     for (let i = 0; i < count; ++i) {
-      const progress = (time.value(i) - time.value(0)) / duration;
       const w = toWorld(i);
-      w[0] -= dx * progress;
-      w[2] -= dz * progress;
+      if (removeTravel) {
+        const progress = (time.value(i) - time.value(0)) / duration;
+        w[0] -= dx * progress;
+        w[2] -= dz * progress;
+      }
+      if (moving) {
+        // Match telemetry owns travel, including on boosted zipline clips that keep it on the hips.
+        // Preserve the stride and stance offsets within the actor's footprint.
+        const horizontal = Math.hypot(w[0], w[2]);
+        const limit = state === 'zipline' ? 0.45 : 0.60;
+        if (horizontal > limit) {
+          w[0] *= limit / horizontal;
+          w[2] *= limit / horizontal;
+        }
+      }
       if (invBasis) vec3.transformQuat(w, w, invBasis);
       output.writeFloatLE(w[0], i * 12);
       output.writeFloatLE(w[1], i * 12 + 4);
@@ -432,7 +448,7 @@ async function prepare(file, data, { lod = false } = {}) {
   const originalClips = doc.animations ?? [];
   const used = new Set();
   const stance = {};
-  function computeStanceYaw(clip) {
+  function samplePose(clip, progress) {
     const pose = originalNodes.map((n) => ({
       t: n.translation ? [...n.translation] : [0, 0, 0],
       r: n.rotation ? [...n.rotation] : [0, 0, 0, 1],
@@ -444,8 +460,19 @@ async function prepare(file, data, { lod = false } = {}) {
       if (target?.name?.toLowerCase() === 'root_motion' && c.target.path === 'translation') continue;
       const s = clip.samplers[c.sampler];
       const val = table(s.output);
+      const time = table(s.input);
+      const at = progress * time.value(time.accessor.count - 1, 0);
+      let end = 0;
+      while (end + 1 < time.accessor.count && time.value(end, 0) < at) end++;
+      const start = Math.max(0, end - 1);
+      const span = time.value(end, 0) - time.value(start, 0);
+      const blend = span > 0 ? (at - time.value(start, 0)) / span : 0;
       const w = widths[val.accessor.type];
-      const row = Array.from({ length: w }, (_, k) => val.value(0, k));
+      const first = Array.from({ length: w }, (_, k) => val.value(start, k));
+      const last = Array.from({ length: w }, (_, k) => val.value(end, k));
+      const row = c.target.path === 'rotation'
+        ? quat.slerp(quat.create(), first, last, blend)
+        : first.map((value, k) => value + (last[k] - value) * blend);
       if (c.target.path === 'translation') pose[c.target.node].t = row;
       else if (c.target.path === 'rotation') pose[c.target.node].r = row;
       else if (c.target.path === 'scale') pose[c.target.node].s = row;
@@ -462,6 +489,10 @@ async function prepare(file, data, { lod = false } = {}) {
       world.set(id, res);
       return res;
     };
+    return getW;
+  }
+  function computeStanceYaw(clip) {
+    const getW = samplePose(clip, 0);
     const leftId = originalNodes.findIndex((n) => /^clavicle_L$/i.test(n.name))
       >= 0 ? originalNodes.findIndex((n) => /^clavicle_L$/i.test(n.name))
       : originalNodes.findIndex((n) => /^arm_upper_L$/i.test(n.name));
@@ -476,9 +507,29 @@ async function prepare(file, data, { lod = false } = {}) {
     return Number((Math.atan2(fx, fz) * 180 / Math.PI).toFixed(2));
   }
 
+  const head = originalNodes.findIndex((node) => /^head$/i.test(node.name));
+  const hands = originalNodes.flatMap((node, id) => /^hand_[LR]$/i.test(node.name) ? [id] : []);
+  function gripHeight(clip) {
+    if (head < 0 || !hands.length) return 0;
+    return Math.min(...[0.15, 0.4, 0.65, 0.9].map((progress) => {
+      const pose = samplePose(clip, progress);
+      const headY = pose(head)[13];
+      return Math.max(...hands.map((hand) => pose(hand)[13] - headY));
+    }));
+  }
+
+  const clipsByName = new Map();
+  for (const clip of originalClips) {
+    const name = clip.name.split('/').at(-1).toLowerCase();
+    if (!clipsByName.has(name)) clipsByName.set(name, clip);
+  }
+  const prefix = originalNodes[0].name.toLowerCase();
   doc.animations = Object.entries(clipNames).flatMap(([state, choices]) => {
-    const clip = choices.map((name) => originalClips.find((clip) => clip.name.split('/').at(-1) === name))
-      .find(Boolean);
+    const candidates = choices.map((name) => clipsByName.get(name) ?? clipsByName.get(`${prefix}_${name}`)).filter(Boolean);
+    const clip = state === 'zipline' && candidates.length > 1
+      ? candidates.map((candidate) => [candidate, gripHeight(candidate)])
+        .sort((a, b) => b[1] - a[1])[0][0]
+      : candidates[0];
     if (!clip) return [];
     used.add(state);
     if (state === 'idle' || state === 'forward') {
@@ -512,7 +563,7 @@ async function prepare(file, data, { lod = false } = {}) {
         && (doc.scenes[0].nodes.includes(parent) || parent != null && doc.nodes[parent]?.name?.toLowerCase() === 'root_motion');
       const sampler = samplers.push({
         ...s, input: copyAccessor(s.input),
-        output: isPelvis ? inPlacePelvis(s, rootBasis) : copyAccessor(s.output),
+        output: isPelvis ? inPlacePelvis(s, rootBasis, state) : copyAccessor(s.output),
       }) - 1;
       channels.push({ ...c, sampler });
     }

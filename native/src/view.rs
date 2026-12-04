@@ -12,6 +12,7 @@ use bevy::{
         ButtonState,
         keyboard::{Key, KeyboardInput},
     },
+    mesh::PrimitiveTopology,
     pbr::Lightmap,
     prelude::*,
     render::{render_resource::TextureFormat, view::NoIndirectDrawing},
@@ -37,6 +38,20 @@ struct MapPrimitiveSettings {
     director_lightmap: bool,
 }
 
+#[derive(Deserialize)]
+struct HeroMaterialExtras {
+    vmat: HeroMaterialSource,
+}
+
+#[derive(Deserialize)]
+struct HeroMaterialSource {
+    #[serde(rename = "FloatParams")]
+    floats: HashMap<String, f32>,
+}
+
+#[derive(Resource, Default)]
+struct HeroMaterials(HashSet<AssetId<StandardMaterial>>);
+
 #[derive(Component)]
 pub(super) struct MapScene {
     preview: bool,
@@ -47,6 +62,7 @@ struct FocusMap {
     entity: Entity,
     scene: Handle<Scene>,
     spawned: bool,
+    loaded_frames: u8,
 }
 
 fn midtown_spawned(
@@ -197,14 +213,16 @@ pub(super) fn switch_midtown_detail(
             entity,
             scene,
             spawned: false,
+            loaded_frames: 0,
         });
     }
-    let Some(focus_map) = &map.focus_map else {
+    let Some(focus_map) = &mut map.focus_map else {
         return;
     };
-    let use_detail = director.focus
-        && focus_map.spawned
-        && assets.is_loaded_with_dependencies(focus_map.scene.id());
+    if focus_map.spawned && assets.is_loaded_with_dependencies(focus_map.scene.id()) {
+        focus_map.loaded_frames = focus_map.loaded_frames.saturating_add(1);
+    }
+    let use_detail = director.focus && focus_map.loaded_frames >= 3;
     let focus_root = focus_map.entity;
     map.focus_visible = use_detail;
     if let Ok([mut preview, mut detail]) = visible.get_many_mut([preview_root, focus_root]) {
@@ -341,7 +359,7 @@ pub(super) struct Actor {
     pub(super) slot: usize,
     hero: u32,
     appearance: Option<Entity>,
-    ring: Option<Entity>,
+    low_detail: bool,
     hp_fill: Option<Entity>,
     hp_root: Option<Entity>,
     pub(super) velocity: Vec3,
@@ -349,6 +367,7 @@ pub(super) struct Actor {
     pub(super) aim_yaw: f32,
     pub(super) body_yaw: f32,
     pub(super) flags: PlayerFlags,
+    pub(super) death_age: Option<f32>,
 }
 
 #[derive(Component)]
@@ -363,7 +382,14 @@ struct CameraRig {
     shoulder_sign: f32,
     shoulder_timer: f32,
     aim_dir: Vec3,
-    initialized: bool,
+    following: Option<usize>,
+    dead_camera: Option<(DeadView, Transform)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DeadView {
+    Body { position: Vec3, yaw: f32 },
+    Base(u8),
 }
 
 impl Default for CameraRig {
@@ -373,7 +399,8 @@ impl Default for CameraRig {
             shoulder_sign: 1.0,
             shoulder_timer: 0.0,
             aim_dir: Vec3::Z,
-            initialized: false,
+            following: None,
+            dead_camera: None,
         }
     }
 }
@@ -390,23 +417,10 @@ impl Default for CameraRigs {
 #[derive(Resource)]
 pub(super) struct PreviewTargets([Handle<Image>; SLOT_COUNT]);
 
-#[derive(Component)]
+#[derive(Component, Default)]
 pub(super) struct Spark {
-    ttl: f32,
-    duration: f32,
-    kind: EffectKind,
-    base_scale: Vec3,
-}
-
-impl Default for Spark {
-    fn default() -> Self {
-        Self {
-            ttl: 0.,
-            duration: 0.1,
-            kind: EffectKind::Shot,
-            base_scale: Vec3::ONE,
-        }
-    }
+    until: f64,
+    flash: bool,
 }
 
 #[derive(Component)]
@@ -472,25 +486,11 @@ pub(super) struct Art {
     blue: Handle<StandardMaterial>,
     amber: Handle<StandardMaterial>,
     tracer: Handle<Mesh>,
-    ring: Handle<Mesh>,
-    ground_ring: Handle<Mesh>,
     pillar: Handle<Mesh>,
     spark_sphere: Handle<Mesh>,
     bar_mesh: Handle<Mesh>,
-    shot_amber: Handle<StandardMaterial>,
-    shot_blue: Handle<StandardMaterial>,
     shot: Handle<StandardMaterial>,
-    ability_amber: Handle<StandardMaterial>,
-    ability_blue: Handle<StandardMaterial>,
-    ability: Handle<StandardMaterial>,
-    ult_amber: Handle<StandardMaterial>,
-    ult_blue: Handle<StandardMaterial>,
-    hit_mat: Handle<StandardMaterial>,
-    kill_mat: Handle<StandardMaterial>,
-    ring_amber: Handle<StandardMaterial>,
-    ring_blue: Handle<StandardMaterial>,
-    ring_hit: Handle<StandardMaterial>,
-    ring_ult: Handle<StandardMaterial>,
+    muzzle_flash: Option<Handle<StandardMaterial>>,
     hp_bg: Handle<StandardMaterial>,
     obj_amber: Handle<StandardMaterial>,
     obj_blue: Handle<StandardMaterial>,
@@ -642,7 +642,7 @@ fn create_preview(
     } else {
         68.
     };
-    let fov_deg: f32 = if slot.is_some() { 72.0 } else { 63.0 };
+    let fov_deg: f32 = if slot.is_some() { 67.0 } else { 63.0 };
     let mut entity = commands.spawn((
         Preview {
             pool_slot: slot,
@@ -656,7 +656,7 @@ fn create_preview(
             ..default()
         },
         RenderTarget::Image(image.clone().into()),
-        preview_layers(None),
+        preview_layers(slot, false),
         Projection::Perspective(PerspectiveProjection {
             fov: fov_deg.to_radians(),
             near: 0.1,
@@ -664,6 +664,7 @@ fn create_preview(
             ..default()
         }),
         Msaa::Off,
+        NoIndirectDrawing,
         DistanceFog {
             color: Color::srgb(0.22, 0.29, 0.36),
             falloff: FogFalloff::Linear {
@@ -673,14 +674,15 @@ fn create_preview(
             ..default()
         },
     ));
-    if slot.is_some() {
-        entity.insert((Tonemapping::None, DebandDither::Disabled, NoIndirectDrawing));
-    }
+    entity.insert((Tonemapping::None, DebandDither::Disabled));
     image
 }
 
-fn preview_layers(hidden_slot: Option<usize>) -> RenderLayers {
-    let active = (0..=SLOT_COUNT).filter(|layer| hidden_slot.is_none_or(|slot| *layer != slot + 1));
+fn preview_layers(own_slot: Option<usize>, hide_hero: bool) -> RenderLayers {
+    let active = (0..=2 * SLOT_COUNT).filter(|layer| {
+        own_slot.is_none_or(|slot| *layer != slot + 1 + SLOT_COUNT
+            && (!hide_hero || *layer != slot + 1))
+    });
     active.fold(RenderLayers::none(), |layers, layer| layers.with(layer))
 }
 
@@ -696,14 +698,14 @@ pub(super) fn setup(
     let baked_lighting = !director.visual_audit && director.assets.join(MIDTOWN_LIGHTMAP).is_file();
     commands.insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.80, 0.87, 0.98),
-        brightness: 1100.,
+        brightness: 600.,
         ..default()
     });
     // Main key light: preview_map.wgsl uses its own baked irradiance, so bright hero lighting makes silhouettes pop cleanly without double PBR directional cost.
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(1.0, 0.92, 0.80),
-            illuminance: if baked_lighting { 4600. } else { 6800. },
+            illuminance: if baked_lighting { 3500. } else { 5000. },
             shadows_enabled: false,
             ..default()
         },
@@ -711,6 +713,7 @@ pub(super) fn setup(
     ));
     commands.insert_resource(CameraBudget::default());
     commands.insert_resource(CameraRigs::default());
+    commands.init_resource::<HeroMaterials>();
     let mut map = MidtownReady {
         ready: director.visual_audit,
         ..default()
@@ -762,97 +765,13 @@ pub(super) fn setup(
             perceptual_roughness: 0.7,
             ..default()
         }),
-        tracer: meshes.add(Cuboid::new(0.052, 0.052, 2.6)),
-        ring: meshes.add(Torus::new(0.84, 1.0)),
-        ground_ring: meshes.add(Torus::new(0.36, 0.44)),
+        tracer: meshes.add(trail_mesh()),
         pillar: meshes.add(Cylinder::new(0.30, 3.6)),
         spark_sphere: meshes.add(Sphere::new(0.24)),
         bar_mesh: meshes.add(Cuboid::new(0.56, 0.055, 0.055)),
-        shot_amber: materials.add(StandardMaterial {
-            base_color: AMBER,
-            emissive: LinearRgba::new(3.6, 1.9, 0.35, 1.),
-            unlit: true,
-            ..default()
-        }),
-        shot_blue: materials.add(StandardMaterial {
-            base_color: BLUE,
-            emissive: LinearRgba::new(0.45, 1.8, 3.8, 1.),
-            unlit: true,
-            ..default()
-        }),
-        shot: materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            emissive: LinearRgba::new(2.8, 2.2, 1.2, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ability_amber: materials.add(StandardMaterial {
-            base_color: AMBER,
-            emissive: LinearRgba::new(3.0, 1.4, 0.25, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ability_blue: materials.add(StandardMaterial {
-            base_color: BLUE,
-            emissive: LinearRgba::new(0.25, 1.35, 3.2, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ability: materials.add(StandardMaterial {
-            base_color: BLUE,
-            emissive: LinearRgba::new(0.2, 1.2, 3.0, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ult_amber: materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.65, 0.15, 0.55),
-            emissive: LinearRgba::new(4.2, 1.8, 0.2, 1.),
-            alpha_mode: AlphaMode::Blend,
-            unlit: true,
-            ..default()
-        }),
-        ult_blue: materials.add(StandardMaterial {
-            base_color: Color::srgba(0.25, 0.85, 1.0, 0.55),
-            emissive: LinearRgba::new(0.3, 2.2, 4.4, 1.),
-            alpha_mode: AlphaMode::Blend,
-            unlit: true,
-            ..default()
-        }),
-        hit_mat: materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            emissive: LinearRgba::new(4.5, 1.2, 0.4, 1.),
-            unlit: true,
-            ..default()
-        }),
-        kill_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.3, 0.25),
-            emissive: LinearRgba::new(4.8, 0.9, 0.5, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ring_amber: materials.add(StandardMaterial {
-            base_color: AMBER,
-            emissive: LinearRgba::new(1.5, 0.78, 0.14, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ring_blue: materials.add(StandardMaterial {
-            base_color: BLUE,
-            emissive: LinearRgba::new(0.22, 0.72, 1.8, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ring_hit: materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            emissive: LinearRgba::new(4.0, 0.8, 0.4, 1.),
-            unlit: true,
-            ..default()
-        }),
-        ring_ult: materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.9, 0.35),
-            emissive: LinearRgba::new(3.8, 3.0, 0.6, 1.),
-            unlit: true,
-            ..default()
+        shot: trail_material(&director, &assets, &mut materials, "combat/tracer.png", Color::srgb(1., 0.76, 0.44)),
+        muzzle_flash: director.assets.join("combat/muzzle.png").is_file().then(|| {
+            trail_material(&director, &assets, &mut materials, "combat/muzzle.png", Color::srgb(1., 0.65, 0.24))
         }),
         hp_bg: materials.add(StandardMaterial {
             base_color: Color::srgb_u8(20, 24, 30),
@@ -887,7 +806,6 @@ pub(super) fn setup(
     let bar_mesh = art.bar_mesh.clone();
     let hp_bg = art.hp_bg.clone();
     let obj_amber = art.obj_amber.clone();
-    commands.insert_resource(art);
 
     let tiles: [_; SLOT_COUNT] = std::array::from_fn(|i| {
         create_preview(
@@ -909,7 +827,7 @@ pub(super) fn setup(
                 Mesh3d(bar_mesh.clone()),
                 MeshMaterial3d(hp_bg.clone()),
                 Transform::from_xyz(0., 0.92, 0.).with_scale(Vec3::new(1.06, 1.25, 1.06)),
-                RenderLayers::layer(slot + 1),
+                RenderLayers::layer(slot + 1 + SLOT_COUNT),
             ))
             .id();
         let hp_fill_ent = commands
@@ -917,7 +835,7 @@ pub(super) fn setup(
                 Mesh3d(bar_mesh.clone()),
                 MeshMaterial3d(if slot < 6 { obj_amber.clone() } else { obj_amber.clone() }),
                 Transform::from_xyz(0., 0.92, 0.).with_scale(Vec3::new(1.0, 1.0, 1.12)),
-                RenderLayers::layer(slot + 1),
+                RenderLayers::layer(slot + 1 + SLOT_COUNT),
             ))
             .id();
         commands
@@ -926,7 +844,7 @@ pub(super) fn setup(
                     slot,
                     hero: u32::MAX,
                     appearance: None,
-                    ring: None,
+                    low_detail: false,
                     hp_fill: Some(hp_fill_ent),
                     hp_root: Some(hp_bg_ent),
                     velocity: Vec3::ZERO,
@@ -934,15 +852,27 @@ pub(super) fn setup(
                     aim_yaw: 0.,
                     body_yaw: 0.,
                     flags: PlayerFlags::default(),
+                    death_age: None,
                 },
                 Transform::default(),
                 Visibility::Hidden,
             ))
             .add_children(&[hp_bg_ent, hp_fill_ent]);
     }
-    for _ in 0..200 {
-        commands.spawn((Spark::default(), Transform::default(), Visibility::Hidden));
+    for flash in [false, true] {
+        let material = if flash { art.muzzle_flash.as_ref() } else { Some(&art.shot) };
+        let Some(material) = material else { continue };
+        for _ in 0..160 {
+            commands.spawn((
+                Spark { flash, ..default() },
+                Mesh3d(art.tracer.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+        }
     }
+    commands.insert_resource(art);
     for i in 0..24 {
         commands.spawn((
             ObjectiveMarker(i),
@@ -1169,6 +1099,7 @@ struct Pose {
     position: Vec3,
     pitch: f32,
     yaw: f32,
+    eye_angles: [f32; 2],
     body_yaw: f32,
     velocity: Vec3,
     flags: PlayerFlags,
@@ -1182,7 +1113,7 @@ fn pose(d: &Director, slot: usize) -> Option<Pose> {
         frame
             .players
             .iter()
-            .find(|f| f.slot == p.slot && f.hero == p.hero)
+            .find(|f| f.same_player(p) && f.alive() == p.alive())
             .map(|player| (frame.tick, player))
     }) else {
         let extra = d.extrapolate_secs();
@@ -1195,6 +1126,7 @@ fn pose(d: &Director, slot: usize) -> Option<Pose> {
             position: pos,
             pitch: p.pitch,
             yaw: p.yaw,
+            eye_angles: p.eye_angles,
             body_yaw: p.body_yaw,
             velocity: v0,
             flags: p.flags,
@@ -1211,9 +1143,16 @@ fn pose(d: &Director, slot: usize) -> Option<Pose> {
     } else {
         0.
     };
+    let measured_velocity = if continuous && dt > 0. { movement / dt } else { Vec3::ZERO };
+    // Keep interpolation on the recorded segment when a stale velocity disagrees
+    // with the observed motion. Repeating positions must never swing backwards.
+    let velocity_tolerance = (measured_velocity.length() * 0.6).max(0.9);
+    let use_velocity = continuous && dt > 0. && movement.length_squared() > 0.000001
+        && v0.distance(measured_velocity) <= velocity_tolerance
+        && v1.distance(measured_velocity) <= velocity_tolerance;
     let position = if !continuous {
         start
-    } else if v0.length_squared() > 0.01 || v1.length_squared() > 0.01 {
+    } else if use_velocity {
         // Cubic Hermite spline interpolation using 64Hz velocity vectors.
         let t = blend;
         let t2 = t * t;
@@ -1226,19 +1165,16 @@ fn pose(d: &Director, slot: usize) -> Option<Pose> {
     } else {
         start.lerp(end, blend)
     };
-    let velocity = if !continuous {
-        Vec3::ZERO
-    } else if v0.length_squared() > 0.01 || v1.length_squared() > 0.01 {
+    let velocity = if use_velocity {
         v0.lerp(v1, blend)
-    } else if dt > 0. {
-        movement / dt
     } else {
-        Vec3::ZERO
+        measured_velocity
     };
     Some(Pose {
         position,
         pitch: angle(p.pitch, next.pitch, blend),
         yaw: angle(p.yaw, next.yaw, blend),
+        eye_angles: std::array::from_fn(|axis| angle(p.eye_angles[axis], next.eye_angles[axis], blend)),
         body_yaw: angle(p.body_yaw, next.body_yaw, blend),
         velocity,
         flags: if blend >= 0.5 { next.flags } else { p.flags },
@@ -1250,36 +1186,39 @@ pub(super) fn update_actors(
     director: Res<Director>,
     assets: Res<AssetServer>,
     art: Res<Art>,
+    tracks: Res<crate::ziplines::Tracks>,
     mut actors: Query<(Entity, &mut Actor, &mut Transform, &mut Visibility)>,
     mut child_transforms: Query<&mut Transform, Without<Actor>>,
-    mut child_materials: Query<&mut MeshMaterial3d<StandardMaterial>>,
+    mut child_visibility: Query<&mut Visibility, Without<Actor>>,
 ) {
     for (entity, mut actor, mut transform, mut visibility) in &mut actors {
         let Some(p) = &director.shown[actor.slot] else {
             *visibility = Visibility::Hidden;
             continue;
         };
-        let alive = p.hp > 0 && p.flags.alive;
-        *visibility = if alive {
+        let alive = p.alive();
+        let corpse = director.corpse(actor.slot);
+        actor.death_age = corpse.map(|(_, age)| age);
+        *visibility = if alive || corpse.is_some() {
             Visibility::Visible
         } else {
             Visibility::Hidden
         };
-        if actor.hero != p.hero {
+        for bar in [actor.hp_fill, actor.hp_root].into_iter().flatten() {
+            if let Ok(mut visibility) = child_visibility.get_mut(bar) {
+                visibility.set_if_neq(if alive { Visibility::Inherited } else { Visibility::Hidden });
+            }
+        }
+        let low_detail = !director.focus || director.selected != actor.slot;
+        if actor.hero != p.hero || actor.low_detail != low_detail {
             if let Some(old) = actor.appearance.take() {
                 commands.entity(old).despawn();
             }
-            if let Some(old_ring) = actor.ring.take() {
-                commands.entity(old_ring).despawn();
-            }
             let lod_model = format!("heroes-lod/{}.glb", p.hero);
-            let full_model = format!("heroes/{}.glb", p.hero);
-            let model = if !director.focus && director.assets.join(&lod_model).is_file() {
-                lod_model
-            } else if director.assets.join(&lod_model).is_file() && director.preview_atlas {
+            let model = if low_detail && director.assets.join(&lod_model).is_file() {
                 lod_model
             } else {
-                full_model
+                format!("heroes/{}.glb", p.hero)
             };
             let layer = RenderLayers::layer(actor.slot + 1);
             let base_scale = Vec3::splat(SCALE * crate::animation::SOURCE_INCHES_PER_METER);
@@ -1294,10 +1233,24 @@ pub(super) fn update_actors(
                         move |event: On<SceneInstanceReady>,
                               mut commands: Commands,
                               children: Query<&Children>,
-                              parts: Query<(), With<Mesh3d>>| {
+                              parts: Query<(&MeshMaterial3d<StandardMaterial>, Option<&GltfMaterialExtras>), With<Mesh3d>>,
+                              mut materials: ResMut<Assets<StandardMaterial>>,
+                              mut corrected: ResMut<HeroMaterials>| {
                             for entity in children.iter_descendants(event.entity) {
-                                if parts.contains(entity) {
-                                    commands.entity(entity).insert(layer.clone());
+                                let Ok((material, extras)) = parts.get(entity) else { continue };
+                                commands.entity(entity).insert(layer.clone());
+                                if !corrected.0.insert(material.0.id()) {
+                                    continue;
+                                }
+                                if let Some(scale) = extras
+                                    .and_then(|extras| serde_json::from_str::<HeroMaterialExtras>(&extras.value).ok())
+                                    .and_then(|source| source.vmat.floats.get("g_flSelfIllumScale1").copied())
+                                    .filter(|value| value.is_finite() && *value >= 0.)
+                                    && let Some(material) = materials.get_mut(&material.0)
+                                {
+                                    material.emissive.red *= scale;
+                                    material.emissive.green *= scale;
+                                    material.emissive.blue *= scale;
                                 }
                             }
                         },
@@ -1317,19 +1270,6 @@ pub(super) fn update_actors(
                     ))
                     .id()
             };
-            let ring_mat = if p.team == 2 {
-                art.ring_amber.clone()
-            } else {
-                art.ring_blue.clone()
-            };
-            let ring_entity = commands
-                .spawn((
-                    Mesh3d(art.ground_ring.clone()),
-                    MeshMaterial3d(ring_mat),
-                    Transform::from_xyz(0., 0.03, 0.),
-                    RenderLayers::layer(0),
-                ))
-                .id();
             if let Some(hp_fill) = actor.hp_fill {
                 commands.entity(hp_fill).insert(MeshMaterial3d(if p.team == 2 {
                     art.obj_amber.clone()
@@ -1337,19 +1277,40 @@ pub(super) fn update_actors(
                     art.obj_blue.clone()
                 }));
             }
-            commands.entity(entity).add_children(&[appearance, ring_entity]);
+            commands.entity(entity).add_child(appearance);
             actor.appearance = Some(appearance);
-            actor.ring = Some(ring_entity);
             actor.hero = p.hero;
+            actor.low_detail = low_detail;
         }
-        if let Some(pose) = pose(&director, actor.slot) {
-            let body_fwd = aim(0., pose.body_yaw);
+        let actor_pose = if let Some((dead, _)) = corpse {
+            Some(Pose {
+                position: world(dead.position),
+                pitch: 0.,
+                yaw: dead.yaw,
+                eye_angles: dead.eye_angles,
+                body_yaw: dead.body_yaw,
+                velocity: Vec3::ZERO,
+                flags: dead.flags,
+            })
+        } else {
+            pose(&director, actor.slot)
+        };
+        if let Some(mut pose) = actor_pose {
+            pose.flags.ziplining &= pose.flags.alive && tracks.near_cable(pose.position);
+            let [eye_pitch, eye_yaw] = pose.eye_angles;
+            let body_offset = (pose.body_yaw - eye_yaw + 180.).rem_euclid(360.) - 180.;
+            let body_yaw = eye_yaw + body_offset.clamp(-28., 28.);
+            let body_fwd = if pose.flags.ziplining && pose.velocity.with_y(0.).length_squared() > 0.5 {
+                pose.velocity.with_y(0.).normalize()
+            } else {
+                aim(0., body_yaw)
+            };
             transform.translation = pose.position;
             transform.rotation = Quat::from_rotation_y(body_fwd.x.atan2(body_fwd.z));
             actor.velocity = pose.velocity;
-            actor.aim_pitch = pose.pitch;
-            actor.aim_yaw = pose.yaw;
-            actor.body_yaw = pose.body_yaw;
+            actor.aim_pitch = eye_pitch;
+            actor.aim_yaw = eye_yaw;
+            actor.body_yaw = body_yaw;
             actor.flags = pose.flags;
         }
         let hp_frac = (p.hp as f32 / p.max_hp.max(1) as f32).clamp(0.02, 1.0);
@@ -1359,69 +1320,35 @@ pub(super) fn update_actors(
             bar_tf.scale.x = hp_frac;
             bar_tf.translation.x = -0.28 * (1.0 - hp_frac);
         }
-        if let Some(ring_ent) = actor.ring {
-            if let Ok(mut mat) = child_materials.get_mut(ring_ent) {
-                let target_mat = if director.hit_flash[actor.slot] > 0. {
-                    &art.ring_hit
-                } else if director.ult_glow[actor.slot] > 0. || p.flags.ult_active {
-                    &art.ring_ult
-                } else if p.team == 2 {
-                    &art.ring_amber
-                } else {
-                    &art.ring_blue
-                };
-                if mat.0 != *target_mat {
-                    mat.0 = target_mat.clone();
-                }
-            }
-            if let Ok(mut rtf) = child_transforms.get_mut(ring_ent) {
-                let s = if director.ult_glow[actor.slot] > 0. || p.flags.ult_active {
-                    1.35
-                } else if director.threats[actor.slot] > 0. {
-                    1.15
-                } else {
-                    1.0
-                };
-                rtf.scale = Vec3::new(s, 1.0, s);
-            }
-        }
     }
 }
 
-fn choose_dead_camera_target(d: &Director, slot: usize) -> usize {
-    let killer = d.last_killer[slot]
-        .filter(|&k| d.shown[k].as_ref().is_some_and(|p| p.hp > 0 && p.flags.alive));
-    let team = d.shown[slot].as_ref().map_or(2, |p| p.team);
-    let mut candidates: Vec<(usize, f32)> = d
-        .shown
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            p.as_ref()
-                .filter(|p| p.hp > 0 && p.flags.alive)
-                .map(|p| {
-                    let bonus = if Some(i) == killer {
-                        4.0
-                    } else if p.team == team {
-                        0.4
-                    } else {
-                        0.0
-                    };
-                    (i, d.action_scores[i] + bonus)
-                })
-        })
-        .collect();
-    if candidates.is_empty() {
-        return d.recommended.unwrap_or(slot);
-    }
-    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-    // Spread dead cameras across top active fights so eliminated tiles don't clone one identical view.
-    let dead_rank = d.shown[..slot]
-        .iter()
-        .filter(|p| p.as_ref().is_some_and(|p| p.hp <= 0 || !p.flags.alive))
-        .count();
-    let pool = candidates.len().min(3);
-    candidates[dead_rank % pool].0
+fn respawn_camera(team: u8, clip: &crate::camera_clip::CameraClip) -> Transform {
+    // Middle of each six-point info_team_spawn group in Midtown's default_ents lump.
+    let (position, yaw) = if team == 2 {
+        ([-1280., -10016., 1230.73], 90.)
+    } else {
+        ([1280., 10208., 1218.], 270.)
+    };
+    let target = world(position) + Vec3::Y * 0.32;
+    let forward = aim(0., yaw);
+    let location = clip.camera_position(target, target - forward * 3.8 + Vec3::Y * 2.35);
+    Transform::from_translation(location).looking_at(target + forward, Vec3::Y)
+}
+
+fn death_camera(position: Vec3, yaw: f32, clip: &crate::camera_clip::CameraClip) -> Transform {
+    let target = position + Vec3::Y * 0.27;
+    let forward = aim(0., yaw);
+    let back = -forward * 2.25 + Vec3::Y * 1.35;
+    let side = forward.cross(Vec3::Y) * 0.9;
+    let first = clip.camera_position(target, target + back + side);
+    let second = clip.camera_position(target, target + back - side);
+    let location = if first.distance_squared(target) >= second.distance_squared(target) {
+        first
+    } else {
+        second
+    };
+    Transform::from_translation(location).looking_at(target, Vec3::Y)
 }
 
 pub(super) fn update_cameras(
@@ -1429,6 +1356,7 @@ pub(super) fn update_cameras(
     map: Res<MidtownReady>,
     time: Res<Time<Real>>,
     clip: Res<crate::camera_clip::CameraClip>,
+    tracks: Res<crate::ziplines::Tracks>,
     mut budget: ResMut<CameraBudget>,
     mut rigs: ResMut<CameraRigs>,
     mut previews: Query<(&mut Preview, &mut Camera, &mut Transform, &mut RenderLayers)>,
@@ -1469,28 +1397,43 @@ pub(super) fn update_cameras(
             camera.is_active = false;
             continue;
         };
-        let target_slot = if !director.visual_audit && (own_player.hp <= 0 || !own_player.flags.alive) {
-            choose_dead_camera_target(&director, slot)
-        } else {
-            slot
-        };
+        let rig = &mut rigs.0[rig_idx];
+        if !own_player.alive() && !director.visual_audit {
+            rig.following = None;
+            camera.is_active = true;
+            layers.set_if_neq(preview_layers(Some(slot), false));
+            let view = director.corpse(slot).map_or(DeadView::Base(own_player.team), |(dead, _)| {
+                DeadView::Body { position: world(dead.position), yaw: dead.yaw }
+            });
+            let camera_pose = match rig.dead_camera {
+                Some((previous, pose)) if previous == view => pose,
+                _ => match view {
+                    DeadView::Base(team) => respawn_camera(team, &clip),
+                    DeadView::Body { position, yaw } => death_camera(position, yaw, &clip),
+                },
+            };
+            rig.dead_camera = Some((view, camera_pose));
+            transform.set_if_neq(camera_pose);
+            continue;
+        }
         let Some(Pose {
             position,
             pitch,
             yaw,
+            flags,
             ..
-        }) = pose(&director, target_slot)
+        }) = pose(&director, slot)
         else {
             camera.is_active = false;
             continue;
         };
         camera.is_active = true;
         let raw_forward = aim(pitch, yaw);
-        let rig = &mut rigs.0[rig_idx];
-        if !rig.initialized {
+        if rig.following != Some(slot) {
+            *rig = CameraRig::default();
             rig.aim_dir = raw_forward;
             rig.dist = if is_grid { 2.05 } else { 1.45 };
-            rig.initialized = true;
+            rig.following = Some(slot);
         } else {
             rig.aim_dir = rig
                 .aim_dir
@@ -1506,17 +1449,25 @@ pub(super) fn update_cameras(
             let location = eye + flat_forward * orbit + right * 1.65 + Vec3::Y * 0.38;
             *transform =
                 Transform::from_translation(location).looking_at(eye - Vec3::Y * 0.18, Vec3::Y);
-            layers.set_if_neq(preview_layers(None));
+            layers.set_if_neq(preview_layers(Some(slot), false));
             continue;
         }
         let (back_dist, up_offset, shoulder_offset, look_ahead) = if is_grid {
-            // Tactical elevated follow camera for 384x240 tiles so flanking, slides, ziplines, and AoE rings stay visible.
-            (2.15, 1.02, 0.14, 4.4)
+            // Elevate the smaller tiles to keep movement and nearby players visible.
+            (1.90, 0.78, 0.19_f32, 3.65)
         } else {
             (1.45, 0.38, 0.24, 6.0)
         };
-        let primary = eye - forward * back_dist + Vec3::Y * up_offset + right * (shoulder_offset * rig.shoulder_sign);
-        let alternate = eye - forward * back_dist + Vec3::Y * up_offset - right * (shoulder_offset * rig.shoulder_sign);
+        let (up_offset, shoulder_offset) = if flags.ziplining && tracks.near_cable(position) {
+            (up_offset * 0.48, shoulder_offset.max(0.52))
+        } else {
+            (up_offset, shoulder_offset)
+        };
+        let camera_back = flat_forward.lerp(forward, 0.4).normalize() * back_dist;
+        let shoulder = right * (shoulder_offset * rig.shoulder_sign);
+        let raised = eye - camera_back + Vec3::Y * up_offset;
+        let primary = raised + shoulder;
+        let alternate = raised - shoulder;
         let primary_pos = clip.camera_position(eye, primary);
         let alt_pos = clip.camera_position(eye, alternate);
         let primary_dist = primary_pos.distance(eye);
@@ -1549,7 +1500,8 @@ pub(super) fn update_cameras(
         if use_eye {
             chosen = eye;
         }
-        layers.set_if_neq(preview_layers(use_eye.then_some(target_slot)));
+        layers.set_if_neq(preview_layers(Some(slot), use_eye));
+        let look_ahead = look_ahead * flat_forward.dot(forward).max(0.35);
         let focus_point = if is_grid {
             eye + forward * look_ahead - Vec3::Y * 0.14
         } else {
@@ -1559,106 +1511,109 @@ pub(super) fn update_cameras(
     }
 }
 
+fn trail_mesh() -> Mesh {
+    // Crossed ribbons keep the original trail texture readable from every preview.
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    for (width, normal) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::X)] {
+        for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)] {
+            positions.push((width * (u - 0.5) + Vec3::Z * (v - 0.5)).to_array());
+            normals.push(normal.to_array());
+            uvs.push([u, v]);
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+}
+
+fn trail_material(
+    director: &Director,
+    assets: &AssetServer,
+    materials: &mut Assets<StandardMaterial>,
+    path: &'static str,
+    color: Color,
+) -> Handle<StandardMaterial> {
+    materials.add(StandardMaterial {
+        base_color: color,
+        base_color_texture: director.assets.join(path).is_file().then(|| assets.load(path)),
+        alpha_mode: AlphaMode::Add,
+        cull_mode: None,
+        unlit: true,
+        ..default()
+    })
+}
+
 pub(super) fn update_effects(
-    mut commands: Commands,
-    time: Res<Time>,
     mut director: ResMut<Director>,
-    art: Res<Art>,
-    mut sparks: Query<(Entity, &mut Spark, &mut Transform, &mut Visibility)>,
+    clip: Res<crate::camera_clip::CameraClip>,
+    actors: Query<&Actor>,
+    motions: Query<&crate::animation::Motion>,
+    transforms: Query<&GlobalTransform>,
+    mut sparks: Query<(&mut Spark, &mut Transform, &mut Visibility)>,
+    mut previous_clock: Local<f64>,
 ) {
-    let dt = time.delta_secs();
-    for (_entity, mut spark, mut transform, mut visibility) in &mut sparks {
-        if spark.ttl > 0. {
-            spark.ttl -= dt;
-            if spark.ttl <= 0. {
-                *visibility = Visibility::Hidden;
-                transform.scale = Vec3::ONE;
+    let clock = director.clock;
+    let reset = clock < *previous_clock;
+    *previous_clock = clock;
+    let has_shots = !director.effects.is_empty();
+    let mut trails = Vec::new();
+    let mut flashes = Vec::new();
+    for (mut spark, transform, mut visibility) in &mut sparks {
+        if spark.until != 0. && (reset || spark.until <= clock) {
+            spark.until = 0.;
+            *visibility = Visibility::Hidden;
+        }
+        if has_shots && spark.until == 0. {
+            if spark.flash {
+                flashes.push((spark, transform, visibility));
             } else {
-                let progress = (1.0 - spark.ttl / spark.duration.max(0.01)).clamp(0., 1.);
-                match spark.kind {
-                    EffectKind::Ability | EffectKind::Melee => {
-                        let s = 0.7 + progress * 1.15;
-                        transform.scale = Vec3::new(s, 1.0, s);
-                    }
-                    EffectKind::Ultimate => {
-                        let s = 1.0 + progress * 1.65;
-                        transform.scale = Vec3::new(s, 1.0 - progress * 0.4, s);
-                    }
-                    EffectKind::Hit | EffectKind::Kill => {
-                        let s = 1.0 + progress * 1.4;
-                        transform.scale = Vec3::splat(s);
-                    }
-                    EffectKind::Shot => {
-                        transform.scale = spark.base_scale;
-                    }
-                }
+                trails.push((spark, transform, visibility));
             }
         }
     }
-    for (effect, (entity, mut spark, mut transform, mut visibility)) in director
-        .effects
-        .drain(..)
-        .zip(sparks.iter_mut().filter(|(_, spark, _, _)| spark.ttl <= 0.))
-    {
-        let at = world(effect.position);
-        let (mesh, material, duration) = match effect.kind {
-            EffectKind::Shot => {
-                let direction = aim(effect.angles[0], effect.angles[1]);
-                *transform = Transform::from_translation(at + direction * 1.35)
-                    .looking_to(direction, Vec3::Y);
-                spark.base_scale = Vec3::ONE;
-                let mat = match effect.team {
-                    2 => &art.shot_amber,
-                    3 => &art.shot_blue,
-                    _ => &art.shot,
-                };
-                (&art.tracer, mat, 0.16)
-            }
-            EffectKind::Ability => {
-                *transform = Transform::from_translation(at + Vec3::Y * 0.14);
-                spark.base_scale = Vec3::ONE;
-                let mat = match effect.team {
-                    2 => &art.ability_amber,
-                    3 => &art.ability_blue,
-                    _ => &art.ability,
-                };
-                (&art.ring, mat, 0.70)
-            }
-            EffectKind::Ultimate => {
-                *transform = Transform::from_translation(at + Vec3::Y * 1.6)
-                    .with_scale(Vec3::new(1.2, 1.0, 1.2));
-                spark.base_scale = Vec3::new(1.2, 1.0, 1.2);
-                let mat = match effect.team {
-                    2 => &art.ult_amber,
-                    _ => &art.ult_blue,
-                };
-                (&art.pillar, mat, 1.35)
-            }
-            EffectKind::Hit => {
-                *transform = Transform::from_translation(at);
-                spark.base_scale = Vec3::ONE;
-                (&art.spark_sphere, &art.hit_mat, 0.18)
-            }
-            EffectKind::Kill => {
-                *transform = Transform::from_translation(at + Vec3::Y * 0.6)
-                    .with_scale(Vec3::splat(1.8));
-                spark.base_scale = Vec3::splat(1.8);
-                (&art.spark_sphere, &art.kill_mat, 0.85)
-            }
-            EffectKind::Melee => {
-                *transform = Transform::from_translation(at + Vec3::Y * 0.35)
-                    .with_scale(Vec3::splat(0.75));
-                spark.base_scale = Vec3::splat(0.75);
-                (&art.ring, &art.hit_mat, 0.32)
-            }
-        };
-        spark.ttl = duration;
-        spark.duration = duration;
-        spark.kind = effect.kind;
-        *visibility = Visibility::Visible;
-        commands
-            .entity(entity)
-            .insert((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+    for shot in director.effects.drain(..) {
+        let tick = f64::from(shot.tick);
+        if shot.kind != EffectKind::Shot || clock - tick > 10. {
+            continue;
+        }
+        let at = world(shot.position);
+        let direction = aim(shot.angles[0], shot.angles[1]);
+        let limit = shot.shot.range.map_or(24., |range| (range * SCALE).clamp(0.05, 48.));
+        let end = shot.shot.target.map(world).filter(|target| {
+            let offset = *target - at;
+            offset.length_squared() <= limit * limit && offset.normalize_or_zero().dot(direction) > 0.96
+        });
+        let (direction, limit) = end.map_or((direction, limit), |target| {
+            let offset = target - at;
+            (offset.normalize(), offset.length())
+        });
+        let distance = clip.cast_ray(at, direction, limit);
+        let muzzle = shot.slot.and_then(|slot| {
+            let actor = actors.iter().find(|actor| actor.slot + 1 == usize::from(slot) && actor.flags.alive)?;
+            let motion = motions.get(actor.appearance?).ok()?;
+            Some(transforms.get(motion.muzzle()?).ok()?.translation())
+        }).filter(|muzzle| muzzle.distance_squared(at) < 1.6);
+        let start = muzzle.unwrap_or(at);
+        let travel = at + direction * distance - start;
+        if travel.length_squared() > 0.01
+            && let Some((mut effect, mut transform, mut visibility)) = trails.pop()
+        {
+            *transform = Transform::from_translation(start + travel * 0.5)
+                .looking_to(travel, Vec3::Y)
+                .with_scale(Vec3::new(0.04, 0.04, travel.length()));
+            effect.until = tick + 10.;
+            *visibility = Visibility::Visible;
+        }
+        if clock - tick < 5. && let Some((mut effect, mut transform, mut visibility)) = flashes.pop() {
+            *transform = Transform::from_translation(start + direction * 0.13)
+                .looking_to(direction, Vec3::Y)
+                .with_scale(Vec3::new(0.19, 0.19, 0.38));
+            effect.until = tick + 5.;
+            *visibility = Visibility::Visible;
+        }
     }
 }
 
@@ -1707,10 +1662,15 @@ pub(super) fn update_objectives(
     }
 }
 
+fn death_status(d: &Director, slot: usize) -> &'static str {
+    if d.corpse(slot).is_some() { "Eliminated" } else { "Awaiting respawn" }
+}
+
 pub(super) fn refresh_screen(
     d: Res<Director>,
     assets: Res<AssetServer>,
     map: Res<MidtownReady>,
+    actors: Query<&Actor>,
     budget: Res<CameraBudget>,
     models: Query<&crate::animation::Motion>,
     diagnostics: Res<DiagnosticsStore>,
@@ -1735,6 +1695,10 @@ pub(super) fn refresh_screen(
     >,
     mut feeds: Query<(&PreviewImage, &mut Visibility), Without<Action>>,
 ) {
+    let mut riding = [false; SLOT_COUNT];
+    for actor in &actors {
+        riding[actor.slot] = actor.flags.ziplining;
+    }
     for (mut node, focus, setup) in &mut layout {
         let visible = if setup.is_some() {
             d.setup_open
@@ -1877,8 +1841,12 @@ pub(super) fn refresh_screen(
                 d.shown[slot]
                     .as_ref()
                     .map(|p| {
-                        if p.hp <= 0 || !p.flags.alive {
-                            "Eliminated (Spectating)".into()
+                        if !p.alive() {
+                            death_status(&d, slot).into()
+                        } else if let Some(ability) = d.ability_label(slot) {
+                            format!("{ability}  /  {} HP", p.hp)
+                        } else if d.shooting(slot) {
+                            format!("Firing  /  {} HP", p.hp)
                         } else if d.ult_glow[slot] > 0. || p.flags.ult_active {
                             format!("ULT  /  {} HP", p.hp)
                         } else if d.recommended == Some(slot) {
@@ -1889,7 +1857,7 @@ pub(super) fn refresh_screen(
                             format!("Slide  /  {} HP", p.hp)
                         } else if p.flags.wall_sliding {
                             format!("Wall  /  {} HP", p.hp)
-                        } else if p.flags.ziplining {
+                        } else if riding[slot] {
                             format!("Zip  /  {} HP", p.hp)
                         } else {
                             format!("{} HP", p.hp)
@@ -1905,7 +1873,19 @@ pub(super) fn refresh_screen(
             Label::FocusHero => (
                 d.shown[d.selected]
                     .as_ref()
-                    .map(|p| format!("{}   {} HP", d.hero_name(p), p.hp))
+                    .map(|p| {
+                        let status = if p.alive() {
+                            if let Some(ability) = d.ability_label(d.selected) {
+                                format!("{ability}  /  {} HP", p.hp)
+                            } else if d.shooting(d.selected) {
+                                format!("Firing  /  {} HP", p.hp)
+                            } else {
+                                format!("{} HP", p.hp)
+                            }
+                        }
+                            else { death_status(&d, d.selected).into() };
+                        format!("{}   {}", d.hero_name(p), status)
+                    })
                     .unwrap_or_default(),
                 TEXT,
             ),

@@ -14,11 +14,12 @@ Open `DeadlockDirector.exe`. Keep the `assets` folder next to it. The rehearsal 
 
 - **F1–F12** or **Left/Right** select a preview when Director has focus. **Enter** cuts when enabled. **Tab** toggles the large preview and **Space** pauses or resumes.
 - The grid starts in **Full rate**, with all twelve previews updated on each frame. **Balanced** and **Economy** spread updates across frames to leave more GPU time for the game or OBS. **Single view** loads the detailed Midtown scene and renders one high-resolution preview.
-- The fight indicator highlights proximity or a health drop. **− / +** adjust the HP threshold. Preview effects show gunfire and selected ability events.
+- The fight indicator highlights proximity or a health drop. **− / +** adjust the HP threshold. Tracers show reported gunfire. The player caption shows firing or the name of the last reported ability briefly.
+- When a player dies, their camera stays at the death location for up to five seconds, then looks at the team's respawn room. The camera follows the player again as soon as the replay reports them alive.
 - If Director displays **Signal lost**, use Deadlock's spectator controls directly. Select **Connect** to rejoin and verify the source before re-enabling cuts.
 
 ## Rehearse on the tournament network
 
 Confirm that the match's SourceTV relay resolves, that the selected player matches the larger broadcast image, and that your graphics card leaves enough headroom with OBS actively recording. Compare several identical events against the observer screen to measure the preview lead. The live data service and game relay determine when the preview arrives.
 
-Director renders Midtown's visible geometry, original material textures and authored baked lighting. The grid batches the map with a simplified shading pass. Single view uses the detailed material set. Hero previews use the original skeletons and standing, running and zipline clips. Director approximates cloth motion, layered materials and ability effects. The shoulder camera tries alternate positions in tight spaces and switches to eye height if neither shoulder has space. The Deadlock client provides the broadcast picture.
+Director renders Midtown's visible geometry, original material textures and authored baked lighting. The grid batches the map with a simplified shading pass. Single view uses the detailed material set. Hero previews use the original skeletons and available movement clips. The shoulder camera tries alternate positions in tight spaces and switches to eye height if neither shoulder has space. The Deadlock client provides the broadcast picture, including the full ability effects.

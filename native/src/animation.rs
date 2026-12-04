@@ -5,6 +5,7 @@ use std::time::Duration;
 use bevy::{
     animation::{AnimationPlayer, graph::AnimationGraphHandle, transition::AnimationTransitions},
     gltf::Gltf,
+    math::Affine3A,
     prelude::*,
 };
 use serde::Deserialize;
@@ -100,12 +101,11 @@ impl HeroStances {
     }
 }
 
-#[derive(Clone, Copy)]
 struct AimBoneChain {
     bone: Entity,
-    ancestors: [Option<Entity>; 8],
-    ancestor_len: usize,
+    ancestors: Vec<Entity>,
     weight: f32,
+    animated_rotation: Option<Quat>,
 }
 
 #[derive(Component)]
@@ -116,8 +116,14 @@ pub(super) struct Motion {
     gait: Gait,
     rig: Option<(Entity, [AnimationNodeIndex; CLIPS.len()], [bool; CLIPS.len()])>,
     aim_bones: Vec<AimBoneChain>,
+    muzzle: Option<Entity>,
+    hands: Vec<Vec<Entity>>,
+    cable_grip: Option<Vec3>,
+    cable_offset: Vec3,
+    pose_height: f32,
     aim_yaw_offset: f32,
     aim_pitch: f32,
+    motion_yaw: f32,
     lean_angles: Vec2,
     base_scale: Vec3,
 }
@@ -131,8 +137,14 @@ impl Motion {
             gait: Gait::Idle,
             rig: None,
             aim_bones: Vec::new(),
+            muzzle: None,
+            hands: Vec::new(),
+            cable_grip: None,
+            cable_offset: Vec3::ZERO,
+            pose_height: 0.,
             aim_yaw_offset: 0.,
             aim_pitch: 0.,
+            motion_yaw: 0.,
             lean_angles: Vec2::ZERO,
             base_scale,
         }
@@ -145,6 +157,10 @@ impl Motion {
     pub(super) fn riding(&self) -> bool {
         self.gait == Gait::Zipline
     }
+
+    pub(super) fn muzzle(&self) -> Option<Entity> {
+        self.muzzle
+    }
 }
 
 pub(super) struct AnimationSet {
@@ -155,7 +171,9 @@ pub(super) struct AnimationSet {
 
 impl AnimationSet {
     fn new(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<Self> {
-        let idle = model.named_animations.get("idle")?;
+        let idle = model.named_animations.get("idle")
+            .or_else(|| model.named_animations.get("crouch_idle"))
+            .or_else(|| model.named_animations.get("forward"))?;
         let forward = model.named_animations.get("forward").unwrap_or(idle);
         let get = |names: &[&str], default: &Handle<AnimationClip>| {
             names
@@ -173,10 +191,10 @@ impl AnimationSet {
                 "forward" => forward.clone(),
                 "back" | "left" | "right" => get(&[name, "forward"], forward),
                 "crouch_idle" => get(&["crouch_idle", "idle"], idle),
-                "crouch_forward" => get(&["crouch_forward", "crouch_idle", "forward"], forward),
-                "crouch_back" => get(&["crouch_back", "crouch_forward", "back"], forward),
-                "crouch_left" => get(&["crouch_left", "crouch_forward", "left"], forward),
-                "crouch_right" => get(&["crouch_right", "crouch_forward", "right"], forward),
+                "crouch_forward" => get(&["crouch_forward", "forward"], forward),
+                "crouch_back" | "crouch_left" | "crouch_right" => {
+                    get(&[name, "crouch_forward", "forward"], forward)
+                }
                 "zipline" => get(&["zipline", "air", "idle"], idle),
                 "slide" => get(&["slide", "crouch_forward", "crouch_idle", "forward"], forward),
                 "wall_forward" => get(&["wall_forward", "air", "idle"], idle),
@@ -275,10 +293,11 @@ fn find_aim_bones(
     parents: &Query<&ChildOf>,
 ) -> Vec<AimBoneChain> {
     let targets = [
-        ("spine_1", 0.25_f32),
-        ("spine_2", 0.35),
-        ("spine_3", 0.25),
-        ("head", 0.15),
+        ("spine_0", 0.12_f32),
+        ("spine_1", 0.22),
+        ("spine_2", 0.31),
+        ("spine_3", 0.24),
+        ("head", 0.11),
     ];
     let mut found = Vec::new();
     for entity in children.iter_descendants(root) {
@@ -289,30 +308,33 @@ fn find_aim_bones(
         let Some(&(_, weight)) = targets.iter().find(|(t, _)| lower == *t) else {
             continue;
         };
-        let mut chain = [None; 8];
-        let mut len = 0;
-        let mut cur = entity;
-        while len < chain.len() {
-            let Ok(parent) = parents.get(cur) else {
-                break;
-            };
-            let p = parent.parent();
-            chain[len] = Some(p);
-            len += 1;
-            if p == root {
-                break;
-            }
-            cur = p;
-        }
-        chain[..len].reverse();
         found.push(AimBoneChain {
             bone: entity,
-            ancestors: chain,
-            ancestor_len: len,
+            ancestors: parents_to_root(entity, root, parents),
             weight,
+            animated_rotation: None,
         });
     }
+    found.sort_by_key(|chain| chain.ancestors.len());
+    let total: f32 = found.iter().map(|chain| chain.weight).sum();
+    for chain in &mut found {
+        chain.weight /= total;
+    }
     found
+}
+
+fn parents_to_root(entity: Entity, root: Entity, parents: &Query<&ChildOf>) -> Vec<Entity> {
+    let mut chain = Vec::new();
+    let mut child = entity;
+    while let Ok(parent) = parents.get(child) {
+        child = parent.parent();
+        chain.push(child);
+        if child == root {
+            break;
+        }
+    }
+    chain.reverse();
+    chain
 }
 
 fn angle_diff_deg(target: f32, current: f32) -> f32 {
@@ -373,6 +395,18 @@ pub(super) fn animate(
                 .entity(animation_root)
                 .insert((AnimationGraphHandle(set.graph.clone()), transitions));
             motion.aim_bones = find_aim_bones(root, &children, &names, &parents);
+            motion.muzzle = children.iter_descendants(root).find(|&entity| {
+                names.get(entity).is_ok_and(|name| name.as_str() == "muzzle_fx")
+            });
+            motion.hands = children.iter_descendants(root).filter_map(|entity| {
+                let name = names.get(entity).ok()?;
+                if !matches!(name.as_str(), "hand_L" | "hand_R") {
+                    return None;
+                }
+                let mut path = parents_to_root(entity, root, &parents);
+                path.push(entity);
+                Some(path)
+            }).collect();
             motion.rig = Some((animation_root, set.indices, set.present));
             continue;
         }
@@ -395,35 +429,42 @@ pub(super) fn animate(
         let speed = ground_velocity.length();
         let forward = actor_transform.rotation * Vec3::Z;
         let flags = actor.flags;
-        let riding_zip = flags.ziplining || tracks.riding(position, actor.velocity, motion.riding());
+        let contact = tracks.grip(position, actor.velocity, motion.riding() || flags.ziplining);
+        let riding_zip = flags.ziplining || contact.is_some();
 
+        let locomotion = directional_gait(ground_velocity, speed, forward, motion.gait, flags.ducked);
         let wanted = if !flags.alive {
             Gait::Death
-        } else if flags.stunned {
-            Gait::Stun
-        } else if flags.ult_active || director.ult_glow[actor.slot] > 0.4 {
-            Gait::Ult
-        } else if flags.melee {
-            Gait::Melee
         } else if riding_zip {
             Gait::Zipline
+        } else if flags.stunned && present[Gait::Stun as usize] {
+            Gait::Stun
+        } else if (flags.ult_active || director.ult_glow[actor.slot] > 0.4) && present[Gait::Ult as usize] {
+            Gait::Ult
+        } else if flags.melee && present[Gait::Melee as usize] {
+            Gait::Melee
         } else if flags.sliding {
             Gait::Slide
         } else if flags.wall_sliding {
             wall_gait(ground_velocity, forward)
-        } else if flags.channeling || flags.casting {
+        } else if (flags.channeling || flags.casting) && present[Gait::Cast as usize] {
             Gait::Cast
         } else if flags.air_dashing {
             air_dash_gait(ground_velocity, forward)
         } else if flags.ground_dashing {
             Gait::DashGround
-        } else if !flags.on_ground && speed > 0.3 {
+        } else if !flags.on_ground && (actor.velocity.y.abs() > 0.25 || motion.gait == Gait::Air) {
             Gait::Air
         } else {
-            directional_gait(ground_velocity, speed, forward, motion.gait, flags.ducked)
+            locomotion
         };
 
         let node = indices[wanted as usize];
+        motion.cable_grip = if wanted == Gait::Zipline {
+            contact.map(|point| actor_transform.rotation.inverse() * (point - position))
+        } else {
+            None
+        };
         if wanted != motion.gait {
             let fade_ms = match wanted {
                 Gait::Slide | Gait::DashGround | Gait::Melee | Gait::Ult => 75,
@@ -431,8 +472,13 @@ pub(super) fn animate(
                 _ => 125,
             };
             let anim = transitions.play(&mut player, node, Duration::from_millis(fade_ms));
-            if !matches!(wanted, Gait::Death | Gait::DashGround) {
+            anim.replay();
+            if !matches!(wanted, Gait::Death | Gait::DashGround | Gait::Melee
+                | Gait::DashAirForward | Gait::DashAirBack | Gait::DashAirLeft | Gait::DashAirRight) {
                 anim.repeat();
+            }
+            if let Some(age) = actor.death_age {
+                anim.seek_to(age);
             }
             motion.gait = wanted;
         }
@@ -448,7 +494,7 @@ pub(super) fn animate(
             active.set_speed(rate);
         }
 
-        // Compute procedural stance compensation + aim pitch + dynamic lean.
+        // Keep the gun stance in the clip and steer the spine only for gameplay aim.
         let stance = stances.0.get(&motion.hero).copied().unwrap_or_default();
         let clip_stance_deg = match wanted {
             Gait::Idle => stance.idle,
@@ -456,13 +502,36 @@ pub(super) fn animate(
             Gait::Zipline | Gait::Slide | Gait::WallForward | Gait::WallLeft | Gait::WallRight => 0.,
             _ => stance.forward * 0.5,
         };
-        let aim_delta_deg = angle_diff_deg(actor.aim_yaw, actor.body_yaw).clamp(-78., 78.);
-        let target_yaw_offset = (aim_delta_deg - clip_stance_deg).to_radians();
+        let aim_delta_deg = angle_diff_deg(actor.aim_yaw, actor.body_yaw).clamp(-55., 55.);
+        let target_yaw_offset = (aim_delta_deg - clip_stance_deg.clamp(-30., 30.) * 0.22).to_radians();
         let target_pitch = ((actor.aim_pitch + 180.).rem_euclid(360.) - 180.)
             .clamp(-65., 65.)
             .to_radians();
 
+        let missing_direction = !present[wanted as usize]
+            && matches!(wanted, Gait::Back | Gait::Left | Gait::Right
+                | Gait::CrouchBack | Gait::CrouchLeft | Gait::CrouchRight)
+            && speed > 0.3;
+        let target_motion_yaw = if missing_direction {
+            let local = actor_transform.rotation.inverse() * ground_velocity;
+            local.x.atan2(local.z)
+        } else { 0. };
         let (target_lean_x, target_lean_z, target_drop_y) = match wanted {
+            Gait::Death if !present[Gait::Death as usize] => {
+                let fall = (actor.death_age.unwrap_or_default() / 0.65).clamp(0., 1.);
+                (-1.47 * fall * fall, 0.15 * fall, 0.22 * fall)
+            }
+            Gait::Death => (0., 0., 0.),
+            _ if present[wanted as usize] => (0., 0., 0.),
+            Gait::CrouchIdle | Gait::CrouchForward | Gait::CrouchBack
+            | Gait::CrouchLeft | Gait::CrouchRight => {
+                let crouch = if wanted == Gait::CrouchIdle {
+                    present[Gait::CrouchIdle as usize]
+                } else {
+                    present[Gait::CrouchForward as usize]
+                };
+                (0., 0., if crouch { 0. } else { -0.10 })
+            }
             Gait::Slide => {
                 // Tilt back aggressively so slides read clearly even at 384x240.
                 let fallback_drop = if present[Gait::Slide as usize] { 0.0 } else { -0.22 };
@@ -487,6 +556,9 @@ pub(super) fn animate(
             }
         };
         let blend = 1. - (-16. * dt).exp();
+        let yaw_delta = (target_motion_yaw - motion.motion_yaw + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        motion.motion_yaw += yaw_delta * blend;
         motion.aim_yaw_offset += (target_yaw_offset - motion.aim_yaw_offset) * blend;
         motion.aim_pitch += (target_pitch - motion.aim_pitch) * blend;
         motion.lean_angles = motion
@@ -494,21 +566,49 @@ pub(super) fn animate(
             .lerp(Vec2::new(target_lean_x, target_lean_z), blend);
         root_transform.rotation = Quat::from_euler(
             EulerRot::YXZ,
-            0.,
+            motion.motion_yaw,
             motion.lean_angles.x,
             motion.lean_angles.y,
         );
-        root_transform.translation.y =
-            root_transform.translation.y + (target_drop_y - root_transform.translation.y) * blend;
+        motion.pose_height += (target_drop_y - motion.pose_height) * blend;
+        root_transform.translation = Vec3::Y * motion.pose_height;
         root_transform.scale = motion.base_scale;
     }
 }
 
+pub(super) fn restore_aim_layer(mut motions: Query<&mut Motion>, mut transforms: Query<&mut Transform>) {
+    for mut motion in &mut motions {
+        for chain in &mut motion.aim_bones {
+            if let Some(rotation) = chain.animated_rotation.take()
+                && let Ok(mut transform) = transforms.get_mut(chain.bone)
+            {
+                transform.rotation = rotation;
+            }
+        }
+    }
+}
+
 pub(super) fn apply_aim_layer(
-    motions: Query<&Motion>,
+    time: Res<Time>,
+    mut motions: Query<(Entity, &mut Motion)>,
     mut transforms: Query<&mut Transform>,
 ) {
-    for motion in &motions {
+    for (root, mut motion) in &mut motions {
+        let target = motion.cable_grip.and_then(|contact| {
+            motion.hands.iter().filter_map(|path| {
+                let mut pose = Affine3A::IDENTITY;
+                for &joint in path {
+                    pose *= transforms.get(joint).ok()?.compute_affine();
+                }
+                let wrist = Vec3::from(pose.translation);
+                (wrist.y > 0.65).then_some(wrist)
+            }).min_by(|a, b| a.distance_squared(contact).total_cmp(&b.distance_squared(contact)))
+                .map(|wrist| (contact - wrist).clamp_length_max(0.45))
+        }).unwrap_or_default();
+        motion.cable_offset = motion.cable_offset.lerp(target, 1. - (-20. * time.delta_secs()).exp());
+        if let Ok(mut transform) = transforms.get_mut(root) {
+            transform.translation = Vec3::Y * motion.pose_height + motion.cable_offset;
+        }
         if motion.rig.is_none() || motion.aim_bones.is_empty() {
             continue;
         }
@@ -518,19 +618,20 @@ pub(super) fn apply_aim_layer(
         ) {
             continue;
         }
-        for chain in &motion.aim_bones {
+        let yaw = motion.aim_yaw_offset;
+        let pitch = motion.aim_pitch;
+        for chain in &mut motion.aim_bones {
             let mut parent_rot = Quat::IDENTITY;
-            for &ancestor in &chain.ancestors[..chain.ancestor_len] {
-                if let Some(ent) = ancestor
-                    && let Ok(t) = transforms.get(ent)
-                {
+            for &ancestor in &chain.ancestors {
+                if let Ok(t) = transforms.get(ancestor) {
                     parent_rot *= t.rotation;
                 }
             }
-            let actor_delta = Quat::from_rotation_y(motion.aim_yaw_offset * chain.weight)
-                * Quat::from_rotation_x(motion.aim_pitch * chain.weight * 0.72);
+            let actor_delta = Quat::from_rotation_y(yaw * chain.weight)
+                * Quat::from_rotation_x(pitch * chain.weight * 0.72);
             let local_delta = parent_rot.inverse() * actor_delta * parent_rot;
             if let Ok(mut bone_transform) = transforms.get_mut(chain.bone) {
+                chain.animated_rotation = Some(bone_transform.rotation);
                 bone_transform.rotation = (local_delta * bone_transform.rotation).normalize();
             }
         }

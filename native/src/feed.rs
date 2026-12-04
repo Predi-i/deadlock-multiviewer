@@ -159,10 +159,22 @@ pub struct Player {
     pub velocity: [f32; 3],
     pub pitch: f32,
     pub yaw: f32,
+    pub eye_angles: [f32; 2],
     pub body_yaw: f32,
     pub hp: i32,
     pub max_hp: i32,
     pub flags: PlayerFlags,
+}
+
+impl Player {
+    pub fn alive(&self) -> bool {
+        self.hp > 0 && self.flags.alive
+    }
+
+    pub fn same_player(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.hero == other.hero && self.team == other.team
+            && self.name == other.name
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +187,7 @@ pub enum EffectKind {
     Melee,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Effect {
     pub tick: i32,
     pub kind: EffectKind,
@@ -185,6 +197,15 @@ pub struct Effect {
     pub amount: i32,
     pub position: [f32; 3],
     pub angles: [f32; 2],
+    pub ability_name: Option<Arc<str>>,
+    pub shot: ShotDetails,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShotDetails {
+    pub shooter: Option<i32>,
+    pub range: Option<f32>,
+    pub target: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,8 +252,12 @@ struct FireBullets {
     shooter: Option<i32>,
     #[prost(bool, optional, tag = "10")]
     fired_from_gun: Option<bool>,
+    #[prost(float, optional, tag = "18")]
+    max_range: Option<f32>,
     #[prost(bool, tag = "25")]
     ability_as_bullet: bool,
+    #[prost(message, optional, tag = "30")]
+    target: Option<CMsgVector>,
 }
 
 #[derive(prost::Message)]
@@ -464,12 +489,10 @@ fn pawn_position(pawn: &Entity) -> Option<[f32; 3]> {
         .then_some(position)
 }
 
-fn pawn_angles(pawn: &Entity) -> [f32; 2] {
-    let [pitch, yaw, _] = pawn
-        .get_value::<[f32; 3]>(&CAMERA_ANGLES)
-        .or_else(|| pawn.get_value::<[f32; 3]>(&EYE_ANGLES))
-        .filter(|values| values[0].is_finite() && values[1].is_finite())
-        .unwrap_or_default();
+fn pawn_angles(pawn: &Entity, first: u64, fallback: u64) -> [f32; 2] {
+    let read = |key| pawn.get_value::<[f32; 3]>(&key)
+        .filter(|values| values[0].is_finite() && values[1].is_finite());
+    let [pitch, yaw, _] = read(first).or_else(|| read(fallback)).unwrap_or_default();
     [pitch, yaw]
 }
 
@@ -521,12 +544,14 @@ fn player_state(controller: &Entity, pawn: &Entity, tick: i32) -> Option<Player>
     let slot = lobby_slot(controller).filter(|slot| (1..=12).contains(slot))? as u8;
     let position = pawn_position(pawn)?;
     let velocity = pawn_velocity(pawn);
-    let [pitch, yaw] = pawn_angles(pawn);
+    let [pitch, yaw] = pawn_angles(pawn, CAMERA_ANGLES, EYE_ANGLES);
+    let eye_angles = pawn_angles(pawn, EYE_ANGLES, CAMERA_ANGLES);
     let body_yaw = pawn
         .get_value::<[f32; 3]>(&BODY_ROTATION)
-        .map(|rot| rot[1])
+        // The network skeleton's local forward axis is opposite the view yaw basis.
+        .map(|rot| (rot[1] + 180.).rem_euclid(360.))
         .filter(|value| value.is_finite())
-        .unwrap_or(yaw);
+        .unwrap_or(eye_angles[1]);
     let name = controller
         .get_value::<Box<[u8]>>(&NAME)
         .map(|bytes| {
@@ -586,6 +611,7 @@ fn player_state(controller: &Entity, pawn: &Entity, tick: i32) -> Option<Player>
         velocity,
         pitch,
         yaw,
+        eye_angles,
         body_yaw,
         hp,
         max_hp,
@@ -641,6 +667,15 @@ fn shot_effect(tick: i32, data: &[u8], pawn_slots: &HashMap<i32, (u8, u8)>) -> O
         amount: 0,
         position,
         angles,
+        ability_name: None,
+        shot: ShotDetails {
+            shooter: shooter_idx,
+            range: shot.max_range.filter(|range| range.is_finite() && *range > 0.),
+            target: shot.target.and_then(|target| {
+                let position = [target.x(), target.y(), target.z()];
+                position.iter().all(|value| value.is_finite()).then_some(position)
+            }),
+        },
     })
 }
 
@@ -665,6 +700,9 @@ fn ability_effect(
                 .get(&idx)
                 .copied()
                 .map_or((None, 0), |(s, t)| (Some(s), t));
+            if slot.is_none() {
+                continue;
+            }
             return Some(Effect {
                 tick,
                 kind: if is_ult {
@@ -677,7 +715,9 @@ fn ability_effect(
                 target_slot: None,
                 amount: 0,
                 position,
-                angles: pawn_angles(pawn),
+                angles: pawn_angles(pawn, EYE_ANGLES, CAMERA_ANGLES),
+                ability_name: ability.ability_name.map(Arc::from),
+                shot: ShotDetails::default(),
             });
         }
     }
@@ -713,6 +753,8 @@ fn damage_effect(tick: i32, data: &[u8], pawn_slots: &HashMap<i32, (u8, u8)>) ->
         amount,
         position,
         angles: [0., 0.],
+        ability_name: None,
+        shot: ShotDetails::default(),
     })
 }
 
@@ -741,6 +783,8 @@ fn kill_effect(
         amount: 0,
         position,
         angles: [0., 0.],
+        ability_name: None,
+        shot: ShotDetails::default(),
     })
 }
 
@@ -768,6 +812,8 @@ fn melee_effect(
         amount: 0,
         position,
         angles: [0., 0.],
+        ability_name: None,
+        shot: ShotDetails::default(),
     })
 }
 
@@ -993,6 +1039,7 @@ struct PawnSnapshot {
     cells: [Option<u16>; 3],
     offsets: [Option<f32>; 3],
     angles: [Option<f32>; 2],
+    eye_angles: [Option<f32>; 2],
     hp: i32,
     max_hp: i32,
 }
@@ -1009,6 +1056,7 @@ impl PawnSnapshot {
             row.camera_pitch.or(row.pitch).or(self.angles[0]),
             row.camera_yaw.or(row.yaw).or(self.angles[1]),
         ];
+        self.eye_angles = [row.pitch.or(self.eye_angles[0]), row.yaw.or(self.eye_angles[1])];
         self.hp = row.hp.unwrap_or(self.hp);
         self.max_hp = row.max_hp.unwrap_or(self.max_hp);
     }
@@ -1027,11 +1075,15 @@ impl PawnSnapshot {
     fn angles(&self) -> [f32; 2] {
         self.angles.map(|angle| angle.unwrap_or_default())
     }
+
+    fn eye_angles(&self) -> [f32; 2] {
+        std::array::from_fn(|axis| self.eye_angles[axis].or(self.angles[axis]).unwrap_or_default())
+    }
 }
 
 enum CompatEffect {
     Point(Effect),
-    Player(i32, bool),
+    Player(i32, Option<String>),
 }
 
 enum CompatUpdate {
@@ -1110,14 +1162,13 @@ fn raw_effects(mut fragment: &[u8]) -> Result<Vec<(i32, CompatEffect)>> {
                 IMPORTANT_ABILITY_USED => ImportantAbilityUsed::decode(packet_buf.as_slice())
                     .ok()
                     .and_then(|ability| {
-                        let is_ult = ability.ability_name.as_deref().is_some_and(is_ultimate_name);
                         ability
                             .caster
                             .and_then(entity_index)
                             .or_else(|| ability.player.and_then(entity_index))
-                            .map(|idx| (idx, is_ult))
+                            .map(|idx| (idx, ability.ability_name))
                     })
-                    .map(|(idx, is_ult)| CompatEffect::Player(idx, is_ult)),
+                    .map(|(idx, name)| CompatEffect::Player(idx, name)),
                 _ => None,
             };
             if let Some(effect) = effect {
@@ -1222,7 +1273,8 @@ impl CompatState {
                     velocity: [0.; 3],
                     pitch,
                     yaw,
-                    body_yaw: yaw,
+                    eye_angles: pawn.eye_angles(),
+                    body_yaw: pawn.eye_angles()[1],
                     hp: pawn.hp,
                     max_hp: controller.max_hp.unwrap_or(pawn.max_hp).max(pawn.hp),
                     flags: PlayerFlags {
@@ -1237,6 +1289,9 @@ impl CompatState {
         }
         players.sort_unstable_by_key(|player| player.slot);
         self.last_frame = Some(tick);
+        let slots: HashMap<_, _> = self.controllers.values().filter_map(|controller| {
+            Some((entity_index(controller.pawn?)?, (controller.slot()?, controller.team?)))
+        }).collect();
         let mut effects = Vec::new();
         while self
             .effects
@@ -1248,22 +1303,30 @@ impl CompatState {
                 continue;
             }
             effects.extend(entries.into_iter().filter_map(|entry| match entry {
-                CompatEffect::Point(effect) => Some(effect),
-                CompatEffect::Player(index, is_ult) => {
+                CompatEffect::Point(mut effect) => {
+                    let &(slot, team) = effect.shot.shooter.and_then(|index| slots.get(&index))?;
+                    effect.slot = Some(slot);
+                    effect.team = team;
+                    Some(effect)
+                }
+                CompatEffect::Player(index, name) => {
                     let pawn = self.pawns.get(&index)?;
+                    let &(slot, team) = slots.get(&index)?;
                     Some(Effect {
                         tick: event_tick,
-                        kind: if is_ult {
+                        kind: if name.as_deref().is_some_and(is_ultimate_name) {
                             EffectKind::Ultimate
                         } else {
                             EffectKind::Ability
                         },
-                        team: 0,
-                        slot: None,
+                        team,
+                        slot: Some(slot),
                         target_slot: None,
                         amount: 0,
                         position: pawn.position()?,
                         angles: pawn.angles(),
+                        ability_name: name.map(Arc::from),
+                        shot: ShotDetails::default(),
                     })
                 }
             }));
@@ -1601,6 +1664,8 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                 amount: 0,
                 position: shot.shoot_from,
                 angles: [shot.angles[0], shot.angles[1]],
+                ability_name: None,
+                shot: ShotDetails::default(),
             });
         }
         while combat_iter
@@ -1630,6 +1695,8 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                             amount: 0,
                             position: player.position,
                             angles: [player.eye_angles[0], player.eye_angles[1]],
+                            ability_name: row.ability_name.map(Arc::from),
+                            shot: ShotDetails::default(),
                         });
                     }
                 }
@@ -1650,6 +1717,8 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                                 amount,
                                 position: origin,
                                 angles: [0., 0.],
+                                ability_name: None,
+                                shot: ShotDetails::default(),
                             });
                         }
                     }
@@ -1667,6 +1736,8 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                             amount: 0,
                             position: victim.position,
                             angles: [0., 0.],
+                            ability_name: None,
+                            shot: ShotDetails::default(),
                         });
                     }
                 }
@@ -1687,6 +1758,7 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                 velocity: [0.; 3],
                 pitch: player.camera_angles[0],
                 yaw: player.camera_angles[1],
+                eye_angles: [player.eye_angles[0], player.eye_angles[1]],
                 body_yaw: player.eye_angles[1],
                 hp: player.hp,
                 max_hp: player.max_hp,
@@ -1743,11 +1815,20 @@ mod tests {
         let mut abilities = 0usize;
         let mut ultimates = 0usize;
         let mut kills = 0usize;
+        let mut team_shots = [0; 2];
+        let mut named_abilities = 0usize;
+        let mut aligned_body_yaw = 0usize;
+        let mut live_poses = 0usize;
         let mut max_objectives = 0usize;
 
         for f in &frames {
             max_objectives = max_objectives.max(f.objectives.len());
             for p in &f.players {
+                if p.alive() {
+                    live_poses += 1;
+                    let difference = (p.body_yaw - p.eye_angles[1] + 180.).rem_euclid(360.) - 180.;
+                    aligned_body_yaw += usize::from(difference.abs() < 45.);
+                }
                 if p.flags.sliding { sliding += 1; }
                 if p.flags.wall_sliding { wall_sliding += 1; }
                 if p.flags.ground_dashing { ground_dashing += 1; }
@@ -1761,13 +1842,21 @@ mod tests {
             }
             for e in &f.effects {
                 match e.kind {
-                    EffectKind::Shot => shots += 1,
+                    EffectKind::Shot => {
+                        shots += 1;
+                        if let Some(team) = e.team.checked_sub(2).filter(|&team| team < 2)
+                            && e.slot.is_some()
+                        {
+                            team_shots[usize::from(team)] += 1;
+                        }
+                    }
                     EffectKind::Hit => hits += 1,
                     EffectKind::Ability => abilities += 1,
                     EffectKind::Ultimate => ultimates += 1,
                     EffectKind::Kill => kills += 1,
                     EffectKind::Melee => {}
                 }
+                named_abilities += usize::from(e.ability_name.is_some());
             }
         }
         eprintln!(
@@ -1793,6 +1882,8 @@ mod tests {
         );
         assert!(moving_vel > 100, "expected velocity updates");
         assert!(shots > 100, "expected shots, got {shots}");
+        assert!(team_shots.iter().all(|count| *count > 0) && named_abilities > 0);
+        assert!(aligned_body_yaw * 5 > live_poses * 4, "body yaw must use the view basis");
         assert!(hits > 10, "expected hits, got {hits}");
         assert!(
             sliding + wall_sliding + ground_dashing + air_dashing + ziplining > 0,

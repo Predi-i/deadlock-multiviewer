@@ -39,7 +39,8 @@ The packaged binary targets the Windows spectator workflow. Rust handles the fee
 | --- | --- |
 | `native/assets/fonts/`, `native/assets/hero-names.json` | Checked-in Barlow font resources and hero labels |
 | `native/assets/midtown/`, `native/assets/preview/` | Generated glTF, buffers, DDS maps and arrays. See [asset extraction](game-assets.md). |
-| `native/assets/heroes/` | Prepared per-hero GLBs from the local game archives |
+| `native/assets/heroes/`, `native/assets/heroes-lod/` | Detailed and optional grid hero GLBs from the local game archives |
+| `native/assets/combat/` | Optional extracted tracer and muzzle textures and ability names |
 | `native/assets/camera-collision.bin`, `native/assets/ziplines.json` | Outputs of the map helpers |
 | `native/assets/demo/player-poses.ndjson` | Normalized rehearsal data. Use a valid local sample as described in [Telemetry](telemetry.md#rehearsal-file-format). |
 | `native/assets/demo/shots.ndjson`, `native/assets/demo/combat.ndjson` | Optional rehearsal effects |
@@ -78,6 +79,7 @@ Launch with no flags for the packaged rehearsal. Options can also be supplied to
 | `--benchmark <report.json>` | Run an automated sample and write its result |
 | `--seconds <5–180>` | Set benchmark duration |
 | `--screenshot <image.png>` | Request a screenshot after the readiness gate |
+| `--screenshot-tick <tick>` | Capture the first ready benchmark frame at or after a rehearsal tick |
 
 ## Historical browser prototype
 

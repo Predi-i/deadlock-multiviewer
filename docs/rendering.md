@@ -8,9 +8,13 @@ Source yaw and pitch define the camera's aim. The common position mapping from S
 
 The shoulder camera starts from the player, aims along the sampled view, and tests candidate shoulder positions against the collision hash. It tries the alternate shoulder if the preferred camera is blocked. Where neither shoulder has clearance it moves toward eye height, and that camera's layers can hide its own actor while other previews still show the actor. Camera pose and player movement interpolate between received snapshots; angular interpolation follows the shortest yaw arc. The reconstructed camera has Director's own shoulder offset, height and collision policy.
 
-Body facing uses sampled view yaw. Movement direction relative to facing chooses forward, back or lateral gait from the available original clips, with a speed-dependent playback rate and transitions. [Animation](../native/src/animation.rs) uses idle, forward, back, left, right and zipline slots. A missing directional variant falls back to a suitable available clip. McGinnis used the forward fallback for several directions in the audited assets. The raw `root_motion` orientation is preserved where needed. External locomotion comes from the pawn timeline, so root displacement and certain pelvis travel tracks are removed to prevent double motion. Death behavior and weapon pose are simplified.
+Hero facing uses the pawn's eye yaw and converts the network skeleton yaw into the same basis. Camera angles are sampled separately. Movement relative to facing selects an authored directional clip. If a direction is missing, the model turns toward travel while it uses the forward clip. The runtime keeps the raw `root_motion` orientation where the skeleton requires it and applies the recorded pawn position. Aim offsets are applied after animation evaluation and removed before the next evaluation.
 
-Zipline detection compares observed positions and movement against authored routes, accounting for height and route alignment. That estimate selects the authored riding clip and aligns movement with the route. It derives riding from positions over time; an explicit network latch is not part of the preview frame.
+Zipline detection compares position and movement against an authored route and confirms the transmitted modifier near the cable. When several original ride clips are available, preparation selects one that keeps a hand raised through the loop. The preview aligns that hand to a nearby cable and moves the shoulder camera sideways away from it.
+
+The death camera holds the last valid body position for five seconds of replay time. It uses an authored collapse where available and a procedural fall for rigs without a collapse clip. The next view frames the six `info_team_spawn` points in the player's Midtown base until the player respawns.
+
+Gunfire uses the reported origin and direction. The trace is clipped against Midtown and the muzzle attachment is used when available. The tracer and muzzle flash sample the extracted default particle textures. The preview captions show the localized name from the reported ability event. Full Source 2 ability particle simulation is provided by the game client.
 
 ## Hero skinning
 
@@ -23,10 +27,10 @@ Authored optional body, cosmetic and ability geometry is restricted to the defau
 | Path | Rendering role |
 | --- | --- |
 | Detailed Midtown | Source-derived material textures, PBR material inputs, baked irradiance and separate decals. Used by Single view and available as a grid comparison. |
-| Batched Midtown | Same prepared positions, triangle topology, base UVs, colors and baked lightmap UVs. Uses texture-array albedo and a less expensive preview shader. |
+| Batched Midtown | The tactical export keeps the playable layout and uses simplified geometry, texture-array albedo and a less expensive preview shader. |
 | Collision binary | CPU spatial hash for camera rays. The collision polygons are read for intersection tests. |
 
-At the verified map revision the detailed stage had **5,851 batches**, **10,686,443 triangles**, **1,485 texture files**, and **3,689 lightmapped meshes**. The batched stage combined it into **1,898 mesh batches** and **13 materials** with the same triangle count. Base colors are sampled from two BC7 sRGB array pages with 256 and 169 layers. Final spatial cells are 12 × 24 × 12 in Director scene units. Opaque and masked geometry can batch by cell and compatible material. Transparent primitives keep separate draw ordering.
+Final spatial cells are 12 × 24 × 12 in Director scene units. Opaque and masked geometry can batch by cell and compatible material. Transparent primitives keep separate draw ordering.
 
 [The preview material](../native/src/preview_map.rs) consumes a custom `_DIRECTOR_SURFACE` vertex attribute with the array layer, alpha cutoff, lightmap participation and unlit flags. [The shader](../native/src/midtown_preview.wgsl) reads the original UVs, vertex color/tint and baked atlas, and uses lower-cost lighting and fog. Alpha test, blend, cull and depth bias choices keep foliage, transparent props and surface overlays from being grouped into incompatible passes. The atlas build uses the original exported textures instead of the four projected materials from the early collision renderer.
 

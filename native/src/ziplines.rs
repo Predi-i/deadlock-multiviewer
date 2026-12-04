@@ -20,23 +20,40 @@ pub(super) struct Tracks {
 }
 
 impl Tracks {
-    pub(super) fn riding(&self, position: Vec3, velocity: Vec3, already_riding: bool) -> bool {
+    pub(super) fn near_cable(&self, position: Vec3) -> bool {
+        let grip = position + Vec3::Y;
+        // The server can leave the travel modifier set after a hero detaches.
+        // A generous range also covers the short tether and map revisions.
+        self.spans.is_empty() || self.spans.iter().any(|&(start, end)| {
+            let span = end - start;
+            let length = span.length_squared();
+            if length <= f32::EPSILON {
+                return false;
+            }
+            let fraction = ((grip - start).dot(span) / length).clamp(0., 1.);
+            grip.distance_squared(start + span * fraction) <= 1.8 * 1.8
+        })
+    }
+
+    pub(super) fn grip(&self, position: Vec3, velocity: Vec3, already_riding: bool) -> Option<Vec3> {
         let minimum_speed = if already_riding { 3.2 } else { 6.5 };
         if velocity.length_squared() < minimum_speed * minimum_speed {
-            return false;
+            return None;
         }
         let grip = position + Vec3::Y;
         let travel = velocity.normalize();
-        self.spans.iter().any(|&(start, end)| {
+        self.spans.iter().filter_map(|&(start, end)| {
             let span = end - start;
             let length_squared = span.length_squared();
             if length_squared <= f32::EPSILON || travel.dot(span.normalize()).abs() < 0.90 {
-                return false;
+                return None;
             }
             let along = ((grip - start).dot(span) / length_squared).clamp(0., 1.);
-            let offset = start + span * along - grip;
-            offset.with_y(0.).length_squared() < 0.36 * 0.36 && offset.y.abs() < 0.49
-        })
+            let contact = start + span * along;
+            let offset = contact - grip;
+            (offset.with_y(0.).length_squared() < 0.36 * 0.36 && offset.y.abs() < 0.49)
+                .then_some((contact, offset.length_squared()))
+        }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(contact, _)| contact)
     }
 }
 
@@ -98,7 +115,7 @@ pub(super) fn spawn(
 
 fn tube(points: &[Vec3]) -> Mesh {
     const SIDES: usize = 6;
-    const RADIUS: f32 = 0.032;
+    const RADIUS: f32 = 0.019;
     let mut positions = Vec::<[f32; 3]>::with_capacity(points.len() * SIDES);
     let mut normals = Vec::<[f32; 3]>::with_capacity(points.len() * SIDES);
     let mut faces = Vec::with_capacity(points.len() * SIDES * 6);
