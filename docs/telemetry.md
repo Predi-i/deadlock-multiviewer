@@ -1,6 +1,6 @@
 # Match capture and telemetry
 
-Director can read the public SourceTV broadcast for a match ID. [The native feed](../native/src/feed.rs) uses Deadlock API's `/v1/matches/live/urls` catalog and `/v1/matches/{matchId}/live/url` as a lookup fallback. It decodes the relay stream locally with Haste. A native packet-parser failure can switch the application to the compatibility reader. The compatibility reader streams controller and pawn data from `/v1/matches/demo/live/query`, applies sparse updates to cached entities, and reads shot and selected ability effects directly from relay fragments. A relay-open failure can show a connection error. It takes an active, reachable broadcaster to read live.
+Director can read the public SourceTV broadcast for a match ID. [The native feed](../native/src/ingest/live.rs) uses Deadlock API's `/v1/matches/live/urls` catalog and `/v1/matches/{matchId}/live/url` as a lookup fallback. It decodes the relay stream locally with Haste. A native packet-parser failure can switch the application to the compatibility reader. The compatibility reader streams controller and pawn data from `/v1/matches/demo/live/query`, applies sparse updates to cached entities, and reads shot and selected ability effects directly from relay fragments. A relay-open failure can show a connection error. It takes an active, reachable broadcaster to read live.
 
 ## What was extracted
 
@@ -16,7 +16,7 @@ Director can read the public SourceTV broadcast for a match ID. [The native feed
 | Important ability | Message 365 | Tick, player and caster handles and optional ability name. The preview locates the caster in entity state and draws a generic ability cue. |
 | Other combat events | The table below | Capture and later analysis. The native preview currently consumes shots and important ability events directly. |
 
-The native decoder publishes one populated state snapshot at least four ticks after the previous snapshot, nominally 16 snapshots/s at a 64-tick clock. It accumulates the small effect records between snapshots. Roster coverage depends on the controller, pawn, entity baseline and timing. A stream can start with partial state. Dead and respawning players can have stale or changing pawn state. Observed camera angles describe orientation; exact observer offsets, shake, animation state, weapon view models, post-processing, projectile trajectories and full Source 2 ability effects require other data or the official client.
+The native decoder publishes up to one populated state snapshot per tick, with a cadence of about 64 snapshots/s in the recorded sample. It accumulates effect records between snapshots. Roster coverage depends on the controller, pawn, entity baseline and timing. A stream can start with partial state. Dead and respawning players can have stale or changing pawn state. Observed camera angles describe orientation. Exact observer offsets, shake, animation state, weapon view models, post-processing, projectile trajectories and full Source 2 ability effects require other data or the official client.
 
 ## Capture scripts
 

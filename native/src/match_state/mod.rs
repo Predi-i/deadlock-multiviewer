@@ -1,0 +1,139 @@
+pub(crate) mod pose;
+
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerFlags {
+    pub alive: bool,
+    pub on_ground: bool,
+    pub ducked: bool,
+    pub sliding: bool,
+    pub wall_sliding: bool,
+    pub ground_dashing: bool,
+    pub air_dashing: bool,
+    pub ziplining: bool,
+    pub zipline_boosted: bool,
+    pub sprinting: bool,
+    pub melee: bool,
+    pub stunned: bool,
+    pub casting: bool,
+    pub channeling: bool,
+    pub in_combat: bool,
+    pub ult_ready: bool,
+    pub ult_active: bool,
+}
+
+impl Default for PlayerFlags {
+    fn default() -> Self {
+        Self {
+            alive: true,
+            on_ground: true,
+            ducked: false,
+            sliding: false,
+            wall_sliding: false,
+            ground_dashing: false,
+            air_dashing: false,
+            ziplining: false,
+            zipline_boosted: false,
+            sprinting: false,
+            melee: false,
+            stunned: false,
+            casting: false,
+            channeling: false,
+            in_combat: false,
+            ult_ready: false,
+            ult_active: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Player {
+    pub slot: u8,
+    pub hero: u32,
+    pub team: u8,
+    pub name: String,
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub pitch: f32,
+    pub yaw: f32,
+    pub eye_angles: [f32; 2],
+    pub body_yaw: f32,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub flags: PlayerFlags,
+}
+
+impl Player {
+    pub fn alive(&self) -> bool {
+        self.hp > 0 && self.flags.alive
+    }
+
+    pub fn same_player(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && self.hero == other.hero
+            && self.team == other.team
+            && self.name == other.name
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectKind {
+    Shot,
+    Ability,
+    Ultimate,
+    Hit,
+    Kill,
+    Melee,
+}
+
+#[derive(Clone, Debug)]
+pub struct Effect {
+    pub tick: i32,
+    pub kind: EffectKind,
+    pub team: u8,
+    pub slot: Option<u8>,
+    pub target_slot: Option<u8>,
+    pub amount: i32,
+    pub position: [f32; 3],
+    pub angles: [f32; 2],
+    pub ability_name: Option<Arc<str>>,
+    pub shot: ShotDetails,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShotDetails {
+    pub shooter: Option<i32>,
+    pub range: Option<f32>,
+    pub target: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectiveKind {
+    Guardian,
+    Walker,
+    Patron,
+    MidBoss,
+    Urn,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Objective {
+    pub entity_index: i32,
+    pub kind: ObjectiveKind,
+    pub team: u8,
+    pub position: [f32; 3],
+    pub hp: i32,
+    pub max_hp: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub tick: i32,
+    pub players: Vec<Player>,
+    pub effects: Vec<Effect>,
+    pub objectives: Vec<Objective>,
+}
+
+mod timeline;
+pub(crate) use timeline::{Source, Timeline};

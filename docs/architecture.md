@@ -6,10 +6,12 @@ Director is the operator's preview. The official game client on the same Windows
 flowchart LR
     Relay["Public SourceTV relay"] --> Feed["Director match reader"]
     API["Deadlock API discovery and compatibility feed"] --> Feed
-    Replay["Recorded player poses and events"] --> View["Director scene and preview grid"]
-    Feed --> View
-    Assets["Locally prepared Midtown and hero assets"] --> View
-    View --> Operator["Operator selects a player"]
+    Replay["Recorded player poses and events"] --> Feed
+    Feed --> Timeline["Match timeline"]
+    Timeline --> Scene["Shared Bevy scene"]
+    Assets["Locally prepared Midtown and hero assets"] --> Scene
+    Scene --> Cameras["Camera previews"]
+    Cameras --> Operator["Operator selects a player"]
     Operator --> Cut["Windows spectator shortcut"]
     Cut --> Game["Deadlock spectator client"]
     Game --> OBS["OBS game capture"]
@@ -17,10 +19,13 @@ flowchart LR
 
 | Path | Role |
 | --- | --- |
-| `native/src/feed.rs` | Finds the relay, parses SourceTV state, falls back to hosted entity queries and reads the native rehearsal format |
-| `native/src/main.rs` | Owns source selection, timeline, roster, arm/disarm state, CLI configuration and measurement |
-| `native/src/view.rs` | Renders the console, manages previews and camera targets, and displays alerts and effects |
-| `native/src/animation.rs` | Loads hero rigs, drives motion from player state, selects authored clips and handles death transitions |
+| [`ingest/`](../native/src/ingest/mod.rs) | Relay discovery, SourceTV entities and events, hosted compatibility and rehearsal sources |
+| [`match_state/`](../native/src/match_state/mod.rs) | Shared frame types, match clock, interpolation, roster projection and queued effects |
+| [`director/`](../native/src/director/mod.rs) | Feed connection, operator session and safeguards for game camera cuts |
+| [`scene/`](../native/src/scene/mod.rs) | World setup, Midtown assets, hero appearances, objectives and combat effect pools |
+| [`animation/`](../native/src/animation/mod.rs) | Hero clip selection, directional movement, rig binding, aim and zipline attachment |
+| [`cameras.rs`](../native/src/cameras.rs) and [`operator/`](../native/src/operator/mod.rs) | Camera targets and cadence, UI layout, input and HUD |
+| [`app/`](../native/src/app/mod.rs), [`content.rs`](../native/src/content.rs) and [`diagnostics.rs`](../native/src/diagnostics.rs) | CLI and application setup, asset labels, screenshots and measurements |
 | `native/src/preview_map.rs` and `native/src/midtown_preview.wgsl` | Render the batched Midtown preview material |
 | `native/src/camera_clip.rs` and `native/src/ziplines.rs` | Keep cameras clear of collision geometry and evaluate authored zipline routes |
 | `native/src/hotkeys.rs` and `native/spectator.cfg` | Send Windows keyboard input and define the spectator bindings |
@@ -29,9 +34,11 @@ flowchart LR
 
 ## Live and rehearsal clocks
 
-Live runs on a separate reader thread with a bounded message channel to the UI. The UI applies increasing demo ticks and ignores duplicate or out-of-order frames. SourceTV uses 64 ticks/s in the observed stream. At startup the display targets about two seconds behind its newest received tick where enough data is buffered. When the backlog exceeds six seconds it recovers to about two seconds behind. Old inbound frames are bounded to a roughly 20-second tick window. This buffering is separate from the relay's delay, the official client's spectating delay and any OBS stream delay.
+Live runs on a separate reader thread with a bounded message channel to Director. The session accepts increasing demo ticks and ignores duplicate or out-of-order frames. The timeline advances independently of UI and rendering. At 64 ticks/s it targets 3.5 seconds of buffered frames and recovers when the backlog exceeds 6.8 seconds. Old inbound frames are bounded to a roughly 20-second tick window. This buffer is separate from the relay delay, the official client's spectating delay and any OBS stream delay.
 
 Rehearsal replays normalized records locally. Playback waits for map readiness and loops when it reaches the end. `--replay-file` selects a different capture or a shortened clip for a repeatable comparison.
+
+Each display update advances the timeline, applies operator input, and updates the scene in order. Actors update before hero animation and camera framing. The UI consumes the same scene state. Roster safeguards run for every applied match frame, including intermediate ticks between two rendered frames.
 
 ## Selecting and cutting a camera
 

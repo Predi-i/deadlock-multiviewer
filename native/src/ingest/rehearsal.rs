@@ -1,0 +1,438 @@
+use super::{
+    is_ultimate_name,
+    source2::{FrameSink, MatchVisitor, entities::entity_index},
+};
+use crate::match_state::{Effect, EffectKind, Frame, Player, PlayerFlags, ShotDetails};
+use anyhow::{Context as _, Result, bail};
+use haste::{broadcast::BroadcastFile, parser::Parser};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedPlayer {
+    slot: u8,
+    hero_id: u32,
+    hero: Option<String>,
+    pawn: i32,
+    team: u8,
+    position: [f32; 3],
+    eye_angles: [f32; 3],
+    camera_angles: [f32; 3],
+    hp: i32,
+    max_hp: i32,
+}
+
+#[derive(Deserialize)]
+struct CapturedFrame {
+    tick: i32,
+    players: Vec<CapturedPlayer>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedShot {
+    tick: i32,
+    shoot_from: [f32; 3],
+    angles: [f32; 3],
+    shooter: Option<i32>,
+    #[serde(default = "yes")]
+    from_gun: bool,
+    #[serde(default)]
+    ability_as_bullet: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedCombat {
+    tick: i32,
+    #[serde(rename = "type")]
+    kind: String,
+    caster_handle: Option<u32>,
+    player_handle: Option<u32>,
+    ability_name: Option<String>,
+    damage: Option<i32>,
+    victim: Option<i32>,
+    attacker: Option<i32>,
+    origin: Option<[f32; 3]>,
+}
+
+fn json_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    let reader =
+        BufReader::new(File::open(path).with_context(|| format!("Opening {}", path.display()))?);
+    let mut records = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            records.push(
+                serde_json::from_str(&line)
+                    .with_context(|| format!("{}:{}", path.display(), index + 1))?,
+            );
+        }
+    }
+    Ok(records)
+}
+
+fn replay_broadcast_bin(bin_path: &Path) -> Result<Vec<Frame>> {
+    let reader = BufReader::new(
+        File::open(bin_path).with_context(|| format!("Opening {}", bin_path.display()))?,
+    );
+    let stream = BroadcastFile::start_reading(reader);
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let visitor = MatchVisitor::new(FrameSink::Collect(Arc::clone(&collected)));
+    let mut parser = Parser::from_stream_with_visitor(stream, visitor)?;
+    parser.run_to_end()?;
+    drop(parser);
+    let frames = Arc::try_unwrap(collected)
+        .map_err(|_| anyhow::anyhow!("Broadcast frame buffer still shared"))?
+        .into_inner()
+        .unwrap();
+    if frames.is_empty() {
+        bail!(
+            "Broadcast replay {} produced no player frames",
+            bin_path.display()
+        );
+    }
+    Ok(frames)
+}
+
+pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
+    if path.extension().is_some_and(|ext| ext == "bin") && path.is_file() {
+        return replay_broadcast_bin(path);
+    }
+    let broadcast_candidate = if path.is_dir() {
+        path.join("broadcast.bin")
+    } else {
+        path.parent()
+            .map(|dir| dir.join("broadcast.bin"))
+            .unwrap_or_default()
+    };
+    if (path.is_dir() || path.file_name().is_some_and(|n| n == "player-poses.ndjson"))
+        && broadcast_candidate.is_file()
+    {
+        return replay_broadcast_bin(&broadcast_candidate);
+    }
+    let path = if path.is_dir() {
+        path.join("player-poses.ndjson")
+    } else {
+        path.to_owned()
+    };
+    let dir = path
+        .parent()
+        .context("Capture path has no parent directory")?;
+    let mut captured: Vec<CapturedFrame> = json_lines(&path)?;
+    if captured.is_empty() {
+        bail!("The capture contains no player frames");
+    }
+    captured.sort_unstable_by_key(|frame| frame.tick);
+    let shot_path = dir.join("shots.ndjson");
+    let combat_path = dir.join("combat.ndjson");
+    let mut shots: Vec<CapturedShot> = if shot_path.is_file() {
+        json_lines(&shot_path)?
+    } else {
+        Vec::new()
+    };
+    let mut combat: Vec<CapturedCombat> = if combat_path.is_file() {
+        json_lines(&combat_path)?
+    } else {
+        Vec::new()
+    };
+    shots.sort_unstable_by_key(|shot| shot.tick);
+    combat.sort_unstable_by_key(|row| row.tick);
+    let first = captured[0].tick;
+    let mut shot_iter = shots
+        .into_iter()
+        .skip_while(|shot| shot.tick < first)
+        .peekable();
+    let mut combat_iter = combat
+        .into_iter()
+        .skip_while(|row| row.tick < first)
+        .peekable();
+    let mut replay = Vec::with_capacity(captured.len());
+    for frame in captured {
+        let pawns: HashMap<_, _> = frame
+            .players
+            .iter()
+            .map(|player| (player.pawn, player))
+            .collect();
+        let mut effects = Vec::new();
+        while shot_iter.peek().is_some_and(|shot| shot.tick <= frame.tick) {
+            let shot = shot_iter.next().unwrap();
+            let shooter = shot.shooter.and_then(|idx| pawns.get(&idx));
+            if shooter.is_none() && shot.from_gun && !shot.ability_as_bullet {
+                continue;
+            }
+            effects.push(Effect {
+                tick: shot.tick,
+                kind: if shot.ability_as_bullet || !shot.from_gun {
+                    EffectKind::Ability
+                } else {
+                    EffectKind::Shot
+                },
+                team: shooter.map_or(0, |p| p.team),
+                slot: shooter.map(|p| p.slot),
+                target_slot: None,
+                amount: 0,
+                position: shot.shoot_from,
+                angles: [shot.angles[0], shot.angles[1]],
+                ability_name: None,
+                shot: ShotDetails::default(),
+            });
+        }
+        while combat_iter.peek().is_some_and(|row| row.tick <= frame.tick) {
+            let row = combat_iter.next().unwrap();
+            match row.kind.as_str() {
+                "importantAbility" => {
+                    let player = [row.caster_handle, row.player_handle]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(entity_index)
+                        .find_map(|index| pawns.get(&index));
+                    if let Some(player) = player {
+                        let is_ult = row.ability_name.as_deref().is_some_and(is_ultimate_name);
+                        effects.push(Effect {
+                            tick: row.tick,
+                            kind: if is_ult {
+                                EffectKind::Ultimate
+                            } else {
+                                EffectKind::Ability
+                            },
+                            team: player.team,
+                            slot: Some(player.slot),
+                            target_slot: None,
+                            amount: 0,
+                            position: player.position,
+                            angles: [player.eye_angles[0], player.eye_angles[1]],
+                            ability_name: row.ability_name.map(Arc::from),
+                            shot: ShotDetails::default(),
+                        });
+                    }
+                }
+                "damage" => {
+                    let amount = row.damage.unwrap_or(0);
+                    if amount > 0
+                        && let Some(origin) = row.origin
+                    {
+                        let attacker = row.attacker.and_then(|id| pawns.get(&id));
+                        let victim = row.victim.and_then(|id| pawns.get(&id));
+                        if attacker.is_some() || victim.is_some() {
+                            effects.push(Effect {
+                                tick: row.tick,
+                                kind: EffectKind::Hit,
+                                team: attacker.map_or(0, |p| p.team),
+                                slot: attacker.map(|p| p.slot),
+                                target_slot: victim.map(|p| p.slot),
+                                amount,
+                                position: origin,
+                                angles: [0., 0.],
+                                ability_name: None,
+                                shot: ShotDetails::default(),
+                            });
+                        }
+                    }
+                }
+                "heroKilled" => {
+                    let victim = row.victim.and_then(|id| pawns.get(&id));
+                    let attacker = row.attacker.and_then(|id| pawns.get(&id));
+                    if let Some(victim) = victim {
+                        effects.push(Effect {
+                            tick: row.tick,
+                            kind: EffectKind::Kill,
+                            team: attacker.map_or(0, |p| p.team),
+                            slot: attacker.map(|p| p.slot),
+                            target_slot: Some(victim.slot),
+                            amount: 0,
+                            position: victim.position,
+                            angles: [0., 0.],
+                            ability_name: None,
+                            shot: ShotDetails::default(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut players: Vec<_> = frame
+            .players
+            .into_iter()
+            .map(|player| Player {
+                slot: player.slot,
+                hero: player.hero_id,
+                team: player.team,
+                name: player
+                    .hero
+                    .unwrap_or_else(|| format!("Player {}", player.slot)),
+                position: player.position,
+                velocity: [0.; 3],
+                pitch: player.camera_angles[0],
+                yaw: player.camera_angles[1],
+                eye_angles: [player.eye_angles[0], player.eye_angles[1]],
+                body_yaw: player.eye_angles[1],
+                hp: player.hp,
+                max_hp: player.max_hp,
+                flags: PlayerFlags {
+                    alive: player.hp > 0,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        players.sort_unstable_by_key(|player| player.slot);
+        replay.push(Frame {
+            tick: frame.tick,
+            players,
+            effects,
+            objectives: Vec::new(),
+        });
+    }
+    Ok(replay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_bin_extracts_64hz_states_and_effects() {
+        let bin_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !bin_path.is_file() {
+            return;
+        }
+        let frames = replay_frames(&bin_path).expect("broadcast.bin should parse");
+        assert!(
+            frames.len() > 200,
+            "expected >200 frames, got {}",
+            frames.len()
+        );
+        let tick_span = frames.last().unwrap().tick - frames.first().unwrap().tick;
+        assert!(tick_span > 0);
+        let avg_tick_step = tick_span as f32 / (frames.len() - 1) as f32;
+        assert!(
+            avg_tick_step <= 1.5,
+            "expected ~64Hz frame cadence (step ~1), got {avg_tick_step}"
+        );
+
+        let mut sliding = 0usize;
+        let mut wall_sliding = 0usize;
+        let mut ground_dashing = 0usize;
+        let mut air_dashing = 0usize;
+        let mut ziplining = 0usize;
+        let mut ducked = 0usize;
+        let mut in_combat = 0usize;
+        let mut ult_active = 0usize;
+        let mut melee = 0usize;
+        let mut moving_vel = 0usize;
+        let mut shots = 0usize;
+        let mut hits = 0usize;
+        let mut abilities = 0usize;
+        let mut ultimates = 0usize;
+        let mut kills = 0usize;
+        let mut team_shots = [0; 2];
+        let mut named_abilities = 0usize;
+        let mut aligned_body_yaw = 0usize;
+        let mut live_poses = 0usize;
+        let mut max_objectives = 0usize;
+
+        for f in &frames {
+            max_objectives = max_objectives.max(f.objectives.len());
+            for p in &f.players {
+                if p.alive() {
+                    live_poses += 1;
+                    let difference = (p.body_yaw - p.eye_angles[1] + 180.).rem_euclid(360.) - 180.;
+                    aligned_body_yaw += usize::from(difference.abs() < 45.);
+                }
+                if p.flags.sliding {
+                    sliding += 1;
+                }
+                if p.flags.wall_sliding {
+                    wall_sliding += 1;
+                }
+                if p.flags.ground_dashing {
+                    ground_dashing += 1;
+                }
+                if p.flags.air_dashing {
+                    air_dashing += 1;
+                }
+                if p.flags.ziplining {
+                    ziplining += 1;
+                }
+                if p.flags.ducked {
+                    ducked += 1;
+                }
+                if p.flags.in_combat {
+                    in_combat += 1;
+                }
+                if p.flags.ult_active {
+                    ult_active += 1;
+                }
+                if p.flags.melee {
+                    melee += 1;
+                }
+                if p.velocity[0].hypot(p.velocity[1]) > 10.0 {
+                    moving_vel += 1;
+                }
+            }
+            for e in &f.effects {
+                match e.kind {
+                    EffectKind::Shot => {
+                        shots += 1;
+                        if let Some(team) = e.team.checked_sub(2).filter(|&team| team < 2)
+                            && e.slot.is_some()
+                        {
+                            team_shots[usize::from(team)] += 1;
+                        }
+                    }
+                    EffectKind::Hit => hits += 1,
+                    EffectKind::Ability => abilities += 1,
+                    EffectKind::Ultimate => ultimates += 1,
+                    EffectKind::Kill => kills += 1,
+                    EffectKind::Melee => {}
+                }
+                named_abilities += usize::from(e.ability_name.is_some());
+            }
+        }
+        eprintln!(
+            "broadcast.bin: frames={} avg_step={:.2} vel={} slide={} wall={} gdash={} adash={} zip={} duck={} combat={} ult_state={} melee={} shots={} hits={} abil={} ults={} kills={} obj={}",
+            frames.len(),
+            avg_tick_step,
+            moving_vel,
+            sliding,
+            wall_sliding,
+            ground_dashing,
+            air_dashing,
+            ziplining,
+            ducked,
+            in_combat,
+            ult_active,
+            melee,
+            shots,
+            hits,
+            abilities,
+            ultimates,
+            kills,
+            max_objectives
+        );
+        assert!(moving_vel > 100, "expected velocity updates");
+        assert!(shots > 100, "expected shots, got {shots}");
+        assert!(team_shots.iter().all(|count| *count > 0) && named_abilities > 0);
+        assert!(
+            aligned_body_yaw * 5 > live_poses * 4,
+            "body yaw must use the view basis"
+        );
+        assert!(hits > 10, "expected hits, got {hits}");
+        assert!(
+            sliding + wall_sliding + ground_dashing + air_dashing + ziplining > 0,
+            "expected movement modifier states to decode"
+        );
+    }
+}

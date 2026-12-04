@@ -95,7 +95,7 @@ pub(super) fn spawn(
             unlit: true,
             ..default()
         });
-        let points: Vec<_> = route.points.into_iter().map(super::world).collect();
+        let points: Vec<_> = route.points.into_iter().map(crate::spatial::world).collect();
         tracks
             .spans
             .extend(points.windows(2).map(|pair| (pair[0], pair[1])));

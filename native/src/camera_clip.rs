@@ -36,7 +36,7 @@ impl CameraClip {
         };
         for triangle in bytes[8..].chunks_exact(18) {
             let points = std::array::from_fn(|point| {
-                super::world(std::array::from_fn(|axis| {
+                crate::spatial::world(std::array::from_fn(|axis| {
                     let offset = point * 6 + axis * 2;
                     f32::from(i16::from_le_bytes([triangle[offset], triangle[offset + 1]]))
                 }))
