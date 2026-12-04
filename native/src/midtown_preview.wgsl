@@ -52,18 +52,20 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
         discard;
     }
 #endif
-    let n = normalize(in.normal);
+    let length2 = dot(in.normal, in.normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(0.0001, length2)), length2 > 0.0001);
     let sun = max(dot(n, vec3<f32>(-0.35, 0.73, 0.586)), 0.0);
     let hemi = n.y * 0.12 + 0.88;
     var illumination = vec3<f32>((0.34 + sun * 0.42) * hemi);
     if in.surface.z != 0u {
-        let irradiance = textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb;
-        illumination = vec3<f32>(0.08 + sun * 0.10) + irradiance * view.exposure * 0.72;
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * view.exposure, vec3<f32>(16.0));
+        let baked = irradiance / (vec3<f32>(1.0) + irradiance);
+        illumination = illumination * 0.78 + baked * 0.72;
     }
     if in.surface.w != 0u {
         illumination = vec3<f32>(1.0);
     }
-    // Slightly desaturate noisy world surfaces so colorful heroes, rings and tracers pop.
+    // Keep baked contrast from overpowering the action in the small previews.
     let luma = dot(source.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let clean_albedo = mix(vec3<f32>(luma), source.rgb, 0.78);
     let linear = clean_albedo * illumination;

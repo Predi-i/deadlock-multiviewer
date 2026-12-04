@@ -199,7 +199,40 @@ function normalTransform(matrix) {
   return { matrix: columns, sign };
 }
 
-let originalCount = 0, kept = 0;
+function repairNormals(positions, indices, normals) {
+  const missing = new Uint8Array(normals.length / 3);
+  let count = 0;
+  for (let i = 0; i < normals.length; i += 3) {
+    if (!(Math.hypot(normals[i], normals[i + 1], normals[i + 2]) > 0.1)) {
+      missing[i / 3] = 1;
+      normals.fill(0, i, i + 3);
+      count++;
+    }
+  }
+  if (!count) return 0;
+  for (let i = 0; i < indices.length; i += 3) {
+    const [a, b, c] = indices.subarray(i, i + 3);
+    if (!missing[a] && !missing[b] && !missing[c]) continue;
+    const p = a * 3, q = b * 3, r = c * 3;
+    const ab = positions.subarray(q, q + 3).map((v, axis) => v - positions[p + axis]);
+    const ac = positions.subarray(r, r + 3).map((v, axis) => v - positions[p + axis]);
+    const face = cross(ab, ac);
+    for (const vertex of [a, b, c]) {
+      if (!missing[vertex]) continue;
+      for (let axis = 0; axis < 3; axis++) normals[vertex * 3 + axis] += face[axis];
+    }
+  }
+  for (let vertex = 0; vertex < missing.length; vertex++) {
+    if (!missing[vertex]) continue;
+    const offset = vertex * 3;
+    const vector = normals.subarray(offset, offset + 3);
+    const length = Math.hypot(...vector);
+    normals.set(length > 0 ? vector.map((v) => v / length) : [0, 1, 0], offset);
+  }
+  return count;
+}
+
+let originalCount = 0, kept = 0, repairedNormals = 0;
 const opaqueSimplifyFlags = ['LockBorder', 'Permissive', 'RegularizeLight', 'ErrorAbsolute'];
 for (const { node, primitive, indices } of groups.values()) {
   const attr = primitive.attributes;
@@ -267,7 +300,10 @@ for (const { node, primitive, indices } of groups.values()) {
     return remap.get(id);
   });
   const pos = Float32Array.from(list.flatMap(point));
-  const normals = normal ? Float32Array.from(list.flatMap((id) => frame(normal, id, normalsMatrix.matrix, true))) : null;
+  const normals = normal
+    ? Float32Array.from(list.flatMap((id) => frame(normal, id, normalsMatrix.matrix, true)))
+    : new Float32Array(pos.length);
+  repairedNormals += repairNormals(pos, localIndices, normals);
   if (tactical && normals && result.materials[material]?.extras?.directorDepthBias) {
     for (let v = 0; v < list.length; v++) {
       pos[v * 3] += normals[v * 3] * 0.025;
@@ -352,7 +388,7 @@ for (const { node, primitive, indices } of groups.values()) {
     parts.get(key).push(p);
   }
 }
-console.log(`${groups.size} source groups, ${originalCount} input triangles, ${kept} retained triangles, ${parts.size} material cells`);
+console.log(`${groups.size} source groups, ${originalCount} input triangles, ${kept} retained triangles, ${parts.size} material cells, ${repairedNormals} repaired normals`);
 
 const batches = new Map();
 for (const [key, chunks] of parts) {
