@@ -4,7 +4,9 @@ mod rehearsal;
 mod source2;
 
 pub(crate) use live::run_live;
+#[cfg(test)]
 pub(crate) use rehearsal::replay_frames;
+pub(crate) use rehearsal::replay_with_particles;
 
 use crate::match_state::Frame;
 use std::sync::{

@@ -1,23 +1,30 @@
-use bevy::{
-    asset::RenderAssetUsages, camera::visibility::VisibilitySystems, mesh::PrimitiveTopology,
-    prelude::*, transform::TransformSystems,
-};
+use bevy::{camera::visibility::VisibilitySystems, prelude::*, transform::TransformSystems};
 
 use super::actors::Actor;
+use super::particle_geometry::{load_texture, material, quad_mesh, rope_pose};
 use crate::{
     SLOT_COUNT,
     animation::Motion,
     content::life_drain,
+    content::particle_programs::Knot,
     director::Director,
     match_state::links::{LinkEndpoint, LinkKind},
     spatial::SCALE,
 };
 
 #[derive(Component)]
-struct Ribbon;
+struct Ribbon {
+    layer: usize,
+    slot: usize,
+}
 
 #[derive(Resource)]
-struct DrainMaterials([Handle<StandardMaterial>; 2]);
+struct DrainMaterials(Vec<DrainLayer>);
+
+struct DrainLayer {
+    glow: [Handle<StandardMaterial>; 2],
+    width: f32,
+}
 
 pub(super) fn spawn(
     commands: &mut Commands,
@@ -26,31 +33,73 @@ pub(super) fn spawn(
     assets: &AssetServer,
     director: &Director,
 ) {
-    if !director.assets.join(life_drain::TEXTURE).is_file() {
-        return;
+    let captured =
+        crate::source2_resource::resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
+    let imported = director
+        .particle_catalog
+        .0
+        .get(&captured)
+        .filter(|program| program.trigger == crate::content::particle_programs::Trigger::Link)
+        .map(|program| program.layers.as_slice());
+    let legacy_gradient = [life_drain::TARGET_COLOR, life_drain::SOURCE_COLOR];
+    let mut art = Vec::new();
+    let mut spawn_layer =
+        |path: &str, gradient: &[(f32, [u8; 3])], width, uv, additive, path_alpha: &[Knot]| {
+            if !director.assets.join(path).is_file() {
+                return;
+            }
+            let mesh = meshes.add(quad_mesh(
+                life_drain::POINTS - 1,
+                false,
+                gradient,
+                uv,
+                path_alpha,
+            ));
+            let texture = load_texture(assets, path.to_owned(), uv);
+            let glow = life_drain::INTENSITY.map(|intensity| {
+                let gain = if additive { intensity } else { 1. };
+                materials.add(material(
+                    texture.clone(),
+                    Color::linear_rgb(gain, gain, gain),
+                    additive,
+                ))
+            });
+            for slot in 0..SLOT_COUNT {
+                commands.spawn((
+                    Ribbon {
+                        layer: art.len(),
+                        slot,
+                    },
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(glow[0].clone()),
+                    Transform::default(),
+                    Visibility::Hidden,
+                ));
+            }
+            art.push(DrainLayer { glow, width });
+        };
+    if let Some(layers) = imported {
+        for layer in layers {
+            spawn_layer(
+                &layer.textures[0][0],
+                &layer.gradient,
+                layer.radius,
+                layer.uv,
+                layer.additive,
+                &layer.path_alpha,
+            );
+        }
+    } else {
+        spawn_layer(
+            life_drain::TEXTURE,
+            &legacy_gradient,
+            life_drain::WIDTH_INCHES,
+            [1., 0.],
+            true,
+            &[],
+        );
     }
-    let mesh = meshes.add(ribbon_mesh());
-    let texture = assets.load(life_drain::TEXTURE);
-    let glow = life_drain::INTENSITY.map(|intensity| {
-        materials.add(StandardMaterial {
-            base_color: Color::linear_rgb(intensity, intensity, intensity),
-            base_color_texture: Some(texture.clone()),
-            alpha_mode: AlphaMode::Add,
-            cull_mode: None,
-            unlit: true,
-            ..default()
-        })
-    });
-    for _ in 0..SLOT_COUNT {
-        commands.spawn((
-            Ribbon,
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(glow[0].clone()),
-            Transform::default(),
-            Visibility::Hidden,
-        ));
-    }
-    commands.insert_resource(DrainMaterials(glow));
+    commands.insert_resource(DrainMaterials(art));
 }
 
 pub(crate) fn register(app: &mut App) {
@@ -70,6 +119,7 @@ fn update(
     joints: Query<&GlobalTransform, Without<Ribbon>>,
     mut ribbons: Query<
         (
+            &Ribbon,
             &mut GlobalTransform,
             &mut Visibility,
             &mut MeshMaterial3d<StandardMaterial>,
@@ -78,33 +128,26 @@ fn update(
     >,
 ) {
     let Some(art) = art else { return };
-    let mut links = director
-        .timeline
-        .effect_links()
-        .filter_map(|(link, [from, to])| {
-            let LinkKind::LifeDrain = link.kind;
-            let start = anchor(link.source, from, true, &actors, &motions, &joints);
-            let end = anchor(link.target, to, false, &actors, &motions, &joints);
-            let travel = end - start;
-            let distance = travel.length();
-            (distance > 0.02).then(|| {
-                let pose = Transform::from_translation(start + travel * 0.5)
-                    .looking_to(travel, Vec3::Y)
-                    .with_scale(Vec3::new(
-                        life_drain::WIDTH_INCHES * SCALE,
-                        life_drain::WIDTH_INCHES * SCALE,
-                        distance,
-                    ));
-                (pose, &art.0[usize::from(link.bright)])
-            })
-        });
-    for (mut transform, mut visibility, mut material) in &mut ribbons {
-        if let Some((pose, glow)) = links.next() {
+    let mut links = [None; SLOT_COUNT];
+    let endpoints = director.timeline.effect_links().map(|(link, [from, to])| {
+        let LinkKind::LifeDrain = link.kind;
+        let start = anchor(link.source, from, true, &actors, &motions, &joints);
+        let end = anchor(link.target, to, false, &actors, &motions, &joints);
+        (start, end, usize::from(link.bright))
+    });
+    for (stored, link) in links.iter_mut().zip(endpoints) {
+        *stored = Some(link);
+    }
+    for (ribbon, mut transform, mut visibility, mut material) in &mut ribbons {
+        let layer = &art.0[ribbon.layer];
+        if let Some((start, end, level)) = links[ribbon.slot]
+            && let Some(pose) = rope_pose(start, end, layer.width * SCALE)
+        {
             // These pooled ribbons are roots, updated after the current rig pose propagates.
             *transform = GlobalTransform::from(pose);
             visibility.set_if_neq(Visibility::Visible);
-            if material.0 != *glow {
-                material.0 = glow.clone();
+            if material.0 != layer.glow[level] {
+                material.0 = layer.glow[level].clone();
             }
         } else {
             visibility.set_if_neq(Visibility::Hidden);
@@ -143,47 +186,4 @@ fn anchor(
     } else {
         position + Vec3::Y * 0.35
     }
-}
-
-fn ribbon_mesh() -> Mesh {
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut uvs = Vec::new();
-    let mut colors = Vec::new();
-    let (near_stop, near_color) = life_drain::TARGET_COLOR;
-    let (far_stop, far_color) = life_drain::SOURCE_COLOR;
-    let [r, g, b] = near_color;
-    let near_color = Color::srgb_u8(r, g, b).to_linear();
-    let [r, g, b] = far_color;
-    let far_color = Color::srgb_u8(r, g, b).to_linear();
-    let segments = life_drain::POINTS - 1;
-    for (across, normal) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::X)] {
-        for segment in 0..segments {
-            for strip in 0..2 {
-                for (u, v) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
-                    let u = (strip + u) as f32 * 0.5;
-                    let v = (segment + v) as f32 / segments as f32;
-                    positions.push((across * (u - 0.5) + Vec3::Z * (v - 0.5)).to_array());
-                    normals.push(normal.to_array());
-                    uvs.push([u, v]);
-                    let mix = ((v - near_stop) / (far_stop - near_stop)).clamp(0., 1.);
-                    let alpha = if u == 0.5 { 1. } else { 0. };
-                    colors.push([
-                        near_color.red.lerp(far_color.red, mix),
-                        near_color.green.lerp(far_color.green, mix),
-                        near_color.blue.lerp(far_color.blue, mix),
-                        alpha,
-                    ]);
-                }
-            }
-        }
-    }
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
 }

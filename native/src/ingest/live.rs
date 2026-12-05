@@ -4,6 +4,7 @@ use super::{
     send,
     source2::{FrameSink, MatchVisitor},
 };
+use crate::content::particle_programs::FeedPlans;
 use anyhow::{Context as _, Result};
 use haste::{broadcast::BroadcastHttp, parser::Parser};
 use serde::Deserialize;
@@ -43,7 +44,12 @@ async fn match_url(client: &reqwest::Client, match_id: u64) -> Result<String> {
     Ok(response.broadcast_url.trim_end_matches('/').to_owned())
 }
 
-pub fn run_live(match_id: u64, tx: SyncSender<Message>, stop: Arc<AtomicBool>) -> Result<()> {
+pub fn run_live(
+    match_id: u64,
+    tx: SyncSender<Message>,
+    stop: Arc<AtomicBool>,
+    plans: FeedPlans,
+) -> Result<()> {
     if !send(
         &tx,
         &stop,
@@ -99,10 +105,13 @@ pub fn run_live(match_id: u64, tx: SyncSender<Message>, stop: Arc<AtomicBool>) -
             ) {
                 return Ok(());
             }
-            let visitor = MatchVisitor::new(FrameSink::Channel {
-                tx: tx.clone(),
-                stop: stop.clone(),
-            });
+            let visitor = MatchVisitor::new(
+                FrameSink::Channel {
+                    tx: tx.clone(),
+                    stop: stop.clone(),
+                },
+                plans,
+            );
             let mut parser = Parser::from_stream_with_visitor(stream, visitor)?;
             while !stop.load(Ordering::Relaxed) {
                 let packet = parser.demo_stream_mut().next_packet().await;

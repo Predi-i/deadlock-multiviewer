@@ -1,4 +1,5 @@
 use super::links::EffectLink;
+use super::particles::ParticleCue;
 use super::world_effects::WorldEffect;
 use super::{Effect, EffectKind, Frame, Objective, Player};
 use crate::{SLOT_COUNT, TICKS_PER_SECOND, spatial::world};
@@ -23,6 +24,7 @@ pub(crate) struct Timeline {
     pub(crate) shown: [Option<Player>; SLOT_COUNT],
     pub(crate) objectives: Vec<Objective>,
     pub(super) links: Vec<EffectLink>,
+    pub(crate) particles: Vec<ParticleCue>,
     pub(super) world_effects: Vec<WorldEffect>,
     pub(crate) threats: [f32; SLOT_COUNT],
     action_scores: [f32; SLOT_COUNT],
@@ -49,6 +51,7 @@ impl Timeline {
             shown: std::array::from_fn(|_| None),
             objectives: Vec::new(),
             links: Vec::new(),
+            particles: Vec::new(),
             world_effects: Vec::new(),
             threats: [0.; SLOT_COUNT],
             action_scores: [0.; SLOT_COUNT],
@@ -77,6 +80,7 @@ impl Timeline {
         self.shown.fill(None);
         self.objectives.clear();
         self.links.clear();
+        self.particles.clear();
         self.world_effects.clear();
         self.threats.fill(0.);
         self.action_scores.fill(0.);
@@ -107,6 +111,7 @@ impl Timeline {
         self.buffer.clear();
         self.pending_effects.clear();
         self.links.clear();
+        self.particles.clear();
         self.world_effects.clear();
     }
 
@@ -410,6 +415,7 @@ impl Timeline {
         self.shown = next;
         self.objectives = frame.objectives.clone();
         self.links.clone_from(&frame.links);
+        self.particles.clone_from(&frame.particles);
         self.world_effects.clone_from(&frame.world_effects);
         self.last_tick = Some(frame.tick);
     }

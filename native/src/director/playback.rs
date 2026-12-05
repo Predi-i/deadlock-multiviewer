@@ -48,5 +48,9 @@ pub(crate) fn read_feed(time: Res<Time>, map: Res<MidtownReady>, mut director: R
     if d.paused {
         return;
     }
-    d.advance(time.delta_secs_f64(), map.ready());
+    let mut delta = time.delta_secs_f64();
+    if let Some(tick) = d.capture_tick {
+        delta = delta.min((f64::from(tick) - d.timeline.clock).max(0.) / crate::TICKS_PER_SECOND);
+    }
+    d.advance(delta, map.ready());
 }

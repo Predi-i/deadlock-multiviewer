@@ -40,7 +40,7 @@ The packaged binary targets the Windows spectator workflow. Rust handles the fee
 | `native/assets/fonts/`, `native/assets/hero-names.json` | Checked-in Barlow font resources and hero labels |
 | `native/assets/midtown/`, `native/assets/preview/` | Generated glTF, buffers, DDS maps and arrays. See [asset extraction](game-assets.md). |
 | `native/assets/heroes/`, `native/assets/heroes-lod/` | Detailed and optional grid hero GLBs from the local game archives |
-| `native/assets/combat/` | Optional extracted tracer and muzzle textures and ability names |
+| `native/assets/combat/` | Optional extracted combat textures, ability names and the imported particle package |
 | `native/assets/camera-collision.bin`, `native/assets/ziplines.json` | Outputs of the map helpers |
 | `native/assets/demo/player-poses.ndjson` | Normalized rehearsal data. Use a valid local sample as described in [Telemetry](telemetry.md#rehearsal-file-format). |
 | `native/assets/demo/shots.ndjson`, `native/assets/demo/combat.ndjson` | Optional rehearsal effects |

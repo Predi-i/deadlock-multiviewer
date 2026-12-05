@@ -23,6 +23,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         capture_tick,
         replay_file,
         visual_audit,
+        no_imported_particles,
         preview_distance,
         preview_atlas,
         uncapped,
@@ -59,7 +60,21 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         }
     };
     let replay_path = replay_file.unwrap_or(default_replay);
-    let (replay, replay_error) = match ingest::replay_frames(&replay_path) {
+    let catalog = if no_imported_particles {
+        Default::default()
+    } else {
+        crate::content::particle_programs::Catalog::load(&assets).unwrap_or_else(|error| {
+            eprintln!("Particle package: {error:#}");
+            Default::default()
+        })
+    };
+    if let Some(path) = std::env::var_os("DEADLOCK_PARTICLE_MANIFEST")
+        && let Err(error) = catalog.write_report(std::path::Path::new(&path))
+    {
+        eprintln!("Particle manifest: {error:#}");
+    }
+    let (replay, replay_error) = match ingest::replay_with_particles(&replay_path, catalog.plans())
+    {
         Ok(frames) => (frames, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
@@ -79,6 +94,8 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     let camera_clip = camera_clip::CameraClip::load(&assets.join("camera-collision.bin"))?;
     let hero_stances = animation::HeroStances::load(&assets);
     let mut director = Director::new(assets.clone(), replay, replay_error);
+    director.particle_catalog = catalog;
+    director.capture_tick = capture_tick;
     director.view_rate = view_rate.unwrap_or(if preview_atlas {
         ViewRate::Full
     } else {

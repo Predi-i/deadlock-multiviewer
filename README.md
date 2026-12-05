@@ -9,3 +9,5 @@ The Windows renderer is written in Rust with Bevy and wgpu. It reads SourceTV te
 - [Build and release](docs/build-and-release.md) lists the dependencies and generated assets needed to build an executable from this source checkout.
 
 The source checkout includes the export tools and asset lookup tables. Build outputs, game archives, generated game assets and recorded telemetry are local inputs and outputs.
+
+Asset preparation uses [Source 2 Viewer](https://s2v.app) ([ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat)).

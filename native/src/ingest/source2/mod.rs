@@ -1,6 +1,7 @@
 pub(super) mod entities;
 mod essence_bomb;
 pub(super) mod events;
+mod particle_cues;
 mod particles;
 
 use self::{
@@ -10,11 +11,14 @@ use self::{
     },
     events::{
         DAMAGE_MSG, FIRE_BULLETS, HERO_KILLED_MSG, IMPORTANT_ABILITY_USED, MELEE_HIT_MSG,
-        ability_effect, damage_effect, kill_effect, melee_effect, shot_effect,
+        ability_effect, damage_effect, decode_shot, kill_effect, melee_effect, show_shot,
     },
 };
 use super::{Message, SAMPLE_INTERVAL, send};
-use crate::match_state::{Effect, Frame, Objective, ObjectiveKind};
+use crate::{
+    content::particle_programs::FeedPlans,
+    match_state::{Effect, Frame, Objective, ObjectiveKind},
+};
 use anyhow::{Result, bail};
 use haste::{
     entities::{DeltaHeader, Entity},
@@ -66,12 +70,13 @@ pub(super) struct MatchVisitor {
     pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
     particle_links: ParticleLinks,
+    particle_cues: particle_cues::ParticleCues,
     essence_bombs: essence_bomb::EssenceBombs,
     last_tick: Option<i32>,
 }
 
 impl MatchVisitor {
-    pub(in crate::ingest) fn new(sink: FrameSink) -> Self {
+    pub(in crate::ingest) fn new(sink: FrameSink, plans: FeedPlans) -> Self {
         Self {
             sink,
             controllers: BTreeSet::new(),
@@ -80,6 +85,7 @@ impl MatchVisitor {
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
             particle_links: ParticleLinks::default(),
+            particle_cues: particle_cues::ParticleCues::new(plans),
             essence_bombs: essence_bomb::EssenceBombs::default(),
             last_tick: None,
         }
@@ -116,12 +122,18 @@ impl Visitor for MatchVisitor {
         if kind == PARTICLE_MANAGER {
             if let Ok(packet) = particles::ParticleMessage::decode(data) {
                 self.essence_bombs.apply(tick, &packet);
+                self.particle_cues.apply(tick, &packet);
                 self.particle_links.apply(tick, packet);
             }
             return Ok(());
         }
         let effect = match kind {
-            FIRE_BULLETS => shot_effect(tick, data, &self.pawn_slots),
+            FIRE_BULLETS => {
+                decode_shot(tick, data, &self.pawn_slots).and_then(|(shot, ability)| {
+                    self.particle_cues.shot(&shot);
+                    show_shot(&shot, ability, &self.pawn_slots).then_some(shot)
+                })
+            }
             IMPORTANT_ABILITY_USED => ability_effect(ctx, tick, data, &self.pawn_slots),
             DAMAGE_MSG => damage_effect(tick, data, &self.pawn_slots),
             HERO_KILLED_MSG => kill_effect(ctx, tick, data, &self.pawn_slots),
@@ -149,6 +161,7 @@ impl Visitor for MatchVisitor {
         if self.sink.stopped() {
             bail!("Live input stopped");
         }
+        self.particle_cues.finish_tick(tick);
 
         self.pawn_slots.clear();
         self.pawn_handles.clear();
@@ -210,6 +223,7 @@ impl Visitor for MatchVisitor {
                 effects: std::mem::take(&mut self.effects),
                 objectives,
                 links: self.particle_links.sample(entities, &self.pawn_handles),
+                particles: self.particle_cues.snapshot(),
                 world_effects: self.essence_bombs.sample(tick, entities),
             };
             if !self.sink.push(frame) {

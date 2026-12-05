@@ -253,6 +253,7 @@ impl CompatState {
             effects,
             objectives: Vec::new(),
             links: Vec::new(),
+            particles: Vec::new(),
             world_effects: Vec::new(),
         })
     }

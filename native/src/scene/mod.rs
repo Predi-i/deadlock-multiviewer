@@ -5,6 +5,8 @@ mod hero_bounds;
 mod links;
 pub(crate) mod map;
 pub(crate) mod objectives;
+mod particle_geometry;
+pub(crate) mod particles;
 
 use crate::director::Director;
 use bevy::prelude::*;
@@ -23,6 +25,7 @@ pub(crate) fn register(app: &mut App) {
     links::register(app);
     hero_bounds::register(app);
     essence_bomb::register(app);
+    particles::register(app);
 }
 
 pub(crate) fn setup(
@@ -64,6 +67,7 @@ pub(crate) fn setup(
         &director,
     );
     essence_bomb::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
+    particles::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
     objectives::spawn(&mut commands, &mut meshes, &mut materials);
     commands.insert_resource(glow);
 }

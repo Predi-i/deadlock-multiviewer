@@ -2,6 +2,12 @@
 
 These are measurements from the Windows test machine using an NVIDIA GeForce RTX 3070 on Vulkan. Rates are for the observed package, asset revision and captured scene. Verify the same program and asset version on the host computer.
 
+## Imported particles
+
+The recorded particle regression checks two Warp Stone casts, 201 lane trooper muzzle flashes and 70 neutral muzzle flashes using exact same-tick shot matches. The particle export regression checks alpha-only texture conversion against known pixel values. The native renderer's `--screenshot-tick` capture holds the requested rehearsal tick through scene warm-up before taking the image.
+
+A local release A/B run covered ticks 112104–112872 at 1440 × 900 in the twelve-camera preview-atlas grid, with full-rate playback and no particle diagnostics. The previous effect path measured 145.45 FPS and 9.27 ms p95. The imported particle path measured 144.47 FPS and 9.22 ms p95. These runs cover the recorded fight's concurrent effects. There is no official-client visual comparison in this measurement.
+
 ## Packaged rehearsal evidence
 
 The promoted package was tested using the recorded Midtown match **147950421**. Full rate and Holliday Single view were uncapped. The three recorded runs used the authored map assets and twelve animated rigs. Historical reports and screenshots were saved under `dist/Verification/Midtown`.

@@ -1,4 +1,5 @@
 mod dash_audit;
+mod particle_audit;
 
 use crate::{
     SLOT_COUNT, animation,
@@ -22,6 +23,7 @@ pub(crate) fn register(
     seconds: f32,
 ) {
     dash_audit::register(app);
+    particle_audit::register(app);
     if let Some(path) = report {
         app.insert_resource(Benchmark {
             seconds,
@@ -95,12 +97,15 @@ fn capture_benchmark(commands: &mut Commands, path: PathBuf) {
     let screenshot = capture_window(commands, path);
     commands.entity(screenshot).observe(
         |capture: On<bevy::render::view::screenshot::ScreenshotCaptured>,
-         mut benchmark: ResMut<Benchmark>| {
+         mut benchmark: ResMut<Benchmark>,
+         mut director: ResMut<Director>| {
             // A minimized window can return a 1x1 surface instead of the scene.
             benchmark.capture_complete = capture.image.width() > 1 && capture.image.height() > 1;
             if !benchmark.capture_complete {
                 benchmark.snapshot_taken = false;
                 benchmark.captured_tick = None;
+            } else {
+                director.capture_tick = None;
             }
         },
     );
@@ -155,7 +160,7 @@ fn benchmark(
         let elapsed = benchmark.elapsed;
         let ready_at = *benchmark.ready_at.get_or_insert(elapsed);
         if !benchmark.snapshot_taken
-            && elapsed - ready_at >= 0.25
+            && elapsed - ready_at >= 1.25
             && benchmark
                 .capture_tick
                 .zip(director.timeline.last_tick)

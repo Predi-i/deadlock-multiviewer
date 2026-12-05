@@ -9,6 +9,7 @@ pub(super) struct Options {
     pub(super) capture_tick: Option<i32>,
     pub(super) replay_file: Option<PathBuf>,
     pub(super) visual_audit: bool,
+    pub(super) no_imported_particles: bool,
     pub(super) preview_distance: f32,
     pub(super) preview_atlas: Option<bool>,
     pub(super) uncapped: bool,
@@ -34,6 +35,7 @@ impl Options {
         let mut capture_tick = None;
         let mut replay_file = None;
         let mut visual_audit = false;
+        let mut no_imported_particles = false;
         let mut preview_distance = 58.;
         let mut preview_atlas = None;
         let mut uncapped = false;
@@ -83,6 +85,7 @@ impl Options {
                     ))
                 }
                 "--visual-audit" => visual_audit = true,
+                "--no-imported-particles" => no_imported_particles = true,
                 "--preview-atlas" => preview_atlas = Some(true),
                 "--original-grid" => preview_atlas = Some(false),
                 "--uncapped" => uncapped = true,
@@ -131,6 +134,7 @@ impl Options {
             capture_tick,
             replay_file,
             visual_audit,
+            no_imported_particles,
             preview_distance,
             preview_atlas,
             uncapped,

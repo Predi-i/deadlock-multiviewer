@@ -31,6 +31,7 @@ fn death_camera_keeps_its_own_corpse_until_base_or_respawn() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     };
     frame.players[6].hp = 0;
@@ -61,6 +62,7 @@ fn melee_start_survives_the_end_of_a_short_replay_flag() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     };
     director.latch(&frame);
@@ -93,6 +95,7 @@ fn cuts_require_the_connected_match_and_a_complete_fresh_roster() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     });
     assert!(director.cut_ready());
@@ -119,6 +122,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     });
     assert!(!director.timeline.roster_valid);
@@ -130,6 +134,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     });
     assert!(!director.timeline.roster_valid);
@@ -144,6 +149,7 @@ fn cuts_disarm_on_player_replacement_even_with_all_slots_present() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     });
     director.arm_current_roster();
@@ -155,6 +161,7 @@ fn cuts_disarm_on_player_replacement_even_with_all_slots_present() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     });
     assert!(director.timeline.roster_valid);
@@ -169,6 +176,7 @@ fn cut_checks_the_roster_at_every_tick_between_rendered_frames() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        particles: Vec::new(),
         world_effects: Vec::new(),
     };
     let mut substitute = players();

@@ -26,7 +26,7 @@ pub(super) struct ParticleMessage {
     #[prost(message, optional, tag = "6")]
     destroy_involving: Option<DestroyInvolving>,
     #[prost(message, optional, tag = "12")]
-    bind: Option<Bind>,
+    pub(super) bind: Option<Bind>,
     #[prost(message, optional, tag = "14")]
     visibility: Option<DrawState>,
     #[prost(message, optional, tag = "26")]
@@ -40,15 +40,15 @@ pub(super) struct Create {
     #[prost(fixed64, tag = "1")]
     pub(super) resource: u64,
     #[prost(uint32, optional, tag = "3")]
-    owner: Option<u32>,
+    pub(super) owner: Option<u32>,
 }
 
 #[derive(prost::Message)]
-struct Bind {
+pub(super) struct Bind {
     #[prost(int32, tag = "1")]
-    point: i32,
+    pub(super) point: i32,
     #[prost(uint32, optional, tag = "2")]
-    handle: Option<u32>,
+    pub(super) handle: Option<u32>,
     #[prost(message, optional, tag = "5")]
     fallback: Option<CMsgVector>,
 }

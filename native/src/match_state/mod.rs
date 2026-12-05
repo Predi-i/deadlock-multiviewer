@@ -1,4 +1,5 @@
 pub(crate) mod links;
+pub(crate) mod particles;
 pub(crate) mod pose;
 pub(crate) mod world_effects;
 
@@ -136,6 +137,7 @@ pub struct Frame {
     pub effects: Vec<Effect>,
     pub objectives: Vec<Objective>,
     pub(crate) links: Vec<links::EffectLink>,
+    pub(crate) particles: Vec<particles::ParticleCue>,
     pub(crate) world_effects: Vec<world_effects::WorldEffect>,
 }
 

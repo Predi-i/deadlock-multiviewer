@@ -57,6 +57,23 @@ pub(in crate::ingest) fn shot_effect(
     data: &[u8],
     pawn_slots: &HashMap<i32, (u8, u8)>,
 ) -> Option<Effect> {
+    let (shot, ability_as_bullet) = decode_shot(tick, data, pawn_slots)?;
+    show_shot(&shot, ability_as_bullet, pawn_slots).then_some(shot)
+}
+
+pub(super) fn show_shot(
+    shot: &Effect,
+    ability_as_bullet: bool,
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+) -> bool {
+    pawn_slots.is_empty() || shot.slot.is_some() || ability_as_bullet
+}
+
+pub(super) fn decode_shot(
+    tick: i32,
+    data: &[u8],
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+) -> Option<(Effect, bool)> {
     let shot = FireBullets::decode(data).ok()?;
     let origin = shot.origin?;
     let angles = shot.angles?;
@@ -69,39 +86,38 @@ pub(in crate::ingest) fn shot_effect(
     let (slot, team) = shooter_idx
         .and_then(|idx| pawn_slots.get(&idx).copied())
         .map_or((None, 0), |(s, t)| (Some(s), t));
-    // Skip creep/tower tracer spam when we already have hero pawns mapped, so player gunfire stands out.
-    if !pawn_slots.is_empty() && slot.is_none() && !shot.ability_as_bullet {
-        return None;
-    }
     let kind = if shot.ability_as_bullet || shot.fired_from_gun == Some(false) {
         EffectKind::Ability
     } else {
         EffectKind::Shot
     };
-    Some(Effect {
-        tick,
-        kind,
-        team,
-        slot,
-        target_slot: None,
-        amount: 0,
-        position,
-        angles,
-        ability_name: None,
-        shot: ShotDetails {
-            shooter: shooter_idx,
-            range: shot
-                .max_range
-                .filter(|range| range.is_finite() && *range > 0.),
-            target: shot.target.and_then(|target| {
-                let position = [target.x(), target.y(), target.z()];
-                position
-                    .iter()
-                    .all(|value| value.is_finite())
-                    .then_some(position)
-            }),
+    Some((
+        Effect {
+            tick,
+            kind,
+            team,
+            slot,
+            target_slot: None,
+            amount: 0,
+            position,
+            angles,
+            ability_name: None,
+            shot: ShotDetails {
+                shooter: shooter_idx,
+                range: shot
+                    .max_range
+                    .filter(|range| range.is_finite() && *range > 0.),
+                target: shot.target.and_then(|target| {
+                    let position = [target.x(), target.y(), target.z()];
+                    position
+                        .iter()
+                        .all(|value| value.is_finite())
+                        .then_some(position)
+                }),
+            },
         },
-    })
+        shot.ability_as_bullet,
+    ))
 }
 
 pub(in crate::ingest) fn ability_effect(

@@ -28,6 +28,8 @@ pub(crate) struct Director {
     pub(crate) timeline: Timeline,
     pub(crate) cut: ProgramCut,
     pub(crate) assets: PathBuf,
+    pub(crate) particle_catalog: crate::content::particle_programs::Catalog,
+    pub(crate) capture_tick: Option<i32>,
     replay_error: Option<String>,
     labels: Labels,
     receiver: Option<Mutex<mpsc::Receiver<Message>>>,
@@ -89,6 +91,8 @@ impl Director {
             cut: ProgramCut::default(),
             labels: Labels::load(&assets),
             assets,
+            particle_catalog: Default::default(),
+            capture_tick: None,
             replay_error,
             receiver: None,
             stop: None,
@@ -153,8 +157,9 @@ impl Director {
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(Arc::clone(&stop));
         self.status = format!("Connecting to live match {match_id}...");
+        let plans = self.particle_catalog.plans();
         thread::spawn(
-            move || match ingest::run_live(match_id, tx.clone(), Arc::clone(&stop)) {
+            move || match ingest::run_live(match_id, tx.clone(), Arc::clone(&stop), plans) {
                 Err(error) => {
                     let _ = tx.send(Message::Status(format!("Live feed: {error:#}")));
                 }
