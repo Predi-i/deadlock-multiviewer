@@ -64,24 +64,32 @@ impl Graph {
             };
             // Textures complete the visual dependency walk. A report only needs to
             // verify that their archive entries exist, without loading the mip data.
-            if destination.is_none() && path.ends_with(".vtex") {
-                self.assets.insert(
-                    path,
-                    json!({
-                        "archive": source,
-                        "bytes": null,
-                        "references": [],
+            let unread = || {
+                json!({
+                    "archive": source,
+                    "bytes": null,
+                    "references": [],
                     "preview_references": [],
-                        "classes": [],
-                        "control_points": [],
-                    }),
-                );
+                    "classes": [],
+                    "control_points": [],
+                })
+            };
+            if destination.is_none() && path.ends_with(".vtex") {
+                self.assets.insert(path, unread());
                 continue;
             }
-            let bytes = archive
-                .vpk
-                .extract_entry(&compiled)
-                .with_context(|| format!("Reading {compiled}"))?;
+            let bytes = match archive.vpk.extract_entry(&compiled) {
+                Ok(bytes) => bytes,
+                Err(error) if destination.is_none() => {
+                    self.issue(
+                        &path,
+                        format!("Reading {compiled} from archive {source}: {error:#}"),
+                    );
+                    self.assets.insert(path, unread());
+                    continue;
+                }
+                Err(error) => return Err(error).with_context(|| format!("Reading {compiled}")),
+            };
             if let Some(directory) = destination {
                 let output = directory.join(&compiled);
                 fs::create_dir_all(output.parent().expect("resource has a directory"))?;

@@ -15,7 +15,8 @@ use std::{
 };
 
 const USAGE: &str = "Usage: import-particle-effects <game.vpk> <observations.json> <new-output-dir> \
-    [--archive map.vpk]... [--definition name]... [--extract particle.vpcf]... [--extract-all]";
+    [--archive map.vpk]... [--definition name]... [--all-definitions] [--all-particle-assets] \
+    [--extract particle.vpcf]... [--extract-all]";
 
 struct Archive {
     path: PathBuf,
@@ -82,9 +83,10 @@ fn catalog(archives: &[Archive]) -> BTreeMap<String, BTreeSet<String>> {
 fn authored_roots(
     archive: &VpkArchive,
     selected: &BTreeSet<&str>,
+    all_definitions: bool,
 ) -> Result<BTreeMap<String, Vec<Value>>> {
     let mut roots = BTreeMap::<_, Vec<_>>::new();
-    if selected.is_empty() {
+    if selected.is_empty() && !all_definitions {
         return Ok(roots);
     }
     let KvValue::Object(definitions) = ability_effects::data(archive, ability_effects::ABILITIES)?
@@ -92,9 +94,14 @@ fn authored_roots(
         bail!("ability and item definitions must be a KV3 object");
     };
     for &name in selected {
-        let definition = definitions
-            .get(name)
-            .with_context(|| format!("Definition {name} was not found"))?;
+        if !definitions.contains_key(name) {
+            bail!("Definition {name} was not found");
+        }
+    }
+    for (name, definition) in &definitions {
+        if !all_definitions && !selected.contains(name.as_str()) {
+            continue;
+        }
         for (field, asset) in ability_effects::effect_fields(definition) {
             if let Some(asset) = visual_asset(&asset).filter(|path| path.ends_with(".vpcf")) {
                 roots
@@ -115,6 +122,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut selected = BTreeSet::new();
     let mut extracted_roots = BTreeSet::new();
     let mut extract_all = false;
+    let mut all_definitions = false;
+    let mut all_particle_assets = false;
     let mut options = rest.iter();
     while let Some(option) = options.next() {
         match option.as_str() {
@@ -122,6 +131,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "--definition" => {
                 selected.insert(options.next().context(USAGE)?.as_str());
             }
+            "--all-definitions" => all_definitions = true,
+            "--all-particle-assets" => all_particle_assets = true,
             "--extract" => {
                 let path = options.next().context(USAGE)?;
                 extracted_roots.insert(
@@ -141,7 +152,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .and_then(Value::as_object)
         .context("Missing resources in particle audit")?;
     let catalog = catalog(&archives);
-    let definitions = authored_roots(&archives[0].vpk, &selected)?;
+    let definitions = authored_roots(&archives[0].vpk, &selected, all_definitions)?;
     let mut roots: BTreeSet<_> = definitions.keys().cloned().collect();
     let mut observed = BTreeMap::new();
     let mut unresolved = BTreeMap::new();
@@ -196,6 +207,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut graph = Graph::default();
     graph.collect(&archives, to_extract, Some(compiled.as_path()))?;
     let extracted_files = graph.assets.len();
+    if all_particle_assets {
+        roots.extend(catalog.values().flatten().cloned());
+    }
     graph.collect(&archives, roots, None)?;
     let sources: Vec<_> = archives
         .iter()

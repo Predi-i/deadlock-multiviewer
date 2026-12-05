@@ -27,6 +27,8 @@ struct Audit {
     slots: HashMap<u32, String>,
     #[serde(skip)]
     trace: Option<BufWriter<File>>,
+    #[serde(skip)]
+    reference_trace: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -159,6 +161,26 @@ impl Audit {
                 event[key] = payload;
             }
         }
+        if self.reference_trace {
+            if let Some(destroy) = &packet.destroy_particle {
+                event["destroy"] =
+                    json!({"immediate": destroy.destroy_immediately.unwrap_or(false)});
+            }
+            if let Some(destroy) = &packet.destroy_particle_involving {
+                event["destroy"] = json!({
+                    "immediate": destroy.destroy_immediately.unwrap_or(false),
+                    "handle": destroy.entity_handle,
+                });
+            }
+            if let Some(destroy) = &packet.destroy_particle_named {
+                event["destroy"] = json!({
+                    "immediate": destroy.destroy_immediately.unwrap_or(false),
+                    "handle": destroy.entity_handle,
+                    "id": destroy.particle_name_index.map(|id| format!("{id:016x}")),
+                    "play_endcap": destroy.play_endcap.unwrap_or(false),
+                });
+            }
+        }
         serde_json::to_writer(&mut *writer, &event)?;
         writer.write_all(b"\n")?;
         Ok(())
@@ -182,15 +204,21 @@ impl Visitor for &mut Audit {
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
-    const USAGE: &str = "Usage: audit-particles <replay.dem|broadcast.bin> <observations.json> [--trace events.ndjson]";
-    let (input, output, trace) = match args {
-        [input, output] => (input, output, None),
-        [input, output, option, trace] if option == "--trace" => (input, output, Some(trace)),
+    const USAGE: &str = "Usage: audit-particles <replay.dem|broadcast.bin> <observations.json> [--trace events.ndjson | --reference-trace events.ndjson]";
+    let (input, output, trace, reference_trace) = match args {
+        [input, output] => (input, output, None, false),
+        [input, output, option, trace] if option == "--trace" => {
+            (input, output, Some(trace), false)
+        }
+        [input, output, option, trace] if option == "--reference-trace" => {
+            (input, output, Some(trace), true)
+        }
         _ => anyhow::bail!("{USAGE}"),
     };
     let reader = BufReader::new(File::open(input).with_context(|| format!("Opening {input}"))?);
     let mut audit = Audit {
         trace: trace.map(File::create_new).transpose()?.map(BufWriter::new),
+        reference_trace,
         ..Default::default()
     };
     let extension = Path::new(input)
