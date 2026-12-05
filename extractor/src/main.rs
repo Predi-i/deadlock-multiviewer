@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
+mod particle_audit;
+
 const CTRL_HASH: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
 
 const K_SLOT: u64 = fkey_from_path(&["m_unLobbyPlayerSlot"]);
@@ -314,6 +316,9 @@ impl Visitor for &mut ExtractorVisitor {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|mode| mode == "audit-particles") {
+        return particle_audit::run(&args[2..]);
+    }
     let demo_path = args.get(1).context("Usage: <demo.dem> <out.json> [sample_interval]")?;
     let out_path = args.get(2).map(String::as_str).unwrap_or("match_frames.json");
     let sample_interval: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(8);

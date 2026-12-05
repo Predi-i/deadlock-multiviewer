@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 haste = { path = "../../reference/haste", features = ["deadlock"] }
+haste_broadcast = { path = "../../reference/haste/crates/haste_broadcast", default-features = false, features = ["tokio"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
