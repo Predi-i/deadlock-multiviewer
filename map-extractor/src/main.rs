@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::Path;
 
 mod ability_effects;
+mod particle_import;
 #[path = "../../shared/source2_resource.rs"]
 mod source2_resource;
 
@@ -255,6 +256,9 @@ fn main() -> Result<()> {
 
     if mode == "inventory-ability-effects" {
         return ability_effects::run(&args[2..]);
+    }
+    if mode == "import-particle-effects" {
+        return particle_import::run(&args[2..]);
     }
 
     let map_vpk_path = Path::new(r"E:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel\maps\dl_midtown.vpk");

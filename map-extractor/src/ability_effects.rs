@@ -10,18 +10,18 @@ use std::{
     path::Path,
 };
 
-const ABILITIES: &str = "scripts/abilities.vdata_c";
+pub(super) const ABILITIES: &str = "scripts/abilities.vdata_c";
 
 type References = BTreeSet<(String, String)>;
 
-fn data(archive: &VpkArchive, path: &str) -> Result<KvValue> {
+pub(super) fn data(archive: &VpkArchive, path: &str) -> Result<KvValue> {
     let resource = Resource::parse(archive.extract_entry(path)?)?;
     Ok(kv3::parse(
         resource.block_bytes("DATA").context("missing DATA block")?,
     )?)
 }
 
-fn visit(value: &KvValue, path: &str, inspect: &mut impl FnMut(&str, &KvValue)) {
+pub(super) fn visit(value: &KvValue, path: &str, inspect: &mut impl FnMut(&str, &KvValue)) {
     inspect(path, value);
     match value {
         KvValue::Object(entries) => {
@@ -53,7 +53,7 @@ fn asset_name(value: &KvValue) -> Option<String> {
     .then(|| path.to_owned())
 }
 
-fn effect_fields(value: &KvValue) -> References {
+pub(super) fn effect_fields(value: &KvValue) -> References {
     let mut references = BTreeSet::new();
     visit(value, "", &mut |field, value| {
         if let Some(asset) = asset_name(value) {

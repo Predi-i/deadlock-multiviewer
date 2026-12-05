@@ -4,7 +4,7 @@ Render the same match effects in one shared world for all twelve cameras. Preser
 
 ## Evidence from match 147950421
 
-An offline probe of the packaged binary fragment found **10,005 `ParticleManager` messages**, including 1,530 decoded creates and 1,218 entity-binding updates. At tick **114037**, `ability_life_drain` and particle instance `84005` appeared together with resource key `0x1b51ddd94e1f0c48`. Control points 0 and 2 referenced Geist's pawn and points 1 and 3 referenced a `CNPC_TrooperNeutral`. At tick 114039 the combat log records damage from Geist to the same neutral. The local `abilities.vdata` names `ghost_life_drain.vpcf` as the drain particle, and the compiled particle loads `ghost_life_drain_beam.vpcf`. The current recipe uses this mapping for the recorded build. A general resource-key resolver and a game-client comparison are still open. The fragment contained the ability entities for Holliday and Abrams but no live `CItemExplosiveBarrel` and no updates on the Abrams ability entity. Capture active uses before treating either as a completed replay fixture.
+An offline probe of the packaged binary fragment found **10,005 `ParticleManager` messages**, including 1,530 decoded creates and 1,218 entity-binding updates. At tick **114037**, `ability_life_drain` and particle instance `84005` appeared together with resource key `0x1b51ddd94e1f0c48`. Control points 0 and 2 referenced Geist's pawn and points 1 and 3 referenced a `CNPC_TrooperNeutral`. At tick 114039 the combat log records damage from Geist to the same neutral. The local `abilities.vdata` names `ghost_life_drain.vpcf` as the drain particle, and the compiled particle loads `ghost_life_drain_beam.vpcf`. The current renderer uses this mapping for the recorded build. The offline resolver below also identifies this asset by ID. A game-client comparison remains open. The fragment contained the ability entities for Holliday and Abrams but no live `CItemExplosiveBarrel` and no updates on the Abrams ability entity. Capture active uses before treating either as a completed replay fixture.
 
 Resource names and gameplay properties below were checked against [Valve's game data mirrored at revision `39b80b69`](https://github.com/SteamTracking/GameTracking-Deadlock/blob/39b80b69e0c36139faef4cceb71abf2f9303db44/game/citadel/pak01_dir/scripts/abilities.vdata). Use the capture's game revision when resolving properties. [The particle protocol](https://github.com/SteamTracking/GameTracking-Deadlock/blob/39b80b69e0c36139faef4cceb71abf2f9303db44/Protobufs/usermessages.proto) defines messages for creation, entity attachment, transforms, visibility and destruction. The protocol is a discovery map for each feed, since some source modes and client-only effects will have incomplete coverage.
 
@@ -23,6 +23,29 @@ Use recorded values first. Derive a value only when the necessary inputs and gam
 Import supported `.vpcf` components offline from the installed game. Resolve child definitions, materials, textures, meshes, flipbooks and control-point usages. Implement the supported emitter, sprite, ribbon, mesh, curve and blend operations as reusable code. Require the importer to identify unsupported operations so a recipe can receive a limited approximation and a reference check. Keep custom Rust for genuinely new behaviors such as chained bounces or branching links. Start with internal data structures and local fixtures.
 
 ## Automating coverage
+
+### Import particles from a recording
+
+Run the packet audit and then resolve its resources against a local installation. Use the archive revision for the recording where available. `--archive` may be repeated for map or supplemental archives, in lookup order after the base archive. The audit accepts a complete `.dem` or an assembled broadcast `.bin` containing its baseline and deltas. Both tools expect new output paths.
+
+```powershell
+cargo run --release --locked --manifest-path extractor/Cargo.toml -- `
+  audit-particles $recording $observations --trace $events
+cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- `
+  import-particle-effects $gameArchive $observations $package `
+  --archive $mapArchive --definition upgrade_warp_stone `
+  --extract particles/upgrades/warp_stone_travel_beam.vpcf
+```
+
+The audit reads particle creates without any hero or item allowlist. It counts attachment, transform, destroy and release updates associated with the observed network index. The optional `--trace` writes ordered packet kinds and recorded create, attachment and transform data with raw tick, handle and Source-space values. The original recording is required for packet fields outside this diagnostic trace.
+
+The importer indexes every compiled particle path in the supplied archives, then resolves the observed IDs. The manifest separates observed effects, authored roots selected by `--definition`, and unresolved IDs. `--definition` accepts item and ability keys from `abilities.vdata` and preserves the referring fields, including ability UI previews. The dependency walk follows KV3 references and external resource lists. Particle editor preview state is recorded separately so changing a preview hero does not pull that hero into a package. Control-point fields in the graph are candidates. The graph records their authored values without inferring which provider mode consumes them. [Source 2 external reference list implementation](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/master/ValveResourceFormat/Resource/Blocks/ResourceExtRefList.cs)
+
+Omit `--extract` to generate only the manifest. Use repeated `--extract` for the graphs you intend to use, or `--extract-all` for a local copy of all reported roots and their dependencies. An extracted graph includes original compiled assets and parsed KV3 data for particles and materials as JSON next to those assets. Particle textures remain compiled with their original data. The manifest records operator counts for prioritization, plus missing resources and unparsed graphs. Imported files are inputs to the Director renderer. Executing operators and validating the appearance are separate steps. The first rendering candidates are ropes and short sprite bursts, exercised by Life Drain, the Warp Stone travel beam, and trooper muzzle flashes.
+
+Match 147950421 resolved all 94 observed resource IDs against 18,043 indexed paths. Warp Stone's travel beam and caster modifier effect both create at ticks 111990 and 112855. The trace carries CP0 and CP1 world positions for each travel beam. The item's cast-delay particle also appears as an authored child of the beam. The same scan found 201 trooper muzzle flashes and 70 neutral muzzle flashes. The full report lists 12 missing texture paths in the supplied archives, including `light_glow_01.vtex` used by a Warp Stone child layer. The coverage is for particle events present in this recording. Entity-driven visuals and effects emitted only by the game client need their own evidence.
+
+### Inventory definitions without a recording
 
 The [ability inventory](../map-extractor/src/ability_effects.rs) reads the installed archive without changing it:
 
