@@ -71,9 +71,10 @@ Launch with no flags for the packaged rehearsal. Options can also be supplied to
 | `--assets <dir>` | Resolve preview resources under the supplied directory |
 | `--replay-file <path>` | Read a pose file or a directory containing it |
 | `--visual-audit` | Visual audit mode with a supplied replay file |
-| `--preview-atlas` / `--original-grid` | Choose the atlas preview or the original PBR grid for comparison |
+| `--preview-atlas` | Use the standard atlas grid. The app selects it automatically when the packaged preview assets are present. |
+| `--original-grid` | Diagnostic comparison only. Render the detailed PBR map in every tile. |
 | `--full-rate` / `--balanced` / `--economy` | Set the initial camera update rate |
-| `--focus <1–12>` | Open a selected camera in the detailed Single view |
+| `--focus <1–12>` | Open the selected camera with detailed geometry and HDR tone mapping |
 | `--preview-distance <28–68>` | Override the default map preview distance of 45 scene units |
 | `--uncapped` | Request the non-vsync present mode for a throughput benchmark |
 | `--benchmark <report.json>` | Run an automated sample and write its result |

@@ -1,5 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
+pub(crate) mod life_drain;
+
 pub(crate) struct Labels {
     heroes: HashMap<u32, String>,
     abilities: HashMap<String, String>,

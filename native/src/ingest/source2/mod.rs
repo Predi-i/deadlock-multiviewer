@@ -1,5 +1,6 @@
 pub(super) mod entities;
 pub(super) mod events;
+mod particles;
 
 use self::{
     entities::{
@@ -18,6 +19,7 @@ use haste::{
     entities::{DeltaHeader, Entity},
     parser::{Context, Visitor},
 };
+use particles::{PARTICLE_MANAGER, ParticleLinks};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
@@ -59,7 +61,9 @@ pub(super) struct MatchVisitor {
     controllers: BTreeSet<i32>,
     objectives: BTreeMap<i32, ObjectiveKind>,
     pawn_slots: HashMap<i32, (u8, u8)>,
+    pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
+    particle_links: ParticleLinks,
     last_tick: Option<i32>,
 }
 
@@ -70,7 +74,9 @@ impl MatchVisitor {
             controllers: BTreeSet::new(),
             objectives: BTreeMap::new(),
             pawn_slots: HashMap::new(),
+            pawn_handles: HashMap::new(),
             effects: Vec::new(),
+            particle_links: ParticleLinks::default(),
             last_tick: None,
         }
     }
@@ -80,6 +86,9 @@ impl Visitor for MatchVisitor {
     fn on_entity(&mut self, _: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
         if delta != DeltaHeader::UPDATE {
             let idx = entity.index();
+            if delta == DeltaHeader::DELETE {
+                self.particle_links.entity_deleted(idx);
+            }
             if entity.serializer_name_heq(CONTROLLER) {
                 if delta == DeltaHeader::DELETE {
                     self.controllers.remove(&idx);
@@ -99,6 +108,10 @@ impl Visitor for MatchVisitor {
 
     fn on_packet(&mut self, ctx: &Context, kind: u32, data: &[u8]) -> Result<()> {
         let tick = ctx.tick();
+        if kind == PARTICLE_MANAGER {
+            self.particle_links.packet(tick, data);
+            return Ok(());
+        }
         let effect = match kind {
             FIRE_BULLETS => shot_effect(tick, data, &self.pawn_slots),
             IMPORTANT_ABILITY_USED => ability_effect(ctx, tick, data, &self.pawn_slots),
@@ -130,6 +143,7 @@ impl Visitor for MatchVisitor {
         }
 
         self.pawn_slots.clear();
+        self.pawn_handles.clear();
         let mut players = Vec::with_capacity(12);
         for &index in &self.controllers {
             let Some(controller) = entities.get(&index) else {
@@ -138,7 +152,10 @@ impl Visitor for MatchVisitor {
             if !controller.serializer_name_heq(CONTROLLER) {
                 continue;
             }
-            let Some(pawn_idx) = unsigned(controller, HANDLE).and_then(entity_index) else {
+            let Some(handle) = unsigned(controller, HANDLE) else {
+                continue;
+            };
+            let Some(pawn_idx) = entity_index(handle) else {
                 continue;
             };
             let Some(pawn) = entities
@@ -149,6 +166,7 @@ impl Visitor for MatchVisitor {
             };
             if let Some(player) = player_state(controller, pawn, tick) {
                 self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
+                self.pawn_handles.insert(handle, player.slot);
                 players.push(player);
             }
         }
@@ -183,6 +201,7 @@ impl Visitor for MatchVisitor {
                 players,
                 effects: std::mem::take(&mut self.effects),
                 objectives,
+                links: self.particle_links.sample(entities, &self.pawn_handles),
             };
             if !self.sink.push(frame) {
                 bail!("Live input stopped");

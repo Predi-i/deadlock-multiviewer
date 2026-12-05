@@ -292,6 +292,7 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
             players,
             effects,
             objectives: Vec::new(),
+            links: Vec::new(),
         });
     }
     Ok(replay)
@@ -300,6 +301,62 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn life_drain_tracks_the_recorded_neutral_target_and_rewinds() {
+        use crate::{TICKS_PER_SECOND, match_state::Timeline};
+
+        let bin_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !bin_path.is_file() {
+            return;
+        }
+        let frames = replay_frames(&bin_path).expect("broadcast.bin should parse");
+        let cast = frames
+            .iter()
+            .position(|frame| frame.tick == 114037)
+            .unwrap();
+        let link = frames[cast]
+            .links
+            .iter()
+            .find(|link| link.index == 84005)
+            .expect("recorded Life Drain link at its cast tick");
+        assert_eq!(link.start_tick, 114037);
+        assert_eq!(link.source.handle, 6209621);
+        assert_eq!(link.source.slot, Some(10));
+        assert_eq!(link.target.handle, 5328268);
+        assert_eq!(link.target.slot, None);
+        assert!(link.bright, "CP4 enables the authored overbright rope");
+        assert!(link.source.attachment_sample && link.target.attachment_sample);
+        assert_eq!(link.target.position, [-2712.063, 2549.5122, -3.96875]);
+        assert_ne!(link.source.position, link.target.position);
+        assert!(
+            frames[cast - 1]
+                .links
+                .iter()
+                .all(|link| link.index != 84005)
+        );
+        let active = frames[cast..]
+            .iter()
+            .take_while(|frame| frame.links.iter().any(|link| link.index == 84005))
+            .count();
+        assert!(active > 1, "drain should persist across multiple ticks");
+        let last = frames.last().unwrap().tick;
+        let first = frames[0].tick;
+        let mut timeline = Timeline::new(frames);
+        timeline.advance(0., false, 0, |_| {});
+        assert!(timeline.effect_links().next().is_none());
+        timeline.advance(
+            f64::from(last - first + 1) / TICKS_PER_SECOND,
+            true,
+            0,
+            |_| {},
+        );
+        assert!(timeline.effect_links().any(|(link, _)| link.index == 84005));
+        timeline.advance(0., true, 0, |_| {});
+        assert_eq!(timeline.last_tick, Some(first));
+        assert!(timeline.effect_links().next().is_none());
+    }
 
     #[test]
     fn broadcast_bin_extracts_64hz_states_and_effects() {

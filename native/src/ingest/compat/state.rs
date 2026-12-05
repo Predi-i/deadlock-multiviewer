@@ -252,6 +252,7 @@ impl CompatState {
             players,
             effects,
             objectives: Vec::new(),
+            links: Vec::new(),
         })
     }
 }

@@ -42,7 +42,7 @@ node tools/prepare-authored-heroes.mjs "$work/hero-exports" native/assets/heroes
 
 ## Combat textures and names
 
-The combat export copies the original default tracer and muzzle textures to `native/assets/combat` and builds the ability label lookup from the English localization files.
+The combat export copies the original default tracer, muzzle and Life Drain rope textures to `native/assets/combat` and builds the ability label lookup from the English localization files.
 
 ```powershell
 ./tools/export-director-combat.ps1 -Viewer $heroViewer -GameArchive $gameArchive -Localization $localization -WorkDirectory $work

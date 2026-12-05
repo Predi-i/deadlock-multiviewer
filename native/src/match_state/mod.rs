@@ -1,3 +1,4 @@
+pub(crate) mod links;
 pub(crate) mod pose;
 
 use std::sync::Arc;
@@ -133,6 +134,7 @@ pub struct Frame {
     pub players: Vec<Player>,
     pub effects: Vec<Effect>,
     pub objectives: Vec<Objective>,
+    pub(crate) links: Vec<links::EffectLink>,
 }
 
 mod timeline;

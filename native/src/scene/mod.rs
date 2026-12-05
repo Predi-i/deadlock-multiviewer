@@ -1,5 +1,6 @@
 pub(crate) mod actors;
 pub(crate) mod effects;
+mod links;
 pub(crate) mod map;
 pub(crate) mod objectives;
 
@@ -13,6 +14,11 @@ const BLUE: Color = Color::srgb_u8(144, 178, 226);
 pub(crate) struct TeamGlow {
     amber: Handle<StandardMaterial>,
     blue: Handle<StandardMaterial>,
+}
+
+pub(crate) fn register(app: &mut App) {
+    app.add_systems(Startup, setup);
+    links::register(app);
 }
 
 pub(crate) fn setup(
@@ -40,6 +46,13 @@ pub(crate) fn setup(
     };
     actors::spawn(&mut commands, &mut meshes, &mut materials, &glow);
     effects::spawn(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &assets,
+        &director,
+    );
+    links::spawn(
         &mut commands,
         &mut meshes,
         &mut materials,

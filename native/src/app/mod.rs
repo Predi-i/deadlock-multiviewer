@@ -134,7 +134,6 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     .insert_resource(camera_clip)
     .insert_resource(hero_stances)
     .insert_resource(director)
-    .add_systems(Startup, scene::setup)
     .add_systems(
         Update,
         (
@@ -148,6 +147,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         )
             .chain(),
     );
+    scene::register(&mut app);
     animation::register(&mut app);
     operator::register(&mut app);
     diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);

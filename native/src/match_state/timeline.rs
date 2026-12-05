@@ -1,3 +1,4 @@
+use super::links::EffectLink;
 use super::{Effect, EffectKind, Frame, Objective, Player};
 use crate::{SLOT_COUNT, TICKS_PER_SECOND, spatial::world};
 use std::{collections::VecDeque, sync::Arc};
@@ -20,6 +21,7 @@ pub(crate) struct Timeline {
     buffer: VecDeque<Frame>,
     pub(crate) shown: [Option<Player>; SLOT_COUNT],
     pub(crate) objectives: Vec<Objective>,
+    pub(super) links: Vec<EffectLink>,
     pub(crate) threats: [f32; SLOT_COUNT],
     action_scores: [f32; SLOT_COUNT],
     pub(crate) ult_glow: [f32; SLOT_COUNT],
@@ -44,6 +46,7 @@ impl Timeline {
             buffer: VecDeque::new(),
             shown: std::array::from_fn(|_| None),
             objectives: Vec::new(),
+            links: Vec::new(),
             threats: [0.; SLOT_COUNT],
             action_scores: [0.; SLOT_COUNT],
             ult_glow: [0.; SLOT_COUNT],
@@ -70,6 +73,7 @@ impl Timeline {
         self.buffer.clear();
         self.shown.fill(None);
         self.objectives.clear();
+        self.links.clear();
         self.threats.fill(0.);
         self.action_scores.fill(0.);
         self.ult_glow.fill(0.);
@@ -98,6 +102,7 @@ impl Timeline {
     pub(crate) fn clear_live(&mut self) {
         self.buffer.clear();
         self.pending_effects.clear();
+        self.links.clear();
     }
 
     pub(crate) fn drain_effects(&mut self) -> impl Iterator<Item = Effect> + '_ {
@@ -399,6 +404,7 @@ impl Timeline {
             });
         self.shown = next;
         self.objectives = frame.objectives.clone();
+        self.links.clone_from(&frame.links);
         self.last_tick = Some(frame.tick);
     }
     pub(crate) fn corpse(&self, slot: usize) -> Option<(&Player, f32)> {

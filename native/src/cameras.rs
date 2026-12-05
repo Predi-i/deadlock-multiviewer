@@ -9,7 +9,10 @@ use bevy::{
     camera::{RenderTarget, visibility::RenderLayers},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     prelude::*,
-    render::{render_resource::TextureFormat, view::NoIndirectDrawing},
+    render::{
+        render_resource::TextureFormat,
+        view::{Hdr, NoIndirectDrawing},
+    },
 };
 
 #[derive(Resource)]
@@ -173,7 +176,12 @@ fn create_preview(
             ..default()
         },
     ));
-    entity.insert((Tonemapping::None, DebandDither::Disabled));
+    if slot.is_none() {
+        entity.insert((Hdr, Tonemapping::SomewhatBoringDisplayTransform));
+    } else {
+        entity.insert(Tonemapping::None);
+    }
+    entity.insert(DebandDither::Disabled);
     image
 }
 
