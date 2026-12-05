@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net11.0": {
+      "ValveResourceFormat": {
+        "type": "Direct",
+        "requested": "[21.2.7894, )",
+        "resolved": "21.2.7894",
+        "contentHash": "0PZwBcwEH+7gc5uvgSUBBw+czjalN68OJ5lZrzGgtIdyjk/yhLhUkq/sydQYfsOQOLDttS3H+mTgUvRxAPoyuQ==",
+        "dependencies": {
+          "K4os.Compression.LZ4": "1.3.8",
+          "KeyValues2": "2.0.0-rc3",
+          "SharpGLTF.Core": "1.0.7",
+          "SkiaSharp": "4.156.1",
+          "SkiaSharp.NativeAssets.Linux.NoDependencies": "4.156.1",
+          "System.IO.Hashing": "11.0.0",
+          "System.Numerics.Tensors": "11.0.0",
+          "TinyBCSharp": "0.1.2",
+          "ValveKeyValue": "0.80.0.542",
+          "ValvePak": "7.2.0.221",
+          "Vortice.SpirvCross": "1.6.0"
+        }
+      },
+      "Blake3": {
+        "type": "Transitive",
+        "resolved": "3.0.2",
+        "contentHash": "THvWhdj8ErSdrGamTqjshCU1ImANfr7ieKY6eFqeMsRenvXEKut9qGm5/MA4SUk8IYvAahf67jSh0yVj9jTPzg=="
+      },
+      "K4os.Compression.LZ4": {
+        "type": "Transitive",
+        "resolved": "1.3.8",
+        "contentHash": "LhwlPa7c1zs1OV2XadMtAWdImjLIsqFJPoRcIWAadSRn0Ri1DepK65UbWLPmt4riLqx2d40xjXRk0ogpqNtK7g=="
+      },
+      "KeyValues2": {
+        "type": "Transitive",
+        "resolved": "2.0.0-rc3",
+        "contentHash": "ZGbtvsFDV3NQAIAqN47zXthnPbx4BvqkKcXoE9oQPaN700U7kXHiR1oUrWIBGportzjzeGJg5opCi1GVlwyuaw=="
+      },
+      "SharpGLTF.Core": {
+        "type": "Transitive",
+        "resolved": "1.0.7",
+        "contentHash": "dZHCUl2jH1ViiLbAwyYbVfZnFqsF1e/9OhZAfLBoggOpqnsbgKQghldK3LnobmtNRp6GNZMyaNkPceqERkqmsQ=="
+      },
+      "SkiaSharp": {
+        "type": "Transitive",
+        "resolved": "4.156.1",
+        "contentHash": "DFlbYk/Rxnqm+UM/EaynxLlucc07+fuWzT84KsyT8aCDAT1PZOPlp5eATD7eYczTgV771bnxQKSrLbNmUCaSLQ==",
+        "dependencies": {
+          "SkiaSharp.NativeAssets.Win32": "4.156.1",
+          "SkiaSharp.NativeAssets.macOS": "4.156.1"
+        }
+      },
+      "SkiaSharp.NativeAssets.Linux.NoDependencies": {
+        "type": "Transitive",
+        "resolved": "4.156.1",
+        "contentHash": "p7LcHVbwsLOmvugPySgjA/ncq/BFap1MMbRs1u119PD8ZYFZYWaFS7MIT1e6ObwJGkJ9HVV9lEvugt30IjmFOA=="
+      },
+      "SkiaSharp.NativeAssets.macOS": {
+        "type": "Transitive",
+        "resolved": "4.156.1",
+        "contentHash": "c05wS/CpRum9JKzk77bXrUsBdxIhv4QBk+sbE3nlEfoEV53Uq9VY4yxuae20lO42kE8PoLShuh6dbbvRrE4/iw=="
+      },
+      "SkiaSharp.NativeAssets.Win32": {
+        "type": "Transitive",
+        "resolved": "4.156.1",
+        "contentHash": "BFSUQxmxG9KI2UV7MW1Xb4XhCLSB7Rwsg9E94KelNi8L6ptGXnHIOm3yqU/y3djwg4ZNiBWhOB8XAGUVaF9LuA=="
+      },
+      "System.IO.Hashing": {
+        "type": "Transitive",
+        "resolved": "11.0.0",
+        "contentHash": "U+Bv2qCYt6eONi+arSP0QIp4uTO6os6uceBsqiAwruZ+Wo2HrRhO/0tj38M9URJtS+4DhAtT3ka2TGNFYsnhyQ=="
+      },
+      "System.Numerics.Tensors": {
+        "type": "Transitive",
+        "resolved": "11.0.0",
+        "contentHash": "thx6y1hMzB6LumB/aLcZoLHWq8wr+dbldk/FiNghyT+4ynxo9u2oCTFfb5iDMDG6hykDXLorXuaf4EPEij2BBg=="
+      },
+      "TinyBCSharp": {
+        "type": "Transitive",
+        "resolved": "0.1.2",
+        "contentHash": "XNqUm7oBpYlxQyUNjpNHk+pEBSlmGsl+wkK2mJU+WNTchwke7kfzdnUQCk0H4ANnIjggz6CKIJz5i/wEFAWJRQ=="
+      },
+      "ValveKeyValue": {
+        "type": "Transitive",
+        "resolved": "0.80.0.542",
+        "contentHash": "tuM+//7kpcWQIQ5I/I5WoB0mSHmqY2ExicD/pzQUQHH2vAm+5FUMBoVzsUtRPe7Mo1Hi+LZTOGSnLPBP8S94/Q=="
+      },
+      "ValvePak": {
+        "type": "Transitive",
+        "resolved": "7.2.0.221",
+        "contentHash": "Ee86dj0pwto3zDg8jw/3TQcF+DgMR5XqIKANKlWma5F7UjTkgR4scV3bvGQsSgvezQ12fom5YCNHuTkhJ4lw6w==",
+        "dependencies": {
+          "Blake3": "3.0.2",
+          "System.IO.Hashing": "10.0.10"
+        }
+      },
+      "Vortice.SPIRV": {
+        "type": "Transitive",
+        "resolved": "1.0.6",
+        "contentHash": "2T/lYZmypc01JYxFegnyR3B2KFr7bO8leSAnWxqjDygdmCw1VIOb6d/9tQinCRxTxFFcA1DPodZyAYEgy+YvQw=="
+      },
+      "Vortice.SpirvCross": {
+        "type": "Transitive",
+        "resolved": "1.6.0",
+        "contentHash": "4cDghlTgRKdwTPUAh8Iy2MHm767rJOKJFFRntCCy1jgrFEG1E1H0U3SsCEhecx3qh0WDetyfBMK25qKPk2ZEvw==",
+        "dependencies": {
+          "Vortice.SPIRV": "1.0.6"
+        }
+      }
+    }
+  }
+}

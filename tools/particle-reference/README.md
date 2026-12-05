@@ -1,0 +1,33 @@
+# Particle reference replay
+
+Run the Source 2 Viewer particle simulation directly against local compiled definitions. The tool reads the archives in the supplied order and leaves the installation untouched. Its output is a diagnostic report of replay events, simulation snapshots and gaps. It does not produce render assets or require the Multiviewer renderer.
+
+Use PowerShell 7, .NET SDK 11 and the existing Rust extractor toolchain. The runner uses Source 2 Viewer library version `21.2.7894`, with dependencies pinned in `packages.lock.json`. The [Source 2 Viewer API](https://s2v.app/ValveResourceFormat/api/ValveResourceFormat.Particles.ParticleSystemSimulation.html) describes its headless simulation.
+
+## Run a recording
+
+```powershell
+./tools/audit-particle-reference.ps1 -Recording $recording -GameArchive $gameArchive `
+  -AdditionalArchives @($mapArchive, $coreArchive) -Output $newOutputDirectory `
+  -TickRate 64 -Ticks @(111990, 111952, 112658, 113405, 114037, 115937)
+```
+
+Use the tick rate of the recording and absolute ticks in its packet trace. These sample ticks are for the packaged match fragment. The script accepts paths to already built extractors through `-Extractor` and `-MapExtractor`, or uses locked Cargo builds. Use `-Dotnet` for a .NET 11 SDK outside `PATH`.
+
+The output directory holds the packet audit, an ordered `--reference-trace`, the existing dependency manifest and `reference.json`. `-AllDefinitions` adds every particle referenced by the installed ability and item definitions, including definitions absent from the replay. `-AllParticleAssets` adds every `.vpcf` indexed in the supplied archives to the inventory. Both switches extend the report without creating extracted assets. Particles absent from the recording have static inventory entries only. Supply `-NativeProgramReport` with a report created by `DEADLOCK_PARTICLE_MANIFEST` to cross-check each observed resource against the native renderer's compiled layers and omitted features.
+
+The runner can also reuse a previous manifest and trace. Pass the same archives in the same order as the inventory run.
+
+```powershell
+dotnet run --project tools/particle-reference --configuration Release -- `
+  $manifest $events $newReport 64 '112658,113405' $gameArchive $mapArchive $coreArchive
+```
+
+## What the report records
+
+- `source_audit` carries full-recording decode counters and dependency omissions from the manifest. `event_counts`, `resources` and `commands_outside_known_lifetime` describe the replay prefix through the last requested tick. `last_event_tick` identifies its last applied packet. The archive list records file length and SHA-256 for each supplied VPK file in lookup order. Directory archive hashes identify the tables; external shard files are not hashed.
+- `graph_inventory` shows the upgraded authored function lists and their positions, child entries and their enabled status. For simulation functions, `registered` means the pinned library supplies an implementation. It does not attest to each function's providers, parameters or fidelity. Renderer rows have no registration result because the runner does not invoke a graphics backend. Runtime library warnings can be deduplicated across effects. Use the inventory to see every occurrence of an unregistered class. The optional `native_coverage` records the separately supplied compile report and its SHA-256. A compiled program can still lack visible layers or replay inputs.
+- `samples` identify simulation lifetimes by serial, network index and create tick. They include particles and child systems, simulated age, requested age, Source-space positions and CP0-relative bounds. A released network index can still have particles alive, even after its reuse. The reference trace carries destroy modes. Legacy `--trace` omits those flags, so indexed destroys are treated as immediate and counted under `destroys_without_mode`. Scoped destroys are matched using recorded owners and most recent bindings. This approximates the client where attachment or owner histories are incomplete.
+- The audit reports entity attachment bindings without pose data, fallback positions, interpolated transforms applied as individual samples, and commands whose payload is not available in the trace. The runner has no live entity poses, exact game collision, game frame lighting or official-client render passes. Unsupported operators and missing inputs need to be resolved before treating a snapshot as an appearance reference.
+
+To compare repeatability, run the same input twice and compare the `samples`. To reproduce a single tick, request that tick alone. The runner reconstructs its state from the beginning of the trace in both cases. This checks replay from the beginning and supplies a baseline for a future cached seek implementation.
