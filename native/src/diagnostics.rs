@@ -1,3 +1,5 @@
+mod dash_audit;
+
 use crate::{
     SLOT_COUNT, animation,
     cameras::{self, Preview},
@@ -19,6 +21,7 @@ pub(crate) fn register(
     capture_tick: Option<i32>,
     seconds: f32,
 ) {
+    dash_audit::register(app);
     if let Some(path) = report {
         app.insert_resource(Benchmark {
             seconds,

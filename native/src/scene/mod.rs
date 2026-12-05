@@ -1,6 +1,7 @@
 pub(crate) mod actors;
 pub(crate) mod effects;
 mod essence_bomb;
+mod hero_bounds;
 mod links;
 pub(crate) mod map;
 pub(crate) mod objectives;
@@ -20,6 +21,7 @@ pub(crate) struct TeamGlow {
 pub(crate) fn register(app: &mut App) {
     app.add_systems(Startup, setup);
     links::register(app);
+    hero_bounds::register(app);
     essence_bomb::register(app);
 }
 

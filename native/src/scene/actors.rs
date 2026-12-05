@@ -1,4 +1,4 @@
-use super::{AMBER, BLUE, TeamGlow};
+use super::{AMBER, BLUE, TeamGlow, hero_bounds::HeroPoseBounds};
 use crate::{
     SLOT_COUNT,
     director::Director,
@@ -9,7 +9,10 @@ use crate::{
     spatial::{SCALE, aim, world},
 };
 use bevy::{
-    camera::visibility::RenderLayers, gltf::GltfMaterialExtras, prelude::*,
+    camera::{primitives::Aabb, visibility::RenderLayers},
+    gltf::GltfMaterialExtras,
+    mesh::skinning::SkinnedMesh,
+    prelude::*,
     scene::SceneInstanceReady,
 };
 use serde::Deserialize;
@@ -175,20 +178,36 @@ pub(crate) fn update_actors(
                         move |event: On<SceneInstanceReady>,
                               mut commands: Commands,
                               children: Query<&Children>,
+                              names: Query<&Name>,
                               parts: Query<
                             (
                                 &MeshMaterial3d<StandardMaterial>,
                                 Option<&GltfMaterialExtras>,
+                                Option<&Aabb>,
+                                Has<SkinnedMesh>,
                             ),
                             With<Mesh3d>,
                         >,
                               mut materials: ResMut<Assets<StandardMaterial>>,
                               mut corrected: ResMut<HeroMaterials>| {
+                            let pose_root = children.iter_descendants(event.entity).find(|&node| {
+                                names
+                                    .get(node)
+                                    .is_ok_and(|name| name.as_str() == "DirectorPoseRoot")
+                            });
                             for entity in children.iter_descendants(event.entity) {
-                                let Ok((material, extras)) = parts.get(entity) else {
+                                let Ok((material, extras, bounds, skinned)) = parts.get(entity)
+                                else {
                                     continue;
                                 };
                                 commands.entity(entity).insert(layer.clone());
+                                if skinned
+                                    && let Some((pose_root, bind)) = pose_root.zip(bounds.copied())
+                                {
+                                    commands
+                                        .entity(entity)
+                                        .insert(HeroPoseBounds { pose_root, bind });
+                                }
                                 if !corrected.0.insert(material.0.id()) {
                                     continue;
                                 }

@@ -33,6 +33,7 @@ Compare equivalent time spans, camera count, output size, present mode and packa
 
 - `cargo test --release --locked --manifest-path native/Cargo.toml cameras::tests` replays recorded dashes through the production camera system. It checks active cameras, the hero's render layer and body framing in both modes. The wall scenario repeats with every exported hero ID.
 - `node --test tools/hero-dash-assets.test.mjs` checks the exported regular and LOD hero meshes and scale tracks on shared skeleton roots in dash and fallback clips. Both checks use locally prepared assets.
+- `cargo test --release --locked --manifest-path native/Cargo.toml dash_root_correction` checks the actual frustum intersection after a representative dash root correction.
 - The automated package test checks startup outside the source directory, scene and rig readiness, twelve players, screenshot output and optionally a throughput floor.
 - Use the actual host's installed archives and build a package with both map paths. Inspect the base, lanes, decals, foliage and hero silhouettes after warm-up. Check animation while standing, turning, running and riding a zipline. Inspect missing, rejoining and eliminated slots.
 - With the intended game client and OBS recording on the target hardware, run Full rate for a representative interval and record minimum per-camera rate, frame-time p95, warm-up, OBS dropped frames and operator input response.
@@ -40,3 +41,11 @@ Compare equivalent time spans, camera count, output size, present mode and packa
 - Keep a fresh package build and its local reports together. Compare after game updates because models, materials, map resources and the relay protocol can change.
 
 Open gaps include layered materials, matching some base lighting and foliage, complete hero animation states and exact Source 2 ability effects. The measured grid rate is local, with no combined tournament-network and OBS performance certification. The private or event-lobby feed still needs an end-to-end booth test.
+
+## Dash render audit
+
+Set `DEADLOCK_DASH_TRACE` to an output directory and `DEADLOCK_DASH_SLOT` to a one-based player slot on a normal rehearsal run. For Single view, open the same slot. The audit samples the selected camera's visible-entity list after Bevy's visibility pass and captures a sequence of frames. Run frame-time comparisons separately with the audit disabled.
+
+Run `tools/check-director-dash-trace.ps1 -Trace $tracePath -RequireTick 113372` to fail when every mesh is culled on a frame where a loaded dashing hero's torso is inside the view. Omit the required tick when exercising another clip or camera.
+
+Match 147950421 reproduces the former Geist disappearance around tick 113372 in slot 10. The pre-fix camera submitted zero of fourteen skinned meshes while the head and pelvis projected well inside the viewport. The animated pose root canceled authored travel on the skin, but carried the static mesh bounds backward. The bounds now include the replay-centered projection of the bind pose, while retaining the original bounds for accessories.
