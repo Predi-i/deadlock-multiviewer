@@ -15,6 +15,10 @@ use bevy::{
     },
 };
 
+mod shoulder;
+#[cfg(test)]
+mod tests;
+
 #[derive(Resource)]
 pub(crate) struct CameraBudget {
     next: usize,
@@ -374,6 +378,15 @@ pub(crate) fn update_cameras(
         let near_eye = (rig.dist / 0.85).clamp(0., 1.);
         chosen = eye + dir_to_cam * (rig.dist * near_eye * near_eye * (3. - 2. * near_eye));
         let use_eye = rig.dist < 0.55;
+        if use_eye
+            && let Some(location) =
+                shoulder::close_shoulder(&clip, eye, flat_forward, right, rig.shoulder_sign)
+        {
+            let target = eye - Vec3::Y * 0.25 + forward * 0.22;
+            *transform = Transform::from_translation(location).looking_at(target, Vec3::Y);
+            layers.set_if_neq(preview_layers(Some(slot), false));
+            continue;
+        }
         layers.set_if_neq(preview_layers(Some(slot), use_eye));
         let look_ahead = look_ahead * flat_forward.dot(forward).max(0.35);
         let focus_point = if is_grid {

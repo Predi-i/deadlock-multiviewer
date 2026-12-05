@@ -31,6 +31,8 @@ Compare equivalent time spans, camera count, output size, present mode and packa
 
 ## Acceptance checks
 
+- `cargo test --release --locked --manifest-path native/Cargo.toml cameras::tests` replays recorded dashes through the production camera system. It checks active cameras, the hero's render layer and body framing in both modes. The wall scenario repeats with every exported hero ID.
+- `node --test tools/hero-dash-assets.test.mjs` checks the exported regular and LOD hero meshes and scale tracks on shared skeleton roots in dash and fallback clips. Both checks use locally prepared assets.
 - The automated package test checks startup outside the source directory, scene and rig readiness, twelve players, screenshot output and optionally a throughput floor.
 - Use the actual host's installed archives and build a package with both map paths. Inspect the base, lanes, decals, foliage and hero silhouettes after warm-up. Check animation while standing, turning, running and riding a zipline. Inspect missing, rejoining and eliminated slots.
 - With the intended game client and OBS recording on the target hardware, run Full rate for a representative interval and record minimum per-camera rate, frame-time p95, warm-up, OBS dropped frames and operator input response.

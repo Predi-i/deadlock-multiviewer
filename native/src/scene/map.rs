@@ -218,6 +218,11 @@ pub(crate) fn switch_midtown_detail(
 }
 
 impl MidtownReady {
+    #[cfg(test)]
+    pub(crate) fn ready_for_camera_test() -> Self {
+        Self { ready: true, ..default() }
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
