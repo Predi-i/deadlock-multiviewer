@@ -13,5 +13,6 @@ pub(crate) const FLASH_TICKS: i32 = (0.25 * TICKS_PER_SECOND) as i32;
 
 pub(crate) const MODEL: &str = "combat/essence-bomb.glb";
 pub(crate) const WARNING_TEXTURE: &str = "combat/tracer.png";
+pub(crate) const WARNING_DETAIL_TEXTURE: &str = "combat/essence-bomb-warning-detail.png";
 pub(crate) const EXPLOSION_TEXTURE: &str = "combat/essence-bomb-flash.png";
 pub(crate) const RESIDUE_TEXTURE: &str = "combat/essence-bomb-residue.png";

@@ -1,4 +1,5 @@
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
+mod warning;
 
 use crate::{
     content::essence_bomb as recipe, director::Director,
@@ -28,13 +29,16 @@ pub(super) fn spawn(
             ));
         }
     }
+    warning::spawn(
+        commands,
+        meshes,
+        materials,
+        assets,
+        director,
+        POOL_PER_PHASE,
+    );
 
     for (kind, path, color) in [
-        (
-            Kind::Warning,
-            recipe::WARNING_TEXTURE,
-            Color::srgb_u8(43, 151, 107),
-        ),
         (
             Kind::Explosion,
             recipe::EXPLOSION_TEXTURE,
@@ -50,7 +54,6 @@ pub(super) fn spawn(
             continue;
         }
         let mesh = match kind {
-            Kind::Warning => meshes.add(warning_ring()),
             Kind::Explosion => meshes.add(burst_planes()),
             _ => meshes.add(Plane3d::default().mesh().size(2., 2.)),
         };
@@ -133,20 +136,6 @@ fn custom_mesh(positions: Vec<[f32; 3]>, uvs: Vec<[f32; 2]>) -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-}
-
-fn warning_ring() -> Mesh {
-    let mut positions = Vec::new();
-    let mut uvs = Vec::new();
-    for segment in 0..64 {
-        for (u, v) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
-            let theta = (segment + u) as f32 * std::f32::consts::TAU / 64.;
-            let radius = 0.982 + v as f32 * 0.036;
-            positions.push([theta.cos() * radius, 0., theta.sin() * radius]);
-            uvs.push([v as f32, u as f32 * 0.5 + 0.25]);
-        }
-    }
-    custom_mesh(positions, uvs)
 }
 
 fn burst_planes() -> Mesh {
