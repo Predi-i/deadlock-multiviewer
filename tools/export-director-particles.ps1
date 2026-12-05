@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string]$Viewer,
     [Parameter(Mandatory)] [string]$GameArchive,
+    [string[]]$AdditionalArchives = @(),
     [Parameter(Mandatory)] [string]$Imported,
     [Parameter(Mandatory)] [string]$WorkDirectory,
     [string]$Assets = (Join-Path $PSScriptRoot '..\native\assets'),
@@ -13,7 +14,9 @@ $ErrorActionPreference = 'Stop'
 $catalog = if ($Sources) { @($Sources | Sort-Object -Unique | ForEach-Object { @{ source = $_ } }) }
     else { Get-Content -Raw -LiteralPath $Programs | ConvertFrom-Json -AsHashtable }
 $stage = New-Item -ItemType Directory -Path (Join-Path $WorkDirectory 'particle-stage')
-$textures = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$archives = @($GameArchive) + @($AdditionalArchives)
+$assetManifest = (Get-Content -Raw -LiteralPath (Join-Path $Imported 'manifest.json') | ConvertFrom-Json -AsHashtable).assets
+$textures = @{}
 $masks = @{}
 $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $pending = [Collections.Generic.Queue[string]]::new()
@@ -35,7 +38,12 @@ while ($pending.Count -gt 0) {
     foreach ($renderer in @($data.m_Renderers)) {
         foreach ($input in @($renderer.m_vecTexturesInput)) {
             if ($input.m_hTexture -and (Test-Path -LiteralPath (Join-Path $Imported "compiled/$($input.m_hTexture)_c"))) {
-                $textures.Add("$($input.m_hTexture)_c") | Out-Null
+                $archive = [int]$assetManifest[$input.m_hTexture].archive
+                if ($archive -ge $archives.Count) { throw "Supply the imported archive at index $archive for $($input.m_hTexture)." }
+                if (!$textures.ContainsKey($archive)) {
+                    $textures[$archive] = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                }
+                $textures[$archive].Add("$($input.m_hTexture)_c") | Out-Null
                 if ($input.m_nTextureChannels -cmatch '^SPRITECARD_TEXTURE_CHANNEL_MIX_(A|RGB|RGBA_RGBALPHA|A_RGBALPHA|RGB_A_RGBALPHA|R|G|B|RALPHA|GALPHA|BALPHA|RGB_ALPHAMASK|RGB_RGBMASK)$') {
                     $mask = $Matches[1].ToLowerInvariant()
                     $masks["$($input.m_hTexture):$mask"] = @{texture = $input.m_hTexture; mask = $mask}
@@ -48,8 +56,10 @@ while ($pending.Count -gt 0) {
     }
 }
 if ($textures.Count -eq 0) { throw 'No referenced particle textures were found in the imported package.' }
-& $Viewer -i $GameArchive -f (($textures | Sort-Object) -join ',') -d -o $stage.FullName -q
-if ($LASTEXITCODE -ne 0) { throw 'Unable to decode the particle textures.' }
+foreach ($archive in ($textures.Keys | Sort-Object)) {
+    & $Viewer -i $archives[$archive] -f (($textures[$archive] | Sort-Object) -join ',') -d -o $stage.FullName -q
+    if ($LASTEXITCODE -ne 0) { throw "Unable to decode the particle textures from $($archives[$archive])." }
+}
 if ($masks.Count -gt 0) {
     $maskList = Join-Path $WorkDirectory 'particle-mask-list.json'
     ConvertTo-Json -InputObject @($masks.Values) | Set-Content -LiteralPath $maskList -Encoding utf8

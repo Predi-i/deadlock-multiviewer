@@ -76,6 +76,9 @@ pub(crate) struct Layer {
     pub(crate) scale_curve: Vec<Knot>,
     pub(crate) renderer_scale: Vec<Knot>,
     pub(crate) gain: f32,
+    pub(crate) max_screen_size: f32,
+    pub(crate) size_fade: [f32; 2],
+    pub(crate) sprite_facing: u8,
     pub(crate) additive: bool,
     pub(crate) uv: [f32; 2],
     pub(crate) delay: f32,
@@ -139,6 +142,7 @@ impl Catalog {
                 "shape": match layer.shape { Shape::Rope => "rope", Shape::Trail => "trail", Shape::Sprite => "sprite" },
                 "radius_inches": layer.radius, "seconds": layer.seconds, "delay": layer.delay,
                 "additive": layer.additive, "uv": layer.uv, "source_texture": layer.textures[0][0],
+                "max_screen_size": layer.max_screen_size, "size_fade": layer.size_fade, "tint_stops": layer.gradient,
             })).collect();
             (format!("{id:016x}"), json!({"layers": layers, "unsupported": program.unsupported}))
         }).collect();
@@ -334,6 +338,18 @@ fn compile_layer(
         "Invalid particle texture {texture}"
     );
     let init = ops(data, "m_Initializers");
+    let sprite_facing = if shape == Shape::Sprite {
+        let mode = &renderer["m_nOrientationType"];
+        match (mode.as_str(), mode.as_u64()) {
+            (Some("PARTICLE_ORIENTATION_SCREEN_ALIGNED"), _) | (_, Some(0)) => 1,
+            (Some("PARTICLE_ORIENTATION_SCREEN_Z_ALIGNED"), _) | (_, Some(1)) => 2,
+            (Some("PARTICLE_ORIENTATION_WORLD_Z_ALIGNED"), _) | (_, Some(2)) => 3,
+            _ if mode.is_null() => 1,
+            _ => anyhow::bail!("Unsupported sprite orientation {mode}"),
+        }
+    } else {
+        0
+    };
     let operators = ops(data, "m_Operators");
     let float_init = |field| {
         init.iter()
@@ -430,7 +446,7 @@ fn compile_layer(
             std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(b[i])) / 2) as u8),
         )]
     } else {
-        Vec::new()
+        rgb(&data["m_ConstantColor"]).map_or_else(Vec::new, |color| vec![(0., color)])
     };
     let curve = |field: i64| {
         operators
@@ -489,6 +505,12 @@ fn compile_layer(
         scale_curve,
         renderer_scale,
         gain: number(&renderer["m_flOverbrightFactor"], 1.).clamp(0.1, 8.),
+        max_screen_size: number(&renderer["m_flMaxSize"], 0.).max(0.),
+        size_fade: [
+            number(&renderer["m_flStartFadeSize"], 0.),
+            number(&renderer["m_flEndFadeSize"], 0.),
+        ],
+        sprite_facing,
         additive: false,
         uv: [uv_scale, uv_offset],
         delay: 0.,

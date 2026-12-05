@@ -6,7 +6,9 @@ mod links;
 pub(crate) mod map;
 pub(crate) mod objectives;
 mod particle_geometry;
+mod particle_material;
 pub(crate) mod particles;
+pub(crate) mod warmup;
 
 use crate::director::Director;
 use bevy::prelude::*;
@@ -26,6 +28,7 @@ pub(crate) fn register(app: &mut App) {
     hero_bounds::register(app);
     essence_bomb::register(app);
     particles::register(app);
+    particle_material::register(app);
 }
 
 pub(crate) fn setup(
@@ -34,6 +37,7 @@ pub(crate) fn setup(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut particle_materials: ResMut<Assets<particle_material::ParticleMaterial>>,
 ) {
     map::spawn(&mut commands, &assets, &director);
     crate::ziplines::spawn(&mut commands, &mut meshes, &mut materials, &director.assets);
@@ -67,7 +71,7 @@ pub(crate) fn setup(
         &director,
     );
     essence_bomb::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
-    particles::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
+    particles::spawn(&mut commands, &mut meshes, &mut particle_materials, &assets, &director);
     objectives::spawn(&mut commands, &mut meshes, &mut materials);
     commands.insert_resource(glow);
 }

@@ -187,6 +187,11 @@ pub(crate) fn setup(
                     });
             }
         });
+        root.spawn((WarmupPanel, Node { display: Display::None, flex_grow: 1., width: percent(100),
+            align_items: AlignItems::Center, justify_content: JustifyContent::Center,
+            ..default() }, BackgroundColor(PANEL))).with_children(|warmup| {
+                warmup.spawn(text("Preparing camera previews…", 20., TEXT));
+            });
         root.spawn((Focus, Node { display: Display::None, flex_grow: 1., width: percent(100), min_height: px(0),
             border: UiRect::all(px(1)), overflow: Overflow::clip(), ..default() },
             BorderColor::all(AMBER), BackgroundColor(PANEL))).with_children(|selected| {

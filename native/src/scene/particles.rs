@@ -1,7 +1,8 @@
-use bevy::prelude::*;
+use bevy::{camera::primitives::Aabb, prelude::*};
 use std::collections::BTreeMap;
 
 use super::particle_geometry::{load_texture, material, quad_mesh, rope_pose, sample, tint};
+use super::particle_material::{ParticleCard, ParticleMaterial};
 use crate::{
     TICKS_PER_SECOND,
     content::particle_programs::{Layer, Shape, Trigger},
@@ -21,7 +22,7 @@ struct Pools(BTreeMap<u64, Vec<Pool>>);
 struct Pool {
     layer: Layer,
     entities: Vec<Entity>,
-    materials: Vec<Vec<Handle<StandardMaterial>>>,
+    materials: Vec<Vec<Handle<ParticleMaterial>>>,
     shown: usize,
     used: usize,
 }
@@ -29,7 +30,7 @@ struct Pool {
 pub(super) fn spawn(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    materials: &mut Assets<ParticleMaterial>,
     assets: &AssetServer,
     director: &Director,
 ) {
@@ -62,7 +63,7 @@ pub(super) fn spawn(
                                 let fade = sample(&layer.alpha_curve, age, 1. - age).clamp(0., 1.);
                                 let color = tint(&layer.gradient, age);
                                 let gain = layer.gain;
-                                materials.add(material(
+                                let base = material(
                                     texture,
                                     Color::linear_rgba(
                                         color.red * gain,
@@ -71,7 +72,18 @@ pub(super) fn spawn(
                                         fade,
                                     ),
                                     layer.additive,
-                                ))
+                                );
+                                materials.add(ParticleMaterial {
+                                    base,
+                                    extension: ParticleCard {
+                                        params: Vec4::new(
+                                            f32::from(layer.sprite_facing),
+                                            layer.max_screen_size,
+                                            layer.size_fade[0],
+                                            layer.size_fade[1],
+                                        ),
+                                    },
+                                })
                             })
                             .collect::<Vec<_>>()
                     })
@@ -90,15 +102,18 @@ pub(super) fn spawn(
                 ));
                 let entities = (0..count)
                     .map(|_| {
-                        commands
-                            .spawn((
-                                ImportedParticle(id),
-                                Mesh3d(mesh.clone()),
-                                MeshMaterial3d(variants[0][0].clone()),
-                                Transform::default(),
-                                Visibility::Hidden,
-                            ))
-                            .id()
+                        let mut particle = commands.spawn((
+                            ImportedParticle(id),
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(variants[0][0].clone()),
+                            Transform::default(),
+                            Visibility::Hidden,
+                        ));
+                        if sprite {
+                            particle
+                                .insert(Aabb::from_min_max(Vec3::splat(-0.71), Vec3::splat(0.71)));
+                        }
+                        particle.id()
                     })
                     .collect();
                 Pool {
@@ -126,7 +141,7 @@ fn update(
         (
             &mut Transform,
             &mut Visibility,
-            &mut MeshMaterial3d<StandardMaterial>,
+            &mut MeshMaterial3d<ParticleMaterial>,
         ),
         With<ImportedParticle>,
     >,

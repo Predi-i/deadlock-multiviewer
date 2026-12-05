@@ -18,7 +18,8 @@ pub(crate) fn register(app: &mut App) {
             Update,
             (hud::refresh_screen, hud::style_fonts)
                 .chain()
-                .after(objectives::update_objectives),
+                .after(objectives::update_objectives)
+                .after(crate::scene::warmup::progress),
         );
 }
 
@@ -73,6 +74,9 @@ struct Grid;
 
 #[derive(Component)]
 struct Focus;
+
+#[derive(Component)]
+struct WarmupPanel;
 
 #[derive(Component)]
 struct Setup;

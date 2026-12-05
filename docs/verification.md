@@ -2,6 +2,14 @@
 
 These are measurements from the Windows test machine using an NVIDIA GeForce RTX 3070 on Vulkan. Rates are for the observed package, asset revision and captured scene. Verify the same program and asset version on the host computer.
 
+## Startup and preview readiness
+
+`--benchmark` reports startup separately from its steady-state frame statistics. The `startup` object includes seconds from process launch to the first update, map assets, GPU readiness and any readiness timeout. It records startup frame p95, the longest frame, and the number of frames exceeding 50 or 250 ms. The time before the window starts updating is reported as a launch interval. `--legacy-startup` provides a comparison with the same renderer, early presentation and unrestricted uploads.
+
+Director keeps the loading panel visible while it renders the initial camera targets. It checks the required map images and scene meshes in the render world, pending pipelines, and four consecutive settled render frames before revealing the new view. The initial rehearsal clock stays at the first pose while this happens. Uploads use a soft 32 MiB per-frame budget; single large assets can exceed it. Focus can still take time to load and spawn the detailed scene. Startup telemetry counts those long frames even when they occur behind the loading panel.
+
+Two process launches per path used the same release build, packaged replay and a 1440 × 900 window. The runs did not flush the operating-system asset cache. The twelve-camera grid revealed the preview at 1.87–2.06 s, with a longest frame of 0.31–0.34 s. The grid's steady p95 was 10.20–10.33 ms. Focus revealed at 5.60–5.67 s. Its longest startup frame was 1.41 s in both legacy runs and 1.21–1.22 s with the new path. Those long Focus frames still occur during preparation. The repeated legacy launch with warm file caches reached GPU readiness at 5.72 s. Its first run was substantially slower to reach readiness, and is retained in the raw results.
+
 ## Imported particles
 
 The recorded particle regression checks two Warp Stone casts, 201 lane trooper muzzle flashes and 70 neutral muzzle flashes using exact same-tick shot matches. The particle export regression checks alpha-only texture conversion against known pixel values. The native renderer's `--screenshot-tick` capture holds the requested rehearsal tick through scene warm-up before taking the image.

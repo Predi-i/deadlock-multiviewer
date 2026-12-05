@@ -3,9 +3,13 @@ mod particle_audit;
 
 use crate::{
     SLOT_COUNT, animation,
-    cameras::{self, Preview},
+    cameras::Preview,
     director::{Director, Source},
-    scene::{actors::Actor, map::MidtownReady},
+    scene::{
+        actors::Actor,
+        map::MidtownReady,
+        warmup::{self, SceneWarmup},
+    },
     ziplines,
 };
 use bevy::{
@@ -45,7 +49,7 @@ pub(crate) fn register(
             previous_pose: [[None; 4]; SLOT_COUNT],
             animated_pose_frames: [0; SLOT_COUNT],
         })
-        .add_systems(Update, benchmark.after(cameras::update_cameras));
+        .add_systems(Update, benchmark.after(warmup::progress));
     } else if let Some(path) = screenshot {
         app.insert_resource(ReadyCapture {
             path,
@@ -117,11 +121,13 @@ fn capture_when_ready(
     assets: Res<AssetServer>,
     director: Res<Director>,
     map: Res<MidtownReady>,
+    warmup: Res<SceneWarmup>,
     rigs: Query<&animation::Motion>,
     mut capture: ResMut<ReadyCapture>,
 ) {
     if capture.saved
         || !map.ready_for_capture(&director)
+        || !warmup.show_preview(&director)
         || rigs.iter().filter(|rig| rig.ready(&assets)).count() != SLOT_COUNT
     {
         return;
@@ -149,12 +155,14 @@ fn benchmark(
     transforms: Query<&Transform>,
     ziplines: Query<&ziplines::Zipline>,
     map: Res<MidtownReady>,
+    warmup: Res<SceneWarmup>,
     cameras: Query<(&Preview, &Camera)>,
 ) {
     benchmark.elapsed += time.delta_secs();
     let rigs_ready = rigs.iter().filter(|(rig, _)| rig.ready(&assets)).count();
     if director.timeline.last_tick.is_some()
         && map.ready_for_capture(&director)
+        && warmup.show_preview(&director)
         && rigs_ready == SLOT_COUNT
     {
         let elapsed = benchmark.elapsed;
@@ -300,7 +308,7 @@ fn benchmark(
         "previewAtlas": director.preview_atlas,
         "selectedZiplineFrames": benchmark.selected_zipline_frames, "screenshotTick": benchmark.captured_tick,
         "view": if director.focus { "Single view" } else { director.view_rate.label() },
-        "status": director.status});
+        "status": director.status, "startup": warmup.report()});
     if let Err(error) = std::fs::write(&benchmark.path, format!("{report:#}\n")) {
         error!("{error}");
         exit.write(AppExit::error());

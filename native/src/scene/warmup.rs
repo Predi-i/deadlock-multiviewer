@@ -1,0 +1,218 @@
+use bevy::{
+    prelude::*,
+    render::{
+        Render, RenderApp, RenderSystems,
+        mesh::RenderMesh,
+        render_asset::{RenderAssetBytesPerFrame, RenderAssetBytesPerFrameLimiter, RenderAssets},
+        render_resource::PipelineCache,
+        texture::GpuImage,
+    },
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use super::map::MidtownReady;
+use crate::{SLOT_COUNT, animation::Motion, cameras, director::Director};
+
+const UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+const STABLE_FRAMES: u8 = 4;
+
+#[derive(Default)]
+struct Work {
+    request: Option<Request>,
+    rendered_frames: u8,
+    previous_counts: Option<(usize, usize)>,
+    pending_pipelines: usize,
+}
+
+struct Request {
+    images: Vec<AssetId<Image>>,
+    meshes: Vec<AssetId<Mesh>>,
+}
+
+#[derive(Resource, Clone, Default)]
+struct RenderWarmup(Arc<Mutex<Work>>);
+
+#[derive(Resource)]
+pub(crate) struct SceneWarmup {
+    render: RenderWarmup,
+    ready_modes: [bool; 2],
+    mode: usize,
+    requested: bool,
+    legacy: bool,
+    launched_at: Instant,
+    capture_stats: bool,
+    initial_ready: bool,
+    main_at: Option<f64>,
+    map_at: Option<f64>,
+    request_at: Option<f64>,
+    gpu_at: Option<f64>,
+    timeout_at: Option<f64>,
+    frames: Vec<f32>,
+    max_pending: usize,
+}
+
+impl SceneWarmup {
+    pub(crate) fn hold_initial_rehearsal(&self) -> bool {
+        !self.legacy && !self.initial_ready
+    }
+
+    pub(crate) fn show_preview(&self, director: &Director) -> bool {
+        self.legacy || director.visual_audit || self.ready_modes[usize::from(director.focus)]
+    }
+
+    pub(crate) fn report(&self) -> serde_json::Value {
+        let mut frames = self.frames.clone();
+        frames.sort_by(f32::total_cmp);
+        serde_json::json!({
+            "legacy": self.legacy, "firstUpdateSeconds": self.main_at,
+            "mapAssetsSeconds": self.map_at, "gpuRequestSeconds": self.request_at,
+            "gpuReadySeconds": self.gpu_at, "timedOutSeconds": self.timeout_at,
+            "samples": frames.len(), "p95FrameMs": frames.get(frames.len() * 95 / 100),
+            "worstFrameMs": frames.last(), "framesOver50Ms": frames.iter().filter(|&&ms| ms > 50.).count(),
+            "framesOver250Ms": frames.iter().filter(|&&ms| ms > 250.).count(),
+            "peakPendingPipelines": self.max_pending,
+        })
+    }
+}
+
+pub(crate) fn register(app: &mut App, launched_at: Instant, legacy: bool, capture_stats: bool) {
+    let render = RenderWarmup::default();
+    app.sub_app_mut(RenderApp)
+        .insert_resource(render.clone())
+        .add_systems(
+            Render,
+            render_progress
+                .in_set(RenderSystems::Render)
+                .after(bevy::render::renderer::render_system),
+        );
+    if !legacy {
+        app.insert_resource(RenderAssetBytesPerFrame::new(UPLOAD_BYTES));
+    }
+    app.insert_resource(SceneWarmup {
+        render,
+        ready_modes: [false; 2],
+        mode: 0,
+        requested: false,
+        legacy,
+        launched_at,
+        capture_stats,
+        initial_ready: false,
+        main_at: None,
+        map_at: None,
+        request_at: None,
+        gpu_at: None,
+        timeout_at: None,
+        frames: Vec::new(),
+        max_pending: 0,
+    })
+    .add_systems(Update, progress.after(cameras::update_cameras));
+}
+
+pub(crate) fn progress(
+    mut state: ResMut<SceneWarmup>,
+    director: Res<Director>,
+    map: Res<MidtownReady>,
+    assets: Res<AssetServer>,
+    meshes: Query<&Mesh3d>,
+    rigs: Query<&Motion>,
+    time: Res<Time<Real>>,
+) {
+    let now = state.launched_at.elapsed().as_secs_f64();
+    state.main_at.get_or_insert(now);
+    if state.capture_stats && !state.initial_ready && time.delta_secs() > 0. {
+        state.frames.push(time.delta_secs() * 1000.);
+    }
+    let mode = usize::from(director.focus);
+    if state.mode != mode {
+        state.mode = mode;
+        state.requested = false;
+        *state.render.0.lock().unwrap() = Work::default();
+    }
+    if state.ready_modes[mode] {
+        return;
+    }
+    if map.failed() || director.visual_audit {
+        state.initial_ready = true;
+        state.ready_modes[mode] = true;
+        return;
+    }
+    if !map.ready_for_capture(&director) {
+        return;
+    }
+    state.map_at.get_or_insert(now);
+    // Missing optional hero assets leave placeholders usable after the normal load window.
+    if director.timeline.roster_valid
+        && now - state.map_at.unwrap_or(now) < 12.
+        && rigs.iter().filter(|rig| rig.ready(&assets)).count() != SLOT_COUNT
+    {
+        return;
+    }
+    if !state.requested {
+        let mut ids: Vec<_> = meshes.iter().map(|mesh| mesh.0.id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut work = state.render.0.lock().unwrap();
+        *work = Work {
+            request: Some(Request {
+                images: map.required_images().collect(),
+                meshes: ids,
+            }),
+            ..default()
+        };
+        drop(work);
+        state.requested = true;
+        state.request_at.get_or_insert(now);
+        return;
+    }
+    let (rendered_frames, pending) = {
+        let work = state.render.0.lock().unwrap();
+        (work.rendered_frames, work.pending_pipelines)
+    };
+    state.max_pending = state.max_pending.max(pending);
+    if rendered_frames >= STABLE_FRAMES {
+        state.initial_ready = true;
+        state.ready_modes[mode] = true;
+        state.gpu_at.get_or_insert(now);
+        state.render.0.lock().unwrap().request = None;
+    } else if now - state.request_at.unwrap_or(now) >= 20. {
+        state.timeout_at.get_or_insert(now);
+        state.initial_ready = true;
+        state.ready_modes[mode] = true;
+        state.render.0.lock().unwrap().request = None;
+        warn!("Midtown render preparation timed out");
+    }
+}
+
+fn render_progress(
+    shared: Res<RenderWarmup>,
+    images: Res<RenderAssets<GpuImage>>,
+    meshes: Res<RenderAssets<RenderMesh>>,
+    pipelines: Res<PipelineCache>,
+    upload: Res<RenderAssetBytesPerFrameLimiter>,
+) {
+    let mut work = shared.0.lock().unwrap();
+    let Some(request) = work.request.as_ref() else {
+        return;
+    };
+    let inputs_ready = request.images.iter().all(|id| images.get(*id).is_some())
+        && request.meshes.iter().all(|id| meshes.get(*id).is_some());
+    let counts = (images.iter().count(), meshes.iter().count());
+    work.pending_pipelines = pipelines.waiting_pipelines().count();
+    let uploading = upload
+        .bytes_written
+        .load(std::sync::atomic::Ordering::Relaxed)
+        != 0;
+    work.rendered_frames = if inputs_ready
+        && work.pending_pipelines == 0
+        && !uploading
+        && work.previous_counts == Some(counts)
+    {
+        work.rendered_frames.saturating_add(1)
+    } else {
+        0
+    };
+    work.previous_counts = Some(counts);
+}

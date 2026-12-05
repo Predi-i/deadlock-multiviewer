@@ -35,7 +35,7 @@ pub(super) fn quad_mesh(
         (Vec3::Y, Vec3::Z, Vec3::X),
         (Vec3::X, Vec3::Y, Vec3::Z),
     ];
-    let planes = if sprite { &axes[..] } else { &axes[..2] };
+    let planes = if sprite { &axes[2..] } else { &axes[..2] };
     let strips = if segments == 1 { 1 } else { 2 };
     for &(across, along, normal) in planes {
         for segment in 0..segments {

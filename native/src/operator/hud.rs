@@ -4,7 +4,7 @@ use crate::{
     cameras::CameraBudget,
     diagnostics::stat_line,
     director::{Director, Source},
-    scene::{actors::Actor, map::MidtownReady},
+    scene::{actors::Actor, map::MidtownReady, warmup::SceneWarmup},
 };
 use bevy::diagnostic::DiagnosticsStore;
 
@@ -20,6 +20,7 @@ pub(super) fn refresh_screen(
     d: Res<Director>,
     assets: Res<AssetServer>,
     map: Res<MidtownReady>,
+    warmup: Res<SceneWarmup>,
     actors: Query<&Actor>,
     budget: Res<CameraBudget>,
     models: Query<&crate::animation::Motion>,
@@ -27,11 +28,19 @@ pub(super) fn refresh_screen(
     mut texts: Query<(&Label, &mut Text, &mut TextColor)>,
     mut bars: Query<
         (&Health, &mut Node, &mut BackgroundColor),
-        (Without<Grid>, Without<Focus>, Without<Setup>),
+        (
+            Without<Grid>,
+            Without<Focus>,
+            Without<Setup>,
+            Without<WarmupPanel>,
+        ),
     >,
     mut layout: Query<
-        (&mut Node, Option<&Focus>, Option<&Setup>),
-        (Or<(With<Grid>, With<Focus>, With<Setup>)>, Without<Health>),
+        (&mut Node, Has<Focus>, Has<Setup>, Has<WarmupPanel>),
+        (
+            Or<(With<Grid>, With<Focus>, With<Setup>, With<WarmupPanel>)>,
+            Without<Health>,
+        ),
     >,
     mut outlines: Query<
         (
@@ -49,13 +58,14 @@ pub(super) fn refresh_screen(
     for actor in &actors {
         riding[actor.slot] = actor.flags.ziplining;
     }
-    for (mut node, focus, setup) in &mut layout {
-        let visible = if setup.is_some() {
+    let preview_ready = warmup.show_preview(&d);
+    for (mut node, focus, setup, pending) in &mut layout {
+        let visible = if setup {
             d.setup_open
-        } else if focus.is_some() {
-            d.focus
+        } else if pending {
+            !preview_ready
         } else {
-            !d.focus
+            preview_ready && focus == d.focus
         };
         let target = if visible {
             Display::Flex
@@ -95,6 +105,8 @@ pub(super) fn refresh_screen(
                     && models.iter().any(|model| !model.ready(&assets))
                 {
                     "Loading hero models…".into()
+                } else if !preview_ready {
+                    "Preparing preview lighting…".into()
                 } else if let Some(match_id) = d.active_match {
                     let connected = d
                         .timeline

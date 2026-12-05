@@ -15,6 +15,7 @@ use bevy::{
 };
 
 pub(crate) fn run() -> anyhow::Result<AppExit> {
+    let launched_at = std::time::Instant::now();
     let options::Options {
         assets,
         live,
@@ -24,6 +25,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         replay_file,
         visual_audit,
         no_imported_particles,
+        legacy_startup,
         preview_distance,
         preview_atlas,
         uncapped,
@@ -165,6 +167,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
             .chain(),
     );
     scene::register(&mut app);
+    scene::warmup::register(&mut app, launched_at, legacy_startup, report.is_some());
     animation::register(&mut app);
     operator::register(&mut app);
     diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);

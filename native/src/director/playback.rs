@@ -1,9 +1,17 @@
 use super::Director;
-use crate::{ingest::Message, scene::map::MidtownReady};
+use crate::{
+    ingest::Message,
+    scene::{map::MidtownReady, warmup::SceneWarmup},
+};
 use bevy::prelude::*;
 use std::{sync::mpsc, time::Instant};
 
-pub(crate) fn read_feed(time: Res<Time>, map: Res<MidtownReady>, mut director: ResMut<Director>) {
+pub(crate) fn read_feed(
+    time: Res<Time>,
+    map: Res<MidtownReady>,
+    warmup: Option<Res<SceneWarmup>>,
+    mut director: ResMut<Director>,
+) {
     let d = &mut *director;
     d.timeline.decay_alerts(time.delta_secs());
     let mut disconnected = false;
@@ -52,5 +60,10 @@ pub(crate) fn read_feed(time: Res<Time>, map: Res<MidtownReady>, mut director: R
     if let Some(tick) = d.capture_tick {
         delta = delta.min((f64::from(tick) - d.timeline.clock).max(0.) / crate::TICKS_PER_SECOND);
     }
-    d.advance(delta, map.ready());
+    let waiting = warmup
+        .as_deref()
+        .is_some_and(SceneWarmup::hold_initial_rehearsal);
+    let starting_rehearsal = waiting && d.timeline.source == super::Source::Demo;
+    // Load the first roster and camera pose while holding the rehearsal clock.
+    d.advance(delta, map.ready() && !starting_rehearsal);
 }

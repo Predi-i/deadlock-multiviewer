@@ -45,24 +45,26 @@ Omit `--extract` to generate only the manifest. Use repeated `--extract` for the
 
 ### Build a replay render package
 
+See [Automating Source 2 effects](vfx-automation.md) for the batch coverage plan, authoring rules and native-reference workflow.
+
 Extract the roots in `tools/particle-programs.json` and pass their package to the texture exporter. `-Sources` accepts other extracted roots to try the same path without editing a catalog file. The exporter follows the entire child tree from each root and uses Source 2 Viewer to decode the original texture sheets.
 
 ```powershell
 $roots = (Get-Content tools/particle-programs.json -Raw | ConvertFrom-Json).source
 $extract = foreach ($root in $roots) { '--extract'; $root }
 cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- `
-  import-particle-effects $gameArchive $observations $package @extract
+  import-particle-effects $gameArchive $observations $package --archive $coreArchive @extract
 ./tools/export-director-particles.ps1 -Viewer $viewer -GameArchive $gameArchive `
-  -Imported $package -WorkDirectory $work -Assets $assets
+  -AdditionalArchives $coreArchive -Imported $package -WorkDirectory $work -Assets $assets
 ```
 
 At startup Director compiles a subset of the imported render graphs. Sequential rope paths use recorded positions. Muzzle bursts use the particle owner's exact same-tick `FireBullets` sample; an ambiguous pairing is left out. A moving link and a world burst carry an explicit binding because the engine defines their control-point semantics outside the graph. The Essence Bomb explosion uses its recorded world center and CP1 radius. The warning still uses the dedicated ground contour.
 
-The renderer accepts textured sprites, trails and ropes with alpha or additive blending, authored sequence frames, gradients, size and age parameters. The exporter applies the first texture input's authored channel mask, including alpha-only layers whose source RGB carries unrelated data. It derives masks using the [Source 2 Viewer SpriteCard shader reference](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/master/Renderer/Shaders/common/spritecard_channels.slang). Director uses intersecting world-space planes for these forms, resolves sprite children from the graph and retains supported rope layers. Asset preparation runs offline. The shared world updates each active effect once and the grid reduces the number of short burst particles. A full Source 2 implementation still needs exact per-particle simulation, more blend modes, projected materials, bloom passes, multi-texture inputs and official-client comparisons.
+The renderer accepts textured sprites, trails and ropes with alpha or additive blending, authored sequence frames, gradients, size and age parameters. The exporter applies the first texture input's authored channel mask, including alpha-only layers whose source RGB carries unrelated data. It derives masks using the [Source 2 Viewer SpriteCard shader reference](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/master/Renderer/Shaders/common/spritecard_channels.slang). Sprite geometry uses the authored screen, upright or ground orientation, with distance-relative fade and size limits. Trails and ropes use intersecting planes. Asset preparation runs offline. The shared world updates each active effect once and the grid reduces the number of short burst particles. A full Source 2 implementation still needs exact per-particle simulation, more blend modes, projected materials, bloom passes, multi-texture inputs and official-client comparisons.
 
 Set `DEADLOCK_PARTICLE_MANIFEST` to a new JSON path to see the loaded render layers and omitted renderer features. Set `DEADLOCK_PARTICLE_AUDIT` to a new text path to count imported meshes in each camera's visibility set. The lines contain tick, one-based slot, hex resource ID, and mesh count. Disable both diagnostics when comparing frame time. `--no-imported-particles` gives an equivalent run with the previous effect rendering paths.
 
-Match 147950421 resolved all 94 observed resource IDs against 18,043 indexed paths. Warp Stone's travel beam and caster modifier effect both create at ticks 111990 and 112855. The trace carries CP0 and CP1 world positions for each travel beam. The item's cast-delay particle also appears as an authored child of the beam. The same scan found 201 trooper muzzle flashes and 70 neutral muzzle flashes. The full report lists 12 missing texture paths in the supplied archives, including `light_glow_01.vtex` used by a Warp Stone child layer. The coverage is for particle events present in this recording. Entity-driven visuals and effects emitted only by the game client need their own evidence.
+Match 147950421 resolved all 94 observed resource IDs. Warp Stone's travel beam and caster modifier effect both create at ticks 111990 and 112855. The trace carries CP0 and CP1 world positions for each travel beam. The item's cast-delay particle also appears as an authored child of the beam. The same scan found 201 trooper muzzle flashes and 70 neutral muzzle flashes. The first report found 12 missing texture paths. Adding the installed `game/core` archive resolved all 12, including the flare texture shared by the Warp Stone child and the Essence Bomb core. The coverage is for particle events present in this recording. Entity-driven visuals and effects emitted only by the game client need their own evidence.
 
 Victor's third slot is **Aura of Suffering** (`ability_frank_painaura`). The same recording has ability events at ticks 113403 and 113821 and creates `frank_painaura_aura.vpcf` at tick 113403. This is a fixture for sustained character-bound auras. The effect graph includes model and projected ground material dependencies beyond the current particle renderer's support.
 

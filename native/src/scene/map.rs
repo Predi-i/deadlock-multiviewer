@@ -238,6 +238,10 @@ impl MidtownReady {
                 || director.visual_audit
                 || self.focus_visible)
     }
+
+    pub(super) fn required_images(&self) -> impl Iterator<Item = AssetId<Image>> + '_ {
+        self.atlas.iter().chain(&self.preview_textures).map(Handle::id)
+    }
 }
 
 pub(crate) fn check_midtown(assets: Res<AssetServer>, mut map: ResMut<MidtownReady>) {
