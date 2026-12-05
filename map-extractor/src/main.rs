@@ -7,6 +7,10 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
+mod ability_effects;
+#[path = "../../shared/source2_resource.rs"]
+mod source2_resource;
+
 fn kv_str<'a>(v: &'a KvValue, key: &str) -> Option<&'a str> {
     v.get(key).and_then(KvValue::as_string)
 }
@@ -248,6 +252,10 @@ fn avg_material_rgb(mat: &source2_model::RenderMaterial) -> [f32; 3] {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("export");
+
+    if mode == "inventory-ability-effects" {
+        return ability_effects::run(&args[2..]);
+    }
 
     let map_vpk_path = Path::new(r"E:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel\maps\dl_midtown.vpk");
     let pak_vpk_path = Path::new(r"E:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel\pak01_dir.vpk");
