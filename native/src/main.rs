@@ -14,6 +14,8 @@ mod operator;
 mod preview_map;
 mod scene;
 mod spatial;
+#[path = "../../shared/source2_resource.rs"]
+mod source2_resource;
 mod ziplines;
 
 use bevy::app::AppExit;

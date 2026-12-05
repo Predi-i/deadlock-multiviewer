@@ -1,5 +1,6 @@
 pub(crate) mod actors;
 pub(crate) mod effects;
+mod essence_bomb;
 mod links;
 pub(crate) mod map;
 pub(crate) mod objectives;
@@ -19,6 +20,7 @@ pub(crate) struct TeamGlow {
 pub(crate) fn register(app: &mut App) {
     app.add_systems(Startup, setup);
     links::register(app);
+    essence_bomb::register(app);
 }
 
 pub(crate) fn setup(
@@ -59,6 +61,7 @@ pub(crate) fn setup(
         &assets,
         &director,
     );
+    essence_bomb::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
     objectives::spawn(&mut commands, &mut meshes, &mut materials);
     commands.insert_resource(glow);
 }

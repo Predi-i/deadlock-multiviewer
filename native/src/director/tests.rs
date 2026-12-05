@@ -31,6 +31,7 @@ fn death_camera_keeps_its_own_corpse_until_base_or_respawn() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     };
     frame.players[6].hp = 0;
     director.latch(&frame);
@@ -60,6 +61,7 @@ fn melee_start_survives_the_end_of_a_short_replay_flag() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     };
     director.latch(&frame);
     frame.tick = 112472;
@@ -91,6 +93,7 @@ fn cuts_require_the_connected_match_and_a_complete_fresh_roster() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     });
     assert!(director.cut_ready());
     director.match_text = "43".into();
@@ -116,6 +119,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     });
     assert!(!director.timeline.roster_valid);
     let mut roster = players();
@@ -126,6 +130,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     });
     assert!(!director.timeline.roster_valid);
 }
@@ -139,6 +144,7 @@ fn cuts_disarm_on_player_replacement_even_with_all_slots_present() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     });
     director.arm_current_roster();
     let mut roster = players();
@@ -149,6 +155,7 @@ fn cuts_disarm_on_player_replacement_even_with_all_slots_present() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     });
     assert!(director.timeline.roster_valid);
     assert!(!director.cut.armed);
@@ -162,6 +169,7 @@ fn cut_checks_the_roster_at_every_tick_between_rendered_frames() {
         effects: Vec::new(),
         objectives: Vec::new(),
         links: Vec::new(),
+        world_effects: Vec::new(),
     };
     let mut substitute = players();
     substitute[5].name = "Substitute".into();

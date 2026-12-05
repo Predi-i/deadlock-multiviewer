@@ -18,9 +18,39 @@ Resource names and gameplay properties below were checked against [Valve's game 
 | `scene/effects` | Evaluate shared projectile, aura, link, attachment and impact behavior. Pool render resources and provide bounds and render data to the cameras. The scene animator exposes world-space attachment transforms from the current rig pose. |
 | `diagnostics` | Measure per-effect coverage and cost. Capture matching ticks and record whether a parameter was observed, reconstructed or unavailable. |
 
-Use recorded values first. Derive a value only when the necessary inputs and game-revision rules are available. An effect that can identify its caster but lacks a trustworthy target can still show its cast cue. A late position update should correct a projectile within its active lifetime. A destroy or release closes that lifetime, including when a later particle reuses the same index. On replay seek, restore the active instances and age them to the new tick. Where exact state is unavailable, choose a bounded visual fallback documented in the recipe.
+Use recorded values first. Derive a value only when the necessary inputs and game-revision rules are available. An effect that can identify its caster but lacks a trustworthy target can still show its cast cue. A late position update should correct a projectile within its active lifetime. Destroy stops the tracked instance. Release frees the network index. Authored one-shots may finish playing after release as independent lifetimes. On replay seek, restore the active instances and age them to the new tick. Where exact state is unavailable, choose a bounded visual fallback documented in the recipe.
 
 Import supported `.vpcf` components offline from the installed game. Resolve child definitions, materials, textures, meshes, flipbooks and control-point usages. Implement the supported emitter, sprite, ribbon, mesh, curve and blend operations as reusable code. Require the importer to identify unsupported operations so a recipe can receive a limited approximation and a reference check. Keep custom Rust for genuinely new behaviors such as chained bounces or branching links. Start with internal data structures and local fixtures.
+
+## Automating coverage
+
+The [ability inventory](../map-extractor/src/ability_effects.rs) reads the installed archive without changing it:
+
+```powershell
+cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- inventory-ability-effects $gameArchive ability_blood_bomb ability_life_drain
+```
+
+Omit the ability names to inventory every `ability_` definition. The December 5 test archive yielded 297 entries, 280 with direct asset references, and a dependency graph of 5,969 distinct assets. One particle definition was absent in the full scan. This measures discoverability, including shared and preview effects. Runtime coverage requires an observed binding, executable operators and a checked replay. The combined Blood Bomb and Life Drain inventory resolved 139 asset paths. The detailed report includes the canonical MurmurHash64B resource IDs, verified against an installed RERL reference and the broadcast particle messages.
+
+1. **Compile authored data offline.** Walk ability fields and the transitive VPCF and material graph. Preserve the field that referenced each asset and distinguish cast previews from in-world warnings. Parse operator classes, providers, curves, render states, model dependencies and control-point reads. Compute a support report through all child systems and retain build provenance. Use ValveResourceFormat's particle parser and operator implementations as a reference for semantics and preview comparisons. The inventory implemented here is the discovery step.
+2. **Capture replay evidence independently.** Index casts, projectile entity changes and particle messages by lifetime. Preserve position, velocity, rotations, attachment handles, control-point values, start and stop ticks, and explicit impact events. Generate traces and candidate resource bindings automatically from repeated casts. Promote a binding when verified archive IDs or independent trace evidence establish it. Treat coincident combat particles and intermittent UI events as ambiguous. Record whether each dependency was observed, reconstructed or unavailable.
+3. **Share the runtime.** Evaluate model or sprite projectiles, surface warnings, impacts, persistent decals, beams and auras once per world. Lower common operator and provider combinations into reusable evaluators and renderer batches. Define a new evaluator when an operator or game interaction earns its reuse across assets. Keep CP semantics, trigger selection, units and optional visual branches in declarative recipes. A build revision with more operator coverage should improve every dependent ability.
+4. **Gate visual variants and release by evidence.** Prefer a recorded spawned puddle or its particle lifetime. Derive a gameplay upgrade branch only when the replay reliably exposes the upgrade and the corresponding rules. Track radius scaling separately from lifetime, opacity and particle density. Test unupgraded and upgraded casts, simultaneous instances, interrupted casts, seek, loop, and entity ID reuse. Use verified captures to detect missing projectile, warning, explosion and residue phases. Keep unknown branches visible in the coverage report.
+
+### Essence Bomb as the compiler fixture
+
+`ability_blood_bomb` provides distinct inputs for the projectile, in-world warning, explosion and spilled blood:
+
+| Phase | Authored input | Replay input |
+| --- | --- | --- |
+| Flight | `ghost_blood_bomb_projectile.vpcf`, projectile speed and behavior | Projectile transform and its impact or detach. Use a short predicted arc only while packets do not supply a better sample. |
+| Ground warning | `ghost_blood_bomb_warning.vpcf`, 0.8 s arming duration, 7 m base radius, `ETechRadius` and +2 m from the second upgrade | Resolve the surface and prefer the warning's observed center, radius and lifetime. Use a verified build-specific radius derivation when the necessary stats are present. |
+| Explosion | `ghost_blood_bomb_explode.vpcf` and its model, gas, light, edge and projected-material children | Emit a single impact on recorded detonation. The flight entity disappearing alone is insufficient to identify an explosion. |
+| Residue | `ghost_blood_bomb_spilled_blood.vpcf` gets its branch from `BloodSpillDuration`. The last upgrade grants six seconds in the inspected archive. | Follow the recorded area and lifetime. The replay's damage events remain the source of truth for who got hurt. |
+
+Match 147950421 records casts at ticks 112141, 112597 and 113909. The caster-owned particle at each cast tick hashes to the authored self-damage effect. The projectile itself is a `CCitadel_Projectile_BloodBomb` entity with replicated transforms. The three warning and explosion pairs are 112196 → 112247, 112605 → 112656 and 113924 → 113975. Warning CP2 and explosion or residue CP1 carry a radius of 460.63 Source inches in these casts. Warning and explosion immediately release their indices. The first two residue instances receive Destroy 384 ticks after the explosion.
+
+The Director now interpolates the recorded projectile entity, shows its authored mine model, draws the warning with its authored rope texture, uses an original gas sprite for the explosion and uses the residue material's texture on a ground plane. The renderer implements a subset of the original particle graph. Dynamic projected materials, full animated children, terrain conformance, sounds and official-client parity remain open. The runtime displays the residue when the replay sends the residue resource, so the visual branch follows the actual match upgrade without reconstructing the player's build.
 
 ## The first three recipes
 

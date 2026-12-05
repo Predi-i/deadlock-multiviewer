@@ -1,4 +1,5 @@
 pub(super) mod entities;
+mod essence_bomb;
 pub(super) mod events;
 mod particles;
 
@@ -20,6 +21,7 @@ use haste::{
     parser::{Context, Visitor},
 };
 use particles::{PARTICLE_MANAGER, ParticleLinks};
+use prost::Message as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
@@ -64,6 +66,7 @@ pub(super) struct MatchVisitor {
     pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
     particle_links: ParticleLinks,
+    essence_bombs: essence_bomb::EssenceBombs,
     last_tick: Option<i32>,
 }
 
@@ -77,14 +80,16 @@ impl MatchVisitor {
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
             particle_links: ParticleLinks::default(),
+            essence_bombs: essence_bomb::EssenceBombs::default(),
             last_tick: None,
         }
     }
 }
 
 impl Visitor for MatchVisitor {
-    fn on_entity(&mut self, _: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
+    fn on_entity(&mut self, ctx: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
         if delta != DeltaHeader::UPDATE {
+            self.essence_bombs.entity(ctx.tick(), delta, entity);
             let idx = entity.index();
             if delta == DeltaHeader::DELETE {
                 self.particle_links.entity_deleted(idx);
@@ -109,7 +114,10 @@ impl Visitor for MatchVisitor {
     fn on_packet(&mut self, ctx: &Context, kind: u32, data: &[u8]) -> Result<()> {
         let tick = ctx.tick();
         if kind == PARTICLE_MANAGER {
-            self.particle_links.packet(tick, data);
+            if let Ok(packet) = particles::ParticleMessage::decode(data) {
+                self.essence_bombs.apply(tick, &packet);
+                self.particle_links.apply(tick, packet);
+            }
             return Ok(());
         }
         let effect = match kind {
@@ -202,6 +210,7 @@ impl Visitor for MatchVisitor {
                 effects: std::mem::take(&mut self.effects),
                 objectives,
                 links: self.particle_links.sample(entities, &self.pawn_handles),
+                world_effects: self.essence_bombs.sample(tick, entities),
             };
             if !self.sink.push(frame) {
                 bail!("Live input stopped");

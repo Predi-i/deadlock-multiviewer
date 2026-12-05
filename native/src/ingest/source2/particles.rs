@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use haste::{entities::EntityContainer, valveprotos::common::CMsgVector};
+#[cfg(test)]
 use prost::Message as _;
 
 use super::entities::{PAWN, entity_index, pawn_position};
@@ -10,16 +11,18 @@ pub(super) const PARTICLE_MANAGER: u32 = 145;
 
 // Match 147950421 calls ability_life_drain as this resource creates instance
 // 84005. Its first two entity bindings match the authored beam and damage event.
-const LIFE_DRAIN_RESOURCE: u64 = 0x1b51_ddd9_4e1f_0c48;
+const LIFE_DRAIN_RESOURCE: u64 = crate::source2_resource::resource_id(
+    "particles/abilities/ghost/ghost_life_drain.vpcf",
+);
 
 #[derive(prost::Message)]
-struct ParticleMessage {
+pub(super) struct ParticleMessage {
     #[prost(int32, tag = "1")]
-    kind: i32,
+    pub(super) kind: i32,
     #[prost(uint32, optional, tag = "2")]
-    index: Option<u32>,
+    pub(super) index: Option<u32>,
     #[prost(message, optional, tag = "4")]
-    create: Option<Create>,
+    pub(super) create: Option<Create>,
     #[prost(message, optional, tag = "6")]
     destroy_involving: Option<DestroyInvolving>,
     #[prost(message, optional, tag = "12")]
@@ -29,13 +32,13 @@ struct ParticleMessage {
     #[prost(message, optional, tag = "26")]
     destroy_named: Option<DestroyNamed>,
     #[prost(message, optional, tag = "30")]
-    transform: Option<ControlPointTransform>,
+    pub(super) transform: Option<ControlPointTransform>,
 }
 
 #[derive(prost::Message)]
-struct Create {
+pub(super) struct Create {
     #[prost(fixed64, tag = "1")]
-    resource: u64,
+    pub(super) resource: u64,
     #[prost(uint32, optional, tag = "3")]
     owner: Option<u32>,
 }
@@ -71,11 +74,11 @@ struct DestroyNamed {
 }
 
 #[derive(prost::Message)]
-struct ControlPointTransform {
+pub(super) struct ControlPointTransform {
     #[prost(int32, tag = "1")]
-    point: i32,
+    pub(super) point: i32,
     #[prost(message, optional, tag = "2")]
-    position: Option<CMsgVector>,
+    pub(super) position: Option<CMsgVector>,
 }
 
 struct ActiveLink {
@@ -144,10 +147,15 @@ impl Binding {
 pub(super) struct ParticleLinks(BTreeMap<u32, ActiveLink>);
 
 impl ParticleLinks {
-    pub(super) fn packet(&mut self, tick: i32, data: &[u8]) {
+    #[cfg(test)]
+    fn packet(&mut self, tick: i32, data: &[u8]) {
         let Ok(packet) = ParticleMessage::decode(data) else {
             return;
         };
+        self.apply(tick, packet);
+    }
+
+    pub(super) fn apply(&mut self, tick: i32, packet: ParticleMessage) {
         match packet.kind {
             0 => {
                 let Some(index) = packet.index else { return };

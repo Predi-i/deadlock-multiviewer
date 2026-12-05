@@ -293,6 +293,7 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
             effects,
             objectives: Vec::new(),
             links: Vec::new(),
+            world_effects: Vec::new(),
         });
     }
     Ok(replay)
@@ -301,6 +302,45 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn essence_bomb_replays_the_projectile_warning_explosion_and_residue() {
+        use crate::match_state::world_effects::WorldEffectKind as Kind;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !path.is_file() {
+            return;
+        }
+        let frames = replay_frames(&path).unwrap();
+        let has = |tick, kind, start| {
+            frames
+                .iter()
+                .find(|frame| frame.tick == tick)
+                .unwrap()
+                .world_effects
+                .iter()
+                .find(|effect| effect.kind == kind && effect.start_tick == start)
+        };
+        for (cast, impact, burst) in [
+            (112141, 112196, 112247),
+            (112597, 112605, 112656),
+            (113909, 113924, 113975),
+        ] {
+            let launch = has(cast, Kind::EssenceBomb, cast).unwrap();
+            let flight = has(cast + 4, Kind::EssenceBomb, cast).unwrap();
+            assert_ne!(launch.position, flight.position);
+            assert!(has(impact - 1, Kind::Warning, impact).is_none());
+            let warning = has(impact, Kind::Warning, impact).unwrap();
+            assert!((warning.radius - 460.62988).abs() < 0.01);
+            assert!(has(burst - 1, Kind::Warning, impact).is_some());
+            assert!(has(burst, Kind::Warning, impact).is_none());
+            assert!(has(burst, Kind::EssenceBomb, cast).is_none());
+            assert!(has(burst, Kind::Explosion, burst).is_some());
+            let residue = has(burst, Kind::Residue, burst).unwrap();
+            assert!((residue.radius - warning.radius).abs() < 0.01);
+        }
+        assert!(has(112630, Kind::Residue, 112247).is_some());
+        assert!(has(112631, Kind::Residue, 112247).is_none());
+    }
 
     #[test]
     fn life_drain_tracks_the_recorded_neutral_target_and_rewinds() {
