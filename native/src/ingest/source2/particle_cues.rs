@@ -255,6 +255,7 @@ mod tests {
                     y: Some(30.),
                     ..Default::default()
                 }),
+                orientation: None,
             });
             packet
         };

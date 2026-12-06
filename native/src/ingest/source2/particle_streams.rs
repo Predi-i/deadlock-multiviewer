@@ -3,6 +3,7 @@ mod points;
 #[cfg(test)]
 mod tests;
 
+use bevy::math::{Quat, Vec3};
 use std::collections::{BTreeMap, HashMap};
 
 use self::{
@@ -10,7 +11,10 @@ use self::{
     points::{Point, WORLD_ORIGIN, position},
 };
 use super::{entities::entity_index, particles::ParticleMessage};
-use crate::{content::particle_programs::StreamPlans, match_state::particles::ParticleCue};
+use crate::{
+    content::particle_programs::{PointTransform, StreamPlans},
+    match_state::particles::ParticleCue,
+};
 
 struct Instance {
     resource: u64,
@@ -19,6 +23,7 @@ struct Instance {
     owner: Option<u32>,
     world_origin: bool,
     points: BTreeMap<u8, Point>,
+    rotations: BTreeMap<u8, Quat>,
     layers: Vec<LayerState>,
     visible: bool,
     stopped: bool,
@@ -48,10 +53,13 @@ impl Instance {
         output: &mut Vec<ParticleCue>,
     ) {
         let elapsed = (i64::from(tick) - i64::from(self.created)) as f32;
-        let mut points = [None; 64];
+        let mut points = [PointTransform::default(); 64];
         if !self.stopped {
             for (&index, point) in &mut self.points {
-                points[index as usize] = point.resolve(origin);
+                points[index as usize].position = point.resolve(origin).map(Vec3::from_array);
+            }
+            for (&index, &rotation) in &self.rotations {
+                points[index as usize].rotation = rotation;
             }
         }
         let context = layer::Step {
@@ -126,7 +134,7 @@ impl ParticleStreams {
                     return;
                 };
                 let world_origin = create.attach_type == Some(WORLD_ORIGIN);
-                let layers = plan.iter().copied().map(LayerState::new).collect();
+                let layers = plan.iter().cloned().map(LayerState::new).collect();
                 self.indexed.insert(
                     index,
                     Instance {
@@ -139,6 +147,7 @@ impl ParticleStreams {
                             .into_iter()
                             .map(|point| (0, point))
                             .collect(),
+                        rotations: BTreeMap::new(),
                         layers,
                         visible: true,
                         stopped: false,
@@ -168,6 +177,7 @@ impl ParticleStreams {
                             && (0..64).contains(&bind.point)
                         {
                             let point = bind.point as u8;
+                            instance.rotations.remove(&point);
                             if let Some(anchor) =
                                 Point::attached(bind.attach_type, bind.handle, bind.fallback)
                             {
@@ -188,11 +198,18 @@ impl ParticleStreams {
                     27 => {
                         if let Some(update) = &packet.transform
                             && (0..64).contains(&update.point)
-                            && let Some(origin) = update.position.and_then(position)
                         {
-                            instance
-                                .points
-                                .insert(update.point as u8, Point::World(origin));
+                            let point = update.point as u8;
+                            if let Some(origin) = update.position.and_then(position) {
+                                instance.points.insert(point, Point::World(origin));
+                            }
+                            if let Some(q) = &update.orientation {
+                                let q = Quat::from_xyzw(q.x(), q.y(), q.z(), q.w());
+                                let length = q.length_squared();
+                                if length.is_finite() && length > f32::MIN_POSITIVE {
+                                    instance.rotations.insert(point, q.normalize());
+                                }
+                            }
                         }
                     }
                     _ => {}

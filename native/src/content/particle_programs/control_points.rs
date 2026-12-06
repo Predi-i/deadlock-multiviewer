@@ -1,0 +1,234 @@
+use bevy::math::{Quat, Vec3};
+use serde_json::Value;
+use std::sync::Arc;
+
+use super::{
+    enabled_ops,
+    streaming::{literal, point, vector},
+};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PointTransform {
+    pub(crate) position: Option<Vec3>,
+    pub(crate) rotation: Quat,
+}
+
+#[derive(Clone, Copy)]
+enum Scalar {
+    Literal(f32),
+    Component(u8, usize),
+}
+
+impl Scalar {
+    fn read(value: &Value) -> Option<Self> {
+        if value["m_nType"] == "PF_TYPE_CONTROL_POINT_COMPONENT" {
+            if value["m_nMapType"]
+                .as_str()
+                .is_some_and(|mode| mode != "PF_MAP_TYPE_DIRECT")
+            {
+                return None;
+            }
+            let cp = point(value["m_nControlPoint"].as_i64().unwrap_or(0))?;
+            let axis = value["m_nVectorComponent"].as_u64().unwrap_or(0) as usize;
+            return (axis < 3).then_some(Self::Component(cp, axis));
+        }
+        literal(value, 0.).map(Self::Literal)
+    }
+
+    fn get(self, points: &[PointTransform; 64]) -> Option<f32> {
+        match self {
+            Self::Literal(value) => Some(value),
+            Self::Component(cp, axis) => Some(points[usize::from(cp)].position?[axis]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Vector {
+    Literal(Vec3),
+    ScaledPoint(u8, Vec3),
+    Components([Scalar; 3]),
+}
+
+impl Vector {
+    fn read(value: &Value) -> Option<Self> {
+        if value.is_null() {
+            return Some(Self::Literal(Vec3::new(128., 0., 0.)));
+        }
+        match value["m_nType"].as_str() {
+            Some("PVEC_TYPE_FLOAT_COMPONENTS") => Some(Self::Components([
+                Scalar::read(&value["m_FloatComponentX"])?,
+                Scalar::read(&value["m_FloatComponentY"])?,
+                Scalar::read(&value["m_FloatComponentZ"])?,
+            ])),
+            Some("PVEC_TYPE_CP_VALUE") => {
+                let cp = point(value["m_nControlPoint"].as_i64().unwrap_or(0))?;
+                let scale = if value["m_vCPValueScale"].is_null() {
+                    Vec3::ONE
+                } else {
+                    Vec3::from_array(vector(&value["m_vCPValueScale"])?)
+                };
+                Some(Self::ScaledPoint(cp, scale))
+            }
+            _ => Some(Self::Literal(Vec3::from_array(vector(value)?))),
+        }
+    }
+
+    fn get(self, points: &[PointTransform; 64]) -> Option<Vec3> {
+        match self {
+            Self::Literal(value) => Some(value),
+            Self::ScaledPoint(cp, scale) => Some(points[usize::from(cp)].position? * scale),
+            Self::Components([x, y, z]) => {
+                Some(Vec3::new(x.get(points)?, y.get(points)?, z.get(points)?))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ControlWrite {
+    output: u8,
+    input: Option<(u8, bool)>,
+    value: Vector,
+    starts_at: f32,
+    once: bool,
+}
+
+impl ControlWrite {
+    pub(crate) fn apply(
+        self,
+        elapsed: f32,
+        points: &mut [PointTransform; 64],
+        once: &mut Option<Vec3>,
+    ) {
+        if elapsed < self.starts_at {
+            return;
+        }
+        let position = if let Some(position) = *once {
+            Some(position)
+        } else {
+            self.position(points)
+                .filter(|position| position.is_finite())
+        };
+        if self.once {
+            *once = position;
+        }
+        points[usize::from(self.output)].position = position;
+    }
+
+    fn position(self, points: &[PointTransform; 64]) -> Option<Vec3> {
+        let value = self.value.get(points)?;
+        let Some((cp, oriented)) = self.input else {
+            return Some(value);
+        };
+        let input = points[usize::from(cp)];
+        Some(
+            input.position?
+                + if oriented {
+                    input.rotation * value
+                } else {
+                    value
+                },
+        )
+    }
+}
+
+pub(super) fn compile(
+    graph: &Value,
+    starts_at: f32,
+    inherited: Arc<[ControlWrite]>,
+) -> Result<Arc<[ControlWrite]>, String> {
+    let mut operators = enabled_ops(graph, "m_PreEmissionOperators").peekable();
+    if operators.peek().is_none() {
+        return Ok(inherited);
+    }
+    let mut writes = inherited.to_vec();
+    for op in operators {
+        let class = op["_class"]
+            .as_str()
+            .unwrap_or("unknown pre-emission operator");
+        if class != "C_OP_SetSingleControlPointPosition" {
+            return Err(format!("unsupported pre-emission operator {class}"));
+        }
+        let write = compile_single(op, starts_at)
+            .ok_or_else(|| format!("unsupported control-point inputs for {class}"))?;
+        writes.push(write);
+    }
+    Ok(writes.into())
+}
+
+fn compile_single(op: &Value, starts_at: f32) -> Option<ControlWrite> {
+    // Time-windowed operators need evaluation of the collection's authored time providers.
+    if op.as_object()?.keys().any(|key| key.starts_with("m_flOp")) {
+        return None;
+    }
+    let transform = &op["m_transformInput"];
+    let input = match transform["m_nType"].as_str() {
+        Some("PT_TYPE_INVALID") => None,
+        None | Some("PT_TYPE_CONTROL_POINT") if transform.is_null() || transform.is_object() => {
+            Some((
+                point(transform["m_nControlPoint"].as_i64().unwrap_or(0))?,
+                transform["m_bUseOrientation"] != false,
+            ))
+        }
+        _ => return None,
+    };
+    Some(ControlWrite {
+        output: point(op["m_nCP1"].as_i64().unwrap_or(1))?,
+        input,
+        value: Vector::read(&op["m_vecCP1Pos"])?,
+        starts_at,
+        once: op["m_bSetOnce"] == true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn authored_point_writes_follow_order_rotation_and_collection_start() {
+        let parent = json!({"m_PreEmissionOperators": [{
+            "_class": "C_OP_SetSingleControlPointPosition", "m_nCP1": 1,
+            "m_vecCP1Pos": [3., 0., 0.], "m_bSetOnce": true
+        }]});
+        let child = json!({"m_PreEmissionOperators": [{
+            "_class": "C_OP_SetSingleControlPointPosition", "m_nCP1": 2,
+            "m_transformInput": {"m_nType": "PT_TYPE_INVALID"},
+            "m_vecCP1Pos": {"m_nType": "PVEC_TYPE_CP_VALUE", "m_nControlPoint": 1,
+                "m_vCPValueScale": [2., 2., 2.]}
+        }]});
+        let writes = compile(&child, 2., compile(&parent, 0., Arc::from([])).unwrap()).unwrap();
+        let mut once = [None; 2];
+        let mut points = [PointTransform::default(); 64];
+        for (write, once) in writes.iter().zip(&mut once) {
+            write.apply(0., &mut points, once);
+        }
+        assert!(points[1].position.is_none());
+
+        points[0].position = Some(Vec3::new(10., 20., 0.));
+        points[0].rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        for (write, once) in writes.iter().zip(&mut once) {
+            write.apply(1., &mut points, once);
+        }
+        assert!(
+            points[1]
+                .position
+                .unwrap()
+                .abs_diff_eq(Vec3::new(10., 23., 0.), 1e-5)
+        );
+        assert!(points[2].position.is_none());
+
+        points[0].position = Some(Vec3::ZERO);
+        for (write, once) in writes.iter().zip(&mut once) {
+            write.apply(2., &mut points, once);
+        }
+        assert!(
+            points[2]
+                .position
+                .unwrap()
+                .abs_diff_eq(Vec3::new(20., 46., 0.), 1e-5)
+        );
+    }
+}

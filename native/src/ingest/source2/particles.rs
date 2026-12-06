@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
-use haste::{entities::EntityContainer, valveprotos::common::CMsgVector};
+use haste::{
+    entities::EntityContainer,
+    valveprotos::common::{CMsgQuaternion, CMsgVector},
+};
 #[cfg(test)]
 use prost::Message as _;
 
@@ -94,6 +97,8 @@ pub(super) struct ControlPointTransform {
     pub(super) point: i32,
     #[prost(message, optional, tag = "2")]
     pub(super) position: Option<CMsgVector>,
+    #[prost(message, optional, tag = "3")]
+    pub(super) orientation: Option<CMsgQuaternion>,
 }
 
 struct ActiveLink {

@@ -1,7 +1,10 @@
+mod control_points;
 mod rope;
 mod streaming;
+mod texture_inputs;
 mod world;
 
+pub(crate) use control_points::{ControlWrite, PointTransform};
 pub(crate) use rope::RopeProfile;
 pub(crate) use streaming::{Emission, StreamLayer, StreamPlans, StreamShape};
 
@@ -12,6 +15,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
+    sync::Arc,
 };
 
 pub(crate) const PACK: &str = "combat/particles";
@@ -240,31 +244,43 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
             Trigger::World
         }
     });
-    let mut pending = VecDeque::from([(entry.source.clone(), 0., root, true)]);
+    let mut pending = VecDeque::from([(
+        entry.source.clone(),
+        0.,
+        root,
+        true,
+        Arc::<[ControlWrite]>::from([]),
+    )]);
     let mut visited = BTreeSet::new();
     let mut layers = Vec::new();
     let mut streams = Vec::new();
     let mut unsupported = BTreeSet::new();
-    while let Some((path, delay, data, root)) = pending.pop_front() {
+    while let Some((path, delay, data, root, inherited_writes)) = pending.pop_front() {
         if !visited.insert(path.clone()) {
             continue;
         }
-        if trigger == Trigger::World
-            && (data["m_bScreenSpaceEffect"] == true
-                || enabled_ops(&data, "m_PreEmissionOperators")
-                    .next()
-                    .is_some())
-        {
-            unsupported.insert(format!(
-                "{path}: requires a screen or control-point evaluator"
-            ));
+        if trigger == Trigger::World && data["m_bScreenSpaceEffect"] == true {
+            unsupported.insert(format!("{path}: screen-space effect"));
             continue;
         }
+        let writes = if trigger == Trigger::World {
+            match control_points::compile(&data, delay * TICKS_PER_SECOND as f32, inherited_writes)
+            {
+                Ok(writes) => writes,
+                Err(reason) => {
+                    unsupported.insert(format!("{path}: {reason}"));
+                    continue;
+                }
+            }
+        } else {
+            inherited_writes
+        };
         let path_binding = path_points(&data);
         let point_burst = ops(&data, "m_Initializers")
             .iter()
             .any(|op| op["_class"] == "C_INIT_CreateWithinSphereTransform");
-        let world_sprite = trigger == Trigger::World && world::supports_world_sprite(&data);
+        let world_sprite =
+            trigger == Trigger::World && writes.is_empty() && world::supports_world_sprite(&data);
         for (index, renderer) in ops(&data, "m_Renderers").iter().enumerate() {
             let class = renderer["_class"].as_str().unwrap_or("unknown renderer");
             if renderer["m_bDisableOperator"] == true {
@@ -304,25 +320,18 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                     continue;
                 }
             };
-            let texture_inputs = ops(renderer, "m_vecTexturesInput");
-            let Some(texture) = texture_inputs
-                .iter()
-                .find_map(|input| input["m_hTexture"].as_str())
-            else {
-                unsupported.insert(format!("{path}#{index}: untextured renderer"));
-                continue;
-            };
-            if texture_inputs
-                .iter()
-                .filter(|input| input["m_hTexture"].is_string())
-                .count()
-                > 1
-            {
-                unsupported.insert(format!("{path}#{index}: secondary texture inputs"));
-                if trigger == Trigger::World {
+            let texture = match texture_inputs::select(renderer, trigger) {
+                Ok((texture, warning)) => {
+                    if let Some(warning) = warning {
+                        unsupported.insert(format!("{path}#{index}: {warning}"));
+                    }
+                    texture
+                }
+                Err(reason) => {
+                    unsupported.insert(format!("{path}#{index}: {reason}"));
                     continue;
                 }
-            }
+            };
             match compile_layer(
                 package,
                 &data,
@@ -350,6 +359,7 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                             // World-origin bursts already have a legacy cue. The stream
                             // handles that same graph only when it is entity-attached.
                             attached_only: legacy_world,
+                            writes: writes.clone(),
                         });
                     }
                     layers.push(layer);
@@ -380,6 +390,7 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                         delay + number(&child["m_flDelay"], 0.).max(0.),
                         data,
                         false,
+                        writes.clone(),
                     )),
                     Err(error) => {
                         unsupported.insert(format!("{name}: {error:#}"));
@@ -465,7 +476,7 @@ fn compile_layer(
         .find(|op| op["_class"] == "C_INIT_RandomSequence");
     let input = ops(renderer, "m_vecTexturesInput")
         .iter()
-        .find(|input| input["m_hTexture"] == texture)
+        .find(|input| input["m_bEnabled"] != false && input["m_hTexture"] == texture)
         .unwrap_or(&Value::Null);
     let mask_suffix = match input["m_nTextureChannels"]
         .as_str()

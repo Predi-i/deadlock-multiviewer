@@ -21,6 +21,7 @@ fn stream(shape: StreamShape, duration: Option<f32>) -> ParticleStreams {
                 lifetime: 4.,
                 max_live: 32,
                 attached_only: false,
+                writes: Default::default(),
             }]
             .into(),
         )]

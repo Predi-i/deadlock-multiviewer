@@ -309,6 +309,49 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
 #[cfg(test)]
 mod tests {
     #[test]
+    fn abrams_muzzle_keeps_authored_shot_layers_without_an_unmasked_noise_card() {
+        use crate::{
+            content::particle_programs::{Catalog, PACK},
+            match_state::particles::Placement,
+            source2_resource::resource_id,
+        };
+        use std::path::Path;
+
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let replay = assets.join("demo/broadcast.bin");
+        if !replay.is_file() || !assets.join(PACK).join("catalog.json").is_file() {
+            return;
+        }
+        let catalog = Catalog::load(&assets).unwrap();
+        let muzzle = resource_id("particles/weapon_fx/bull/bull_muzzle_flash.vpcf");
+        let layers = &catalog.0[&muzzle].layers;
+        for texture in ["/sparks/", "/smoke1/", "/glows/"] {
+            assert!(layers.iter().any(|layer| {
+                layer
+                    .textures
+                    .iter()
+                    .flatten()
+                    .any(|path| path.contains(texture))
+            }));
+        }
+        assert!(layers.iter().all(|layer| {
+            layer
+                .textures
+                .iter()
+                .flatten()
+                .all(|path| !path.contains("noise_voronoi_tiled_trans"))
+        }));
+
+        let frames = super::replay_with_particles(&replay, catalog.plans()).unwrap();
+        let frame = frames.iter().find(|frame| frame.tick == 112344).unwrap();
+        assert!(frame.particles.iter().any(|cue| {
+            cue.resource == muzzle
+                && cue.start_tick == 112343
+                && matches!(cue.placement, Placement::Shot { .. })
+        }));
+    }
+
+    #[test]
     fn imported_particles_match_recorded_warp_and_npc_shots() {
         use crate::{
             content::particle_programs::{FeedTrigger, Plan},

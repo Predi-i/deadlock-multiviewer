@@ -1,11 +1,11 @@
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{TICKS_PER_SECOND, enabled_ops, path_points};
+use super::{ControlWrite, TICKS_PER_SECOND, enabled_ops, path_points};
 
 pub(crate) type StreamPlans = BTreeMap<u64, Arc<[StreamLayer]>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct StreamLayer {
     pub(crate) layer: usize,
     pub(crate) shape: StreamShape,
@@ -14,6 +14,7 @@ pub(crate) struct StreamLayer {
     pub(crate) lifetime: f32,
     pub(crate) max_live: u32,
     pub(crate) attached_only: bool,
+    pub(crate) writes: Arc<[ControlWrite]>,
 }
 
 #[derive(Clone, Copy)]
@@ -215,11 +216,11 @@ fn transform(value: &Value) -> Option<u8> {
     None
 }
 
-fn point(value: i64) -> Option<u8> {
+pub(super) fn point(value: i64) -> Option<u8> {
     (0..64).contains(&value).then_some(value as u8)
 }
 
-fn literal(value: &Value, default: f32) -> Option<f32> {
+pub(super) fn literal(value: &Value, default: f32) -> Option<f32> {
     if value.is_null() {
         return Some(default);
     }
@@ -234,7 +235,7 @@ fn literal(value: &Value, default: f32) -> Option<f32> {
         .filter(|number| number.is_finite())
 }
 
-fn vector(value: &Value) -> Option<[f32; 3]> {
+pub(super) fn vector(value: &Value) -> Option<[f32; 3]> {
     if value.is_null() {
         return Some([0.; 3]);
     }

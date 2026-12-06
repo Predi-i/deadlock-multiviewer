@@ -1,14 +1,15 @@
+use bevy::math::Vec3;
 use std::collections::VecDeque;
 
 use crate::{
-    content::particle_programs::{Emission, StreamLayer, StreamShape},
+    content::particle_programs::{Emission, PointTransform, StreamLayer, StreamShape},
     match_state::particles::{ParticleCue, Placement},
 };
 
 pub(super) struct Step<'a> {
     pub(super) tick: i32,
     pub(super) elapsed: f32,
-    pub(super) points: &'a [Option<[f32; 3]>; 64],
+    pub(super) points: &'a [PointTransform; 64],
     pub(super) resource: u64,
     pub(super) index: u32,
     pub(super) stopped: bool,
@@ -32,10 +33,12 @@ pub(super) struct LayerState {
     last_origin: Option<[f32; 3]>,
     last_rope: Option<[[f32; 3]; 2]>,
     rope_stop_tick: Option<i32>,
+    initial_writes: Vec<Option<Vec3>>,
 }
 
 impl LayerState {
     pub(super) fn new(spec: StreamLayer) -> Self {
+        let initial_writes = vec![None; spec.writes.len()];
         Self {
             spec,
             produced: 0,
@@ -44,6 +47,7 @@ impl LayerState {
             last_origin: None,
             last_rope: None,
             rope_stop_tick: None,
+            initial_writes,
         }
     }
 
@@ -54,6 +58,16 @@ impl LayerState {
         if self.spec.attached_only && step.world_origin {
             return allowed && age < self.spec.lifetime;
         }
+        let mut updated;
+        let points = if allowed && !self.spec.writes.is_empty() {
+            updated = *step.points;
+            for (write, once) in self.spec.writes.iter().zip(&mut self.initial_writes) {
+                write.apply(step.elapsed, &mut updated, once);
+            }
+            &updated
+        } else {
+            step.points
+        };
         if age < 0. {
             return allowed;
         }
@@ -64,8 +78,9 @@ impl LayerState {
                 offset,
                 locked,
             } => {
-                let origin = step.points[point as usize]
-                    .map(|p| std::array::from_fn(|axis| p[axis] + offset[axis]));
+                let origin = points[point as usize]
+                    .position
+                    .map(|p| (p + Vec3::from_array(offset)).to_array());
                 if origin.is_some() {
                     self.last_origin = origin;
                 }
@@ -131,9 +146,10 @@ impl LayerState {
                     }
                 };
                 let endpoints = if allowed {
-                    let endpoints = step.points[from as usize]
-                        .zip(step.points[to as usize])
-                        .map(|(a, b)| [a, b]);
+                    let endpoints = points[from as usize]
+                        .position
+                        .zip(points[to as usize].position)
+                        .map(|(a, b)| [a.to_array(), b.to_array()]);
                     self.last_rope = endpoints;
                     endpoints
                 } else {
