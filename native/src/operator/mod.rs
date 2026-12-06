@@ -1,91 +1,52 @@
 mod hud;
 mod input;
 mod layout;
+mod watch;
+
+pub(crate) use watch::register as register_watch;
 
 use crate::{
     director::read_feed,
-    scene::{self, map, objectives},
+    scene::{self, map, warmup},
 };
 use bevy::prelude::*;
 
+pub(crate) const BACKGROUND: Color = Color::srgb_u8(24, 25, 28);
+const FEED: Color = Color::srgb_u8(16, 17, 19);
+const EDGE: Color = Color::srgb_u8(63, 65, 72);
+const TEXT: Color = Color::srgb_u8(240, 240, 242);
+const MUTED: Color = Color::srgb_u8(172, 174, 182);
+const INPUT_EDGE: Color = Color::srgb_u8(117, 120, 130);
+
 pub(crate) fn register(app: &mut App) {
-    app.add_systems(Startup, layout::setup.after(scene::setup))
+    app.init_resource::<bevy::input_focus::InputFocus>()
+        .init_resource::<input::Search>()
+        .add_systems(Startup, layout::setup.after(scene::setup))
         .add_systems(
             Update,
             input::input.after(read_feed).before(map::check_midtown),
         )
         .add_systems(
             Update,
-            (hud::refresh_screen, hud::style_fonts)
-                .chain()
-                .after(objectives::update_objectives)
-                .after(crate::scene::warmup::progress),
-        );
-}
-
-const INK: Color = Color::srgb_u8(33, 37, 43);
-const PANEL: Color = Color::srgb_u8(46, 51, 59);
-const EDGE: Color = Color::srgb_u8(65, 72, 81);
-const MUTED: Color = Color::srgb_u8(169, 180, 191);
-const TEXT: Color = Color::srgb_u8(239, 242, 245);
-const AMBER: Color = Color::srgb_u8(240, 178, 100);
-const BLUE: Color = Color::srgb_u8(144, 178, 226);
-const DANGER: Color = Color::srgb_u8(255, 153, 135);
-const READY: Color = Color::srgb_u8(146, 217, 171);
-
-#[derive(Component, Clone, Copy)]
-enum Action {
-    Edit,
-    Connect,
-    Demo,
-    Focus,
-    Quality,
-    Pause,
-    Take,
-    Pick(usize),
-    TakeSlot(usize),
-    Setup,
-    CopySetup,
-    Arm,
-}
-
-#[derive(Component, Clone, Copy)]
-enum Label {
-    Input,
-    Status,
-    Selected,
-    Cut,
-    Fps,
-    Mode,
-    Quality,
-    Focus,
-    Pause,
-    Hero(usize),
-    Health(usize),
-    FocusHero,
-    Arm,
+            hud::refresh.after(input::input).after(warmup::progress),
+        )
+        .add_systems(Update, (layout::fit_grids, layout::fit_targets).chain());
 }
 
 #[derive(Component)]
-struct Health(usize);
+struct MatchField;
 
 #[derive(Component)]
-struct Grid;
+struct MatchValue;
 
 #[derive(Component)]
-struct Focus;
+struct MatchStatus;
 
 #[derive(Component)]
-struct WarmupPanel;
+struct PreviewImage(usize);
 
 #[derive(Component)]
-struct Setup;
+struct CameraGrid;
 
 #[derive(Component)]
-struct PreviewImage(Option<usize>);
-
-#[derive(Resource)]
-struct Typeface {
-    regular: Handle<Font>,
-    semibold: Handle<Font>,
-}
+struct HeroName(usize);

@@ -2,7 +2,7 @@
 
 | Guide | Contents |
 | --- | --- |
-| [Architecture and operator flow](architecture.md) | Components, source selection, match timing, live-to-air signal path and cut safeguards |
+| [Architecture and operator flow](architecture.md) | Components, source selection, match timing, live match lookup and camera layout |
 | [Expanding the replay renderer](rendering-expansion.md) | Target module boundaries, content catalog, fidelity limits and incremental migration |
 | [Replaying ability effects](ability-effects.md) | SourceTV particle signals, reference abilities, scaling, attachment and twelve-camera budgets |
 | [Match capture and telemetry](telemetry.md) | SourceTV fragments, entity state, field names, events, observed coverage, timing measurements and rehearsal format |

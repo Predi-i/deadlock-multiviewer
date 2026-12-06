@@ -1,5 +1,8 @@
 mod dash_audit;
+mod live;
 mod particle_audit;
+
+pub(crate) use live::run_live_command;
 
 use crate::{
     SLOT_COUNT, animation,
@@ -12,11 +15,7 @@ use crate::{
     },
     ziplines,
 };
-use bevy::{
-    app::AppExit,
-    diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
-    prelude::*,
-};
+use bevy::{app::AppExit, prelude::*};
 use std::path::PathBuf;
 
 pub(crate) fn register(
@@ -320,10 +319,4 @@ fn benchmark(
             AppExit::error()
         });
     }
-}
-
-pub(crate) fn stat_line(diagnostics: &DiagnosticsStore) -> Option<f64> {
-    diagnostics
-        .get(&FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|d| d.smoothed())
 }

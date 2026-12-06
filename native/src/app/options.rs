@@ -1,9 +1,11 @@
-use crate::{SLOT_COUNT, director::ViewRate};
+use crate::{SLOT_COUNT, director::ViewRate, ingest::Relay};
 use std::path::PathBuf;
 
 pub(super) struct Options {
     pub(super) assets: PathBuf,
-    pub(super) live: Option<String>,
+    pub(super) live: Option<u64>,
+    pub(super) relay: Option<Relay>,
+    pub(super) follow_watch: bool,
     pub(super) report: Option<PathBuf>,
     pub(super) screenshot: Option<PathBuf>,
     pub(super) capture_tick: Option<i32>,
@@ -31,6 +33,8 @@ impl Options {
             assets = workspace.join("assets");
         }
         let mut live = None;
+        let mut relay = None;
+        let mut follow_watch = false;
         let mut report = None;
         let mut screenshot = None;
         let mut capture_tick = None;
@@ -51,12 +55,20 @@ impl Options {
                     let id = arguments
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("Missing Match ID"))?;
-                    anyhow::ensure!(
-                        id.parse::<u64>().is_ok_and(|id| id > 0),
-                        "Match ID must be numeric"
-                    );
-                    live = Some(id);
+                    live =
+                        Some(id.parse::<u64>().ok().filter(|&id| id > 0).ok_or_else(|| {
+                            anyhow::anyhow!("Match ID must be a positive number")
+                        })?);
                 }
+                "--broadcast-url" => {
+                    relay = Some(
+                        arguments
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("Missing SourceTV broadcast URL"))?
+                            .parse()?,
+                    );
+                }
+                "--follow-watch" => follow_watch = true,
                 "--assets" => {
                     assets = PathBuf::from(
                         arguments
@@ -129,9 +141,19 @@ impl Options {
                 _ => anyhow::bail!("Unknown argument {argument}"),
             }
         }
+        anyhow::ensure!(
+            live.is_none() || relay.is_none(),
+            "Use either --match or --broadcast-url"
+        );
+        anyhow::ensure!(
+            !follow_watch || (live.is_none() && relay.is_none() && replay_file.is_none()),
+            "Use --follow-watch on its own instead of --match, --broadcast-url or --replay-file"
+        );
         Ok(Self {
             assets,
             live,
+            relay,
+            follow_watch,
             report,
             screenshot,
             capture_tick,

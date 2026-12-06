@@ -10,7 +10,7 @@ The first experiment used Deadlock's local sandbox, Source 2 console entities an
 4. A console-created `func_monitor` existed but reported a missing model at precache. In `spectator_camera_probe`, the packed test map, both named entities were present. The I/O overlay showed `SetCamera` and `Enable` requests targeting the monitor. The resulting scene did not show a camera image. `mat_print_procedural_textures FuncMonitorTexture` produced no console output during the probe.
 5. The map VPK loaded successfully. A Panorama world-view panel connected to that camera and a render-target texture readable by UI were not established. The probe did not determine whether another Source 2 route can provide a useful secondary view.
 
-A private test map can validate entity I/O. Bringing the experiment to an ordinary tournament match also requires a working client renderer path there. Director currently uses neither the probe map nor a UI VPK. It gets match state from the spectator broadcast and issues standard spectator commands through the game's keyboard bindings.
+A private test map can validate entity I/O. Bringing the experiment to an ordinary tournament match also requires a working client renderer path there. Multiviewer gets match state from the spectator broadcast.
 
 ## Early reconstruction and repairs
 
@@ -22,6 +22,6 @@ Early animated models showed large stretched sections, especially on high-joint-
 
 Quality could only be assessed after the entire scene and twelve rigs loaded. Subsequent screenshot and benchmark paths wait for both readiness and warm-up. The documented frame rates come from the packaged viewer rather than the UI during startup.
 
-## Why the current UI draws previews and cuts the game
+## Why the viewer reconstructs the game
 
-The SourceTV broadcast provides enough state to frame a useful preview of all players and flag combat. Its available packets demonstrate positions, look angles and shooting. Rendering twelve official spectator clients would multiply load and would require independently available spectator sessions. A shared preview scene is lighter and can leverage the observed source lead. Keeping the ordinary spectator client for program video supplies the exact game render and lets a tournament fall back to manual cuts if feed conditions degrade.
+The SourceTV broadcast provides enough state to frame a preview of all players. Its available packets demonstrate positions, look angles and shooting. Rendering twelve official spectator clients would multiply load and would require independently available spectator sessions. A shared preview scene is lighter and can leverage the observed source lead. The ordinary spectator client can still supply program video independently.

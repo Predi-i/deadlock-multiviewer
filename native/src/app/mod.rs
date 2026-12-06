@@ -9,7 +9,6 @@ use crate::{
 use bevy::{
     app::AppExit,
     asset::AssetPlugin,
-    diagnostic::FrameTimeDiagnosticsPlugin,
     prelude::*,
     window::{PresentMode, WindowResolution},
 };
@@ -19,6 +18,8 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     let options::Options {
         assets,
         live,
+        relay,
+        follow_watch,
         report,
         screenshot,
         capture_tick,
@@ -37,7 +38,8 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         assets.join(map::MIDTOWN_ASSET).is_file()
             && assets.join("ziplines.json").is_file()
             && assets.join("camera-collision.bin").is_file(),
-        "Director could not find the Midtown assets in {}. Keep the assets folder next to the executable.",
+        "{} could not find the Midtown assets in {}. Keep the assets folder next to the executable.",
+        crate::APP_NAME,
         assets.display()
     );
     let preview_atlas =
@@ -61,7 +63,15 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
             assets.join("demo/player-poses.ndjson")
         }
     };
-    let replay_path = replay_file.unwrap_or(default_replay);
+    // Recorded input is opt-in. The regular app opens with an empty camera grid.
+    let replay_path = if live.is_some() || relay.is_some() || follow_watch {
+        None
+    } else {
+        replay_file.or_else(|| {
+            (report.is_some() || screenshot.is_some() || focus_slot.is_some())
+                .then_some(default_replay)
+        })
+    };
     let catalog = if no_imported_particles {
         Default::default()
     } else {
@@ -75,14 +85,20 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     {
         eprintln!("Particle manifest: {error:#}");
     }
-    let (replay, replay_error) = match ingest::replay_with_particles(&replay_path, catalog.plans())
-    {
-        Ok(frames) => (frames, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
-    };
+    let (replay, replay_error) = replay_path.map_or_else(
+        || (Vec::new(), None),
+        |path| match ingest::replay_with_particles(&path, catalog.plans()) {
+            Ok(frames) => (frames, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        },
+    );
     if let Some(tick) = capture_tick {
         anyhow::ensure!(
-            report.is_some() && screenshot.is_some() && live.is_none(),
+            report.is_some()
+                && screenshot.is_some()
+                && live.is_none()
+                && relay.is_none()
+                && !follow_watch,
             "Screenshot tick requires a rehearsal benchmark and screenshot"
         );
         anyhow::ensure!(
@@ -108,9 +124,29 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     director.preview_distance = preview_distance;
     director.preview_atlas = preview_atlas;
     director.selected = focus_slot.unwrap_or(0);
-    if let Some(match_id) = live {
-        director.match_text = match_id;
-        director.connect();
+    if let Some(relay) = relay {
+        director.open_relay(relay);
+    } else if let Some(match_id) = live {
+        director.open_match(match_id);
+    }
+
+    let mut window = Window {
+        title: crate::APP_NAME.into(),
+        present_mode: if uncapped || preview_atlas {
+            PresentMode::AutoNoVsync
+        } else {
+            PresentMode::Fifo
+        },
+        resolution: WindowResolution::new(1440, 900),
+        resize_constraints: bevy::window::WindowResizeConstraints {
+            min_width: 850.,
+            min_height: 550.,
+            ..default()
+        },
+        ..default()
+    };
+    if report.is_none() && screenshot.is_none() && focus_slot.is_none() {
+        window.set_maximized(true);
     }
 
     let mut app = App::new();
@@ -127,29 +163,12 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
                 ..default()
             })
             .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Deadlock Director".into(),
-                    present_mode: if uncapped || preview_atlas {
-                        PresentMode::AutoNoVsync
-                    } else {
-                        PresentMode::Fifo
-                    },
-                    resolution: WindowResolution::new(1440, 900),
-                    resize_constraints: bevy::window::WindowResizeConstraints {
-                        min_width: 850.,
-                        min_height: 550.,
-                        ..default()
-                    },
-                    ..default()
-                }),
+                primary_window: Some(window),
                 ..default()
             }),
     )
-    .add_plugins((
-        FrameTimeDiagnosticsPlugin::default(),
-        preview_map::PreviewMapPlugin,
-    ))
-    .insert_resource(ClearColor(Color::srgb_u8(12, 16, 21)))
+    .add_plugins(preview_map::PreviewMapPlugin)
+    .insert_resource(ClearColor(operator::BACKGROUND))
     .insert_resource(camera_clip)
     .insert_resource(hero_stances)
     .insert_resource(director)
@@ -170,6 +189,9 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     scene::warmup::register(&mut app, launched_at, legacy_startup, report.is_some());
     animation::register(&mut app);
     operator::register(&mut app);
+    if follow_watch {
+        operator::register_watch(&mut app, ingest::watch_log::path()?);
+    }
     diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);
     Ok(app.run())
 }

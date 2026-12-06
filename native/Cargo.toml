@@ -1,9 +1,10 @@
 [package]
-name = "deadlock-director"
+name = "deadlock-multiviewer"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+accesskit = "0.21"
 anyhow = "1"
 bevy = { version = "0.18.1", default-features = false, features = ["std", "3d_bevy_render", "ui_bevy_render", "bevy_winit", "default_font", "multi_threaded", "png", "jpeg", "dds"] }
 haste = { path = "../../reference/haste", features = ["broadcast", "deadlock"] }
@@ -14,7 +15,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "time", "net"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory"] }
+libloading = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry"] }
 
 [profile.release]
 codegen-units = 1

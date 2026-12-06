@@ -380,7 +380,7 @@ mod tests {
         let mut timeline = Timeline::new(frames);
         timeline.reset(Source::Demo);
         for _ in 0..55 {
-            timeline.advance(1. / 64., true, 100, |_| {});
+            timeline.advance(1. / 64., true);
         }
         assert!(timeline.particles.iter().any(|cue| cue.resource == warp));
         timeline.reset(Source::Demo);
@@ -470,16 +470,11 @@ mod tests {
         let last = frames.last().unwrap().tick;
         let first = frames[0].tick;
         let mut timeline = Timeline::new(frames);
-        timeline.advance(0., false, 0, |_| {});
+        timeline.advance(0., false);
         assert!(timeline.effect_links().next().is_none());
-        timeline.advance(
-            f64::from(last - first + 1) / TICKS_PER_SECOND,
-            true,
-            0,
-            |_| {},
-        );
+        timeline.advance(f64::from(last - first + 1) / TICKS_PER_SECOND, true);
         assert!(timeline.effect_links().any(|(link, _)| link.index == 84005));
-        timeline.advance(0., true, 0, |_| {});
+        timeline.advance(0., true);
         assert_eq!(timeline.last_tick, Some(first));
         assert!(timeline.effect_links().next().is_none());
     }

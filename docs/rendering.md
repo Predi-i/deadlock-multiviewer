@@ -1,12 +1,12 @@
 # Rendering
 
-Director shares scene geometry, images, hero actors and animation across its preview cameras. A tile is a 384 × 240 render texture showing a reconstructed third-person viewpoint on the match map. The Focus or **Single view** target is 1280 × 720 and uses the detailed map. The game client renders the broadcast independently.
+Multiviewer shares scene geometry, images, hero actors and animation across its preview cameras. A tile is a 384 × 240 render texture showing a reconstructed third-person viewpoint on the match map. The diagnostic single-camera target is 1280 × 720 and uses the detailed map. The game client renders the broadcast independently.
 
 ## Camera and movement
 
-Source yaw and pitch define the camera's aim. The common position mapping from Source `[x,y,z]` to the preview is `[x,z,-y] * 0.01`. VRF exports glTF positions in a different basis, with metres already applied. The asset preparation path composes that basis conversion and node transforms with Director's scale. Hero files remain in their exported basis and the runtime applies the matching transform.
+Source yaw and pitch define the camera's aim. The common position mapping from Source `[x,y,z]` to the preview is `[x,z,-y] * 0.01`. VRF exports glTF positions in a different basis, with metres already applied. The asset preparation path composes that basis conversion and node transforms with Multiviewer's scale. Hero files remain in their exported basis and the runtime applies the matching transform.
 
-The shoulder camera starts from the player, aims along the sampled view, and tests candidate shoulder positions against the collision hash. It tries the alternate shoulder if the preferred camera is blocked. Where neither shoulder has clearance it moves toward eye height, and that camera's layers can hide its own actor while other previews still show the actor. Camera pose and player movement interpolate between received snapshots; angular interpolation follows the shortest yaw arc. The reconstructed camera has Director's own shoulder offset, height and collision policy.
+The shoulder camera starts from the player, aims along the sampled view, and tests candidate shoulder positions against the collision hash. It tries the alternate shoulder if the preferred camera is blocked. Where neither shoulder has clearance it moves toward eye height, and that camera's layers can hide its own actor while other previews still show the actor. Camera pose and player movement interpolate between received snapshots; angular interpolation follows the shortest yaw arc. The reconstructed camera has Multiviewer's own shoulder offset, height and collision policy.
 
 Hero facing uses the pawn's eye yaw and converts the network skeleton yaw into the same basis. Camera angles are sampled separately. Movement relative to facing selects an authored directional clip. If a direction is missing, the model turns toward travel while it uses the forward clip. The runtime keeps the raw `root_motion` orientation where the skeleton requires it and applies the recorded pawn position. Aim offsets are applied after animation evaluation and removed before the next evaluation.
 
@@ -30,7 +30,7 @@ Authored optional body, cosmetic and ability geometry is restricted to the defau
 | Batched Midtown | The tactical export keeps the playable layout and uses simplified geometry, texture-array albedo and a less expensive preview shader. |
 | Collision binary | CPU spatial hash for camera rays. The collision polygons are read for intersection tests. |
 
-Final spatial cells are 12 × 24 × 12 in Director scene units. Opaque and masked geometry can batch by cell and compatible material. Transparent primitives keep separate draw ordering.
+Final spatial cells are 12 × 24 × 12 in Multiviewer scene units. Opaque and masked geometry can batch by cell and compatible material. Transparent primitives keep separate draw ordering.
 
 [The preview material](../native/src/preview_map.rs) consumes a custom `_DIRECTOR_SURFACE` vertex attribute with the array layer, alpha cutoff, lightmap participation and unlit flags. [The shader](../native/src/midtown_preview.wgsl) reads the original UVs, vertex color/tint and baked atlas, and uses lower-cost lighting and fog. Alpha test, blend, cull and depth bias choices keep foliage, transparent props and surface overlays from being grouped into incompatible passes. The atlas build uses the original exported textures instead of the four projected materials from the early collision renderer.
 

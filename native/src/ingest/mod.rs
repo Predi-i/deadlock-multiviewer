@@ -1,12 +1,16 @@
-mod compat;
 mod live;
 mod rehearsal;
 mod source2;
+#[cfg(windows)]
+mod steam;
+pub(crate) mod watch_log;
 
-pub(crate) use live::run_live;
+pub(crate) use live::{Relay, resolve_relay, run_live};
 #[cfg(test)]
 pub(crate) use rehearsal::replay_frames;
 pub(crate) use rehearsal::replay_with_particles;
+#[cfg(windows)]
+pub(crate) use steam::run_lookup_worker;
 
 use crate::match_state::Frame;
 use std::sync::{
@@ -15,12 +19,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
-const API: &str = "https://api.deadlock-api.com/v1/matches";
 const SAMPLE_INTERVAL: i32 = 1;
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Status(String),
+    ResolvedRelay(Relay),
     Frame(Frame),
 }
 

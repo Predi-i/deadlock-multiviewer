@@ -1907,12 +1907,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "deadlock-director"
+name = "deadlock-multiviewer"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "anyhow",
  "bevy",
  "haste",
+ "libloading",
  "prost",
  "reqwest",
  "serde",

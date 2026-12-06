@@ -138,7 +138,7 @@ pub(super) fn animate(
         let Ok((mut player, Some(mut transitions))) = players.get_mut(entity) else {
             continue;
         };
-        if director.paused || *actor_vis == Visibility::Hidden || *visibility == Visibility::Hidden {
+        if *actor_vis == Visibility::Hidden || *visibility == Visibility::Hidden {
             player.pause_all();
             continue;
         }

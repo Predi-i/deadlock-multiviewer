@@ -35,7 +35,7 @@ fn camera_app(assets: &Path) -> App {
 
 fn frame(app: &mut App, frame: &Frame) {
     let mut director = app.world_mut().resource_mut::<Director>();
-    director.timeline.latch(frame, 0);
+    director.timeline.latch(frame);
     director.timeline.clock = f64::from(frame.tick);
     app.update();
 }

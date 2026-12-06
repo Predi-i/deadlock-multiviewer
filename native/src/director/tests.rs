@@ -1,4 +1,6 @@
-use crate::{TICKS_PER_SECOND, match_state::PlayerFlags};
+use crate::{TICKS_PER_SECOND, match_state::PlayerFlags, scene::map::MidtownReady};
+use bevy::prelude::{App, Time, Update};
+use std::time::Duration;
 const DEATH_VIEW_TICKS: f64 = 5. * TICKS_PER_SECOND;
 use super::*;
 
@@ -83,35 +85,6 @@ fn melee_start_survives_the_end_of_a_short_replay_flag() {
 }
 
 #[test]
-fn cuts_require_the_connected_match_and_a_complete_fresh_roster() {
-    let mut director = Director::new(PathBuf::new(), Vec::new(), None);
-    director.reset(Source::Live);
-    director.active_match = Some(42);
-    director.match_text = "42".into();
-    director.last_arrival = Some(Instant::now());
-    director.latch(&Frame {
-        tick: 100,
-        players: players(),
-        effects: Vec::new(),
-        objectives: Vec::new(),
-        links: Vec::new(),
-        particles: Vec::new(),
-        world_effects: Vec::new(),
-    });
-    assert!(director.cut_ready());
-    director.match_text = "43".into();
-    assert!(!director.cut_ready());
-    director.match_text = "42".into();
-    director.arm_current_roster();
-    director.toggle_pause();
-    assert!(!director.cut.armed);
-    assert!(!director.cut_ready());
-    director.toggle_pause();
-    director.last_arrival = None;
-    assert!(!director.cut_ready());
-}
-
-#[test]
 fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
     let mut director = Director::new(PathBuf::new(), Vec::new(), None);
     let mut roster = players();
@@ -141,61 +114,45 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
 }
 
 #[test]
-fn cuts_disarm_on_player_replacement_even_with_all_slots_present() {
+fn retrying_a_match_reuses_the_address_from_the_failed_feed() {
     let mut director = Director::new(PathBuf::new(), Vec::new(), None);
-    director.latch(&Frame {
-        tick: 100,
-        players: players(),
-        effects: Vec::new(),
-        objectives: Vec::new(),
-        links: Vec::new(),
-        particles: Vec::new(),
-        world_effects: Vec::new(),
-    });
-    director.arm_current_roster();
-    let mut roster = players();
-    roster[5].name = "Substitute".into();
-    director.latch(&Frame {
-        tick: 104,
-        players: roster,
-        effects: Vec::new(),
-        objectives: Vec::new(),
-        links: Vec::new(),
-        particles: Vec::new(),
-        world_effects: Vec::new(),
-    });
-    assert!(director.timeline.roster_valid);
-    assert!(!director.cut.armed);
-}
-
-#[test]
-fn cut_checks_the_roster_at_every_tick_between_rendered_frames() {
-    let frame = |tick, players| Frame {
-        tick,
-        players,
-        effects: Vec::new(),
-        objectives: Vec::new(),
-        links: Vec::new(),
-        particles: Vec::new(),
-        world_effects: Vec::new(),
+    director.active_match = Some(42);
+    let (tx, rx) = mpsc::sync_channel(2);
+    director.receiver = Some(Mutex::new(rx));
+    // Deliberately invalid HTTP input proves that the retry uses this address
+    // without contacting either a real CDN or the Steam coordinator.
+    let relay = ingest::Relay {
+        match_id: 42,
+        url: "not a URL".into(),
     };
-    let mut substitute = players();
-    substitute[5].name = "Substitute".into();
-    let replay = vec![
-        frame(100, players()),
-        frame(104, substitute),
-        frame(108, players()),
-    ];
-    let mut director = Director::new(PathBuf::new(), replay, None);
+    tx.send(Message::ResolvedRelay(relay.clone())).unwrap();
+    tx.send(Message::Status("Valve SourceTV returned HTTP 404".into()))
+        .unwrap();
+    drop(tx);
 
-    director.advance(0., true);
-    director.arm_current_roster();
-    director.advance(8. / TICKS_PER_SECOND, true);
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<MidtownReady>()
+        .insert_resource(director)
+        .add_systems(Update, read_feed);
+    app.update();
 
-    assert_eq!(director.timeline.last_tick, Some(108));
+    let mut director = app.world_mut().resource_mut::<Director>();
+    assert!(!director.receiving());
+    assert_eq!(director.active_relay.as_ref(), Some(&relay));
+    director.open_match(42);
+    assert_eq!(director.status, "Opening SourceTV for match 42…");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.world().resource::<Director>().receiving() {
+        assert!(Instant::now() < deadline, "retry did not finish");
+        thread::sleep(Duration::from_millis(5));
+        app.update();
+    }
+    let director = app.world().resource::<Director>();
     assert_eq!(
-        director.timeline.shown[5].as_ref().unwrap().name,
-        "Player 6"
+        director.status,
+        "Could not open Valve SourceTV for match 42."
     );
-    assert!(!director.cut.armed);
+    assert_eq!(director.active_relay.as_ref(), Some(&relay));
 }

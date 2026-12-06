@@ -1,6 +1,6 @@
 # Match capture and telemetry
 
-Director can read the public SourceTV broadcast for a match ID. [The native feed](../native/src/ingest/live.rs) uses Deadlock API's `/v1/matches/live/urls` catalog and `/v1/matches/{matchId}/live/url` as a lookup fallback. It decodes the relay stream locally with Haste. A native packet-parser failure can switch the application to the compatibility reader. The compatibility reader streams controller and pawn data from `/v1/matches/demo/live/query`, applies sparse updates to cached entities, and reads shot and selected ability effects directly from relay fragments. A relay-open failure can show a connection error. It takes an active, reachable broadcaster to read live.
+Multiviewer resolves a live Match ID through the locally installed Steam client. [The coordinator client](../native/src/ingest/steam.rs) requests the SourceTV address from Valve. [The live reader](../native/src/ingest/live.rs) opens that relay and decodes packets locally with Haste. A reachable SourceTV relay and a decoder that supports the transmitted game build are required.
 
 ## What was extracted
 
@@ -10,7 +10,7 @@ Director can read the public SourceTV broadcast for a match ID. [The native feed
 | Identity and pawn link | `m_iszPlayerName` and `m_hHeroPawn` | Use the controller-to-pawn handle to associate a player with position, health and shot events. The observed handle format uses the low 14 bits as the entity index. Discard invalid handles and account for entity deletion and reassignment. |
 | World position | Pawn `CBodyComponent` scene-node cell indices and within-cell offsets | Each coordinate in Source units is `cell * 512 + offset - 32768`. The decode was cross-checked against matched shot origins in match 147950421. A muzzle and the pawn's origin are displaced from one another. |
 | Orientation | Pawn `m_angClientCamera` and `m_angEyeAngles` | Native input prefers client pitch/yaw and falls back to eye pitch/yaw. Stored vectors can include roll. Preview uses the first two components for its own view and heading. |
-| HP and max HP | Controller `m_PlayerDataGlobal.m_iHealth` and `m_iHealthMax`, with pawn `m_iHealth` and `m_iMaxHealth` | HP bar, HP drop, alive/down inference. The hosted compatibility reader primarily obtains current HP from the pawn. |
+| HP and max HP | Controller `m_PlayerDataGlobal.m_iHealth` and `m_iHealthMax`, with pawn `m_iHealth` and `m_iMaxHealth` | Alive/down inference and diagnostic match telemetry. |
 | Life, level and economy context | Raw pawn/controller data, including `m_lifeState`, `m_PlayerDataGlobal.m_iLevel` and `m_iGoldNetWorth` | Available in saved data where transmitted. The legacy replay exporter reads level and net worth. The native preview frame uses HP, shape and orientation plus rendering effects. |
 | Gunfire and ability-as-bullet | Message 450, `GE_FireBullets` | Tick, shooter entity, source position and firing angles, optional original aim angles, shot ID/number, seed, spread, pellet override, weapon subclass, muzzle, ability index and gun/ability flags where present. The native preview uses an orientation and position for lightweight effects. |
 | Important ability | Message 365 | Tick, player and caster handles and optional ability name. The preview locates the caster in entity state and draws a generic ability cue. |
@@ -20,23 +20,23 @@ The native decoder publishes up to one populated state snapshot per tick, with a
 
 ## Capture scripts
 
-Run from the repository root with Node.js 24 and an active public match ID.
+Build the native release executable and sign in to Steam. Then run from the repository root with Node.js 24 and an active match ID.
 
 ```powershell
 New-Item -ItemType Directory -Force captures | Out-Null
 node tools/capture-live.mjs <match-id> captures/<new-directory> 12
 ```
 
-[The capture script](../tools/capture-live.mjs) accepts 1–120 requested delta fragments and expects a fresh destination under an existing parent. It fetches relay `/sync`, then `/{signup_fragment}/start`, `/{fragment}/full` and consecutive `/{fragment}/delta` binaries. It retries pending deltas and leaves the original bytes intact. In parallel it saves SSE JSON lines from controller, pawn, team and game-rules proxy tables. Each table may align to a different first tick. It then writes the decoded event files and a manifest with the relay metadata, start time, per-fragment range, packet counts, row counts, tick bounds and any capture error.
+[The capture script](../tools/capture-live.mjs) accepts a match ID or Valve SourceTV URL and 1–120 requested delta fragments. It expects a fresh destination under an existing parent. With a match ID it resolves the address with the native `--resolve-broadcast` command. It fetches relay `/sync`, then `/{signup_fragment}/start`, `/{fragment}/full` and consecutive `/{fragment}/delta` binaries. It retries pending deltas and leaves the original bytes intact. It then writes the decoded event files and a manifest with the relay metadata, start time, per-fragment range, packet counts, tick bounds and any capture error.
 
 | Local file | Content |
 | --- | --- |
 | `start.bin`, `full.bin`, `delta-*.bin` | Signup, full and incremental SourceTV data |
-| `CCitadelPlayerController.ndjson`, `CCitadelPlayerPawn.ndjson`, `CCitadelTeam.ndjson`, optional rules capture | Hosted entity delta rows with `tick`, entity index, delta type and table-specific serialized fields |
+| `CCitadelPlayerController.ndjson`, `CCitadelPlayerPawn.ndjson`, `CCitadelTeam.ndjson`, optional rules capture | Historical captures only. Entity delta rows with `tick`, entity index, delta type and table-specific serialized fields |
 | `shots.ndjson` | Message 450 records. Includes non-player sources, so filter by active pawn links when counting player shots. |
 | `combat.ndjson` | Decoded event records by demo tick |
 | `manifest.json` | Coverage and packet inventory |
-| `player-poses.ndjson` | Normalized Director rehearsal input prepared from entity state. It is separate from the capture script. |
+| `player-poses.ndjson` | Normalized Multiviewer diagnostic replay input prepared from entity state. It is separate from the capture script. |
 
 [The capture decoder](../tools/capture-live.mjs) maps these message IDs in its combat output.
 
@@ -82,6 +82,6 @@ The packaged sample came from a locally normalized overlap of 147950421. The cap
 
 ## Measure preview lead
 
-Start a public match in Deadlock under **Watch → Search By Match ID**. Run `node tools/live-timing.mjs <match-id>` from the repository root. Omit the ID to let the tool select a public match. The tool reports the local UTC receipt time, tick, hero, HP changes of at least 100 and deaths. Record PowerShell and the game spectator view simultaneously, wait for both to play steadily, and compare the same unambiguous death or HP drop. Repeat across events and matches.
+Start a public match in Deadlock under **Watch → Search By Match ID**. Run `node tools/live-timing.mjs <match-id>` from the repository root. The tool runs the native `--trace-live` reader and reports UTC epoch milliseconds, tick, hero, HP changes of at least 100 and deaths. Run the trace on the Steam lookup computer and the official spectator client on another computer when the two clients share a conflicting Steam session. Record PowerShell and the game spectator view simultaneously, wait for both to play steadily, and compare the same unambiguous death or HP drop. Repeat across events and matches.
 
-The operator observed about **20 seconds of lead** over the in-game spectator view in two public matches, including 147947940. This was a manual comparison of the terminal feed to game playback. Measure from Director to the official preview and to the encoded OBS output separately. The initial catch-up burst, network, relay, software buffer and broadcast delay affect those results. Tournament lobby reachability and production latency need verification on the event network.
+The operator observed about **20 seconds of lead** over the in-game spectator view in two public matches, including 147947940. This was a manual comparison of the terminal feed to game playback. Measure from Multiviewer to the official preview and to the encoded OBS output separately. The initial catch-up burst, network, relay, software buffer and broadcast delay affect those results. Tournament lobby reachability and production latency need verification on the event network.

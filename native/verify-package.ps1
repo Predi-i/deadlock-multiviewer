@@ -1,5 +1,5 @@
 param(
-    [string]$Package = (Join-Path $PSScriptRoot '..\dist\Deadlock Director'),
+    [string]$Package = (Join-Path $PSScriptRoot '..\dist\Deadlock Multiviewer'),
     [string]$Output = (Join-Path $PSScriptRoot '..\dist\Verification'),
     [long]$MatchId,
     [double]$MinimumFps = 0,
@@ -7,10 +7,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$executable = (Resolve-Path -LiteralPath (Join-Path $Package 'DeadlockDirector.exe')).Path
+$executable = (Resolve-Path -LiteralPath (Join-Path $Package 'DeadlockMultiviewer.exe')).Path
 $reports = (New-Item -ItemType Directory -Force -Path $Output).FullName
 
-function Test-Director([string]$Name, [int]$Seconds, [string[]]$ExtraArguments) {
+function Test-Multiviewer([string]$Name, [int]$Seconds, [string[]]$ExtraArguments) {
     $report = Join-Path $reports "$Name.json"
     $shot = Join-Path $reports "$Name.png"
     $launchArguments = @('--benchmark', ('"{0}"' -f $report), '--screenshot', ('"{0}"' -f $shot),
@@ -49,7 +49,7 @@ function Test-Director([string]$Name, [int]$Seconds, [string[]]$ExtraArguments) 
     }
 }
 
-if ($MatchId -gt 0) { Test-Director 'Live' 45 @('--match', $MatchId) }
-if ($MinimumCameraFps -gt 0) { Test-Director 'Rehearsal-Full' 38 @('--full-rate','--uncapped') }
-Test-Director 'Rehearsal-Balanced' 38 @('--balanced')
-Test-Director 'Rehearsal-Economy' 38 @('--economy')
+if ($MatchId -gt 0) { Test-Multiviewer 'Live' 45 @('--match', $MatchId) }
+if ($MinimumCameraFps -gt 0) { Test-Multiviewer 'Rehearsal-Full' 38 @('--full-rate','--uncapped') }
+Test-Multiviewer 'Rehearsal-Balanced' 38 @('--balanced')
+Test-Multiviewer 'Rehearsal-Economy' 38 @('--economy')

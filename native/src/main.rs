@@ -7,30 +7,45 @@ mod cameras;
 mod content;
 mod diagnostics;
 mod director;
-mod hotkeys;
 mod ingest;
 mod match_state;
 mod operator;
+mod platform;
 mod preview_map;
 mod scene;
-mod spatial;
 #[path = "../../shared/source2_resource.rs"]
 mod source2_resource;
+mod spatial;
 mod ziplines;
 
 use bevy::app::AppExit;
 
+const APP_NAME: &str = "Deadlock Multiviewer";
 const SLOT_COUNT: usize = 12;
 const TICKS_PER_SECOND: f64 = 64.0;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if let Some(result) = ingest::run_lookup_worker() {
+        return result;
+    }
+    if let Some(result) = diagnostics::run_live_command() {
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+
     match app::run() {
         Ok(AppExit::Success) => std::process::ExitCode::SUCCESS,
         Ok(_) => std::process::ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error:#}");
             if !std::env::args().any(|arg| arg == "--benchmark") {
-                hotkeys::startup_error(&error.to_string());
+                platform::startup_error(&error.to_string());
             }
             std::process::ExitCode::FAILURE
         }

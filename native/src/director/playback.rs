@@ -13,7 +13,6 @@ pub(crate) fn read_feed(
     mut director: ResMut<Director>,
 ) {
     let d = &mut *director;
-    d.timeline.decay_alerts(time.delta_secs());
     let mut disconnected = false;
     if let Some(receiver) = &mut d.receiver {
         let rx = receiver
@@ -30,6 +29,10 @@ pub(crate) fn read_feed(
             };
             match message {
                 Message::Status(status) => d.status = status,
+                Message::ResolvedRelay(relay) if d.active_match == Some(relay.match_id) => {
+                    d.active_relay = Some(relay);
+                }
+                Message::ResolvedRelay(_) => {}
                 Message::Frame(frame) => {
                     if d.last_ingress_tick.is_none_or(|last| last < frame.tick) {
                         d.last_ingress_tick = Some(frame.tick);
@@ -43,18 +46,7 @@ pub(crate) fn read_feed(
     if disconnected {
         d.receiver = None;
         d.last_arrival = None;
-        d.cut.armed = false;
-        d.cut.taken = None;
-        d.timeline.clear_live();
-        d.cut.cut_status = "Feed ended. Cuts disabled. Connect to resume.".into();
-    }
-    if d.cut.armed && !d.signal_ok() {
-        d.cut.armed = false;
-        d.cut.taken = None;
-        d.cut.cut_status = "Signal lost. Cuts disabled. Reconnect to resume.".into();
-    }
-    if d.paused {
-        return;
+        d.timeline.reset(super::Source::Live);
     }
     let mut delta = time.delta_secs_f64();
     if let Some(tick) = d.capture_tick {
@@ -65,5 +57,6 @@ pub(crate) fn read_feed(
         .is_some_and(SceneWarmup::hold_initial_rehearsal);
     let starting_rehearsal = waiting && d.timeline.source == super::Source::Demo;
     // Load the first roster and camera pose while holding the rehearsal clock.
-    d.advance(delta, map.ready() && !starting_rehearsal);
+    d.timeline
+        .advance(delta, map.ready() && !starting_rehearsal);
 }

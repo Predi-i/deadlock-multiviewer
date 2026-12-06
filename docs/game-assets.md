@@ -1,6 +1,6 @@
 # Game asset extraction
 
-Use assets from an installed copy of Deadlock. The extraction and preparation tools read the archives and write to a work directory and Director's asset tree. A complete stage uses the Midtown map archive `maps/dl_midtown.vpk` and the main `pak01_dir.vpk` alongside its archive shards under `game/citadel`.
+Use assets from an installed copy of Deadlock. The extraction and preparation tools read the archives and write to a work directory and Multiviewer's asset tree. A complete stage uses the Midtown map archive `maps/dl_midtown.vpk` and the main `pak01_dir.vpk` alongside its archive shards under `game/citadel`.
 
 ## Export authored Midtown
 
@@ -9,7 +9,7 @@ Use Source 2 Viewer CLI from commit `3c6de04c077234a69cd5ed9067ded5c099c33b43` w
 Set `$mapViewer`, `$midtownArchive`, `$texconv`, `$ffmpeg` and `$work` to your own tool and input paths. Use a fresh work directory with sufficient free disk space. Run these commands from the repository root in PowerShell 7.
 
 ```powershell
-New-Item -ItemType Directory -Force $work | Out-Null
+New-Item -ItemType Multiviewery -Force $work | Out-Null
 npm install --prefix "$work/node-deps" sharp meshoptimizer gl-matrix
 & $mapViewer -i $midtownArchive -f maps/dl_midtown.vmap_c -o "$work/vrf-map/midtown.gltf" --gltf_export_format gltf --gltf_textures_adapt
 node tools/prepare-authored-midtown.mjs "$work/vrf-map/midtown.gltf" "$work/midtown" "$work/node-deps"
@@ -32,7 +32,7 @@ node tools/prepare-director-preview-map.mjs "$work/grid-dds/midtown.gltf" "$work
 Use the compatible Source 2 Viewer CLI and the local main game archive. The successful hero export used Source 2 Viewer 21.2. The map viewer can also be supplied if it supports the same CLI flags and model version.
 
 ```powershell
-./tools/export-authored-heroes.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkDirectory $work
+./tools/export-authored-heroes.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkMultiviewery $work
 node tools/prepare-authored-heroes.mjs "$work/hero-exports" native/assets/heroes "$work/node-deps" "$work/groups" --lod native/assets/heroes-lod --stances native/assets/hero-stances.json
 ```
 
@@ -45,7 +45,7 @@ node tools/prepare-authored-heroes.mjs "$work/hero-exports" native/assets/heroes
 The combat export copies the original default tracer, muzzle and Life Drain rope textures, plus the Essence Bomb model and ground-effect textures, to `native/assets/combat`. It builds the ability label lookup from the supplied English localization files.
 
 ```powershell
-./tools/export-director-combat.ps1 -Viewer $heroViewer -GameArchive $gameArchive -Localization $localization -WorkDirectory $work
+./tools/export-director-combat.ps1 -Viewer $heroViewer -GameArchive $gameArchive -Localization $localization -WorkMultiviewery $work
 ```
 
 ## Export ziplines and camera collision
@@ -60,7 +60,7 @@ node tools/prepare-director-map.mjs "$work/midtown-camera-source.glb" "$work/mid
 
 The zipline export scans entity lumps for `citadel_zipline_path`. For each curve it reads origin, yaw, lane, tint and control points, evaluates cubic segments, and writes sampled route points in Source coordinates. The tested Midtown bundle has three routes.
 
-The legacy physics export provides the single-primitive Source-space input for the collision writer. [The writer](../tools/prepare-director-map.mjs) stores the four-byte magic `DLC1`, a little-endian 32-bit triangle count and nine signed little-endian 16-bit coordinates per triangle. The intermediate physics GLB and the scratch GLB are local build outputs. Director uses only the collision binary for camera placement and draws the authored visual map from the separate map pipeline.
+The legacy physics export provides the single-primitive Source-space input for the collision writer. [The writer](../tools/prepare-director-map.mjs) stores the four-byte magic `DLC1`, a little-endian 32-bit triangle count and nine signed little-endian 16-bit coordinates per triangle. The intermediate physics GLB and the scratch GLB are local build outputs. Multiviewer uses only the collision binary for camera placement and draws the authored visual map from the separate map pipeline.
 
 [Midtown's underground bounds](../shared/midtown-underground.json) use Source coordinates in inches. The tactical export keeps the Mid Boss arena, the two central small tunnels and the lower Doorman hotel route inside these bounds. It uses lower simplification error for the retained underground surfaces. The physics export extends its depth crop locally for the hotel. After preparing both assets, run the map and collision check against the same candidate asset tree.
 

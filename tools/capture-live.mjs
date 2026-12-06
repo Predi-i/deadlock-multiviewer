@@ -1,9 +1,13 @@
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-const api = 'https://api.deadlock-api.com'
-const entities = ['CCitadelPlayerController', 'CCitadelPlayerPawn', 'CCitadelGameRulesProxy', 'CCitadelTeam']
+const executable = fileURLToPath(new URL('../native/target/release/deadlock-multiviewer.exe', import.meta.url))
+const run = promisify(execFile)
+const headers = { 'User-Agent': 'Valve/Steam HTTP Client 1.0 (1422450)' }
 const combatTypes = new Map([
     [300, ['damage', { damage: 1, damageType: 3, victim: 6, inflictor: 7, attacker: 8, ability: 9, maxHp: 11, hp: 12, abilityId: 14, preDamage: 27, absorbed: 28 }]],
     [319, ['heroKilled', { victim: 1, inflictor: 2, attacker: 3, respawnReason: 6, team: 7, gold: 8, abilityId: 9, firstBlood: 10 }]],
@@ -16,7 +20,7 @@ const combatTypes = new Map([
 ])
 
 async function json(url) {
-    const response = await fetch(url, { signal: AbortSignal.timeout(12_000) })
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) })
     if (!response.ok) throw new Error(`HTTP ${response.status} for ${new URL(url).pathname}`)
     return response.json()
 }
@@ -24,7 +28,7 @@ async function json(url) {
 async function fragment(url, retry = false) {
     const deadline = Date.now() + 30_000
     while (true) {
-        const response = await fetch(url, { signal: AbortSignal.timeout(10_000) })
+        const response = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) })
         if (response.ok) return Buffer.from(await response.arrayBuffer())
         await response.body?.cancel()
         if (!retry || ![404, 405].includes(response.status) || Date.now() >= deadline) {
@@ -175,64 +179,28 @@ async function decodeSavedCombat(directory) {
     console.log(`Decoded ${rows} combat and match events`)
 }
 
-async function captureEntities(table, broadcastUrl, directory, signal) {
-    const params = new URLSearchParams({ broadcast_url: broadcastUrl, query: `SELECT * FROM ${table}` })
-    const stats = { rows: 0, firstTick: null, lastTick: null }
-    let file
-    try {
-        const response = await fetch(`${api}/v1/matches/demo/live/query?${params}`, {
-            headers: { Accept: 'text/event-stream' }, signal,
-        })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        file = await open(join(directory, `${table}.ndjson`), 'wx')
-        let pending = ''
-        for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
-            pending += text
-            const lines = pending.split('\n')
-            pending = lines.pop()
-            const batch = []
-            for (const line of lines) {
-                if (!line.startsWith('data:')) continue
-                const row = JSON.parse(line.slice(5))
-                if (row.error) throw new Error(`${row.status}: ${row.error}`)
-                if (!Number.isInteger(row.tick)) continue
-                stats.firstTick ??= row.tick
-                stats.lastTick = row.tick
-                stats.rows++
-                batch.push(JSON.stringify(row))
-            }
-            if (batch.length) await file.writeFile(batch.join('\n') + '\n')
-        }
-    } catch (error) {
-        if (!signal.aborted) stats.error = error.message
-    } finally {
-        await file?.close()
-    }
-    return stats
-}
-
 async function main() {
-    const [matchId, target, fragmentCount, ...extra] = process.argv.slice(2)
-    if (matchId === '--decode-combat' && target && !fragmentCount) {
+    const [source, target, fragmentCount, ...extra] = process.argv.slice(2)
+    if (source === '--decode-combat' && target && !fragmentCount) {
         await decodeSavedCombat(resolve(target))
         return
     }
+    const link = /^https?:\/\/[\w.-]+\.steamcontent\.com\/tv\/(\d+)_\d+\/?$/i.exec(source ?? '')
+    const matchId = link?.[1] ?? source
     const count = Number(fragmentCount)
     if (!/^\d+$/.test(matchId ?? '') || !target || !Number.isInteger(count) || count < 1 || count > 120 || extra.length) {
-        throw new Error('Usage: node tools/capture-live.mjs <match_id> <new_capture_directory> <fragments: 1–120>')
+        throw new Error('Usage: node tools/capture-live.mjs <match-id-or-source-tv-url> <new_capture_directory> <fragments: 1–120>')
     }
-    const listed = await json(`${api}/v1/matches/live/urls`)
-    const active = listed.find(match => String(match.match_id) === matchId)
-    const broadcastUrl = (active ?? await json(`${api}/v1/matches/${matchId}/live/url`)).broadcast_url
-    if (!broadcastUrl) throw new Error(`No broadcast URL for match ${matchId}`)
-    const relay = broadcastUrl.replace(/\/$/, '')
+    let relay = link?.[0].replace(/\/$/, '')
+    if (!relay) {
+        const { stdout } = await run(executable, ['--resolve-broadcast', matchId], { windowsHide: true })
+        relay = stdout.trim()
+    }
     const sync = await json(`${relay}/sync`)
     if (!Number.isInteger(sync.fragment)) throw new Error('The relay returned no fragment index')
 
     const directory = resolve(target)
     await mkdir(directory)
-    const captureAbort = new AbortController()
-    const entityCaptures = entities.map(table => captureEntities(table, broadcastUrl, directory, captureAbort.signal))
     const shotsFile = await open(join(directory, 'shots.ndjson'), 'wx')
     const counts = new Map()
     const manifest = { matchId, sync, fragments: [], startedAtUtc: new Date().toISOString() }
@@ -253,20 +221,14 @@ async function main() {
             manifest.fragments.push({ filename, lastTick, shots: shots.length })
             console.log(`${filename}: last tick ${lastTick}, ${shots.length} shots`)
         }
-        // The hosted entity streams can trail the directly fetched fragments.
-        await sleep(12_000)
     } catch (error) {
         manifest.error = error.message
     } finally {
-        captureAbort.abort()
         await shotsFile.close()
-        const stats = await Promise.all(entityCaptures)
-        manifest.entities = Object.fromEntries(entities.map((table, i) => [table, stats[i]]))
         manifest.packetCounts = Object.fromEntries(counts)
         await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
     }
     await decodeSavedCombat(directory)
-    console.log(JSON.stringify(manifest.entities))
     if (manifest.error) throw new Error(manifest.error)
 }
 
