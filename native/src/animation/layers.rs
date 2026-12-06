@@ -73,10 +73,13 @@ pub(super) fn restore_aim_layer(
 
 pub(super) fn apply_aim_layer(
     time: Res<Time>,
-    mut motions: Query<(Entity, &mut Motion)>,
+    mut motions: Query<(Entity, &mut Motion, &Visibility)>,
     mut transforms: Query<&mut Transform>,
 ) {
-    for (root, mut motion) in &mut motions {
+    for (root, mut motion, visibility) in &mut motions {
+        if *visibility == Visibility::Hidden {
+            continue;
+        }
         let target = motion
             .cable_grip
             .and_then(|contact| {

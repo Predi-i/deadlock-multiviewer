@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-use super::map::MidtownReady;
+use super::{actors::Actor, map::MidtownReady};
 use crate::{SLOT_COUNT, animation::Motion, cameras, director::Director};
 
 const UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -60,6 +60,10 @@ impl SceneWarmup {
     }
 
     pub(crate) fn show_preview(&self, director: &Director) -> bool {
+        self.initial_ready || self.capture_ready(director)
+    }
+
+    pub(crate) fn capture_ready(&self, director: &Director) -> bool {
         self.legacy || director.visual_audit || self.ready_modes[usize::from(director.focus)]
     }
 
@@ -118,6 +122,7 @@ pub(crate) fn progress(
     assets: Res<AssetServer>,
     meshes: Query<&Mesh3d>,
     rigs: Query<&Motion>,
+    actors: Query<&Actor>,
     time: Res<Time<Real>>,
 ) {
     let now = state.launched_at.elapsed().as_secs_f64();
@@ -146,7 +151,7 @@ pub(crate) fn progress(
     // Missing optional hero assets leave placeholders usable after the normal load window.
     if director.timeline.roster_valid
         && now - state.map_at.unwrap_or(now) < 12.
-        && rigs.iter().filter(|rig| rig.ready(&assets)).count() != SLOT_COUNT
+        && ready_rigs(&director, &assets, &actors, &rigs) != SLOT_COUNT
     {
         return;
     }
@@ -184,6 +189,25 @@ pub(crate) fn progress(
         state.render.0.lock().unwrap().request = None;
         warn!("Midtown render preparation timed out");
     }
+}
+
+pub(crate) fn ready_rigs(
+    director: &Director,
+    assets: &AssetServer,
+    actors: &Query<&Actor>,
+    rigs: &Query<&Motion>,
+) -> usize {
+    actors
+        .iter()
+        .filter(|actor| {
+            let focused = director.focus && director.selected == actor.slot;
+            actor.preferred_appearance(focused) == actor.appearance
+                && actor
+                    .appearance
+                    .and_then(|entity| rigs.get(entity).ok())
+                    .is_some_and(|rig| rig.ready(assets))
+        })
+        .count()
 }
 
 fn render_progress(

@@ -19,6 +19,7 @@ pub(super) fn register(app: &mut App) {
         PostUpdate,
         update
             .after(TransformSystems::Propagate)
+            .after(VisibilitySystems::VisibilityPropagate)
             .before(VisibilitySystems::CheckVisibility),
     );
 }
@@ -26,9 +27,17 @@ pub(super) fn register(app: &mut App) {
 fn update(
     roots: Query<(&Transform, &ChildOf)>,
     globals: Query<&GlobalTransform>,
-    mut parts: Query<(&HeroPoseBounds, &GlobalTransform, &mut Aabb)>,
+    mut parts: Query<(
+        &HeroPoseBounds,
+        &GlobalTransform,
+        &InheritedVisibility,
+        &mut Aabb,
+    )>,
 ) {
-    for (part, mesh, mut bounds) in &mut parts {
+    for (part, mesh, visibility, mut bounds) in &mut parts {
+        if !visibility.get() {
+            continue;
+        }
         let Ok((pose, parent)) = roots.get(part.pose_root) else {
             continue;
         };

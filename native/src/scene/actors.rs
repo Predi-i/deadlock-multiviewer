@@ -36,8 +36,10 @@ struct HeroMaterials(HashSet<AssetId<StandardMaterial>>);
 pub(crate) struct Actor {
     pub(crate) slot: usize,
     hero: u32,
-    pub(super) appearance: Option<Entity>,
-    low_detail: bool,
+    pub(crate) appearance: Option<Entity>,
+    grid_appearance: Option<Entity>,
+    focus_appearance: Option<Entity>,
+    focus_model: Option<String>,
     hp_fill: Option<Entity>,
     hp_root: Option<Entity>,
     pub(crate) velocity: Vec3,
@@ -46,6 +48,16 @@ pub(crate) struct Actor {
     pub(crate) body_yaw: f32,
     pub(crate) flags: PlayerFlags,
     pub(crate) death_age: Option<f32>,
+}
+
+impl Actor {
+    pub(crate) fn preferred_appearance(&self, focused: bool) -> Option<Entity> {
+        if focused {
+            self.focus_appearance.or(self.grid_appearance)
+        } else {
+            self.grid_appearance
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -104,7 +116,9 @@ pub(super) fn spawn(
                     slot,
                     hero: u32::MAX,
                     appearance: None,
-                    low_detail: false,
+                    grid_appearance: None,
+                    focus_appearance: None,
+                    focus_model: None,
                     hp_fill: Some(hp_fill_ent),
                     hp_root: Some(hp_bg_ent),
                     velocity: Vec3::ZERO,
@@ -132,20 +146,21 @@ pub(crate) fn update_actors(
     mut actors: Query<(Entity, &mut Actor, &mut Transform, &mut Visibility)>,
     mut child_transforms: Query<&mut Transform, Without<Actor>>,
     mut child_visibility: Query<&mut Visibility, Without<Actor>>,
+    motions: Query<&crate::animation::Motion>,
 ) {
     for (entity, mut actor, mut transform, mut visibility) in &mut actors {
         let Some(p) = &director.timeline.shown[actor.slot] else {
-            *visibility = Visibility::Hidden;
+            visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
         let alive = p.alive();
         let corpse = director.timeline.corpse(actor.slot);
         actor.death_age = corpse.map(|(_, age)| age);
-        *visibility = if alive || corpse.is_some() {
+        visibility.set_if_neq(if alive || corpse.is_some() {
             Visibility::Visible
         } else {
             Visibility::Hidden
-        };
+        });
         for bar in [actor.hp_fill, actor.hp_root].into_iter().flatten() {
             if let Ok(mut visibility) = child_visibility.get_mut(bar) {
                 visibility.set_if_neq(if alive {
@@ -155,81 +170,27 @@ pub(crate) fn update_actors(
                 });
             }
         }
-        let low_detail = !director.focus || director.selected != actor.slot;
-        if actor.hero != p.hero || actor.low_detail != low_detail {
-            if let Some(old) = actor.appearance.take() {
+        if actor.hero != p.hero {
+            for old in [actor.grid_appearance.take(), actor.focus_appearance.take()]
+                .into_iter()
+                .flatten()
+            {
                 commands.entity(old).despawn();
             }
-            let lod_model = format!("heroes-lod/{}.glb", p.hero);
-            let model = if low_detail && director.assets.join(&lod_model).is_file() {
-                lod_model
-            } else {
-                format!("heroes/{}.glb", p.hero)
-            };
+            let detailed = format!("heroes/{}.glb", p.hero);
+            let lod = format!("heroes-lod/{}.glb", p.hero);
+            let has_detail = director.assets.join(&detailed).is_file();
+            let has_lod = director.assets.join(&lod).is_file();
             let layer = RenderLayers::layer(actor.slot + 1);
-            let base_scale = Vec3::splat(SCALE * crate::animation::SOURCE_INCHES_PER_METER);
-            let appearance = if director.assets.join(&model).is_file() {
-                commands
-                    .spawn((
-                        Transform::from_scale(base_scale),
-                        crate::animation::Motion::new(assets.load(model), p.hero, base_scale),
-                    ))
-                    .observe(
-                        move |event: On<SceneInstanceReady>,
-                              mut commands: Commands,
-                              children: Query<&Children>,
-                              names: Query<&Name>,
-                              parts: Query<
-                            (
-                                &MeshMaterial3d<StandardMaterial>,
-                                Option<&GltfMaterialExtras>,
-                                Option<&Aabb>,
-                                Has<SkinnedMesh>,
-                            ),
-                            With<Mesh3d>,
-                        >,
-                              mut materials: ResMut<Assets<StandardMaterial>>,
-                              mut corrected: ResMut<HeroMaterials>| {
-                            let pose_root = children.iter_descendants(event.entity).find(|&node| {
-                                names
-                                    .get(node)
-                                    .is_ok_and(|name| name.as_str() == "DirectorPoseRoot")
-                            });
-                            for entity in children.iter_descendants(event.entity) {
-                                let Ok((material, extras, bounds, skinned)) = parts.get(entity)
-                                else {
-                                    continue;
-                                };
-                                commands.entity(entity).insert(layer.clone());
-                                if skinned
-                                    && let Some((pose_root, bind)) = pose_root.zip(bounds.copied())
-                                {
-                                    commands
-                                        .entity(entity)
-                                        .insert(HeroPoseBounds { pose_root, bind });
-                                }
-                                if !corrected.0.insert(material.0.id()) {
-                                    continue;
-                                }
-                                if let Some(scale) = extras
-                                    .and_then(|extras| {
-                                        serde_json::from_str::<HeroMaterialExtras>(&extras.value)
-                                            .ok()
-                                    })
-                                    .and_then(|source| {
-                                        source.vmat.floats.get("g_flSelfIllumScale1").copied()
-                                    })
-                                    .filter(|value| value.is_finite() && *value >= 0.)
-                                    && let Some(material) = materials.get_mut(&material.0)
-                                {
-                                    material.emissive.red *= scale;
-                                    material.emissive.green *= scale;
-                                    material.emissive.blue *= scale;
-                                }
-                            }
-                        },
-                    )
-                    .id()
+            let appearance = if has_lod || has_detail {
+                spawn_model(
+                    &mut commands,
+                    &assets,
+                    if has_lod { lod } else { detailed.clone() },
+                    p.hero,
+                    layer,
+                    Visibility::Inherited,
+                )
             } else {
                 commands
                     .spawn((
@@ -244,6 +205,11 @@ pub(crate) fn update_actors(
                     ))
                     .id()
             };
+            commands.entity(entity).add_child(appearance);
+            actor.grid_appearance = Some(appearance);
+            actor.appearance = Some(appearance);
+            actor.focus_model = (has_lod && has_detail).then_some(detailed);
+            actor.hero = p.hero;
             if let Some(hp_fill) = actor.hp_fill {
                 commands
                     .entity(hp_fill)
@@ -253,10 +219,41 @@ pub(crate) fn update_actors(
                         glow.blue.clone()
                     }));
             }
+        }
+        let focused = director.focus && director.selected == actor.slot;
+        if focused && let Some(model) = actor.focus_model.take() {
+            let appearance = spawn_model(
+                &mut commands,
+                &assets,
+                model,
+                p.hero,
+                RenderLayers::layer(actor.slot + 1),
+                Visibility::Hidden,
+            );
             commands.entity(entity).add_child(appearance);
-            actor.appearance = Some(appearance);
-            actor.hero = p.hero;
-            actor.low_detail = low_detail;
+            actor.focus_appearance = Some(appearance);
+        }
+        let next = actor
+            .preferred_appearance(focused)
+            .filter(|&entity| {
+                Some(entity) == actor.grid_appearance
+                    || motions
+                        .get(entity)
+                        .is_ok_and(|motion| motion.ready(&assets))
+            })
+            .or(actor.grid_appearance);
+        if actor.appearance != next {
+            if let Some(old) = actor.appearance
+                && let Ok(mut visibility) = child_visibility.get_mut(old)
+            {
+                visibility.set_if_neq(Visibility::Hidden);
+            }
+            if let Some(new) = next
+                && let Ok(mut visibility) = child_visibility.get_mut(new)
+            {
+                visibility.set_if_neq(Visibility::Inherited);
+            }
+            actor.appearance = next;
         }
         let actor_pose = if let Some((dead, _)) = corpse {
             Some(Pose {
@@ -282,8 +279,10 @@ pub(crate) fn update_actors(
                 } else {
                     aim(0., body_yaw)
                 };
-            transform.translation = pose.position;
-            transform.rotation = Quat::from_rotation_y(body_fwd.x.atan2(body_fwd.z));
+            let mut actor_transform = *transform;
+            actor_transform.translation = pose.position;
+            actor_transform.rotation = Quat::from_rotation_y(body_fwd.x.atan2(body_fwd.z));
+            transform.set_if_neq(actor_transform);
             actor.velocity = pose.velocity;
             actor.aim_pitch = eye_pitch;
             actor.aim_yaw = eye_yaw;
@@ -294,8 +293,77 @@ pub(crate) fn update_actors(
         if let Some(hp_fill) = actor.hp_fill
             && let Ok(mut bar_tf) = child_transforms.get_mut(hp_fill)
         {
-            bar_tf.scale.x = hp_frac;
-            bar_tf.translation.x = -0.28 * (1.0 - hp_frac);
+            let mut bar = *bar_tf;
+            bar.scale.x = hp_frac;
+            bar.translation.x = -0.28 * (1.0 - hp_frac);
+            bar_tf.set_if_neq(bar);
         }
     }
+}
+
+fn spawn_model(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    model: String,
+    hero: u32,
+    layer: RenderLayers,
+    visibility: Visibility,
+) -> Entity {
+    let base_scale = Vec3::splat(SCALE * crate::animation::SOURCE_INCHES_PER_METER);
+    commands
+        .spawn((
+            Transform::from_scale(base_scale),
+            visibility,
+            crate::animation::Motion::new(assets.load(model), hero, base_scale),
+        ))
+        .observe(
+            move |event: On<SceneInstanceReady>,
+                  mut commands: Commands,
+                  children: Query<&Children>,
+                  names: Query<&Name>,
+                  parts: Query<
+                (
+                    &MeshMaterial3d<StandardMaterial>,
+                    Option<&GltfMaterialExtras>,
+                    Option<&Aabb>,
+                    Has<SkinnedMesh>,
+                ),
+                With<Mesh3d>,
+            >,
+                  mut materials: ResMut<Assets<StandardMaterial>>,
+                  mut corrected: ResMut<HeroMaterials>| {
+                let pose_root = children.iter_descendants(event.entity).find(|&node| {
+                    names
+                        .get(node)
+                        .is_ok_and(|name| name.as_str() == "DirectorPoseRoot")
+                });
+                for entity in children.iter_descendants(event.entity) {
+                    let Ok((material, extras, bounds, skinned)) = parts.get(entity) else {
+                        continue;
+                    };
+                    commands.entity(entity).insert(layer.clone());
+                    if skinned && let Some((pose_root, bind)) = pose_root.zip(bounds.copied()) {
+                        commands
+                            .entity(entity)
+                            .insert(HeroPoseBounds { pose_root, bind });
+                    }
+                    if !corrected.0.insert(material.0.id()) {
+                        continue;
+                    }
+                    if let Some(scale) = extras
+                        .and_then(|extras| {
+                            serde_json::from_str::<HeroMaterialExtras>(&extras.value).ok()
+                        })
+                        .and_then(|source| source.vmat.floats.get("g_flSelfIllumScale1").copied())
+                        .filter(|value| value.is_finite() && *value >= 0.)
+                        && let Some(material) = materials.get_mut(&material.0)
+                    {
+                        material.emissive.red *= scale;
+                        material.emissive.green *= scale;
+                        material.emissive.blue *= scale;
+                    }
+                }
+            },
+        )
+        .id()
 }

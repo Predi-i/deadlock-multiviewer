@@ -27,6 +27,7 @@ pub(super) fn animate(
         &ChildOf,
         &mut Motion,
         &mut Transform,
+        &Visibility,
         Has<SceneRoot>,
     )>,
     actors: Query<(&Actor, &Transform, &Visibility), Without<Motion>>,
@@ -40,7 +41,7 @@ pub(super) fn animate(
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
 ) {
     let dt = time.delta_secs().clamp(0.0001, 0.1);
-    for (root, parent, mut motion, mut root_transform, has_scene) in &mut instances {
+    for (root, parent, mut motion, mut root_transform, visibility, has_scene) in &mut instances {
         let Ok((actor, actor_transform, actor_vis)) = actors.get(parent.parent()) else {
             continue;
         };
@@ -137,7 +138,7 @@ pub(super) fn animate(
         let Ok((mut player, Some(mut transitions))) = players.get_mut(entity) else {
             continue;
         };
-        if director.paused || *actor_vis == Visibility::Hidden {
+        if director.paused || *actor_vis == Visibility::Hidden || *visibility == Visibility::Hidden {
             player.pause_all();
             continue;
         }

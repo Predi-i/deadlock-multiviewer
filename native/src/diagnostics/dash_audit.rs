@@ -1,4 +1,4 @@
-use crate::{animation::Motion, cameras::Preview, director::Director, scene::actors::Actor};
+use crate::{cameras::Preview, director::Director, scene::actors::Actor};
 use bevy::{
     camera::visibility::{InheritedVisibility, VisibilitySystems, VisibleEntities},
     prelude::*,
@@ -58,7 +58,6 @@ fn sample(
     mut commands: Commands,
     director: Res<Director>,
     audit: Option<ResMut<DashAudit>>,
-    rigs: Query<(Entity, &ChildOf), With<Motion>>,
     actors: Query<&Actor>,
     cameras: Query<(&Preview, &Camera, &GlobalTransform, &VisibleEntities)>,
     children: Query<&Children>,
@@ -87,11 +86,11 @@ fn sample(
     } else if audit.last_dash.is_none_or(|last| tick - last > 8) {
         return;
     }
-    let Some((entity, _)) = rigs.iter().find(|(_, parent)| {
-        actors
-            .get(parent.parent())
-            .is_ok_and(|actor| actor.slot == audit.slot)
-    }) else {
+    let Some(entity) = actors
+        .iter()
+        .find(|actor| actor.slot == audit.slot)
+        .and_then(|actor| actor.appearance)
+    else {
         return;
     };
     let Some((_, camera, transform, visible)) = cameras.iter().find(|(view, _, _, _)| {

@@ -123,12 +123,13 @@ fn capture_when_ready(
     map: Res<MidtownReady>,
     warmup: Res<SceneWarmup>,
     rigs: Query<&animation::Motion>,
+    actors: Query<&Actor>,
     mut capture: ResMut<ReadyCapture>,
 ) {
     if capture.saved
         || !map.ready_for_capture(&director)
-        || !warmup.show_preview(&director)
-        || rigs.iter().filter(|rig| rig.ready(&assets)).count() != SLOT_COUNT
+        || !warmup.capture_ready(&director)
+        || warmup::ready_rigs(&director, &assets, &actors, &rigs) != SLOT_COUNT
     {
         return;
     }
@@ -150,7 +151,7 @@ fn benchmark(
     assets: Res<AssetServer>,
     mut benchmark: ResMut<Benchmark>,
     mut exit: MessageWriter<AppExit>,
-    rigs: Query<(&animation::Motion, &ChildOf)>,
+    rigs: Query<&animation::Motion>,
     actors: Query<&Actor>,
     transforms: Query<&Transform>,
     ziplines: Query<&ziplines::Zipline>,
@@ -159,10 +160,10 @@ fn benchmark(
     cameras: Query<(&Preview, &Camera)>,
 ) {
     benchmark.elapsed += time.delta_secs();
-    let rigs_ready = rigs.iter().filter(|(rig, _)| rig.ready(&assets)).count();
+    let rigs_ready = warmup::ready_rigs(&director, &assets, &actors, &rigs);
     if director.timeline.last_tick.is_some()
         && map.ready_for_capture(&director)
-        && warmup.show_preview(&director)
+        && warmup.capture_ready(&director)
         && rigs_ready == SLOT_COUNT
     {
         let elapsed = benchmark.elapsed;
@@ -188,12 +189,11 @@ fn benchmark(
     }
     if let Some(start) = benchmark.sample_start {
         let selected_riding = director.focus
-            && rigs.iter().any(|(rig, parent)| {
-                rig.riding()
-                    && actors
-                        .get(parent.parent())
-                        .is_ok_and(|actor| actor.slot == director.selected)
-            });
+            && actors
+                .iter()
+                .find(|actor| actor.slot == director.selected)
+                .and_then(|actor| rigs.get(actor.appearance?).ok())
+                .is_some_and(animation::Motion::riding);
         if selected_riding {
             benchmark.selected_zipline_frames += 1;
         }
@@ -201,14 +201,15 @@ fn benchmark(
             benchmark.first_tick = director.timeline.last_tick;
         }
         benchmark.frames.push(time.delta_secs() * 1000.);
-        for (rig, parent) in &rigs {
-            let Ok(actor) = actors.get(parent.parent()) else {
-                continue;
-            };
+        for actor in &actors {
             if !actor.flags.alive || (director.focus && actor.slot != director.selected) {
                 benchmark.previous_pose[actor.slot] = [None; 4];
                 continue;
             }
+            let Some(rig) = actor.appearance.and_then(|entity| rigs.get(entity).ok()) else {
+                benchmark.previous_pose[actor.slot] = [None; 4];
+                continue;
+            };
             let pose = rig.pose_joints().map(|joint| {
                 let entity = joint?;
                 transforms
