@@ -18,7 +18,7 @@ workspace/
 
 | Dependency | Checkout and observed revision |
 | --- | --- |
-| Haste for `native/` and `extractor/` | [blukai/haste](https://github.com/blukai/haste), `d2cdbf2cc13cadf12ec6c6b765f689a5894a6b36` |
+| Haste for `native/` and `extractor/` | Local checkout at `8ec2a871691b476faeb02e53e62922e8d26f28a4`, based on [blukai/haste](https://github.com/blukai/haste) `d2cdbf2cc13cadf12ec6c6b765f689a5894a6b36`. The local commits expose Deadlock serializers, entity serials and visibility-leave events. |
 | Source 2 model parser for `map-extractor/` | [Predi-i/deadlock-mod-manager](https://github.com/Predi-i/deadlock-mod-manager), `d8df58c2d473e1480162eafaa52ac87961032274` |
 | Bevy renderer | Cargo-locked Bevy 0.18.1 with the checked-in `native/vendor/bevy_pbr` patch |
 
