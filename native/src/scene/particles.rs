@@ -28,110 +28,121 @@ struct Pool {
     used: usize,
 }
 
-pub(super) fn spawn(
-    commands: &mut Commands,
+fn prepare_layer(
+    layer: &Layer,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<ParticleMaterial>,
     assets: &AssetServer,
-    director: &Director,
-) {
-    let mut pools = Pools::default();
-    if director
-        .particle_catalog
-        .0
-        .values()
-        .all(|program| program.trigger == Trigger::Link)
-    {
-        return;
-    }
-    for (&id, program) in &director.particle_catalog.0 {
-        if program.trigger == Trigger::Link {
-            continue;
-        }
-        let layers = program
-            .layers
-            .iter()
-            .map(|layer| {
-                let rope = layer.rope_profile.as_ref();
-                let material_params = if let Some(rope) = rope {
-                    Vec4::new(4., rope.texture_world_size * SCALE, layer.uv[1], 0.)
-                } else {
-                    Vec4::new(
-                        f32::from(layer.sprite_facing),
-                        layer.max_screen_size,
-                        layer.size_fade[0],
-                        layer.size_fade[1],
-                    )
-                };
-                let variants = layer
-                    .textures
-                    .iter()
-                    .map(|frames| {
-                        (0..AGE_STEPS)
-                            .map(|step| {
-                                let age = (step as f32 + 0.5) / AGE_STEPS as f32;
-                                let frame = step * frames.len() / AGE_STEPS;
-                                let sampler_uv =
-                                    if rope.is_some_and(|rope| rope.texture_world_size > 0.) {
-                                        [2., 0.]
-                                    } else {
-                                        layer.uv
-                                    };
-                                let texture =
-                                    load_texture(assets, frames[frame].clone(), sampler_uv);
-                                let fade = sample(&layer.alpha_curve, age, 1. - age).clamp(0., 1.);
-                                let color = tint(&layer.gradient, age);
-                                let gain = layer.gain;
-                                let base = material(
-                                    texture,
-                                    Color::linear_rgba(
-                                        color.red * gain,
-                                        color.green * gain,
-                                        color.blue * gain,
-                                        fade,
-                                    ),
-                                    layer.additive,
-                                );
-                                materials.add(ParticleMaterial {
-                                    base,
-                                    extension: ParticleCard {
-                                        params: material_params,
-                                    },
-                                })
-                            })
-                            .collect::<Vec<_>>()
+) -> Pool {
+    let rope = layer.rope_profile.as_ref();
+    let material_params = if let Some(rope) = rope {
+        Vec4::new(4., rope.texture_world_size * SCALE, layer.uv[1], 0.)
+    } else {
+        Vec4::new(
+            f32::from(layer.sprite_facing),
+            layer.max_screen_size,
+            layer.size_fade[0],
+            layer.size_fade[1],
+        )
+    };
+    let variants = layer
+        .textures
+        .iter()
+        .map(|frames| {
+            (0..AGE_STEPS)
+                .map(|step| {
+                    let age = (step as f32 + 0.5) / AGE_STEPS as f32;
+                    let frame = step * frames.len() / AGE_STEPS;
+                    let sampler_uv = if rope.is_some_and(|rope| rope.texture_world_size > 0.) {
+                        [2., 0.]
+                    } else {
+                        layer.uv
+                    };
+                    let texture = load_texture(assets, frames[frame].clone(), sampler_uv);
+                    let fade = sample(&layer.alpha_curve, age, 1. - age).clamp(0., 1.);
+                    let color = tint(&layer.gradient, age);
+                    let gain = layer.gain;
+                    let base = material(
+                        texture,
+                        Color::linear_rgba(
+                            color.red * gain,
+                            color.green * gain,
+                            color.blue * gain,
+                            fade,
+                        ),
+                        layer.additive,
+                    );
+                    materials.add(ParticleMaterial {
+                        base,
+                        extension: ParticleCard {
+                            params: material_params,
+                        },
                     })
-                    .collect::<Vec<_>>();
-                let (segments, sprite) = match layer.shape {
-                    Shape::Rope => (5, false),
-                    Shape::Trail => (1, false),
-                    Shape::Sprite => (1, true),
-                };
-                let mesh = meshes.add(quad_mesh(
-                    rope.map_or(segments, |rope| rope.segments),
-                    sprite,
-                    &[],
-                    layer.uv,
-                    &layer.path_alpha,
-                    rope,
-                ));
-                Pool {
-                    layer: layer.clone(),
-                    mesh,
-                    entities: Vec::new(),
-                    materials: variants,
-                    shown: 0,
-                    used: 0,
-                }
-            })
-            .collect();
-        pools.0.insert(id, layers);
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let (segments, sprite) = match layer.shape {
+        Shape::Rope => (5, false),
+        Shape::Trail => (1, false),
+        Shape::Sprite => (1, true),
+    };
+    let mesh = meshes.add(quad_mesh(
+        rope.map_or(segments, |rope| rope.segments),
+        sprite,
+        &[],
+        layer.uv,
+        &layer.path_alpha,
+        rope,
+    ));
+    Pool {
+        layer: layer.clone(),
+        mesh,
+        entities: Vec::new(),
+        materials: variants,
+        shown: 0,
+        used: 0,
     }
-    commands.insert_resource(pools);
 }
 
 pub(super) fn register(app: &mut App) {
-    app.add_systems(Update, update.after(director::read_feed));
+    app.init_resource::<Pools>();
+    app.add_systems(Update, (prepare, update).chain().after(director::read_feed));
+}
+
+fn prepare(
+    director: Res<Director>,
+    mut pools: ResMut<Pools>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ParticleMaterial>>,
+    assets: Res<AssetServer>,
+    mut last_scan: Local<Option<i32>>,
+) {
+    let mut prepare = |id| {
+        if let std::collections::btree_map::Entry::Vacant(entry) = pools.0.entry(id)
+            && let Some(program) = director.particle_catalog.0.get(&id)
+            && program.trigger != Trigger::Link
+        {
+            entry.insert(
+                program
+                    .layers
+                    .iter()
+                    .map(|layer| prepare_layer(layer, &mut meshes, &mut materials, &assets))
+                    .collect(),
+            );
+        }
+    };
+    for cue in &director.timeline.particles {
+        prepare(cue.resource);
+    }
+    if let Some(tick) = director.timeline.last_tick
+        && last_scan.is_none_or(|last| tick < last || tick.saturating_sub(last) >= 16)
+    {
+        *last_scan = Some(tick);
+        for id in director.timeline.upcoming_particles() {
+            prepare(id);
+        }
+    }
 }
 
 fn update(

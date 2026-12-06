@@ -189,6 +189,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             bail!("Requested particle {path} is absent from the archives");
         }
     }
+    if all_particle_assets {
+        roots.extend(catalog.values().flatten().cloned());
+    }
     if extract_all {
         extracted_roots.extend(roots.iter().cloned());
     }
@@ -207,9 +210,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut graph = Graph::default();
     graph.collect(&archives, to_extract, Some(compiled.as_path()))?;
     let extracted_files = graph.assets.len();
-    if all_particle_assets {
-        roots.extend(catalog.values().flatten().cloned());
-    }
     graph.collect(&archives, roots, None)?;
     let sources: Vec<_> = archives
         .iter()

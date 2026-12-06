@@ -96,6 +96,23 @@ impl Timeline {
         !self.effects.is_empty()
     }
 
+    pub(crate) fn upcoming_particles(&self) -> impl Iterator<Item = u64> + '_ {
+        let replay = match self.source {
+            Source::Demo => &self.replay[self.replay_index..],
+            Source::Live => &[],
+        };
+        let buffered = self.buffer.iter().filter(|_| self.source == Source::Live);
+        let until = self
+            .last_tick
+            .or_else(|| replay.first().map(|frame| frame.tick))
+            .map(|tick| tick.saturating_add(2 * TICKS_PER_SECOND as i32));
+        replay
+            .iter()
+            .chain(buffered)
+            .take_while(move |frame| until.is_none_or(|tick| frame.tick <= tick))
+            .flat_map(|frame| frame.particles.iter().map(|cue| cue.resource))
+    }
+
     pub(crate) fn advance(&mut self, delta_seconds: f64, map_ready: bool) {
         for glow in &mut self.ult_glow {
             *glow = (*glow - delta_seconds as f32).max(0.);

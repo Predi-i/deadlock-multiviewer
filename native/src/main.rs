@@ -36,7 +36,7 @@ fn main() -> std::process::ExitCode {
     if let Some(result) = ingest::run_lookup_worker() {
         return result;
     }
-    if let Some(result) = diagnostics::run_live_command() {
+    if let Some(result) = diagnostics::run_live_command().or_else(diagnostics::run_particle_report) {
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {

@@ -106,7 +106,6 @@ pub(crate) fn setup(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut particle_materials: ResMut<Assets<particle_material::ParticleMaterial>>,
     experiment: Res<crate::cameras::GridExperiment>,
 ) {
     map::spawn(&mut commands, &assets, &director);
@@ -145,13 +144,6 @@ pub(crate) fn setup(
         &mut commands,
         &mut meshes,
         &mut materials,
-        &assets,
-        &director,
-    );
-    particles::spawn(
-        &mut commands,
-        &mut meshes,
-        &mut particle_materials,
         &assets,
         &director,
     );

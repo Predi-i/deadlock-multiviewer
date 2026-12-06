@@ -6,6 +6,22 @@ use std::{any::TypeId, collections::BTreeMap, fs::File, io::Write};
 
 use crate::{cameras::Preview, director::Director, scene::particles::ImportedParticle};
 
+pub(crate) fn run_particle_report() -> Option<anyhow::Result<()>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != "--particle-program-report" {
+        return None;
+    }
+    Some((|| {
+        let usage = "Usage: --particle-program-report <assets-directory> <new-report.json>";
+        let (Some(assets), Some(report), None) = (args.next(), args.next(), args.next()) else {
+            anyhow::bail!("{usage}");
+        };
+        let assets = std::path::Path::new(&assets);
+        let catalog = crate::content::particle_programs::Catalog::load(assets)?;
+        catalog.write_report(std::path::Path::new(&report))
+    })())
+}
+
 #[derive(Resource)]
 struct Audit {
     out: File,

@@ -18,7 +18,13 @@ $recipes = if (!$Sources) { Get-Content -Raw -LiteralPath $Programs | ConvertFro
 $catalog = if ($AllImported) {
     $bySource = @{}
     foreach ($recipe in $recipes) { $bySource[$recipe.source] = $recipe }
+    $absent = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($missing in $manifest.missing_dependencies) { [void]$absent.Add($missing) }
     foreach ($source in $manifest.extracted_roots) {
+        if ($absent.Contains($source)) {
+            Write-Warning "Particle root is absent from the archives: $source"
+            continue
+        }
         if ($bySource.ContainsKey($source)) { $bySource[$source] }
         else { @{ source = $source } }
     }

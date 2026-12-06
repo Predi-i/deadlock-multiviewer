@@ -3,6 +3,7 @@ mod live;
 mod particle_audit;
 
 pub(crate) use live::run_live_command;
+pub(crate) use particle_audit::run_particle_report;
 
 use crate::{
     SLOT_COUNT, animation,
