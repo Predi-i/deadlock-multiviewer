@@ -12,6 +12,7 @@ mod particle_import;
 mod particle_textures;
 #[path = "../../shared/source2_resource.rs"]
 mod source2_resource;
+mod vis;
 
 fn kv_str<'a>(v: &'a KvValue, key: &str) -> Option<&'a str> {
     v.get(key).and_then(KvValue::as_string)
@@ -271,6 +272,9 @@ fn main() -> Result<()> {
     }
     if mode == "mask-particle-textures" {
         return particle_textures::run(&args[2..]);
+    }
+    if mode == "audit-vis" {
+        return vis::run_audit(&args[2..]);
     }
 
     let map_vpk_path = Path::new(r"E:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel\maps\dl_midtown.vpk");

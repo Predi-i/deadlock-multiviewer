@@ -112,6 +112,10 @@ impl Options {
                 "--grid-indirect" => grid_experiment.indirect = true,
                 "--grid-rigid-props" => grid_experiment.rigid_props = true,
                 "--grid-batched-tracers" => grid_experiment.batched_tracers = true,
+                "--grid-no-map" => grid_experiment.no_map = true,
+                "--grid-no-objectives" => grid_experiment.no_objectives = true,
+                "--grid-no-actors" => grid_experiment.no_actors = true,
+                "--grid-no-effects" => grid_experiment.no_effects = true,
                 "--render-profile" => render_profile = true,
                 "--grid-views" => {
                     let views = arguments

@@ -26,16 +26,77 @@ pub(crate) fn register(app: &mut App) {
     app.add_systems(Startup, setup);
     app.add_systems(
         PostUpdate,
-        map::set_preview_ranges
-            .after(bevy::transform::TransformSystems::Propagate)
-            .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
-            .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+        (
+            apply_grid_isolation.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            map::set_preview_ranges
+                .after(bevy::transform::TransformSystems::Propagate)
+                .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+        ),
     );
     links::register(app);
     hero_bounds::register(app);
     essence_bomb::register(app);
     particles::register(app);
     particle_material::register(app);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_grid_isolation(
+    director: Res<Director>,
+    experiment: Res<crate::cameras::GridExperiment>,
+    warmup: Res<warmup::SceneWarmup>,
+    mut maps: Query<&mut Visibility, With<map::MapScene>>,
+    mut objectives: Query<
+        &mut Visibility,
+        (
+            Or<(With<objectives::WorldModel>, With<objectives::ObjectiveMarker>)>,
+            Without<map::MapScene>,
+        ),
+    >,
+    mut actors: Query<
+        &mut Visibility,
+        (
+            With<actors::Actor>,
+            Without<map::MapScene>,
+            Without<objectives::WorldModel>,
+            Without<objectives::ObjectiveMarker>,
+        ),
+    >,
+    mut effects: Query<
+        &mut Visibility,
+        (
+            Or<(With<effects::Spark>, With<particles::ImportedParticle>)>,
+            Without<map::MapScene>,
+            Without<objectives::WorldModel>,
+            Without<objectives::ObjectiveMarker>,
+            Without<actors::Actor>,
+        ),
+    >,
+) {
+    if !warmup.show_preview(&director) {
+        return;
+    }
+    if experiment.no_map {
+        for mut vis in &mut maps {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+    if experiment.no_objectives {
+        for mut vis in &mut objectives {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+    if experiment.no_actors {
+        for mut vis in &mut actors {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+    if experiment.no_effects {
+        for mut vis in &mut effects {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
 }
 
 pub(crate) fn setup(

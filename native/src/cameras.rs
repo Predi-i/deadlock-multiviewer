@@ -26,6 +26,10 @@ pub(crate) struct GridExperiment {
     pub(crate) indirect: bool,
     pub(crate) rigid_props: bool,
     pub(crate) batched_tracers: bool,
+    pub(crate) no_map: bool,
+    pub(crate) no_objectives: bool,
+    pub(crate) no_actors: bool,
+    pub(crate) no_effects: bool,
 }
 
 impl GridExperiment {
