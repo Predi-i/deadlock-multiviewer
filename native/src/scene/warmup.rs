@@ -25,11 +25,13 @@ struct Work {
     rendered_frames: u8,
     previous_counts: Option<(usize, usize)>,
     pending_pipelines: usize,
+    missing_images: usize,
+    missing_meshes: usize,
 }
 
 struct Request {
     images: Vec<AssetId<Image>>,
-    meshes: Vec<AssetId<Mesh>>,
+    meshes: Vec<Handle<Mesh>>,
 }
 
 #[derive(Resource, Clone, Default)]
@@ -156,9 +158,11 @@ pub(crate) fn progress(
         return;
     }
     if !state.requested {
-        let mut ids: Vec<_> = meshes.iter().map(|mesh| mesh.0.id()).collect();
-        ids.sort_unstable();
-        ids.dedup();
+        // Keep startup meshes alive if a rig or particle changes its render entity
+        // after the request is captured but before the render-world upload.
+        let mut ids: Vec<_> = meshes.iter().map(|mesh| mesh.0.clone()).collect();
+        ids.sort_unstable_by_key(Handle::id);
+        ids.dedup_by_key(|mesh| mesh.id());
         let mut work = state.render.0.lock().unwrap();
         *work = Work {
             request: Some(Request {
@@ -186,8 +190,14 @@ pub(crate) fn progress(
         state.timeout_at.get_or_insert(now);
         state.initial_ready = true;
         state.ready_modes[mode] = true;
-        state.render.0.lock().unwrap().request = None;
-        warn!("Midtown render preparation timed out");
+        let mut work = state.render.0.lock().unwrap();
+        work.request = None;
+        warn!(
+            missing_images = work.missing_images,
+            missing_meshes = work.missing_meshes,
+            pending_pipelines = work.pending_pipelines,
+            "Midtown render preparation timed out"
+        );
     }
 }
 
@@ -221,15 +231,26 @@ fn render_progress(
     let Some(request) = work.request.as_ref() else {
         return;
     };
-    let inputs_ready = request.images.iter().all(|id| images.get(*id).is_some())
-        && request.meshes.iter().all(|id| meshes.get(*id).is_some());
+    let missing_images = request
+        .images
+        .iter()
+        .filter(|id| images.get(**id).is_none())
+        .count();
+    let missing_meshes = request
+        .meshes
+        .iter()
+        .filter(|mesh| meshes.get(mesh.id()).is_none())
+        .count();
+    work.missing_images = missing_images;
+    work.missing_meshes = missing_meshes;
     let counts = (images.iter().count(), meshes.iter().count());
     work.pending_pipelines = pipelines.waiting_pipelines().count();
     let uploading = upload
         .bytes_written
         .load(std::sync::atomic::Ordering::Relaxed)
         != 0;
-    work.rendered_frames = if inputs_ready
+    work.rendered_frames = if missing_images == 0
+        && missing_meshes == 0
         && work.pending_pipelines == 0
         && !uploading
         && work.previous_counts == Some(counts)
