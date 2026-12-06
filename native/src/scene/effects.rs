@@ -4,12 +4,40 @@ use crate::{
     match_state::EffectKind,
     spatial::{SCALE, aim, world},
 };
-use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
+use bevy::{
+    asset::RenderAssetUsages, camera::primitives::Aabb, mesh::PrimitiveTopology, prelude::*,
+};
+
+const CAPACITY: usize = 160;
 
 #[derive(Component, Default)]
 pub(crate) struct Spark {
     until: f64,
     flash: bool,
+}
+
+#[derive(Resource)]
+pub(crate) struct TracerBatches {
+    meshes: [Option<(Entity, Handle<Mesh>)>; 2],
+    active: [Vec<(f64, Transform)>; 2],
+    dirty: [bool; 2],
+}
+
+impl TracerBatches {
+    fn push(&mut self, kind: usize, until: f64, transform: Transform) {
+        if self.meshes[kind].is_some() && self.active[kind].len() < CAPACITY {
+            self.active[kind].push((until, transform));
+            self.dirty[kind] = true;
+        }
+    }
+
+    fn expire(&mut self, clock: f64, reset: bool) {
+        for (active, dirty) in self.active.iter_mut().zip(&mut self.dirty) {
+            let count = active.len();
+            active.retain(|(until, _)| !reset && *until > clock);
+            *dirty |= active.len() != count;
+        }
+    }
 }
 
 pub(super) fn spawn(
@@ -18,6 +46,7 @@ pub(super) fn spawn(
     materials: &mut Assets<StandardMaterial>,
     assets: &AssetServer,
     director: &Director,
+    batch: bool,
 ) {
     let tracer = meshes.add(trail_mesh());
     let shot = trail_material(
@@ -40,6 +69,7 @@ pub(super) fn spawn(
                 Color::srgb(1., 0.65, 0.24),
             )
         });
+    let mut batch_handles = [None, None];
     for flash in [false, true] {
         let material = if flash {
             muzzle_flash.as_ref()
@@ -47,7 +77,20 @@ pub(super) fn spawn(
             Some(&shot)
         };
         let Some(material) = material else { continue };
-        for _ in 0..160 {
+        if batch {
+            let mesh = meshes.add(trail_mesh());
+            let entity = commands
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Visibility::Hidden,
+                    Aabb::default(),
+                ))
+                .id();
+            batch_handles[usize::from(flash)] = Some((entity, mesh));
+            continue;
+        }
+        for _ in 0..CAPACITY {
             commands.spawn((
                 Spark { flash, ..default() },
                 Mesh3d(tracer.clone()),
@@ -57,27 +100,46 @@ pub(super) fn spawn(
             ));
         }
     }
+    if batch {
+        commands.insert_resource(TracerBatches {
+            meshes: batch_handles,
+            active: std::array::from_fn(|_| Vec::with_capacity(CAPACITY)),
+            dirty: [false; 2],
+        });
+    }
 }
 
 fn trail_mesh() -> Mesh {
+    ribbon_mesh(std::iter::once(Transform::IDENTITY)).0
+}
+
+fn ribbon_mesh(transforms: impl IntoIterator<Item = Transform>) -> (Mesh, Aabb) {
     // Crossed ribbons keep the original trail texture readable from every preview.
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
-    for (width, normal) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::X)] {
-        for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)] {
-            positions.push((width * (u - 0.5) + Vec3::Z * (v - 0.5)).to_array());
-            normals.push(normal.to_array());
-            uvs.push([u, v]);
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for pose in transforms {
+        for (width, normal) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::X)] {
+            for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 0.), (1., 1.), (0., 1.)] {
+                let position = pose.transform_point(width * (u - 0.5) + Vec3::Z * (v - 0.5));
+                min = min.min(position);
+                max = max.max(position);
+                positions.push(position.to_array());
+                normals.push((pose.rotation * normal).to_array());
+                uvs.push([u, v]);
+            }
         }
     }
-    Mesh::new(
+    let mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    (mesh, Aabb::from_min_max(min, max))
 }
 
 fn trail_material(
@@ -109,10 +171,15 @@ pub(crate) fn update_effects(
     transforms: Query<&GlobalTransform>,
     mut sparks: Query<(&mut Spark, &mut Transform, &mut Visibility)>,
     mut previous_clock: Local<f64>,
+    batches: Option<ResMut<TracerBatches>>,
 ) {
     let clock = director.timeline.clock;
     let reset = clock < *previous_clock;
     *previous_clock = clock;
+    let mut batches = batches;
+    if let Some(batches) = &mut batches {
+        batches.expire(clock, reset);
+    }
     let has_shots = director.timeline.has_effects();
     let mut trails = Vec::new();
     let mut flashes = Vec::new();
@@ -162,23 +229,87 @@ pub(crate) fn update_effects(
             .filter(|muzzle| muzzle.distance_squared(at) < 1.6);
         let start = muzzle.unwrap_or(at);
         let travel = at + direction * distance - start;
-        if travel.length_squared() > 0.01
-            && let Some((mut effect, mut transform, mut visibility)) = trails.pop()
-        {
-            *transform = Transform::from_translation(start + travel * 0.5)
+        if travel.length_squared() > 0.01 {
+            let pose = Transform::from_translation(start + travel * 0.5)
                 .looking_to(travel, Vec3::Y)
                 .with_scale(Vec3::new(0.04, 0.04, travel.length()));
-            effect.until = tick + 10.;
-            *visibility = Visibility::Visible;
+            if let Some(batches) = &mut batches {
+                batches.push(0, tick + 10., pose);
+            } else if let Some((mut effect, mut transform, mut visibility)) = trails.pop() {
+                *transform = pose;
+                effect.until = tick + 10.;
+                *visibility = Visibility::Visible;
+            }
         }
-        if clock - tick < 5.
-            && let Some((mut effect, mut transform, mut visibility)) = flashes.pop()
-        {
-            *transform = Transform::from_translation(start + direction * 0.13)
+        if clock - tick < 5. {
+            let pose = Transform::from_translation(start + direction * 0.13)
                 .looking_to(direction, Vec3::Y)
                 .with_scale(Vec3::new(0.19, 0.19, 0.38));
-            effect.until = tick + 5.;
-            *visibility = Visibility::Visible;
+            if let Some(batches) = &mut batches {
+                batches.push(1, tick + 5., pose);
+            } else if let Some((mut effect, mut transform, mut visibility)) = flashes.pop() {
+                *transform = pose;
+                effect.until = tick + 5.;
+                *visibility = Visibility::Visible;
+            }
+        }
+    }
+}
+
+pub(crate) fn update_batches(
+    mut commands: Commands,
+    batches: Option<ResMut<TracerBatches>>,
+    mut assets: ResMut<Assets<Mesh>>,
+) {
+    let Some(mut batches) = batches else { return };
+    for kind in 0..batches.meshes.len() {
+        if !std::mem::take(&mut batches.dirty[kind]) {
+            continue;
+        }
+        let Some((entity, handle)) = &batches.meshes[kind] else {
+            continue;
+        };
+        let active = &batches.active[kind];
+        if active.is_empty() {
+            commands.entity(*entity).insert(Visibility::Hidden);
+        } else {
+            let (mesh, bounds) = ribbon_mesh(active.iter().map(|(_, pose)| *pose));
+            if let Some(target) = assets.get_mut(handle) {
+                *target = mesh;
+                commands
+                    .entity(*entity)
+                    .insert((Visibility::Inherited, bounds));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_bounds_cover_both_transformed_ribbons() {
+        use bevy::mesh::VertexAttributeValues;
+
+        let poses = [
+            Transform::from_xyz(3., 1., 2.).with_scale(Vec3::new(1., 1., 4.)),
+            Transform::from_xyz(-4., 1., -2.).with_rotation(Quat::from_rotation_y(1.)),
+        ];
+        let (mesh, bounds) = ribbon_mesh(poses);
+        let Some(VertexAttributeValues::Float32x3(vertices)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("shot ribbons need position data")
+        };
+        assert_eq!(vertices.len(), 24);
+        for &vertex in vertices {
+            let offset = (Vec3::from_array(vertex) - Vec3::from(bounds.center)).abs();
+            assert!(
+                offset
+                    .cmple(Vec3::from(bounds.half_extents) + Vec3::splat(1e-5))
+                    .all()
+            );
         }
     }
 }

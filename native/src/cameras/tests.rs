@@ -6,6 +6,25 @@ use crate::{
 };
 use std::{path::Path, time::Duration};
 
+#[test]
+fn fixed_grid_views_select_evenly_spaced_slots() {
+    for views in [1, 3, 6, 12] {
+        let experiment = GridExperiment {
+            views: Some(views),
+            ..default()
+        };
+        let slots: Vec<_> = (0..SLOT_COUNT)
+            .filter(|&slot| experiment.includes_slot(slot))
+            .collect();
+        assert_eq!(
+            slots,
+            (0..SLOT_COUNT)
+                .step_by(SLOT_COUNT / views)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 fn camera_app(assets: &Path) -> App {
     let mut director = Director::new(assets.to_owned(), Vec::new(), None);
     director.view_rate = ViewRate::Full;

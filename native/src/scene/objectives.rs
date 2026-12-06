@@ -13,7 +13,7 @@ use bevy::{
         graph::{AnimationGraphHandle, AnimationNodeIndex},
         transition::AnimationTransitions,
     },
-    gltf::Gltf,
+    gltf::{Gltf, GltfMesh, GltfNode},
     prelude::*,
     scene::{SceneInstance, SceneSpawner},
 };
@@ -35,6 +35,46 @@ struct Visual {
     model_id: Option<u64>,
     player: Option<Entity>,
     playing: Option<AnimationNodeIndex>,
+}
+
+struct RigidModel {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    local: Transform,
+}
+
+fn rigid_model(
+    gltf: &Gltf,
+    nodes: &Assets<GltfNode>,
+    meshes: &Assets<GltfMesh>,
+    materials: &Assets<StandardMaterial>,
+) -> Option<RigidModel> {
+    // Keep scene spawning for animated, skinned, composite and transparent assets.
+    let [node] = gltf.nodes.as_slice() else {
+        return None;
+    };
+    if !gltf.animations.is_empty() || gltf.scenes.len() != 1 {
+        return None;
+    }
+    let node = nodes.get(node)?;
+    if node.skin.is_some() || !node.children.is_empty() {
+        return None;
+    }
+    let [primitive] = meshes.get(node.mesh.as_ref()?)?.primitives.as_slice() else {
+        return None;
+    };
+    let material = primitive.material.as_ref()?;
+    if !matches!(
+        materials.get(material)?.alpha_mode,
+        AlphaMode::Opaque | AlphaMode::Mask(_)
+    ) {
+        return None;
+    }
+    Some(RigidModel {
+        mesh: primitive.mesh.clone(),
+        material: material.clone(),
+        local: node.transform,
+    })
 }
 
 #[derive(Resource)]
@@ -223,6 +263,7 @@ pub(crate) struct WorldVisuals {
     entities: HashMap<(i32, u32), Visual>,
     seen: HashSet<(i32, u32)>,
     models: HashMap<u64, Handle<Gltf>>,
+    rigid_models: HashMap<AssetId<Gltf>, Option<RigidModel>>,
     animations: HashMap<AssetId<Gltf>, Option<ModelAnimation>>,
 }
 
@@ -247,7 +288,14 @@ pub(crate) fn update_objectives(
     mut models: Query<(&mut Transform, Option<&SceneInstance>), With<WorldModel>>,
     children: Query<&Children>,
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
+    experiment: Res<crate::cameras::GridExperiment>,
+    rigid_assets: (
+        Res<Assets<GltfNode>>,
+        Res<Assets<GltfMesh>>,
+        Res<Assets<StandardMaterial>>,
+    ),
 ) {
+    let (nodes, meshes, materials) = rigid_assets;
     let state = &mut *visual_state;
     let timeline = &director.timeline;
     if timeline.last_tick < state.tick {
@@ -303,18 +351,45 @@ pub(crate) fn update_objectives(
                     let sample = &frame.objectives[index];
                     (sample.serial == obj.serial && sample.model == obj.model).then_some(sample)
                 });
-                let pose = model_pose(obj, next_obj, blend);
+                let mut pose = model_pose(obj, next_obj, blend);
+                let rigid = if experiment.rigid_props
+                    && path.ends_with("-grid.glb")
+                    && obj.kind == ObjectiveKind::Breakable
+                {
+                    state
+                        .rigid_models
+                        .entry(model_asset.id())
+                        .or_insert_with(|| rigid_model(gltf, &nodes, &meshes, &materials))
+                        .as_ref()
+                } else {
+                    None
+                };
+                if let Some(rigid) = rigid {
+                    pose = pose.mul_transform(rigid.local);
+                }
                 let model = *visual.model.get_or_insert_with(|| {
-                    commands
-                        .spawn((WorldModel, SceneRoot(scene.clone()), pose))
-                        .id()
+                    if let Some(rigid) = rigid {
+                        commands
+                            .spawn((
+                                WorldModel,
+                                Mesh3d(rigid.mesh.clone()),
+                                MeshMaterial3d(rigid.material.clone()),
+                                pose,
+                            ))
+                            .id()
+                    } else {
+                        commands
+                            .spawn((WorldModel, SceneRoot(scene.clone()), pose))
+                            .id()
+                    }
                 });
                 if let Ok((mut current_pose, instance)) = models.get_mut(model) {
                     current_pose.set_if_neq(pose);
-                    model_ready =
-                        instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
+                    model_ready = rigid.is_some()
+                        || instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
                 }
                 if model_ready
+                    && rigid.is_none()
                     && let Some(animation) = state
                         .animations
                         .entry(model_asset.id())

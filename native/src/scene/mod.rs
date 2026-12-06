@@ -24,6 +24,13 @@ pub(crate) struct TeamGlow {
 
 pub(crate) fn register(app: &mut App) {
     app.add_systems(Startup, setup);
+    app.add_systems(
+        PostUpdate,
+        map::set_preview_ranges
+            .after(bevy::transform::TransformSystems::Propagate)
+            .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+            .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+    );
     links::register(app);
     hero_bounds::register(app);
     essence_bomb::register(app);
@@ -38,6 +45,7 @@ pub(crate) fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut particle_materials: ResMut<Assets<particle_material::ParticleMaterial>>,
+    experiment: Res<crate::cameras::GridExperiment>,
 ) {
     map::spawn(&mut commands, &assets, &director);
     crate::ziplines::spawn(&mut commands, &mut meshes, &mut materials, &director.assets);
@@ -62,6 +70,7 @@ pub(crate) fn setup(
         &mut materials,
         &assets,
         &director,
+        experiment.batched_tracers && !director.focus,
     );
     links::spawn(
         &mut commands,
@@ -70,8 +79,20 @@ pub(crate) fn setup(
         &assets,
         &director,
     );
-    essence_bomb::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
-    particles::spawn(&mut commands, &mut meshes, &mut particle_materials, &assets, &director);
+    essence_bomb::spawn(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &assets,
+        &director,
+    );
+    particles::spawn(
+        &mut commands,
+        &mut meshes,
+        &mut particle_materials,
+        &assets,
+        &director,
+    );
     objectives::spawn(&mut commands, &mut meshes, &mut materials, &director);
     commands.insert_resource(glow);
 }

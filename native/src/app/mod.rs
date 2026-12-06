@@ -33,6 +33,8 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         focus_slot,
         view_rate,
         seconds,
+        grid_experiment,
+        render_profile,
     } = options::Options::parse()?;
     anyhow::ensure!(
         assets.join(map::MIDTOWN_ASSET).is_file()
@@ -171,6 +173,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     .insert_resource(ClearColor(operator::BACKGROUND))
     .insert_resource(camera_clip)
     .insert_resource(hero_stances)
+    .insert_resource(grid_experiment)
     .insert_resource(director)
     .add_systems(
         Update,
@@ -181,6 +184,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
             actors::update_actors,
             cameras::update_cameras,
             effects::update_effects,
+            effects::update_batches,
             objectives::update_objectives,
         )
             .chain(),
@@ -192,6 +196,13 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     if follow_watch {
         operator::register_watch(&mut app, ingest::watch_log::path()?);
     }
-    diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);
+    diagnostics::register(
+        &mut app,
+        report,
+        screenshot,
+        capture_tick,
+        seconds,
+        render_profile,
+    );
     Ok(app.run())
 }

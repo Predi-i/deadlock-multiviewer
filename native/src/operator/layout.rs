@@ -8,9 +8,15 @@ pub(crate) fn setup(
     mut search: ResMut<input::Search>,
     assets: Res<AssetServer>,
     mut images: ResMut<Assets<Image>>,
+    experiment: Res<cameras::GridExperiment>,
 ) {
     commands.spawn((Camera2d, bevy::ui::IsDefaultUiCamera));
-    let (tiles, focus) = cameras::spawn(&mut commands, &mut images, director.preview_distance);
+    let (tiles, focus) = cameras::spawn(
+        &mut commands,
+        &mut images,
+        director.preview_distance,
+        experiment.indirect,
+    );
     let regular = TextFont::default().with_font(assets.load("fonts/Barlow-Regular.ttf"));
     let semibold = TextFont::default().with_font(assets.load("fonts/Barlow-SemiBold.ttf"));
     if let Some(id) = director.active_match {

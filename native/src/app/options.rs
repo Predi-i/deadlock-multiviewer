@@ -19,6 +19,8 @@ pub(super) struct Options {
     pub(super) focus_slot: Option<usize>,
     pub(super) view_rate: Option<ViewRate>,
     pub(super) seconds: f32,
+    pub(super) grid_experiment: crate::cameras::GridExperiment,
+    pub(super) render_profile: bool,
 }
 
 impl Options {
@@ -48,6 +50,8 @@ impl Options {
         let mut focus_slot = None;
         let mut view_rate = None;
         let mut seconds = 18.;
+        let mut grid_experiment = crate::cameras::GridExperiment::default();
+        let mut render_profile = false;
         let mut arguments = std::env::args().skip(1);
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
@@ -104,6 +108,22 @@ impl Options {
                 "--preview-atlas" => preview_atlas = Some(true),
                 "--original-grid" => preview_atlas = Some(false),
                 "--uncapped" => uncapped = true,
+                "--grid-far-cull" => grid_experiment.cull_distant_map = true,
+                "--grid-indirect" => grid_experiment.indirect = true,
+                "--grid-rigid-props" => grid_experiment.rigid_props = true,
+                "--grid-batched-tracers" => grid_experiment.batched_tracers = true,
+                "--render-profile" => render_profile = true,
+                "--grid-views" => {
+                    let views = arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("Missing view count"))?
+                        .parse::<usize>()?;
+                    anyhow::ensure!(
+                        [1, 3, 6, 12].contains(&views),
+                        "Grid view count must be 1, 3, 6 or 12"
+                    );
+                    grid_experiment.views = Some(views);
+                }
                 "--preview-distance" => {
                     preview_distance = arguments
                         .next()
@@ -149,6 +169,14 @@ impl Options {
             !follow_watch || (live.is_none() && relay.is_none() && replay_file.is_none()),
             "Use --follow-watch on its own instead of --match, --broadcast-url or --replay-file"
         );
+        anyhow::ensure!(
+            !render_profile || report.is_some(),
+            "Render profiling requires --benchmark"
+        );
+        anyhow::ensure!(
+            grid_experiment.views.is_none() || (report.is_some() && focus_slot.is_none()),
+            "Fixed grid view count requires a Grid benchmark"
+        );
         Ok(Self {
             assets,
             live,
@@ -167,6 +195,8 @@ impl Options {
             focus_slot,
             view_rate,
             seconds,
+            grid_experiment,
+            render_profile,
         })
     }
 }

@@ -46,6 +46,24 @@ In the current Deadlock build, a successful Watch connection to public match **1
 
 ## Performance experiments
 
+### Grid renderer profiling
+
+Use the same executable, replay, physical window size and asset tree for each comparison. Run throughput samples with profiling disabled. Add `--render-profile` to a separate `--benchmark` run for CPU and GPU render pass timings, shader and clipping counters where supported, and the number of submitted visibility entries across active views. Each pass statistic sums measurements with the same diagnostic sample time before calculating p50 and p95. CPU and GPU pass times can overlap. The visibility count samples Bevy's completed visibility lists and camera activation counts describe scheduled views.
+
+| Option | Experiment |
+| --- | --- |
+| `--grid-views 1\|3\|6\|12` | Select a fixed, evenly spaced subset of the twelve Grid cameras. Hero and world evaluation continue for the whole match. |
+| `--grid-far-cull` | Reject preview map bounds beyond the fog distance for each camera. The conservative bound keeps intersecting cells visible. |
+| `--grid-indirect` | Allow the Bevy GPU preprocessing and indirect draw path for Grid cameras on supported adapters. |
+| `--grid-rigid-props` | Submit eligible opaque or masked, single-primitive breakables with shared mesh and material handles and a composed root transform. Other objects continue through GLTF scene instancing. |
+| `--grid-batched-tracers` | Group legacy shot ribbons and flashes into one dynamic mesh per material. Imported sprites, ropes and other particle draws keep their existing paths. |
+
+Use paired captures at identical ticks to compare the skyline, tunnels, silhouettes and effect visibility. Record minimum tile refresh along with frame p50, p95 and p99. Keep options explicit when comparing the experimental rendering paths.
+
+On the bundled replay segment starting at tick 112103, an RTX 3070 with Vulkan at 1440 × 900 ran 1, 3, 6 and 12 active Grid cameras at 211, 175, 140 and 95 FPS with profiling enabled, distance culling and compact Grid models. The 12-view opaque pass fell from 8.45 to 5.27 ms GPU after both changes. Enabling indirect draws lowered CPU recording for that pass from 5.26 to 1.09 ms but reduced total throughput to 89 FPS. In separate throughput samples, the two unbatched controls reached 98–100 FPS and the two combined breakable and tracer batch runs reached 93–95 FPS. These were five-second samples from one replay. Use longer captures of active fights and underground routes to qualify defaults. A 180 FPS target gives the complete frame a 5.56 ms budget.
+
+### Earlier renderer experiments
+
 | Experiment | Observation |
 | --- | --- |
 | Display detailed PBR Midtown from twelve cameras | A comparison reached about 16.25 FPS with p95 around 84.96 ms. Too expensive for the observed grid target. |

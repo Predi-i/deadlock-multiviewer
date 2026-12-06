@@ -4,6 +4,7 @@ use crate::{
 };
 use bevy::{
     asset::{LoadState, RecursiveDependencyLoadState, RenderAssetUsages},
+    camera::{primitives::Aabb, visibility::VisibilityRange},
     gltf::{GltfExtras, GltfLoaderSettings, GltfMaterialExtras},
     image::{ImageLoaderSettings, ImageSampler},
     pbr::Lightmap,
@@ -137,6 +138,33 @@ fn midtown_spawned(
     }
 }
 
+pub(crate) fn set_preview_ranges(
+    mut commands: Commands,
+    director: Res<Director>,
+    experiment: Res<crate::cameras::GridExperiment>,
+    surfaces: Query<
+        (Entity, &Aabb, &GlobalTransform),
+        (
+            With<MeshMaterial3d<PreviewMaterial>>,
+            Without<VisibilityRange>,
+        ),
+    >,
+) {
+    if !experiment.cull_distant_map {
+        return;
+    }
+    for (entity, bounds, transform) in &surfaces {
+        let columns = transform.affine().matrix3;
+        let radius = (columns.x_axis.abs() * bounds.half_extents.x
+            + columns.y_axis.abs() * bounds.half_extents.y
+            + columns.z_axis.abs() * bounds.half_extents.z)
+            .length();
+        let mut range = VisibilityRange::abrupt(0., director.preview_distance + radius);
+        range.use_aabb = true;
+        commands.entity(entity).insert(range);
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct MidtownReady {
     scene: Option<Handle<Scene>>,
@@ -220,7 +248,10 @@ pub(crate) fn switch_midtown_detail(
 impl MidtownReady {
     #[cfg(test)]
     pub(crate) fn ready_for_camera_test() -> Self {
-        Self { ready: true, ..default() }
+        Self {
+            ready: true,
+            ..default()
+        }
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -240,7 +271,10 @@ impl MidtownReady {
     }
 
     pub(super) fn required_images(&self) -> impl Iterator<Item = AssetId<Image>> + '_ {
-        self.atlas.iter().chain(&self.preview_textures).map(Handle::id)
+        self.atlas
+            .iter()
+            .chain(&self.preview_textures)
+            .map(Handle::id)
     }
 }
 

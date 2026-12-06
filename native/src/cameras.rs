@@ -19,6 +19,22 @@ mod shoulder;
 #[cfg(test)]
 mod tests;
 
+#[derive(Resource, Default)]
+pub(crate) struct GridExperiment {
+    pub(crate) views: Option<usize>,
+    pub(crate) cull_distant_map: bool,
+    pub(crate) indirect: bool,
+    pub(crate) rigid_props: bool,
+    pub(crate) batched_tracers: bool,
+}
+
+impl GridExperiment {
+    pub(crate) fn includes_slot(&self, slot: usize) -> bool {
+        self.views
+            .is_none_or(|views| slot * views % SLOT_COUNT < views)
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct CameraBudget {
     next: usize,
@@ -120,12 +136,14 @@ pub(crate) fn spawn(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     preview_distance: f32,
+    indirect: bool,
 ) -> ([Handle<Image>; SLOT_COUNT], Handle<Image>) {
     commands.insert_resource(CameraBudget::default());
     commands.insert_resource(CameraRigs::default());
-    let tiles =
-        std::array::from_fn(|slot| create_preview(commands, images, Some(slot), preview_distance));
-    let focus = create_preview(commands, images, None, preview_distance);
+    let tiles = std::array::from_fn(|slot| {
+        create_preview(commands, images, Some(slot), preview_distance, indirect)
+    });
+    let focus = create_preview(commands, images, None, preview_distance, false);
     (tiles, focus)
 }
 
@@ -134,6 +152,7 @@ fn create_preview(
     images: &mut Assets<Image>,
     slot: Option<usize>,
     preview_distance: f32,
+    indirect: bool,
 ) -> Handle<Image> {
     let (width, height) = if slot.is_some() {
         (384, 240)
@@ -170,7 +189,6 @@ fn create_preview(
             ..default()
         }),
         Msaa::Off,
-        NoIndirectDrawing,
         DistanceFog {
             color: Color::srgb(0.22, 0.29, 0.36),
             falloff: FogFalloff::Linear {
@@ -180,6 +198,9 @@ fn create_preview(
             ..default()
         },
     ));
+    if !indirect {
+        entity.insert(NoIndirectDrawing);
+    }
     if slot.is_none() {
         entity.insert((Hdr, Tonemapping::SomewhatBoringDisplayTransform));
     } else {
@@ -228,6 +249,7 @@ fn death_camera(position: Vec3, yaw: f32, clip: &crate::camera_clip::CameraClip)
 
 pub(crate) fn update_cameras(
     director: Res<Director>,
+    experiment: Option<Res<GridExperiment>>,
     map: Res<MidtownReady>,
     time: Res<Time<Real>>,
     clip: Res<crate::camera_clip::CameraClip>,
@@ -255,12 +277,23 @@ pub(crate) fn update_cameras(
     for (preview, mut camera, mut transform, mut layers) in &mut previews {
         let (slot, rig_idx, is_grid) = match preview.slot {
             Some(pool_slot) if !director.focus => {
-                let offset = (pool_slot + SLOT_COUNT - next) % SLOT_COUNT;
-                if offset >= count {
-                    camera.is_active = false;
-                    continue;
+                if let Some(experiment) = experiment
+                    .as_ref()
+                    .filter(|experiment| experiment.views.is_some())
+                {
+                    if !experiment.includes_slot(pool_slot) {
+                        camera.is_active = false;
+                        continue;
+                    }
+                    (pool_slot, pool_slot, true)
+                } else {
+                    let offset = (pool_slot + SLOT_COUNT - next) % SLOT_COUNT;
+                    if offset >= count {
+                        camera.is_active = false;
+                        continue;
+                    }
+                    (pool_slot, pool_slot, true)
                 }
-                (pool_slot, pool_slot, true)
             }
             None if director.focus => (director.selected, SLOT_COUNT, false),
             _ => {

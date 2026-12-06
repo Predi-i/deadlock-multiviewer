@@ -6,7 +6,7 @@ pub(crate) use live::run_live_command;
 
 use crate::{
     SLOT_COUNT, animation,
-    cameras::Preview,
+    cameras::{GridExperiment, Preview},
     director::{Director, Source},
     scene::{
         actors::Actor,
@@ -15,8 +15,11 @@ use crate::{
     },
     ziplines,
 };
-use bevy::{app::AppExit, prelude::*};
-use std::path::PathBuf;
+use bevy::{
+    app::AppExit, camera::visibility::VisibleEntities, diagnostic::DiagnosticsStore, prelude::*,
+    render::diagnostic::RenderDiagnosticsPlugin,
+};
+use std::{any::TypeId, collections::BTreeMap, path::PathBuf, time::Instant};
 
 pub(crate) fn register(
     app: &mut App,
@@ -24,9 +27,13 @@ pub(crate) fn register(
     screenshot: Option<PathBuf>,
     capture_tick: Option<i32>,
     seconds: f32,
+    render_profile: bool,
 ) {
     dash_audit::register(app);
     particle_audit::register(app);
+    if render_profile {
+        app.add_plugins(RenderDiagnosticsPlugin);
+    }
     if let Some(path) = report {
         app.insert_resource(Benchmark {
             seconds,
@@ -47,6 +54,7 @@ pub(crate) fn register(
             selected_zipline_frames: 0,
             previous_pose: [[None; 4]; SLOT_COUNT],
             animated_pose_frames: [0; SLOT_COUNT],
+            render_profile: render_profile.then(RenderProfile::default),
         })
         .add_systems(Update, benchmark.after(warmup::progress));
     } else if let Some(path) = screenshot {
@@ -79,6 +87,56 @@ struct Benchmark {
     selected_zipline_frames: u32,
     previous_pose: [[Option<(Entity, Quat)>; 4]; SLOT_COUNT],
     animated_pose_frames: [u32; SLOT_COUNT],
+    render_profile: Option<RenderProfile>,
+}
+
+#[derive(Default)]
+struct RenderProfile {
+    frames: BTreeMap<String, (Instant, Vec<f64>)>,
+    visible_meshes: Vec<f64>,
+}
+
+impl RenderProfile {
+    fn sample(&mut self, store: &DiagnosticsStore) {
+        for diagnostic in store
+            .iter()
+            .filter(|item| item.path().as_str().starts_with("render/"))
+        {
+            let Some(latest) = diagnostic.measurement() else {
+                continue;
+            };
+            let (time, samples) = self
+                .frames
+                .entry(diagnostic.path().as_str().to_owned())
+                .or_insert_with(|| (latest.time, Vec::new()));
+            if latest.time == *time && !samples.is_empty() {
+                continue;
+            }
+            *time = latest.time;
+            samples.push(
+                diagnostic
+                    .measurements()
+                    .filter(|item| item.time == latest.time)
+                    .map(|item| item.value)
+                    .sum(),
+            );
+        }
+    }
+
+    fn report(&self) -> serde_json::Value {
+        fn stats(values: &[f64]) -> serde_json::Value {
+            let mut sorted = values.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            serde_json::json!({"samples": sorted.len(), "p50": sorted.get(sorted.len() / 2),
+                "p95": sorted.get(sorted.len() * 95 / 100)})
+        }
+        let passes: BTreeMap<_, _> = self
+            .frames
+            .iter()
+            .map(|(path, (_, samples))| (path, stats(samples)))
+            .collect();
+        serde_json::json!({"passes": passes, "visibleMeshesAcrossViews": stats(&self.visible_meshes)})
+    }
 }
 
 #[derive(Resource)]
@@ -156,7 +214,9 @@ fn benchmark(
     ziplines: Query<&ziplines::Zipline>,
     map: Res<MidtownReady>,
     warmup: Res<SceneWarmup>,
-    cameras: Query<(&Preview, &Camera)>,
+    cameras: Query<(&Preview, &Camera, &VisibleEntities)>,
+    experiment: Res<GridExperiment>,
+    diagnostics: Option<Res<DiagnosticsStore>>,
 ) {
     benchmark.elapsed += time.delta_secs();
     let rigs_ready = warmup::ready_rigs(&director, &assets, &actors, &rigs);
@@ -230,7 +290,19 @@ fn benchmark(
             }
             benchmark.previous_pose[actor.slot] = pose;
         }
-        for (preview, camera) in &cameras {
+        if let Some(profile) = &mut benchmark.render_profile {
+            if let Some(diagnostics) = &diagnostics {
+                profile.sample(diagnostics);
+            }
+            profile.visible_meshes.push(
+                cameras
+                    .iter()
+                    .filter(|(_, camera, _)| camera.is_active)
+                    .map(|(_, _, visible)| visible.get(TypeId::of::<Mesh3d>()).len())
+                    .sum::<usize>() as f64,
+            );
+        }
+        for (preview, camera, _) in &cameras {
             if camera.is_active {
                 if let Some(slot) = preview.slot {
                     benchmark.rendered_slots[slot] += 1;
@@ -261,6 +333,8 @@ fn benchmark(
     benchmark.frames.sort_by(f32::total_cmp);
     let sample = &benchmark.frames;
     let p95 = sample.get(sample.len() * 95 / 100).copied();
+    let p50 = sample.get(sample.len() / 2).copied();
+    let p99 = sample.get(sample.len() * 99 / 100).copied();
     let fps = if sample.is_empty() {
         0.
     } else {
@@ -281,7 +355,9 @@ fn benchmark(
         benchmark
             .rendered_slots
             .iter()
-            .map(|count| *count as f32 / seconds)
+            .enumerate()
+            .filter(|(slot, _)| experiment.includes_slot(*slot))
+            .map(|(_, count)| *count as f32 / seconds)
             .collect()
     };
     let active_live = director.timeline.source == Source::Demo
@@ -298,13 +374,17 @@ fn benchmark(
         && map.ready_for_capture(&director)
         && rigs_ready == SLOT_COUNT
         && !awaiting_capture;
-    let report = serde_json::json!({"fps": fps, "p95FrameMs": p95, "samples": sample.len(), "passed": passed,
+    let report = serde_json::json!({"fps": fps, "p50FrameMs": p50, "p95FrameMs": p95, "p99FrameMs": p99,
+        "samples": sample.len(), "passed": passed,
         "players": players, "firstTick": benchmark.first_tick, "latestTick": director.timeline.last_tick, "matchId": director.active_match,
         "animatedRigs": rigs_ready, "ziplineRoutes": ziplines.iter().count(),
         "animatedPoseFrames": benchmark.animated_pose_frames,
         "mapReady": map.ready_for_capture(&director), "assetsReadySeconds": benchmark.ready_at,
         "steadyRenderSeconds": benchmark.sample_start, "previewHz": preview_hz,
         "previewDistance": director.preview_distance,
+        "gridViews": experiment.views, "gridFarCull": experiment.cull_distant_map, "gridIndirect": experiment.indirect,
+        "gridRigidProps": experiment.rigid_props, "gridBatchedTracers": experiment.batched_tracers,
+        "renderProfile": benchmark.render_profile.as_ref().map(RenderProfile::report),
         "previewAtlas": director.preview_atlas,
         "selectedZiplineFrames": benchmark.selected_zipline_frames, "screenshotTick": benchmark.captured_tick,
         "view": if director.focus { "Single view" } else { director.view_rate.label() },
