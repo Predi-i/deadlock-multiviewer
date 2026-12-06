@@ -13,6 +13,7 @@ const IDLE_CLIPS = [
   'boss_tier1_stand_idle',
   'unshielded_idle',
   'patron_sapphire_phase1_idle',
+  'turret_idle',
   'idle',
   'idle_01',
   'stand_idle',
@@ -123,7 +124,7 @@ export function pruneUnusedResources(doc) {
   }
 }
 
-export function simplifyGridMeshes(doc, binary, { totalTriBudget, minPrimTris = 60, sloppyError = 0.14 }, MeshoptSimplifier) {
+export function simplifyGridMeshes(doc, binary, { totalTriBudget, minPrimTris = 60 }, MeshoptSimplifier) {
   const chunks = [binary];
   let length = binary.length;
   function readVal(index, vertex, channel, width) {
@@ -171,9 +172,9 @@ export function simplifyGridMeshes(doc, binary, { totalTriBudget, minPrimTris = 
       const vertices = Float32Array.from({ length: vertexCount * 3 }, (_, i) => readVal(positions, Math.floor(i / 3), i % 3, 3));
       const indices = Uint32Array.from({ length: indexCount }, (_, i) => readVal(primitive.indices, i, 0, 1));
 
-      let [simplified] = MeshoptSimplifier.simplify(indices, vertices, 3, target, 0.04, []);
-      if (simplified.length > target * 1.15) {
-        [simplified] = MeshoptSimplifier.simplifySloppy(simplified, vertices, 3, undefined, target, sloppyError);
+      let [simplified] = MeshoptSimplifier.simplify(indices, vertices, 3, target, 0.025, ['LockBorder']);
+      if (simplified.length > target * 1.35) {
+        [simplified] = MeshoptSimplifier.simplify(indices, vertices, 3, target, 0.05, ['LockBorder']);
       }
       if (simplified.length === 0 || simplified.length >= indexCount) continue;
       const bytes = Buffer.alloc(simplified.length * 4);

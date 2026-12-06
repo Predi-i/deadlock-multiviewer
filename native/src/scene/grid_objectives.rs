@@ -375,6 +375,7 @@ pub(super) fn bake_gltf(
             "boss_tier1_stand_idle",
             "unshielded_idle",
             "patron_sapphire_phase1_idle",
+            "turret_idle",
             "idle",
             "idle_01",
             "stand_idle",

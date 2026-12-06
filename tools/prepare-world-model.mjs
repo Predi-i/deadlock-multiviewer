@@ -92,6 +92,69 @@ for (const mesh of doc.meshes) {
   }
 }
 
+for (const node of doc.nodes) {
+  if (node.mesh == null || node.skin == null) continue;
+  const skin = doc.skins[node.skin];
+  if (skin.joints.length <= 256) continue;
+  const used = new Set();
+  for (const primitive of doc.meshes[node.mesh]?.primitives ?? []) {
+    const jAttr = primitive.attributes.JOINTS_0;
+    const wAttr = primitive.attributes.WEIGHTS_0;
+    if (jAttr == null || wAttr == null) continue;
+    const count = doc.accessors[primitive.attributes.POSITION].count;
+    for (let v = 0; v < count; v++) {
+      for (let c = 0; c < 4; c++) {
+        if (row(wAttr, v, c, 4) > 0) used.add(row(jAttr, v, c, 4));
+      }
+    }
+  }
+  if (used.size > 256) throw new Error(`${input} mesh ${node.mesh} uses ${used.size} joints (>256)`);
+  const palette = [...used].sort((a, b) => a - b);
+  const remap = new Map(palette.map((j, i) => [j, i]));
+  for (const primitive of doc.meshes[node.mesh]?.primitives ?? []) {
+    const jAttr = primitive.attributes.JOINTS_0;
+    const wAttr = primitive.attributes.WEIGHTS_0;
+    if (jAttr == null || wAttr == null) continue;
+    const count = doc.accessors[primitive.attributes.POSITION].count;
+    const joints = Buffer.alloc(count * 8);
+    for (let v = 0; v < count; v++) {
+      for (let c = 0; c < 4; c++) {
+        const w = row(wAttr, v, c, 4);
+        const mapped = w > 0 ? remap.get(row(jAttr, v, c, 4)) : 0;
+        joints.writeUInt16LE(mapped, v * 8 + c * 2);
+      }
+    }
+    primitive.attributes.JOINTS_0 = append(joints, 5123, 'VEC4', count, 34962);
+  }
+  const nextSkin = { ...skin, joints: palette.map((j) => skin.joints[j]) };
+  if (skin.inverseBindMatrices != null) {
+    const ibmBytes = Buffer.alloc(palette.length * 64);
+    for (const [i, oldJoint] of palette.entries()) {
+      for (let k = 0; k < 16; k++) ibmBytes.writeFloatLE(row(skin.inverseBindMatrices, oldJoint, k, 16), i * 64 + k * 4);
+    }
+    nextSkin.inverseBindMatrices = append(ibmBytes, 5126, 'MAT4', palette.length);
+  }
+  node.skin = doc.skins.push(nextSkin) - 1;
+}
+if (doc.skins?.length) {
+  const usedSkins = [...new Set(doc.nodes.filter((n) => n.skin != null).map((n) => n.skin))];
+  const skinRemap = new Map(usedSkins.map((s, i) => [s, i]));
+  doc.skins = usedSkins.map((s) => doc.skins[s]);
+  for (const node of doc.nodes) {
+    if (node.skin != null) node.skin = skinRemap.get(node.skin);
+  }
+}
+
+// Source 2 multiplies these cutoffs by boosted/animated translucency layers that do not exist in static glTF exports.
+const PATRON_ALPHA_CUTOFF = { patron_amber_body: 0.3, patron_amber_coat: 0.2 };
+for (const material of doc.materials ?? []) {
+  const cutoff = PATRON_ALPHA_CUTOFF[material.name];
+  if (cutoff != null) {
+    material.alphaMode = 'MASK';
+    material.alphaCutoff = cutoff;
+  }
+}
+
 const originalImages = doc.images ?? [];
 for (const image of originalImages) {
   if (!image.uri || image.uri.startsWith('data:')) continue;
@@ -109,12 +172,16 @@ for (const image of originalImages) {
   if (image.uri && !image.uri.startsWith('data:')) image.uri = 'grid-' + image.uri;
 }
 stripGridMaps(doc);
-const breakable = /^(?:item_|.*crate|.*urn|.*box)/i.test(basename(input, '.glb'));
+const stem = basename(input, '.glb');
+const breakable = /^(?:item_|.*crate|.*urn|.*box)/i.test(stem);
+const boss = /^(?:boss_|patron_|effigy_|core_|shrine_|t3_watcher_|midboss)/i.test(stem);
+const totalTriBudget = breakable ? 400 : boss ? 8000 : 3500;
+const minPrimTris = breakable ? 60 : boss ? 400 : 180;
 pruneWorldAnimations(doc, { breakable });
 const simplifiedBinary = simplifyGridMeshes(
   doc,
   Buffer.concat(chunks, length),
-  { totalTriBudget: breakable ? 120 : 850, minPrimTris: breakable ? 20 : 80, sloppyError: 0.14 },
+  { totalTriBudget, minPrimTris },
   MeshoptSimplifier,
 );
 await writeFile(grid, encodeGlb(doc, compactGridModel(doc, simplifiedBinary)));

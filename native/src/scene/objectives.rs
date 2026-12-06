@@ -204,7 +204,7 @@ fn model_pose(obj: &Objective, next: Option<&Objective>, blend: f32) -> Transfor
         let [pitch, yaw, roll] = angles.map(f32::to_radians);
         Quat::from_euler(
             EulerRot::YXZ,
-            yaw + std::f32::consts::FRAC_PI_2,
+            yaw - std::f32::consts::FRAC_PI_2,
             pitch,
             roll,
         )
@@ -246,6 +246,7 @@ fn animation_for(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<Mo
         "boss_tier1_stand_idle",
         "unshielded_idle",
         "patron_sapphire_phase1_idle",
+        "turret_idle",
         "idle",
         "idle_01",
         "stand_idle",
@@ -694,4 +695,33 @@ pub(crate) fn update_objectives(
         }
         false
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_pose_faces_source_movement_heading() {
+        let trooper = Objective {
+            entity_index: 3035,
+            serial: 1,
+            kind: ObjectiveKind::LaneTrooper,
+            team: 2,
+            position: [7208.9, -2185.8, 0.0],
+            hp: 100,
+            max_hp: 100,
+            model: None,
+            rotation: Some([0.0, 280.86, 0.0]),
+            scale: Some(1.0),
+        };
+        let tf = model_pose(&trooper, None, 0.0);
+        let forward = tf.rotation * Vec3::Z;
+        // Recorded broadcast.bin tick 112150->112155 delta for idx 3035 is Source (-13.2, +69.8) -> Bevy (-13.2, 0, -69.8).
+        let expected = Vec3::new(-13.2, 0.0, -69.8).normalize();
+        assert!(
+            forward.dot(expected) > 0.99,
+            "forward {forward:?} must align with {expected:?}"
+        );
+    }
 }

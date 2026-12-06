@@ -8,12 +8,18 @@ use haste::{
 pub(in crate::ingest) const CONTROLLER: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
 pub(in crate::ingest) const PAWN: u64 = fxhash::hash_bytes(b"CCitadelPlayerPawn");
 const NPC_GUARDIAN: u64 = fxhash::hash_bytes(b"CNPC_TrooperBoss");
+const NPC_BARRACK_BOSS: u64 = fxhash::hash_bytes(b"CNPC_BarrackBoss");
+const NPC_BASE_SENTRY: u64 = fxhash::hash_bytes(b"CNPC_BaseDefenseSentry");
+const NPC_SHIELDED_SENTRY: u64 = fxhash::hash_bytes(b"CNPC_ShieldedSentry");
 const NPC_WALKER: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier2");
+const NPC_WALKER_SIDELANES: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier2_Sidelanes");
 const NPC_PATRON: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier3");
 const NPC_PATRON_CORE: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier3Core");
+const DESTROYABLE_BUILDING: u64 = fxhash::hash_bytes(b"CCitadel_Destroyable_Building");
 const NPC_MIDBOSS: u64 = fxhash::hash_bytes(b"CNPC_MidBoss");
 const NPC_TROOPER: u64 = fxhash::hash_bytes(b"CNPC_Trooper");
 const NPC_NEUTRAL: u64 = fxhash::hash_bytes(b"CNPC_TrooperNeutral");
+const NPC_SINNERS_SACRIFICE: u64 = fxhash::hash_bytes(b"CNPC_Neutral_SinnersSacrifice");
 const BREAKABLE: u64 = fxhash::hash_bytes(b"CCitadel_BreakableProp");
 const PICKUP_IDOL: u64 = fxhash::hash_bytes(b"CCitadelItemPickupIdol");
 
@@ -95,18 +101,28 @@ const OFFSETS: [u64; 3] = [
     ]),
 ];
 pub(in crate::ingest) fn classify_objective(entity: &Entity) -> Option<ObjectiveKind> {
-    if entity.serializer_name_heq(NPC_GUARDIAN) {
+    if entity.serializer_name_heq(NPC_GUARDIAN)
+        || entity.serializer_name_heq(NPC_BARRACK_BOSS)
+        || entity.serializer_name_heq(NPC_BASE_SENTRY)
+        || entity.serializer_name_heq(NPC_SHIELDED_SENTRY)
+    {
         Some(ObjectiveKind::Guardian)
-    } else if entity.serializer_name_heq(NPC_WALKER) {
+    } else if entity.serializer_name_heq(NPC_WALKER)
+        || entity.serializer_name_heq(NPC_WALKER_SIDELANES)
+    {
         Some(ObjectiveKind::Walker)
-    } else if entity.serializer_name_heq(NPC_PATRON) || entity.serializer_name_heq(NPC_PATRON_CORE)
+    } else if entity.serializer_name_heq(NPC_PATRON)
+        || entity.serializer_name_heq(NPC_PATRON_CORE)
+        || entity.serializer_name_heq(DESTROYABLE_BUILDING)
     {
         Some(ObjectiveKind::Patron)
     } else if entity.serializer_name_heq(NPC_MIDBOSS) {
         Some(ObjectiveKind::MidBoss)
     } else if entity.serializer_name_heq(NPC_TROOPER) {
         Some(ObjectiveKind::LaneTrooper)
-    } else if entity.serializer_name_heq(NPC_NEUTRAL) {
+    } else if entity.serializer_name_heq(NPC_NEUTRAL)
+        || entity.serializer_name_heq(NPC_SINNERS_SACRIFICE)
+    {
         Some(ObjectiveKind::Neutral)
     } else if entity.serializer_name_heq(BREAKABLE) {
         Some(ObjectiveKind::Breakable)

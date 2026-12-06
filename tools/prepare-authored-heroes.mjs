@@ -6,10 +6,12 @@ import { pathToFileURL } from 'node:url';
 const args = process.argv.slice(2);
 let lodDir = null;
 let stancesPath = null;
+let lodOnly = false;
 const positional = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--lod' && args[i + 1]) lodDir = args[++i];
   else if (args[i] === '--stances' && args[i + 1]) stancesPath = args[++i];
+  else if (args[i] === '--lod-only') lodOnly = true;
   else positional.push(args[i]);
 }
 const [source, destination, dependencies, metadata, ...only] = positional;
@@ -313,7 +315,7 @@ async function prepare(file, data, { lod = false } = {}) {
     });
   }
 
-  function simplifyIndices(primitive, vertexCount) {
+  function simplifyIndices(primitive, vertexCount, scale = 1) {
     const rawIndices = primitive.indices == null
       ? Uint32Array.from({ length: vertexCount }, (_, i) => i)
       : (() => {
@@ -322,7 +324,11 @@ async function prepare(file, data, { lod = false } = {}) {
           for (let i = 0; i < out.length; i++) out[i] = idxTable.value(i);
           return out;
         })();
-    if (!lod || rawIndices.length < 1800) return rawIndices;
+    if (!lod || scale >= 1) return rawIndices;
+    const srcTris = rawIndices.length / 3;
+    const targetTris = Math.max(Math.min(srcTris, 500), Math.floor(srcTris * scale));
+    const targetCount = targetTris * 3;
+    if (targetCount >= rawIndices.length) return rawIndices;
     const posTable = table(primitive.attributes.POSITION);
     const pos = new Float32Array(vertexCount * 3);
     for (let i = 0; i < vertexCount; i++) {
@@ -330,12 +336,9 @@ async function prepare(file, data, { lod = false } = {}) {
       pos[i * 3 + 1] = posTable.value(i, 1);
       pos[i * 3 + 2] = posTable.value(i, 2);
     }
-    const srcTris = rawIndices.length / 3;
-    const targetTris = Math.min(1400, Math.max(Math.min(srcTris, 120), Math.floor(srcTris * 0.12)));
-    const targetCount = targetTris * 3;
-    let [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.04, ['LockBorder']);
-    if (simplified.length > targetCount * 1.15) {
-      [simplified] = MeshoptSimplifier.simplifySloppy(simplified, pos, 3, undefined, targetCount, 0.10);
+    let [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.025, ['LockBorder']);
+    if (simplified.length > targetCount * 1.35) {
+      [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.05, ['LockBorder']);
     }
     return simplified;
   }
@@ -404,6 +407,21 @@ async function prepare(file, data, { lod = false } = {}) {
     (parent.children ??= []).push(child);
   }
 
+  let heroSrcTris = 0;
+  if (lod) {
+    for (const node of originalNodes) {
+      if (node.mesh == null || !visibleMeshes[node.mesh] || node.skin == null) continue;
+      for (const primitive of originalMeshes[node.mesh].primitives) {
+        if (/border_jitter|^viscous_outline$/i.test(doc.materials[primitive.material]?.name)) continue;
+        const idxCount = primitive.indices == null
+          ? originalAccessors[primitive.attributes.POSITION].count
+          : originalAccessors[primitive.indices].count;
+        heroSrcTris += idxCount / 3;
+      }
+    }
+  }
+  const heroLodScale = lod && heroSrcTris > 14000 ? 14000 / heroSrcTris : 1;
+
   for (const node of originalNodes) {
     if (node.mesh == null) continue;
     if (!visibleMeshes[node.mesh]) {
@@ -435,7 +453,7 @@ async function prepare(file, data, { lod = false } = {}) {
       if (/border_jitter|^viscous_outline$/i.test(doc.materials[primitive.material]?.name)) continue;
       const vertexCount = originalAccessors[primitive.attributes.POSITION].count;
       const influence = influenceTables(primitive.attributes, vertexCount, skin.joints.length);
-      const overrideIndices = lod ? simplifyIndices(primitive, vertexCount) : null;
+      const overrideIndices = lod ? simplifyIndices(primitive, vertexCount, heroLodScale) : null;
       for (const batch of batches(primitive, influence, overrideIndices)) {
         appendPart(node, primitive, skin, influence, batch);
       }
@@ -670,26 +688,33 @@ for (const name of (await readdir(source)).filter((name) =>
     const [file, data] = await Promise.all([
       readFile(join(source, name)), readFile(join(metadata, name.replace(/\.glb$/, '.txt')), 'utf8'),
     ]);
-    const { output, stats } = await prepare(file, data, { lod: false });
-    await writeFile(join(destination, name), output);
-    stances[heroId] = stats.stance;
+    const { output, stats } = lodOnly
+      ? { output: null, stats: { clips: [], stance: {} } }
+      : await prepare(file, data, { lod: false });
+    if (!lodOnly) {
+      await writeFile(join(destination, name), output);
+      stances[heroId] = stats.stance;
+    }
     if (lodDir) {
       const lodRes = await prepare(file, data, { lod: true });
       await writeFile(join(lodDir, name), lodRes.output);
       stats.lodTriangles = lodRes.stats.triangles;
+      if (lodOnly) stats.clips = lodRes.stats.clips;
     }
     audit[name] = stats;
-    console.log(name, stats.triangles, lodDir ? `-> ${stats.lodTriangles} lod` : '', stats.clips.length, 'clips');
+    console.log(name, stats.triangles ?? 'lod-only', lodDir ? `-> ${stats.lodTriangles} lod` : '', stats.clips.length, 'clips');
   } catch (error) {
     console.error(name, error.message);
     audit[name] = { error: error.message };
     process.exitCode = 1;
   }
 }
-const auditPath = join(destination, 'audit.json');
-const previous = only.length ? await readFile(auditPath, 'utf8').then(JSON.parse, () => ({})) : {};
-await writeFile(auditPath, JSON.stringify({ ...previous, ...audit }, null, 2));
-if (stancesPath) {
-  const prevStances = only.length ? await readFile(stancesPath, 'utf8').then(JSON.parse, () => ({})) : {};
-  await writeFile(stancesPath, JSON.stringify({ ...prevStances, ...stances }, null, 2));
+if (!lodOnly) {
+  const auditPath = join(destination, 'audit.json');
+  const previous = only.length ? await readFile(auditPath, 'utf8').then(JSON.parse, () => ({})) : {};
+  await writeFile(auditPath, JSON.stringify({ ...previous, ...audit }, null, 2));
+  if (stancesPath) {
+    const prevStances = only.length ? await readFile(stancesPath, 'utf8').then(JSON.parse, () => ({})) : {};
+    await writeFile(stancesPath, JSON.stringify({ ...prevStances, ...stances }, null, 2));
+  }
 }
