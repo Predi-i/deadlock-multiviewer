@@ -385,23 +385,26 @@ pub(crate) fn update_cameras(
         let primary = raised + shoulder;
         let alternate = raised - shoulder;
         let primary_pos = clip.camera_position(eye, primary);
-        let alt_pos = clip.camera_position(eye, alternate);
         let primary_dist = primary_pos.distance(eye);
-        let alt_dist = alt_pos.distance(eye);
-        if alt_dist > primary_dist + 0.35 && primary_dist < 1.15 {
-            rig.shoulder_timer += dt;
-            if rig.shoulder_timer >= 0.35 {
-                rig.shoulder_sign = -rig.shoulder_sign;
-                rig.shoulder_timer = 0.;
+        let mut chosen = primary_pos;
+        if primary_dist < 1.15 {
+            let alt_pos = clip.camera_position(eye, alternate);
+            let alt_dist = alt_pos.distance(eye);
+            if alt_dist > primary_dist + 0.35 {
+                rig.shoulder_timer += dt;
+                if rig.shoulder_timer >= 0.35 {
+                    rig.shoulder_sign = -rig.shoulder_sign;
+                    rig.shoulder_timer = 0.;
+                }
+            } else {
+                rig.shoulder_timer = (rig.shoulder_timer - dt * 2.0).max(0.);
+            }
+            if alt_dist > primary_dist + 0.45 && primary_dist < 0.85 {
+                chosen = alt_pos;
             }
         } else {
             rig.shoulder_timer = (rig.shoulder_timer - dt * 2.0).max(0.);
         }
-        let mut chosen = if alt_dist > primary_dist + 0.45 && primary_dist < 0.85 {
-            alt_pos
-        } else {
-            primary_pos
-        };
         let target_dist = chosen.distance(eye);
         if target_dist < rig.dist {
             // Pull in immediately on wall collision.

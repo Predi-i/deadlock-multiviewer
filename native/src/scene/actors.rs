@@ -2,6 +2,7 @@ use super::{AMBER, BLUE, TeamGlow, hero_bounds::HeroPoseBounds};
 use crate::{
     SLOT_COUNT,
     director::Director,
+    grid_material::{GridActorMaterial, fog_range_for},
     match_state::{
         PlayerFlags,
         pose::{Pose, pose},
@@ -9,7 +10,10 @@ use crate::{
     spatial::{SCALE, aim, world},
 };
 use bevy::{
-    camera::{primitives::Aabb, visibility::RenderLayers},
+    camera::{
+        primitives::Aabb,
+        visibility::{RenderLayers, VisibilityRange},
+    },
     gltf::GltfMaterialExtras,
     mesh::skinning::SkinnedMesh,
     prelude::*,
@@ -30,7 +34,10 @@ struct HeroMaterialSource {
 }
 
 #[derive(Resource, Default)]
-struct HeroMaterials(HashSet<AssetId<StandardMaterial>>);
+struct HeroMaterials {
+    adjusted: HashSet<AssetId<StandardMaterial>>,
+    grid: HashMap<AssetId<StandardMaterial>, Handle<GridActorMaterial>>,
+}
 
 #[derive(Component)]
 pub(crate) struct Actor {
@@ -190,6 +197,8 @@ pub(crate) fn update_actors(
                     p.hero,
                     layer,
                     Visibility::Inherited,
+                    has_lod.then(|| fog_range_for(director.preview_distance)),
+                    director.preview_distance + 1.5,
                 )
             } else {
                 commands
@@ -229,6 +238,8 @@ pub(crate) fn update_actors(
                 p.hero,
                 RenderLayers::layer(actor.slot + 1),
                 Visibility::Hidden,
+                None,
+                director.preview_distance + 1.5,
             );
             commands.entity(entity).add_child(appearance);
             actor.focus_appearance = Some(appearance);
@@ -308,6 +319,8 @@ fn spawn_model(
     hero: u32,
     layer: RenderLayers,
     visibility: Visibility,
+    grid_fog_range: Option<Vec4>,
+    visibility_range_end: f32,
 ) -> Entity {
     let base_scale = Vec3::splat(SCALE * crate::animation::SOURCE_INCHES_PER_METER);
     commands
@@ -331,6 +344,7 @@ fn spawn_model(
                 With<Mesh3d>,
             >,
                   mut materials: ResMut<Assets<StandardMaterial>>,
+                  mut grid_materials: ResMut<Assets<GridActorMaterial>>,
                   mut corrected: ResMut<HeroMaterials>| {
                 let pose_root = children.iter_descendants(event.entity).find(|&node| {
                     names
@@ -341,21 +355,46 @@ fn spawn_model(
                     let Ok((material, extras, bounds, skinned)) = parts.get(entity) else {
                         continue;
                     };
-                    commands.entity(entity).insert(layer.clone());
+                    let mut cmds = commands.entity(entity);
+                    cmds.insert(layer.clone());
                     if skinned && let Some((pose_root, bind)) = pose_root.zip(bounds.copied()) {
-                        commands
-                            .entity(entity)
-                            .insert(HeroPoseBounds { pose_root, bind });
+                        cmds.insert(HeroPoseBounds { pose_root, bind });
                     }
-                    if !corrected.0.insert(material.0.id()) {
+                    let self_illum_scale = || {
+                        extras
+                            .and_then(|extras| {
+                                serde_json::from_str::<HeroMaterialExtras>(&extras.value).ok()
+                            })
+                            .and_then(|source| source.vmat.floats.get("g_flSelfIllumScale1").copied())
+                            .filter(|value| value.is_finite() && *value >= 0.)
+                    };
+                    if let Some(fog_range) = grid_fog_range {
+                        let mut range = VisibilityRange::abrupt(0., visibility_range_end);
+                        range.use_aabb = true;
+                        cmds.insert(range);
+                        if let Some(grid_handle) = corrected.grid.get(&material.0.id()) {
+                            cmds.remove::<MeshMaterial3d<StandardMaterial>>()
+                                .insert(MeshMaterial3d(grid_handle.clone()));
+                            continue;
+                        }
+                        if let Some(std_mat) = materials.get(&material.0) {
+                            let mut grid_mat = GridActorMaterial::from_standard(std_mat, fog_range);
+                            if let Some(scale) = self_illum_scale() {
+                                grid_mat.uniforms.emissive.x *= scale;
+                                grid_mat.uniforms.emissive.y *= scale;
+                                grid_mat.uniforms.emissive.z *= scale;
+                            }
+                            let handle = grid_materials.add(grid_mat);
+                            corrected.grid.insert(material.0.id(), handle.clone());
+                            cmds.remove::<MeshMaterial3d<StandardMaterial>>()
+                                .insert(MeshMaterial3d(handle));
+                        }
                         continue;
                     }
-                    if let Some(scale) = extras
-                        .and_then(|extras| {
-                            serde_json::from_str::<HeroMaterialExtras>(&extras.value).ok()
-                        })
-                        .and_then(|source| source.vmat.floats.get("g_flSelfIllumScale1").copied())
-                        .filter(|value| value.is_finite() && *value >= 0.)
+                    if !corrected.adjusted.insert(material.0.id()) {
+                        continue;
+                    }
+                    if let Some(scale) = self_illum_scale()
                         && let Some(material) = materials.get_mut(&material.0)
                     {
                         material.emissive.red *= scale;

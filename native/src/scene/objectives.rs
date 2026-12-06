@@ -1,20 +1,29 @@
-use super::TeamGlow;
+use super::{
+    TeamGlow,
+    grid_objectives::{
+        BAKED_FRAMES, BakedGridModel, BakedUnitPart, BreakableChunks, bake_gltf,
+    },
+};
 use crate::{
     TICKS_PER_SECOND,
     animation::SOURCE_INCHES_PER_METER,
     director::Director,
+    grid_material::{GridActorMaterial, GridUnitMaterial},
     match_state::{Objective, ObjectiveKind},
     source2_resource::resource_id,
     spatial::{SCALE, world},
 };
 use bevy::{
     animation::{
-        AnimationPlayer,
+        AnimationClip, AnimationPlayer,
         graph::{AnimationGraphHandle, AnimationNodeIndex},
         transition::AnimationTransitions,
     },
+    camera::visibility::VisibilityRange,
     gltf::{Gltf, GltfMesh, GltfNode},
+    mesh::skinning::SkinnedMeshInverseBindposes,
     prelude::*,
+    render::storage::ShaderStorageBuffer,
     scene::{SceneInstance, SceneSpawner},
 };
 use std::{
@@ -33,8 +42,11 @@ struct Visual {
     marker: Option<Entity>,
     model: Option<Entity>,
     model_id: Option<u64>,
+    focus_mode: bool,
     player: Option<Entity>,
     playing: Option<AnimationNodeIndex>,
+    baked_frame: Option<usize>,
+    baked_parts: Vec<Entity>,
 }
 
 struct RigidModel {
@@ -265,6 +277,22 @@ pub(crate) struct WorldVisuals {
     models: HashMap<u64, Handle<Gltf>>,
     rigid_models: HashMap<AssetId<Gltf>, Option<RigidModel>>,
     animations: HashMap<AssetId<Gltf>, Option<ModelAnimation>>,
+    baked_models: HashMap<(AssetId<Gltf>, bool), Option<BakedGridModel>>,
+    breakable_chunks: BreakableChunks,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ObjectiveAssets<'w> {
+    nodes: Res<'w, Assets<GltfNode>>,
+    gltf_meshes: Res<'w, Assets<GltfMesh>>,
+    materials: Res<'w, Assets<StandardMaterial>>,
+    scenes: Res<'w, Assets<Scene>>,
+    clips: Res<'w, Assets<AnimationClip>>,
+    inv_bindposes: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    actor_materials: ResMut<'w, Assets<GridActorMaterial>>,
+    unit_materials: ResMut<'w, Assets<GridUnitMaterial>>,
+    buffers: ResMut<'w, Assets<ShaderStorageBuffer>>,
 }
 
 pub(crate) fn update_objectives(
@@ -286,16 +314,24 @@ pub(crate) fn update_objectives(
         (With<ObjectiveMarker>, Without<WorldModel>),
     >,
     mut models: Query<(&mut Transform, Option<&SceneInstance>), With<WorldModel>>,
+    mut unit_mats: Query<&mut MeshMaterial3d<GridUnitMaterial>>,
     children: Query<&Children>,
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
     experiment: Res<crate::cameras::GridExperiment>,
-    rigid_assets: (
-        Res<Assets<GltfNode>>,
-        Res<Assets<GltfMesh>>,
-        Res<Assets<StandardMaterial>>,
-    ),
+    obj_assets: ObjectiveAssets,
 ) {
-    let (nodes, meshes, materials) = rigid_assets;
+    let ObjectiveAssets {
+        nodes,
+        gltf_meshes: meshes,
+        materials,
+        scenes,
+        clips,
+        inv_bindposes,
+        meshes: mut mesh_assets,
+        mut actor_materials,
+        mut unit_materials,
+        mut buffers,
+    } = obj_assets;
     let state = &mut *visual_state;
     let timeline = &director.timeline;
     if timeline.last_tick < state.tick {
@@ -306,13 +342,20 @@ pub(crate) fn update_objectives(
                 }
             });
         }
+        state.breakable_chunks.clear(&mut commands);
     }
     state.tick = timeline.last_tick;
     state.seen.clear();
+    if director.focus {
+        state.breakable_chunks.clear(&mut commands);
+    } else {
+        state.breakable_chunks.begin_frame();
+    }
     let next = timeline
         .next_frame()
         .filter(|frame| Some(frame.tick) > timeline.last_tick);
     let blend = timeline.blend();
+    let sim_time = (timeline.last_tick.unwrap_or(0) as f32 + blend) / TICKS_PER_SECOND as f32;
     for obj in &timeline.objectives {
         let key = (obj.entity_index, obj.serial);
         if !state.seen.insert(key) {
@@ -322,13 +365,16 @@ pub(crate) fn update_objectives(
         let model_id = obj
             .model
             .or_else(|| (obj.kind == ObjectiveKind::MidBoss).then(|| resource_id(MID_BOSS)));
-        if visual.model_id != model_id {
+        if visual.model_id != model_id || visual.focus_mode != director.focus {
             if let Some(model) = visual.model.take() {
                 commands.entity(model).despawn();
             }
             visual.player = None;
             visual.playing = None;
+            visual.baked_frame = None;
+            visual.baked_parts.clear();
             visual.model_id = model_id;
+            visual.focus_mode = director.focus;
         }
 
         let mut model_ready = false;
@@ -352,6 +398,170 @@ pub(crate) fn update_objectives(
                     (sample.serial == obj.serial && sample.model == obj.model).then_some(sample)
                 });
                 let mut pose = model_pose(obj, next_obj, blend);
+                if !director.focus {
+                    let is_breakable = obj.kind == ObjectiveKind::Breakable;
+                    let baked = state
+                        .baked_models
+                        .entry((model_asset.id(), is_breakable))
+                        .or_insert_with(|| {
+                            bake_gltf(
+                                gltf,
+                                is_breakable,
+                                &scenes,
+                                &clips,
+                                &inv_bindposes,
+                                &mesh_assets,
+                                &materials,
+                                &mut actor_materials,
+                                &mut unit_materials,
+                                &mut buffers,
+                                director.preview_distance,
+                            )
+                        });
+                    match baked {
+                        Some(BakedGridModel::Breakable(_)) => {
+                            if let Some(old) = visual.model.take() {
+                                commands.entity(old).despawn();
+                            }
+                            state.breakable_chunks.upsert(
+                                key,
+                                id,
+                                model_asset.id(),
+                                pose,
+                            );
+                            model_ready = true;
+                        }
+                        Some(BakedGridModel::Unit(unit)) if !unit.parts.is_empty() => {
+                            let mut range =
+                                VisibilityRange::abrupt(0.0, director.preview_distance + 4.0);
+                            range.use_aabb = true;
+                            if visual.model.is_none() {
+                                if let [
+                                    BakedUnitPart::Skinned {
+                                        mesh, idle_frames, ..
+                                    },
+                                ] = unit.parts.as_slice()
+                                {
+                                    let entity = commands
+                                        .spawn((
+                                            WorldModel,
+                                            Mesh3d(mesh.clone()),
+                                            MeshMaterial3d(idle_frames[0].clone()),
+                                            pose,
+                                            range,
+                                        ))
+                                        .id();
+                                    visual.model = Some(entity);
+                                    visual.baked_parts = vec![entity];
+                                } else {
+                                    let root = commands
+                                        .spawn((WorldModel, pose, Visibility::Inherited))
+                                        .id();
+                                    let mut skinned_entities = Vec::new();
+                                    commands.entity(root).with_children(|parent| {
+                                        for part in &unit.parts {
+                                            match part {
+                                                BakedUnitPart::Skinned {
+                                                    mesh, idle_frames, ..
+                                                } => {
+                                                    let child = parent
+                                                        .spawn((
+                                                            Mesh3d(mesh.clone()),
+                                                            MeshMaterial3d(idle_frames[0].clone()),
+                                                            range.clone(),
+                                                        ))
+                                                        .id();
+                                                    skinned_entities.push(child);
+                                                }
+                                                BakedUnitPart::Static {
+                                                    mesh,
+                                                    material,
+                                                    local,
+                                                } => {
+                                                    parent.spawn((
+                                                        Mesh3d(mesh.clone()),
+                                                        MeshMaterial3d(material.clone()),
+                                                        *local,
+                                                        range.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    });
+                                    visual.model = Some(root);
+                                    visual.baked_parts = skinned_entities;
+                                }
+                            } else if let Some(model) = visual.model
+                                && let Ok((mut transform, _)) = models.get_mut(model)
+                            {
+                                transform.set_if_neq(pose);
+                            }
+
+                            let moving = next.zip(next_obj).is_some_and(|(frame, sample)| {
+                                let dt = (frame.tick - timeline.last_tick.unwrap_or(frame.tick))
+                                    as f32
+                                    / TICKS_PER_SECOND as f32;
+                                world(obj.position).distance_squared(world(sample.position))
+                                    > (0.25 * dt).powi(2)
+                            });
+                            let has_walk = unit.parts.iter().any(|p| match p {
+                                BakedUnitPart::Skinned { walk_frames, .. } => {
+                                    !walk_frames.is_empty()
+                                }
+                                BakedUnitPart::Static { .. } => false,
+                            });
+                            let use_walk = moving && has_walk;
+                            let dur = if use_walk {
+                                unit.walk_duration
+                            } else {
+                                unit.idle_duration
+                            };
+                            let frame_in_clip = if dur > 0.01 {
+                                let stagger = (obj.entity_index as f32 * 0.137).fract();
+                                let phase = ((sim_time / dur) + stagger).rem_euclid(1.0);
+                                ((phase * BAKED_FRAMES as f32) as usize).min(BAKED_FRAMES - 1)
+                            } else {
+                                0
+                            };
+                            let key_frame = if use_walk {
+                                BAKED_FRAMES + frame_in_clip
+                            } else {
+                                frame_in_clip
+                            };
+                            if visual.baked_frame != Some(key_frame) {
+                                let mut part_idx = 0;
+                                for part in &unit.parts {
+                                    let BakedUnitPart::Skinned {
+                                        idle_frames,
+                                        walk_frames,
+                                        ..
+                                    } = part
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(&child) = visual.baked_parts.get(part_idx)
+                                        && let Ok(mut mat) = unit_mats.get_mut(child)
+                                    {
+                                        let target = if use_walk && !walk_frames.is_empty() {
+                                            walk_frames[frame_in_clip.min(walk_frames.len() - 1)]
+                                                .clone()
+                                        } else {
+                                            idle_frames[frame_in_clip.min(idle_frames.len() - 1)]
+                                                .clone()
+                                        };
+                                        mat.set_if_neq(MeshMaterial3d(target));
+                                    }
+                                    part_idx += 1;
+                                }
+                                visual.baked_frame = Some(key_frame);
+                            }
+                            model_ready = true;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !model_ready {
                 let rigid = if experiment.rigid_props
                     && path.ends_with("-grid.glb")
                     && obj.kind == ObjectiveKind::Breakable
@@ -433,6 +643,7 @@ pub(crate) fn update_objectives(
                         }
                     }
                 }
+                }
             }
         }
 
@@ -465,6 +676,14 @@ pub(crate) fn update_objectives(
                 );
             }
         }
+    }
+    if !director.focus {
+        state.breakable_chunks.finish_frame(
+            &mut commands,
+            &state.baked_models,
+            &mut mesh_assets,
+            director.preview_distance,
+        );
     }
     state.entities.retain(|key, visual| {
         if state.seen.contains(key) {

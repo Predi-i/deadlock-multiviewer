@@ -1,6 +1,7 @@
 pub(crate) mod actors;
 pub(crate) mod effects;
 mod essence_bomb;
+mod grid_objectives;
 mod hero_bounds;
 mod links;
 pub(crate) mod map;
