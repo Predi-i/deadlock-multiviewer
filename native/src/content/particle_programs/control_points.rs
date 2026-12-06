@@ -1,11 +1,14 @@
+mod expressions;
+
 use bevy::math::{Quat, Vec3};
 use serde_json::Value;
 use std::sync::Arc;
 
 use super::{
-    enabled_ops,
+    TICKS_PER_SECOND, enabled_ops,
     streaming::{literal, point, vector},
 };
+use expressions::VectorExpression;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PointTransform {
@@ -17,36 +20,71 @@ pub(crate) struct PointTransform {
 enum Scalar {
     Literal(f32),
     Component(u8, usize),
+    CollectionAge,
+    Uniform { min: f32, max: f32, varying: bool },
 }
 
 impl Scalar {
     fn read(value: &Value) -> Option<Self> {
-        if value["m_nType"] == "PF_TYPE_CONTROL_POINT_COMPONENT" {
-            if value["m_nMapType"]
-                .as_str()
-                .is_some_and(|mode| mode != "PF_MAP_TYPE_DIRECT")
-            {
-                return None;
+        let direct = value["m_nMapType"]
+            .as_str()
+            .is_none_or(|mode| mode == "PF_MAP_TYPE_DIRECT");
+        match value["m_nType"].as_str() {
+            Some("PF_TYPE_CONTROL_POINT_COMPONENT") => {
+                let cp = point(value["m_nControlPoint"].as_i64().unwrap_or(0))?;
+                let axis = value["m_nVectorComponent"].as_u64().unwrap_or(0) as usize;
+                (direct && axis < 3).then_some(Self::Component(cp, axis))
             }
-            let cp = point(value["m_nControlPoint"].as_i64().unwrap_or(0))?;
-            let axis = value["m_nVectorComponent"].as_u64().unwrap_or(0) as usize;
-            return (axis < 3).then_some(Self::Component(cp, axis));
+            Some("PF_TYPE_COLLECTION_AGE") => direct.then_some(Self::CollectionAge),
+            Some("PF_TYPE_RANDOM_UNIFORM") if value["m_bHasRandomSignFlip"] != true => {
+                let varying = match value["m_nRandomMode"].as_str() {
+                    None | Some("PF_RANDOM_MODE_CONSTANT") => false,
+                    Some("PF_RANDOM_MODE_VARYING") => true,
+                    _ => return None,
+                };
+                Some(Self::Uniform {
+                    min: literal(&value["m_flRandomMin"], 0.)?,
+                    max: literal(&value["m_flRandomMax"], 1.)?,
+                    varying,
+                })
+            }
+            _ => literal(value, 0.).map(Self::Literal),
         }
-        literal(value, 0.).map(Self::Literal)
     }
 
-    fn get(self, points: &[PointTransform; 64]) -> Option<f32> {
+    fn get(self, sample: &Sample<'_>, input: u32) -> Option<f32> {
         match self {
             Self::Literal(value) => Some(value),
-            Self::Component(cp, axis) => Some(points[usize::from(cp)].position?[axis]),
+            Self::Component(cp, axis) => Some(sample.points[usize::from(cp)].position?[axis]),
+            Self::CollectionAge => Some(sample.age),
+            Self::Uniform { min, max, varying } => {
+                let seed = sample.seed ^ input.wrapping_mul(0x9e37_79b9);
+                let seed = if varying {
+                    seed ^ sample.age.to_bits()
+                } else {
+                    seed
+                };
+                let mixed = seed.wrapping_mul(0x21f0_aaad);
+                let mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x735a_2d97);
+                let unit = ((mixed ^ (mixed >> 15)) >> 8) as f32 * (1. / 16_777_216.);
+                Some(min + (max - min) * unit)
+            }
         }
     }
+}
+
+struct Sample<'a> {
+    points: &'a [PointTransform; 64],
+    age: f32,
+    seed: u32,
 }
 
 #[derive(Clone, Copy)]
 enum Vector {
     Literal(Vec3),
     ScaledPoint(u8, Vec3),
+    PointDelta(u8, u8),
+    RelativePosition(u8, Vec3),
     Components([Scalar; 3]),
 }
 
@@ -70,17 +108,35 @@ impl Vector {
                 };
                 Some(Self::ScaledPoint(cp, scale))
             }
+            Some("PVEC_TYPE_CP_DELTA") => Some(Self::PointDelta(
+                point(value["m_nControlPoint"].as_i64().unwrap_or(0))?,
+                point(value["m_nDeltaControlPoint"].as_i64().unwrap_or(0))?,
+            )),
+            Some("PVEC_TYPE_CP_RELATIVE_POSITION") => Some(Self::RelativePosition(
+                point(value["m_nControlPoint"].as_i64().unwrap_or(0))?,
+                Vec3::from_array(vector(&value["m_vCPRelativePosition"])?),
+            )),
             _ => Some(Self::Literal(Vec3::from_array(vector(value)?))),
         }
     }
 
-    fn get(self, points: &[PointTransform; 64]) -> Option<Vec3> {
+    fn get(self, sample: &Sample<'_>, input: u32) -> Option<Vec3> {
+        let points = sample.points;
         match self {
             Self::Literal(value) => Some(value),
             Self::ScaledPoint(cp, scale) => Some(points[usize::from(cp)].position? * scale),
-            Self::Components([x, y, z]) => {
-                Some(Vec3::new(x.get(points)?, y.get(points)?, z.get(points)?))
+            Self::PointDelta(a, b) => {
+                Some(points[usize::from(a)].position? - points[usize::from(b)].position?)
             }
+            Self::RelativePosition(cp, offset) => {
+                let source = points[usize::from(cp)];
+                Some(source.position? + source.rotation * offset)
+            }
+            Self::Components([x, y, z]) => Some(Vec3::new(
+                x.get(sample, input)?,
+                y.get(sample, input + 1)?,
+                z.get(sample, input + 2)?,
+            )),
         }
     }
 }
@@ -88,16 +144,25 @@ impl Vector {
 #[derive(Clone, Copy)]
 pub(crate) struct ControlWrite {
     output: u8,
-    input: Option<(u8, bool)>,
-    value: Vector,
+    operation: Operation,
     starts_at: f32,
     once: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Position {
+        input: Option<(u8, bool)>,
+        value: Vector,
+    },
+    Expression(VectorExpression),
 }
 
 impl ControlWrite {
     pub(crate) fn apply(
         self,
         elapsed: f32,
+        seed: u32,
         points: &mut [PointTransform; 64],
         once: &mut Option<Vec3>,
     ) {
@@ -107,7 +172,12 @@ impl ControlWrite {
         let position = if let Some(position) = *once {
             Some(position)
         } else {
-            self.position(points)
+            let sample = Sample {
+                points,
+                age: (elapsed - self.starts_at) / TICKS_PER_SECOND as f32,
+                seed,
+            };
+            self.position(&sample)
                 .filter(|position| position.is_finite())
         };
         if self.once {
@@ -116,12 +186,16 @@ impl ControlWrite {
         points[usize::from(self.output)].position = position;
     }
 
-    fn position(self, points: &[PointTransform; 64]) -> Option<Vec3> {
-        let value = self.value.get(points)?;
-        let Some((cp, oriented)) = self.input else {
+    fn position(self, sample: &Sample<'_>) -> Option<Vec3> {
+        let (input, value) = match self.operation {
+            Operation::Position { input, value } => (input, value),
+            Operation::Expression(expr) => return expr.evaluate(sample),
+        };
+        let value = value.get(sample, 0)?;
+        let Some((cp, oriented)) = input else {
             return Some(value);
         };
-        let input = points[usize::from(cp)];
+        let input = sample.points[usize::from(cp)];
         Some(
             input.position?
                 + if oriented {
@@ -147,10 +221,18 @@ pub(super) fn compile(
         let class = op["_class"]
             .as_str()
             .unwrap_or("unknown pre-emission operator");
-        if class != "C_OP_SetSingleControlPointPosition" {
-            return Err(format!("unsupported pre-emission operator {class}"));
+        let compile_op = match class {
+            "C_OP_SetSingleControlPointPosition" => compile_single,
+            "C_OP_SetControlPointToVectorExpression" => compile_expression,
+            _ => return Err(format!("unsupported pre-emission operator {class}")),
+        };
+        if op
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| key.starts_with("m_flOp")))
+        {
+            return Err(format!("unsupported authored timing for {class}"));
         }
-        let write = compile_single(op, starts_at)
+        let write = compile_op(op, starts_at)
             .ok_or_else(|| format!("unsupported control-point inputs for {class}"))?;
         writes.push(write);
     }
@@ -158,10 +240,6 @@ pub(super) fn compile(
 }
 
 fn compile_single(op: &Value, starts_at: f32) -> Option<ControlWrite> {
-    // Time-windowed operators need evaluation of the collection's authored time providers.
-    if op.as_object()?.keys().any(|key| key.starts_with("m_flOp")) {
-        return None;
-    }
     let transform = &op["m_transformInput"];
     let input = match transform["m_nType"].as_str() {
         Some("PT_TYPE_INVALID") => None,
@@ -175,10 +253,21 @@ fn compile_single(op: &Value, starts_at: f32) -> Option<ControlWrite> {
     };
     Some(ControlWrite {
         output: point(op["m_nCP1"].as_i64().unwrap_or(1))?,
-        input,
-        value: Vector::read(&op["m_vecCP1Pos"])?,
+        operation: Operation::Position {
+            input,
+            value: Vector::read(&op["m_vecCP1Pos"])?,
+        },
         starts_at,
         once: op["m_bSetOnce"] == true,
+    })
+}
+
+fn compile_expression(op: &Value, starts_at: f32) -> Option<ControlWrite> {
+    Some(ControlWrite {
+        output: point(op["m_nOutputCP"].as_i64().unwrap_or(2))?,
+        operation: Operation::Expression(VectorExpression::read(op)?),
+        starts_at,
+        once: op["m_bRunOnce"] == true,
     })
 }
 
@@ -203,14 +292,14 @@ mod tests {
         let mut once = [None; 2];
         let mut points = [PointTransform::default(); 64];
         for (write, once) in writes.iter().zip(&mut once) {
-            write.apply(0., &mut points, once);
+            write.apply(0., 0, &mut points, once);
         }
         assert!(points[1].position.is_none());
 
         points[0].position = Some(Vec3::new(10., 20., 0.));
         points[0].rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
         for (write, once) in writes.iter().zip(&mut once) {
-            write.apply(1., &mut points, once);
+            write.apply(1., 0, &mut points, once);
         }
         assert!(
             points[1]
@@ -222,7 +311,7 @@ mod tests {
 
         points[0].position = Some(Vec3::ZERO);
         for (write, once) in writes.iter().zip(&mut once) {
-            write.apply(2., &mut points, once);
+            write.apply(2., 0, &mut points, once);
         }
         assert!(
             points[2]
@@ -230,5 +319,19 @@ mod tests {
                 .unwrap()
                 .abs_diff_eq(Vec3::new(20., 46., 0.), 1e-5)
         );
+    }
+
+    #[test]
+    fn literal_components_read_the_authored_constant_among_provider_fields() {
+        let authored = json!({
+            "m_nType": "PF_TYPE_LITERAL", "m_nMapType": "PF_MAP_TYPE_MULT",
+            "m_flLiteralValue": 500., "m_flMultFactor": -1.
+        });
+        let sample = Sample {
+            points: &[PointTransform::default(); 64],
+            age: 0.,
+            seed: 0,
+        };
+        assert_eq!(Scalar::read(&authored).unwrap().get(&sample, 0), Some(500.));
     }
 }

@@ -12,13 +12,19 @@ pub(crate) fn run_particle_report() -> Option<anyhow::Result<()>> {
         return None;
     }
     Some((|| {
-        let usage = "Usage: --particle-program-report <assets-directory> <new-report.json>";
-        let (Some(assets), Some(report), None) = (args.next(), args.next(), args.next()) else {
+        let usage = "Usage: --particle-program-report <assets-directory> <new-report.json> [new-runtime-catalog.json]";
+        let (Some(assets), Some(report), runtime, None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
             anyhow::bail!("{usage}");
         };
         let assets = std::path::Path::new(&assets);
         let catalog = crate::content::particle_programs::Catalog::load(assets)?;
-        catalog.write_report(std::path::Path::new(&report))
+        catalog.write_report(std::path::Path::new(&report))?;
+        if let Some(runtime) = runtime {
+            catalog.write_runtime_catalog(assets, std::path::Path::new(&runtime))?;
+        }
+        Ok(())
     })())
 }
 

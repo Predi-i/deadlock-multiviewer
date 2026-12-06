@@ -10,7 +10,7 @@ pub(crate) use streaming::{Emission, StreamLayer, StreamPlans, StreamShape};
 
 use crate::{TICKS_PER_SECOND, source2_resource::resource_id};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -50,7 +50,7 @@ pub(crate) struct Plan {
     pub(crate) ticks: i32,
 }
 
-#[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Trigger {
     Points,
@@ -60,9 +60,10 @@ pub(crate) enum Trigger {
     WorldBurst,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Entry {
     source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trigger: Option<Trigger>,
 }
 
@@ -188,6 +189,14 @@ impl Catalog {
         }).collect();
         let file = std::fs::File::create_new(path)?;
         serde_json::to_writer_pretty(file, &report)?;
+        Ok(())
+    }
+
+    pub(crate) fn write_runtime_catalog(&self, assets: &Path, output: &Path) -> Result<()> {
+        let input = assets.join(PACK).join("catalog.json");
+        let mut entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(input)?)?;
+        entries.retain(|entry| self.0.contains_key(&resource_id(&entry.source)));
+        serde_json::to_writer_pretty(std::fs::File::create_new(output)?, &entries)?;
         Ok(())
     }
 }

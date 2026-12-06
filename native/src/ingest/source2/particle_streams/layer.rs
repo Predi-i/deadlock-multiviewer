@@ -61,8 +61,20 @@ impl LayerState {
         let mut updated;
         let points = if allowed && !self.spec.writes.is_empty() {
             updated = *step.points;
-            for (write, once) in self.spec.writes.iter().zip(&mut self.initial_writes) {
-                write.apply(step.elapsed, &mut updated, once);
+            let seed = step.index ^ step.tick.saturating_sub(step.elapsed as i32) as u32;
+            for (index, (write, once)) in self
+                .spec
+                .writes
+                .iter()
+                .zip(&mut self.initial_writes)
+                .enumerate()
+            {
+                write.apply(
+                    step.elapsed,
+                    seed ^ (index as u32).wrapping_mul(0x9e37_79b9),
+                    &mut updated,
+                    once,
+                );
             }
             &updated
         } else {
