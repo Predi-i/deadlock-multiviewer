@@ -38,7 +38,8 @@ sealed class Instance(long serial, TraceEvent packet, Coverage coverage, Particl
     public bool Involves(uint handle) => Create.Create?.Owner == handle || Bindings.ContainsValue(handle);
 }
 
-sealed class Playback(ArchiveLoader loader, ReferenceLog log, Dictionary<string, string> definitions, float step, int firstTick)
+sealed class Playback(ArchiveLoader loader, ReferenceLog log, Dictionary<string, string> definitions,
+    HashSet<string>? included, float step, int firstTick)
 {
     // Release detaches a network index. The old simulation remains active until its particles finish.
     private readonly Dictionary<uint, Instance> slots = [];
@@ -151,7 +152,7 @@ sealed class Playback(ArchiveLoader loader, ReferenceLog log, Dictionary<string,
             coverage.Configurations++;
 
         ParticleSystemSimulation? system = null;
-        if (coverage.Definition is { } definition)
+        if (coverage.Definition is { } definition && (included is null || included.Contains(definition)))
         {
             log.CurrentEffect = coverage.Messages;
             try

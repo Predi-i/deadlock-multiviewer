@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 using ParticleReference;
 using ValveResourceFormat.Particles;
 
-const string Usage = "ParticleReference <manifest.json> <events.ndjson> <new-report.json> <tick-rate> <tick[,tick...]> <base.vpk> [additional.vpk ...] [--native-program-report report.json]";
+const string Usage = "ParticleReference <manifest.json> <events.ndjson> <new-report.json> <tick-rate> <tick[,tick...]> <base.vpk> [additional.vpk ...] [--native-program-report report.json] [--catalog catalog.json] [--root-index roots.json]";
 if (args.Length < 6
     || !float.TryParse(args[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var tickRate)
     || tickRate is < 1 or > 1000 || !float.IsFinite(tickRate))
@@ -42,18 +42,62 @@ try
     if (!hasPacket || ticks.Min < packets.Current.Tick)
         throw new InvalidDataException("The sample starts before the first particle event in the trace.");
     var firstTick = packets.Current.Tick;
-    var inputArchives = args[5..];
-    var nativeProgramBytes = inputArchives.Length > 2 && inputArchives[^2] == "--native-program-report"
-        ? File.ReadAllBytes(inputArchives[^1]) : null;
+    var optionsStart = Array.FindIndex(args, 5, argument => argument.StartsWith("--", StringComparison.Ordinal));
+    if (optionsStart < 0)
+        optionsStart = args.Length;
+    var inputArchives = args[5..optionsStart];
+    byte[]? nativeProgramBytes = null;
+    HashSet<string>? included = null;
+    string? rootIndex = null;
+    for (var index = optionsStart; index < args.Length; index += 2)
+    {
+        if (index + 1 == args.Length)
+            throw new ArgumentException(Usage);
+        switch (args[index])
+        {
+            case "--native-program-report" when nativeProgramBytes is null:
+                nativeProgramBytes = File.ReadAllBytes(args[index + 1]);
+                break;
+            case "--catalog" when included is null:
+                using (var catalog = JsonDocument.Parse(File.ReadAllBytes(args[index + 1])))
+                {
+                    included = catalog.RootElement.EnumerateArray()
+                        .Select(entry => entry.GetProperty("source").GetString()
+                            ?? throw new InvalidDataException("Missing particle source in catalog."))
+                        .ToHashSet(StringComparer.Ordinal);
+                }
+                break;
+            case "--root-index" when rootIndex is null:
+                rootIndex = args[index + 1];
+                break;
+            default:
+                throw new ArgumentException(Usage);
+        }
+    }
+    if (inputArchives.Length == 0)
+        throw new ArgumentException(Usage);
+    if (rootIndex is not null)
+    {
+        using var index = JsonDocument.Parse(File.ReadAllBytes(rootIndex));
+        var assets = manifest.RootElement.GetProperty("assets");
+        foreach (var root in index.RootElement.EnumerateObject())
+        {
+            if (included is not null && !included.Contains(root.Name))
+                continue;
+            if (!assets.TryGetProperty(root.Name, out _))
+                throw new InvalidDataException($"Root index does not match manifest at {root.Name}.");
+            var id = root.Value.GetProperty("id").GetString()!;
+            if (!definitions.TryAdd(id, root.Name) && definitions[id] != root.Name)
+                throw new InvalidDataException($"Conflicting particle ID {id} at {root.Name}.");
+        }
+    }
     using var nativePrograms = nativeProgramBytes is null ? null : JsonDocument.Parse(nativeProgramBytes);
-    if (nativePrograms is not null)
-        inputArchives = inputArchives[..^2];
     var log = new ReferenceLog();
     using var loader = new ArchiveLoader(log);
     foreach (var path in inputArchives)
         loader.AddPackageToSearch(path);
 
-    var playback = new Playback(loader, log, definitions, 1f / tickRate, firstTick);
+    var playback = new Playback(loader, log, definitions, included, 1f / tickRate, firstTick);
     var samples = new List<object>(ticks.Count);
     var eventCounts = new SortedDictionary<int, int>();
     int lastEventTick = firstTick;

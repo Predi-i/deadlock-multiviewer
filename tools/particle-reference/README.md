@@ -23,6 +23,8 @@ dotnet run --project tools/particle-reference --configuration Release -- `
   $manifest $events $newReport 64 '112658,113405' $gameArchive $mapArchive $coreArchive
 ```
 
+Pass `--catalog $batchCatalog` to simulate only the selected roots and retain the whole trace's packet counts. Pass `--root-index $roots` to resolve IDs from the complete audit when the manifest's `observed` section came from a different recording. The index and manifest must come from the same archive inventory. A root outside the selected catalog can appear in the report's packet coverage with zero started instances.
+
 ## What the report records
 
 - `source_audit` carries full-recording decode counters and dependency omissions from the manifest. `event_counts`, `resources` and `commands_outside_known_lifetime` describe the replay prefix through the last requested tick. `last_event_tick` identifies its last applied packet. The archive list records file length and SHA-256 for each supplied VPK file in lookup order. Directory archive hashes identify the tables; external shard files are not hashed.
@@ -55,6 +57,8 @@ World graph layers evaluate `C_OP_SetSingleControlPointPosition` in authored ord
 
 `C_OP_SetControlPointToVectorExpression` can also build a point from two vector providers. The point evaluator understands delta and relative-position vectors, direct collection age, and uniform scalar draws. Constant draws are stable for a replay instance and varying draws are stable for its tick. The seed is reconstructed from recorded instance identity and operation order. The demo does not supply the internal client random stream. [Source 2 Viewer vector expressions](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/d0318ae048dcf36a670268c5ed0005b9bd764f2b/ValveResourceFormat/Particles/PreEmissionOperators/SetControlPointToVectorExpression.cs)
 
+`C_OP_SetControlPointFieldToScalarExpression` can write one component from the elapsed system age and recorded control-point values. The native evaluator preserves the other components. Stateful interpolation and unsupported mappings remain in the compiler's omissions. Repeated child definitions keep their authored delays and inherited parent writes. Recursion into an ancestor is reported as a cycle.
+
 For cards with multiple enabled textures and an authored alpha reference, the compiler reports the layer as unsupported until the corresponding blend pass is implemented. Drawing only the noise input can expose the rectangular card, as in the gas layer of Abrams's muzzle flash. Other layers in the same graph are compiled independently.
 
 ## Prioritize shared gaps
@@ -71,5 +75,14 @@ node --test tools/particle-reference/catalog-inspection.test.mjs
 `summary.json` ranks capabilities by candidate roots and by recorded create count. `roots.json` maps each archive root to its enabled graph closure, raw providers and scalar control-point reads, material shaders, external asset references, recorded creates, and native admission. `trace-evidence.json` records packet kinds and association of inputs through the packet that closes each network index. `Release` frees the index while the visual can continue. A position payload can carry scalar data and an authored control-point read can be satisfied by a graph write. Treat both as evidence to interpret with the graph and capture. The trace summary explicitly counts kinds that appeared without a decoded payload. Run these checks against the target game revision before promoting a family.
 
 Compare the compiler report with the graph inventory and camera visibility log. Count affected roots and replay instances separately. A root with a compiled layer can still miss a projected material or have zero usable replay anchors. A renderer class appearing in a rejected tree only measures a candidate for that class.
+
+Use the first-batch tool to materialize the recorded sprite, ribbon, trail, model and projection candidates and compare their compiler results across builds.
+
+```powershell
+node tools/particle-reference/first-batch.mjs catalog $roots $archiveCatalog $newBatchCatalog
+node tools/particle-reference/first-batch.mjs compare $roots $beforePrograms $afterPrograms $newCoverage
+```
+
+Place the generated catalog at `combat/particles/catalog.json` in a separate staged asset directory and keep the exported dependencies available there. It retains existing explicit triggers. Generate both program reports from the same staged assets with the respective native builds. The comparison lists added and removed roots and changes to layer counts. Missing roots and decreases exit with an error after writing the report. Treat the results as compiler coverage. Check replay bindings and compare rendered output against compatible game footage before marking an effect complete.
 
 Implement control-point writes and authored value providers ahead of additional sprite geometry. Many rejected trees already name sprite, rope or trail renderers and depend on operators that compute positions, scales or orientations. Use the headless reference snapshots to verify those calculations. Cover projected materials, model particles and scene-color effects as shared renderer features. Keep missing recorded attachment data distinct in the coverage report so an unsupported renderer and an absent input can be investigated independently.
