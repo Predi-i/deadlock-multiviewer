@@ -1,3 +1,5 @@
+mod origins;
+
 use anyhow::{ensure, Context as _, Result};
 use haste::{
     demofile::DemoFile,
@@ -29,6 +31,8 @@ struct Audit {
     trace: Option<BufWriter<File>>,
     #[serde(skip)]
     reference_trace: bool,
+    #[serde(skip)]
+    origins: Option<origins::Origins>,
 }
 
 #[derive(Default, Serialize)]
@@ -194,6 +198,9 @@ impl Visitor for &mut Audit {
             match CUserMsgParticleManager::decode(data) {
                 Ok(packet) => {
                     self.trace(ctx.tick(), &packet)?;
+                    if let Some(origins) = &mut self.origins {
+                        origins.apply(&packet);
+                    }
                     self.apply(ctx.tick(), packet);
                 }
                 Err(_) => self.undecodable_messages += 1,
@@ -201,17 +208,27 @@ impl Visitor for &mut Audit {
         }
         Ok(())
     }
+
+    fn on_tick_end(&mut self, ctx: &Context) -> Result<()> {
+        if let (Some(origins), Some(writer)) = (&mut self.origins, &mut self.trace) {
+            origins.sample(ctx, writer)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
-    const USAGE: &str = "Usage: audit-particles <replay.dem|broadcast.bin> <observations.json> [--trace events.ndjson | --reference-trace events.ndjson]";
-    let (input, output, trace, reference_trace) = match args {
-        [input, output] => (input, output, None, false),
+    const USAGE: &str = "Usage: audit-particles <replay.dem|broadcast.bin> <observations.json> [--trace events.ndjson | --reference-trace events.ndjson | --reference-trace-with-origins events.ndjson]";
+    let (input, output, trace, reference_trace, resolve_origins) = match args {
+        [input, output] => (input, output, None, false, false),
         [input, output, option, trace] if option == "--trace" => {
-            (input, output, Some(trace), false)
+            (input, output, Some(trace), false, false)
         }
         [input, output, option, trace] if option == "--reference-trace" => {
-            (input, output, Some(trace), true)
+            (input, output, Some(trace), true, false)
+        }
+        [input, output, option, trace] if option == "--reference-trace-with-origins" => {
+            (input, output, Some(trace), true, true)
         }
         _ => anyhow::bail!("{USAGE}"),
     };
@@ -219,6 +236,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut audit = Audit {
         trace: trace.map(File::create_new).transpose()?.map(BufWriter::new),
         reference_trace,
+        origins: resolve_origins.then(origins::Origins::default),
         ..Default::default()
     };
     let extension = Path::new(input)

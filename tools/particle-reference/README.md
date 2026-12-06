@@ -25,12 +25,20 @@ dotnet run --project tools/particle-reference --configuration Release -- `
 
 Pass `--catalog $batchCatalog` to simulate only the selected roots and retain the whole trace's packet counts. Pass `--root-index $roots` to resolve IDs from the complete audit when the manifest's `observed` section came from a different recording. The index and manifest must come from the same archive inventory. A root outside the selected catalog can appear in the report's packet coverage with zero started instances.
 
+For entity-bound fixtures, the extractor can resolve additional position samples from the same recording.
+
+```powershell
+& $extractor audit-particles $recording $newObservations --reference-trace-with-origins $newTrace
+```
+
+Use the resulting trace as input to the reference runner. It includes absolute origins for indexed particle lifetimes with matching entity serials. A named following attachment uses its recorded world sample and follows the entity's translation. Bone movement, orientation and following after network release remain unresolved. Keep the original `--reference-trace` for packet inspection and archive auditing. The augmented trace contains derived transform commands alongside the original packets.
+
 ## What the report records
 
 - `source_audit` carries full-recording decode counters and dependency omissions from the manifest. `event_counts`, `resources` and `commands_outside_known_lifetime` describe the replay prefix through the last requested tick. `last_event_tick` identifies its last applied packet. The archive list records file length and SHA-256 for each supplied VPK file in lookup order. Directory archive hashes identify the tables; external shard files are not hashed.
 - `graph_inventory` shows the upgraded authored function lists and their positions, child entries and their enabled status. For simulation functions, `registered` means the pinned library supplies an implementation. It does not attest to each function's providers, parameters or fidelity. Renderer rows have no registration result because the runner does not invoke a graphics backend. Runtime library warnings can be deduplicated across effects. Use the inventory to see every occurrence of an unregistered class. The optional `native_coverage` records the separately supplied compile report and its SHA-256. A compiled program can still lack visible layers or replay inputs.
 - `samples` identify simulation lifetimes by serial, network index and create tick. They include particles and child systems, simulated age, requested age, Source-space positions and CP0-relative bounds. A released network index can still have particles alive, even after its reuse. The reference trace carries destroy modes. Legacy `--trace` omits those flags, so indexed destroys are treated as immediate and counted under `destroys_without_mode`. Scoped destroys are matched using recorded owners and most recent bindings. This approximates the client where attachment or owner histories are incomplete.
-- The audit reports entity attachment bindings without pose data, fallback positions, interpolated transforms applied as individual samples, and commands whose payload is not available in the trace. The runner has no live entity poses, exact game collision, game frame lighting or official-client render passes. Unsupported operators and missing inputs need to be resolved before treating a snapshot as an appearance reference.
+- The audit reports bind packets without fallback positions, interpolated transforms applied as individual samples, and commands whose payload is not available in the trace. An augmented trace can resolve a bind that was originally missing its position. Exact game collision, official client lighting and render passes are outside the headless runner. Visual comparison still requires the renderer and compatible game footage.
 
 To compare repeatability, run the same input twice and compare the `samples`. To reproduce a single tick, request that tick alone. The runner reconstructs its state from the beginning of the trace in both cases. This checks replay from the beginning and supplies a baseline for a future cached seek implementation.
 
