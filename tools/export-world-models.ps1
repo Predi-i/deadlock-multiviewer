@@ -2,10 +2,12 @@ param(
     [Parameter(Mandatory)] [string]$Viewer,
     [Parameter(Mandatory)] [string]$GameArchive,
     [Parameter(Mandatory)] [string]$WorkDirectory,
+    [Parameter(Mandatory)] [string]$NodeDependencies,
     [string]$Assets = (Join-Path $PSScriptRoot '..\native\assets')
 )
 
 $ErrorActionPreference = 'Stop'
+$prepare = Join-Path $PSScriptRoot 'prepare-world-model.mjs'
 $paths = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'world-models.json') | ConvertFrom-Json
 $destination = New-Item -ItemType Directory -Force -Path (Join-Path $Assets 'combat/world-models')
 $rows = $paths | ForEach-Object -Parallel {
@@ -23,12 +25,12 @@ $rows = $paths | ForEach-Object -Parallel {
         if ($skin.joints.Count -gt 256) { throw "$_ has more than 256 joints in a single skin." }
     }
     $target = New-Item -ItemType Directory -Force -Path (Join-Path $using:destination.FullName $name)
-    foreach ($image in $model.images) {
-        if (!$image.uri -or $image.uri.StartsWith('data:')) { continue }
-        $texture = Join-Path $folder.FullName ([Uri]::UnescapeDataString($image.uri))
-        Copy-Item -LiteralPath $texture -Destination $target.FullName
-    }
-    Copy-Item -LiteralPath $glb -Destination $target.FullName
+    $metadata = Join-Path $folder.FullName 'model-data.txt'
+    & $using:Viewer -i $using:GameArchive -f "${_}_c" --block DATA |
+        Set-Content -LiteralPath $metadata -Encoding utf8
+    if ($LASTEXITCODE -ne 0) { throw "Cannot read model metadata for $_." }
+    node $using:prepare $glb $metadata (Join-Path $target.FullName "$name.glb") (Join-Path $target.FullName "$name-grid.glb") $using:NodeDependencies
+    if ($LASTEXITCODE -ne 0) { throw "Cannot prepare mesh data for $_." }
     [pscustomobject]@{ Source = $_; Animations = @($model.animations | ForEach-Object name) }
 } -ThrottleLimit 3
 if ($rows.Count -ne $paths.Count) {

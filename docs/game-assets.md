@@ -53,11 +53,13 @@ The combat export copies the original default tracer, muzzle and Life Drain rope
 The world model list covers the resource IDs found in the initial Midtown capture and includes known Guardian, Mid Boss and endgame Watcher assets. The exporter reads the local main game archive and stages each GLB with its texture dependencies under `combat/world-models`. Normal package staging includes this directory.
 
 ```powershell
-./tools/export-world-models.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkDirectory "$work/world-models"
+./tools/export-world-models.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkDirectory "$work/world-models" -NodeDependencies "$work/node-deps"
 cargo run --release --locked --manifest-path extractor/Cargo.toml -- audit-world native/assets/demo/broadcast.bin "$work/world-audit.json"
 ```
 
 The audit reports observed resources, subclasses, instance scales and available sequence fields per network class. Resolve new resource IDs against the archive directory before adding paths to [the model list](../tools/world-models.json). Keep clip names and authored bind transforms intact. Record missing or unsupported appearances separately from exported ones.
+
+The preparation step uses the authored default mesh groups when the export matches the model metadata. It normalizes the four strongest skin influences and preserves the same node transforms, skin palette and clips in both render variants. The Grid variant simplifies indexed geometry and caps textures at 512 pixels per axis. The Focus variant keeps detailed geometry and caps textures at 1024 pixels per axis. Both use the same observed instance scale.
 
 ## Export ziplines and camera collision
 

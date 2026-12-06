@@ -59,7 +59,13 @@ pub(super) fn spawn(
     let mut model_paths = HashMap::new();
     for path in source {
         let name = path.rsplit('/').next().unwrap().trim_end_matches(".vmdl");
-        let asset = format!("combat/world-models/{name}/{name}.glb");
+        let full = format!("combat/world-models/{name}/{name}.glb");
+        let grid = format!("combat/world-models/{name}/{name}-grid.glb");
+        let asset = if !director.focus && director.assets.join(&grid).is_file() {
+            grid
+        } else {
+            full
+        };
         if director.assets.join(&asset).is_file() {
             model_paths.insert(resource_id(path), asset);
         }
