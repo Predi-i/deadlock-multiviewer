@@ -8,11 +8,16 @@ use std::io::Write;
 use std::path::Path;
 
 mod ability_effects;
+mod clusters;
 mod particle_import;
 mod particle_textures;
+#[path = "../../shared/preview_clusters.rs"]
+mod preview_clusters_format;
 #[path = "../../shared/source2_resource.rs"]
 mod source2_resource;
 mod vis;
+#[path = "../../shared/voxel_vis.rs"]
+mod voxel_vis;
 
 fn kv_str<'a>(v: &'a KvValue, key: &str) -> Option<&'a str> {
     v.get(key).and_then(KvValue::as_string)
@@ -275,6 +280,9 @@ fn main() -> Result<()> {
     }
     if mode == "audit-vis" {
         return vis::run_audit(&args[2..]);
+    }
+    if mode == "build-preview-clusters" {
+        return clusters::run(&args[2..]);
     }
 
     let map_vpk_path = Path::new(r"E:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel\maps\dl_midtown.vpk");
