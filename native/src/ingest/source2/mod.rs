@@ -4,11 +4,12 @@ pub(super) mod events;
 mod particle_cues;
 mod particle_streams;
 mod particles;
+mod world_entities;
 
 use self::{
     entities::{
-        CONTROLLER, HANDLE, HP, MAX_HP, PAWN, TEAM, classify_objective, entity_index,
-        pawn_position, player_state, signed, unsigned,
+        CONTROLLER, HANDLE, HP, MAX_HP, PAWN, TEAM, body_heading, entity_index, pawn_position,
+        player_state, signed, unsigned,
     },
     events::{
         DAMAGE_MSG, FIRE_BULLETS, HERO_KILLED_MSG, IMPORTANT_ABILITY_USED, MELEE_HIT_MSG,
@@ -18,7 +19,10 @@ use self::{
 use super::{Message, SAMPLE_INTERVAL, send};
 use crate::{
     content::particle_programs::FeedPlans,
-    match_state::{Effect, Frame, Objective, ObjectiveKind},
+    match_state::{
+        Effect, Frame, Objective, ObjectiveKind,
+        world_effects::{WorldEffect, WorldEffectKind},
+    },
 };
 use anyhow::{Result, bail};
 use haste::{
@@ -28,7 +32,7 @@ use haste::{
 use particles::{PARTICLE_MANAGER, ParticleLinks};
 use prost::Message as _;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -66,7 +70,7 @@ impl FrameSink {
 pub(super) struct MatchVisitor {
     sink: FrameSink,
     controllers: BTreeSet<i32>,
-    objectives: BTreeMap<i32, ObjectiveKind>,
+    world_entities: world_entities::WorldEntities,
     pawn_slots: HashMap<i32, (u8, u8)>,
     pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
@@ -82,7 +86,7 @@ impl MatchVisitor {
         Self {
             sink,
             controllers: BTreeSet::new(),
-            objectives: BTreeMap::new(),
+            world_entities: world_entities::WorldEntities::default(),
             pawn_slots: HashMap::new(),
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
@@ -98,11 +102,13 @@ impl MatchVisitor {
 impl Visitor for MatchVisitor {
     fn on_entity(&mut self, ctx: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
         if delta != DeltaHeader::UPDATE {
-            self.essence_bombs.entity(ctx.tick(), delta, entity);
             let idx = entity.index();
             if delta == DeltaHeader::DELETE {
+                self.world_entities.remove(idx);
                 self.particle_links.entity_deleted(idx);
                 self.particle_streams.entity_deleted(idx);
+            } else if delta == DeltaHeader::CREATE {
+                self.world_entities.enter(ctx.tick(), entity);
             }
             if entity.serializer_name_heq(CONTROLLER) {
                 if delta == DeltaHeader::DELETE {
@@ -110,14 +116,13 @@ impl Visitor for MatchVisitor {
                 } else {
                     self.controllers.insert(idx);
                 }
-            } else if let Some(kind) = classify_objective(entity) {
-                if delta == DeltaHeader::DELETE {
-                    self.objectives.remove(&idx);
-                } else {
-                    self.objectives.insert(idx, kind);
-                }
             }
         }
+        Ok(())
+    }
+
+    fn on_entity_leave(&mut self, _ctx: &Context, index: i32) -> Result<()> {
+        self.world_entities.leave(index);
         Ok(())
     }
 
@@ -196,59 +201,92 @@ impl Visitor for MatchVisitor {
                 players.push(player);
             }
         }
-        if !players.is_empty() {
-            players.sort_unstable_by_key(|player| player.slot);
-            self.last_tick = Some(tick);
-            let mut objectives = Vec::with_capacity(self.objectives.len());
-            for (&idx, &kind) in &self.objectives {
-                let Some(entity) = entities.get(&idx) else {
-                    continue;
-                };
-                let Some(position) = pawn_position(entity) else {
-                    continue;
-                };
-                let team = unsigned(entity, TEAM).unwrap_or(0) as u8;
-                let hp = signed(entity, HP).unwrap_or(1);
-                let max_hp = signed(entity, MAX_HP).unwrap_or(1).max(1);
-                if kind != ObjectiveKind::Urn && hp <= 0 {
-                    continue;
-                }
-                objectives.push(Objective {
-                    entity_index: idx,
-                    kind,
-                    team,
-                    position,
-                    hp,
-                    max_hp,
-                });
+        players.sort_unstable_by_key(|player| player.slot);
+        let mut objectives = Vec::new();
+        let mut world_effects = Vec::new();
+        for (index, instance) in self.world_entities.iter() {
+            if matches!(instance.kind, world_entities::Kind::Neutral) {
+                continue;
             }
-            let mut particles = self.particle_cues.snapshot();
-            self.particle_streams.sample(
-                tick,
-                |handle| {
-                    let entity = entities.get(&entity_index(handle)?)?;
-                    if entity.serializer_name_heq(PAWN) && !self.pawn_handles.contains_key(&handle)
-                    {
-                        return None;
-                    }
-                    pawn_position(entity)
-                },
-                &mut particles,
-            );
-            let frame = Frame {
-                tick,
-                players,
-                effects: std::mem::take(&mut self.effects),
-                objectives,
-                links: self.particle_links.sample(entities, &self.pawn_handles),
-                particles,
-                world_effects: self.essence_bombs.sample(tick, entities),
+            let Some(entity) = entities.get(&index) else {
+                continue;
             };
-            if !self.sink.push(frame) {
-                bail!("Live input stopped");
+            let Some(position) = pawn_position(entity) else {
+                continue;
+            };
+            match instance.kind {
+                world_entities::Kind::Objective(kind) => {
+                    let hp = signed(entity, HP).unwrap_or(1);
+                    if kind == ObjectiveKind::Urn || hp > 0 {
+                        objectives.push(Objective {
+                            entity_index: index,
+                            serial: instance.serial,
+                            kind,
+                            team: unsigned(entity, TEAM).unwrap_or(0) as u8,
+                            position,
+                            hp,
+                            max_hp: signed(entity, MAX_HP).unwrap_or(1).max(1),
+                            heading: (kind == ObjectiveKind::MidBoss)
+                                .then(|| body_heading(entity))
+                                .flatten(),
+                        });
+                    }
+                }
+                world_entities::Kind::BloodBomb => world_effects.push(WorldEffect {
+                    index: index as u32,
+                    serial: Some(instance.serial),
+                    kind: WorldEffectKind::EssenceBomb,
+                    start_tick: instance.entered_tick,
+                    position,
+                    radius: 0.,
+                }),
+                world_entities::Kind::Neutral => {}
             }
-        } else {
-            self.effects.clear();
+        }
+        world_effects.extend(self.essence_bombs.sample(tick));
+        let mut particles = self.particle_cues.snapshot();
+        self.particle_streams.sample(
+            tick,
+            |handle| {
+                let index = entity_index(handle)?;
+                let entity = entities.get(&index)?;
+                if !self.world_entities.visible(index)
+                    || (entity.serializer_name_heq(PAWN)
+                        && !self.pawn_handles.contains_key(&handle))
+                {
+                    return None;
+                }
+                pawn_position(entity)
+            },
+            &mut particles,
+        );
+        let links = self
+            .particle_links
+            .sample(entities, &self.pawn_handles, |index| {
+                self.world_entities.visible(index)
+            });
+        if self.last_tick.is_none()
+            && players.is_empty()
+            && objectives.is_empty()
+            && world_effects.is_empty()
+            && particles.is_empty()
+            && links.is_empty()
+            && self.effects.is_empty()
+        {
+            return Ok(());
+        }
+        self.last_tick = Some(tick);
+        let frame = Frame {
+            tick,
+            players,
+            effects: std::mem::take(&mut self.effects),
+            objectives,
+            links,
+            particles,
+            world_effects,
+        };
+        if !self.sink.push(frame) {
+            bail!("Live input stopped");
         }
         Ok(())
     }

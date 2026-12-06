@@ -118,6 +118,7 @@ impl ActiveLink {
 
 struct Binding {
     handle: u32,
+    serial: Option<u32>,
     fallback: Option<[f32; 3]>,
     offset: Option<[f32; 3]>,
 }
@@ -128,6 +129,7 @@ impl Binding {
         entity_index(handle)?;
         Some(Self {
             handle,
+            serial: None,
             fallback: bind.fallback.and_then(|position| {
                 let position = [position.x?, position.y?, position.z?];
                 position
@@ -139,8 +141,14 @@ impl Binding {
         })
     }
 
-    fn resolve(&mut self, resolve: &impl Fn(u32) -> Option<LinkEndpoint>) -> Option<LinkEndpoint> {
-        let mut sample = resolve(self.handle)?;
+    fn resolve(
+        &mut self,
+        resolve: &impl Fn(u32) -> Option<(LinkEndpoint, u32)>,
+    ) -> Option<LinkEndpoint> {
+        let (mut sample, serial) = resolve(self.handle)?;
+        if *self.serial.get_or_insert(serial) != serial {
+            return None;
+        }
         if let Some(fallback) = self.fallback.take() {
             // The on-bind fallback is a world-space sample of the attachment.
             let offset = std::array::from_fn(|axis| fallback[axis] - sample.position[axis]);
@@ -257,23 +265,34 @@ impl ParticleLinks {
         &mut self,
         entities: &EntityContainer,
         pawn_slots: &HashMap<u32, u8>,
+        visible: impl Fn(i32) -> bool,
     ) -> Vec<EffectLink> {
         self.sample_with(|handle| {
-            let entity = entities.get(&entity_index(handle)?)?;
+            let index = entity_index(handle)?;
+            if !visible(index) {
+                return None;
+            }
+            let entity = entities.get(&index)?;
             let slot = pawn_slots.get(&handle).copied();
             if entity.serializer_name_heq(PAWN) && slot.is_none() {
                 return None;
             }
-            Some(LinkEndpoint {
-                handle,
-                slot,
-                position: pawn_position(entity)?,
-                attachment_sample: false,
-            })
+            Some((
+                LinkEndpoint {
+                    handle,
+                    slot,
+                    position: pawn_position(entity)?,
+                    attachment_sample: false,
+                },
+                entity.serial(),
+            ))
         })
     }
 
-    fn sample_with(&mut self, resolve: impl Fn(u32) -> Option<LinkEndpoint>) -> Vec<EffectLink> {
+    fn sample_with(
+        &mut self,
+        resolve: impl Fn(u32) -> Option<(LinkEndpoint, u32)>,
+    ) -> Vec<EffectLink> {
         self.0
             .iter_mut()
             .filter(|(_, link)| link.visible)
@@ -336,16 +355,20 @@ mod tests {
                 );
             }
         };
-        let state = |links: &mut ParticleLinks| {
+        let at_serial = |links: &mut ParticleLinks, serial| {
             links.sample_with(|handle| {
-                Some(LinkEndpoint {
-                    handle,
-                    slot: None,
-                    position: [1., 2., 3.],
-                    attachment_sample: false,
-                })
+                Some((
+                    LinkEndpoint {
+                        handle,
+                        slot: None,
+                        position: [1., 2., 3.],
+                        attachment_sample: false,
+                    },
+                    serial,
+                ))
             })
         };
+        let state = |links: &mut ParticleLinks| at_serial(links, 1);
         for kind in [7, 9] {
             make(&mut links, kind, 3468);
             assert_eq!(state(&mut links)[0].start_tick, kind);
@@ -366,6 +389,7 @@ mod tests {
         let replacement = 3468 + (1 << 14);
         make(&mut links, 16, replacement);
         assert_eq!(state(&mut links)[0].target.handle, replacement);
+        assert!(at_serial(&mut links, 2).is_empty());
         send(
             &mut links,
             17,

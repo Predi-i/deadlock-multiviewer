@@ -152,6 +152,14 @@ pub(in crate::ingest) fn pawn_angles(pawn: &Entity, first: u64, fallback: u64) -
     [pitch, yaw]
 }
 
+pub(super) fn body_heading(entity: &Entity) -> Option<f32> {
+    entity
+        .get_value::<[f32; 3]>(&BODY_ROTATION)
+        // The network skeleton's local forward axis is opposite the view yaw basis.
+        .map(|rotation| (rotation[1] + 180.).rem_euclid(360.))
+        .filter(|value| value.is_finite())
+}
+
 fn pawn_velocity(pawn: &Entity) -> [f32; 3] {
     let vx = pawn.get_value::<f32>(&VEL_X).unwrap_or(0.);
     let vy = pawn.get_value::<f32>(&VEL_Y).unwrap_or(0.);
@@ -191,12 +199,7 @@ pub(in crate::ingest) fn player_state(
     let velocity = pawn_velocity(pawn);
     let [pitch, yaw] = pawn_angles(pawn, CAMERA_ANGLES, EYE_ANGLES);
     let eye_angles = pawn_angles(pawn, EYE_ANGLES, CAMERA_ANGLES);
-    let body_yaw = pawn
-        .get_value::<[f32; 3]>(&BODY_ROTATION)
-        // The network skeleton's local forward axis is opposite the view yaw basis.
-        .map(|rot| (rot[1] + 180.).rem_euclid(360.))
-        .filter(|value| value.is_finite())
-        .unwrap_or(eye_angles[1]);
+    let body_yaw = body_heading(pawn).unwrap_or(eye_angles[1]);
     let name = controller
         .get_value::<Box<[u8]>>(&NAME)
         .map(|bytes| {

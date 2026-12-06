@@ -72,6 +72,12 @@ pub(crate) fn setup(
     );
     essence_bomb::spawn(&mut commands, &mut meshes, &mut materials, &assets, &director);
     particles::spawn(&mut commands, &mut meshes, &mut particle_materials, &assets, &director);
-    objectives::spawn(&mut commands, &mut meshes, &mut materials);
+    objectives::spawn(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &assets,
+        &director,
+    );
     commands.insert_resource(glow);
 }

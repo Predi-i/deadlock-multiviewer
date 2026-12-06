@@ -1,9 +1,29 @@
 use super::TeamGlow;
-use crate::{director::Director, match_state::ObjectiveKind, spatial::world};
-use bevy::prelude::*;
+use crate::{
+    animation::SOURCE_INCHES_PER_METER,
+    director::Director,
+    match_state::ObjectiveKind,
+    spatial::{SCALE, aim, world},
+};
+use bevy::{
+    gltf::GltfAssetLabel,
+    prelude::*,
+    scene::{SceneInstance, SceneSpawner},
+};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Component)]
-pub(crate) struct ObjectiveMarker(usize);
+pub(crate) struct ObjectiveMarker;
+
+#[derive(Component)]
+pub(crate) struct MidBossModel;
+
+pub(crate) struct Visual {
+    marker: Entity,
+    model: Option<Entity>,
+}
+
+const MID_BOSS: &str = "combat/midboss/midboss.glb";
 
 #[derive(Resource)]
 pub(crate) struct ObjectiveArt {
@@ -11,12 +31,15 @@ pub(crate) struct ObjectiveArt {
     spark_sphere: Handle<Mesh>,
     obj_boss: Handle<StandardMaterial>,
     obj_urn: Handle<StandardMaterial>,
+    mid_boss: Option<Handle<Scene>>,
 }
 
 pub(super) fn spawn(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    assets: &AssetServer,
+    director: &Director,
 ) {
     commands.insert_resource(ObjectiveArt {
         pillar: meshes.add(Cylinder::new(0.30, 3.6)),
@@ -33,24 +56,40 @@ pub(super) fn spawn(
             unlit: true,
             ..default()
         }),
+        mid_boss: director
+            .assets
+            .join(MID_BOSS)
+            .is_file()
+            .then(|| assets.load(GltfAssetLabel::Scene(0).from_asset(MID_BOSS))),
     });
-    for i in 0..24 {
-        commands.spawn((ObjectiveMarker(i), Transform::default(), Visibility::Hidden));
-    }
 }
 
 pub(crate) fn update_objectives(
     mut commands: Commands,
     director: Res<Director>,
+    assets: Res<AssetServer>,
+    spawner: Res<SceneSpawner>,
     art: Res<ObjectiveArt>,
     glow: Res<TeamGlow>,
-    mut markers: Query<(Entity, &ObjectiveMarker, &mut Transform, &mut Visibility)>,
+    mut entities: Local<HashMap<(i32, u32), Visual>>,
+    mut seen: Local<HashSet<(i32, u32)>>,
+    mut markers: Query<
+        (
+            &mut Mesh3d,
+            &mut MeshMaterial3d<StandardMaterial>,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (With<ObjectiveMarker>, Without<MidBossModel>),
+    >,
+    mut models: Query<(&mut Transform, Option<&SceneInstance>), With<MidBossModel>>,
 ) {
-    for (entity, marker, mut transform, mut visibility) in &mut markers {
-        let Some(obj) = director.timeline.objectives.get(marker.0) else {
-            *visibility = Visibility::Hidden;
+    seen.clear();
+    for obj in &director.timeline.objectives {
+        let key = (obj.entity_index, obj.serial);
+        if !seen.insert(key) {
             continue;
-        };
+        }
         let pos = world(obj.position);
         let (mesh, material, scale) = match obj.kind {
             ObjectiveKind::Guardian => (
@@ -88,11 +127,64 @@ pub(crate) fn update_objectives(
         } else {
             (obj.hp as f32 / obj.max_hp.max(1) as f32).clamp(0.15, 1.0)
         };
-        *transform = Transform::from_translation(pos + Vec3::Y * (1.2 * scale.y * hp_scale))
+        let transform = Transform::from_translation(pos + Vec3::Y * (1.2 * scale.y * hp_scale))
             .with_scale(Vec3::new(scale.x, scale.y * hp_scale, scale.z));
-        *visibility = Visibility::Visible;
-        commands
-            .entity(entity)
-            .insert((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+        let visual = entities.entry(key).or_insert_with(|| Visual {
+            marker: commands
+                .spawn((
+                    ObjectiveMarker,
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    transform,
+                ))
+                .id(),
+            model: None,
+        });
+        let mut model_ready = false;
+        if obj.kind == ObjectiveKind::MidBoss
+            && let Some(scene) = &art.mid_boss
+            && assets.is_loaded_with_dependencies(scene.id())
+        {
+            let heading = aim(0., obj.heading.unwrap_or_default());
+            let pose = Transform::from_translation(pos)
+                .with_rotation(Quat::from_rotation_y(heading.x.atan2(heading.z)))
+                .with_scale(Vec3::splat(SCALE * SOURCE_INCHES_PER_METER));
+            let model = *visual.model.get_or_insert_with(|| {
+                commands
+                    .spawn((MidBossModel, SceneRoot(scene.clone()), pose))
+                    .id()
+            });
+            if let Ok((mut current_pose, instance)) = models.get_mut(model) {
+                current_pose.set_if_neq(pose);
+                model_ready =
+                    instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
+            }
+        }
+        if let Ok((mut current_mesh, mut current_material, mut current_pose, mut visibility)) =
+            markers.get_mut(visual.marker)
+        {
+            if current_mesh.0 != *mesh {
+                current_mesh.0 = mesh.clone();
+            }
+            if current_material.0 != *material {
+                current_material.0 = material.clone();
+            }
+            current_pose.set_if_neq(transform);
+            visibility.set_if_neq(if model_ready {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
+        }
     }
+    entities.retain(|index, visual| {
+        if seen.contains(index) {
+            return true;
+        }
+        commands.entity(visual.marker).despawn();
+        if let Some(model) = visual.model {
+            commands.entity(model).despawn();
+        }
+        false
+    });
 }

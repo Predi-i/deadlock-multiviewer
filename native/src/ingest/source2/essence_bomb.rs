@@ -1,17 +1,10 @@
 use std::collections::BTreeMap;
 
-use haste::{
-    entities::{DeltaHeader, Entity, EntityContainer},
-    fxhash,
-};
-
-use super::{entities::pawn_position, particles::ParticleMessage};
+use super::particles::ParticleMessage;
 use crate::{
     content::essence_bomb as recipe,
     match_state::world_effects::{WorldEffect, WorldEffectKind},
 };
-
-const BOMB_CLASS: u64 = fxhash::hash_bytes(b"CCitadel_Projectile_BloodBomb");
 
 struct Area {
     start_tick: i32,
@@ -24,6 +17,7 @@ impl Area {
     fn sample(&self, index: u32) -> Option<WorldEffect> {
         Some(WorldEffect {
             index,
+            serial: None,
             kind: self.kind,
             start_tick: self.start_tick,
             position: self.position?,
@@ -34,26 +28,11 @@ impl Area {
 
 #[derive(Default)]
 pub(super) struct EssenceBombs {
-    projectiles: BTreeMap<i32, i32>,
     areas: BTreeMap<u32, Area>,
     released: Vec<(i32, WorldEffect)>,
 }
 
 impl EssenceBombs {
-    pub(super) fn entity(&mut self, tick: i32, delta: DeltaHeader, entity: &Entity) {
-        if entity.serializer_name_heq(BOMB_CLASS) {
-            match delta {
-                DeltaHeader::CREATE => {
-                    self.projectiles.insert(entity.index(), tick);
-                }
-                DeltaHeader::DELETE => {
-                    self.projectiles.remove(&entity.index());
-                }
-                _ => {}
-            }
-        }
-    }
-
     pub(super) fn apply(&mut self, tick: i32, packet: &ParticleMessage) {
         let Some(index) = packet.index else { return };
         match packet.kind {
@@ -118,24 +97,11 @@ impl EssenceBombs {
         }
     }
 
-    pub(super) fn sample(&mut self, tick: i32, entities: &EntityContainer) -> Vec<WorldEffect> {
+    pub(super) fn sample(&mut self, tick: i32) -> impl Iterator<Item = WorldEffect> + '_ {
         self.released.retain(|(end, _)| tick < *end);
-        let projectiles = self.projectiles.iter().filter_map(|(&index, &start_tick)| {
-            Some(WorldEffect {
-                index: index as u32,
-                kind: WorldEffectKind::EssenceBomb,
-                start_tick,
-                position: pawn_position(entities.get(&index)?)?,
-                radius: 0.,
-            })
-        });
-        projectiles
-            .chain(
-                self.areas
-                    .iter()
-                    .filter_map(|(&index, area)| area.sample(index)),
-            )
+        self.areas
+            .iter()
+            .filter_map(|(&index, area)| area.sample(index))
             .chain(self.released.iter().map(|(_, effect)| *effect))
-            .collect()
     }
 }

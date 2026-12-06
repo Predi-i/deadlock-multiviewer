@@ -123,11 +123,13 @@ pub enum ObjectiveKind {
 #[derive(Clone, Copy, Debug)]
 pub struct Objective {
     pub entity_index: i32,
+    pub(crate) serial: u32,
     pub kind: ObjectiveKind,
     pub team: u8,
     pub position: [f32; 3],
     pub hp: i32,
     pub max_hp: i32,
+    pub(crate) heading: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
