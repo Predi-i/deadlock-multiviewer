@@ -62,6 +62,12 @@ The zipline export scans entity lumps for `citadel_zipline_path`. For each curve
 
 The legacy physics export provides the single-primitive Source-space input for the collision writer. [The writer](../tools/prepare-director-map.mjs) stores the four-byte magic `DLC1`, a little-endian 32-bit triangle count and nine signed little-endian 16-bit coordinates per triangle. The intermediate physics GLB and the scratch GLB are local build outputs. Director uses only the collision binary for camera placement and draws the authored visual map from the separate map pipeline.
 
+[Midtown's underground bounds](../shared/midtown-underground.json) use Source coordinates in inches. The tactical export keeps the Mid Boss arena, the two central small tunnels and the lower Doorman hotel route inside these bounds. It uses lower simplification error for the retained underground surfaces. The physics export extends its depth crop locally for the hotel. After preparing both assets, run the map and collision check against the same candidate asset tree.
+
+```powershell
+node tools/check-midtown-underground.mjs native/assets/preview/preview.gltf native/assets/camera-collision.bin
+```
+
 ## Historical tools
 
 - `map-extractor -- export` writes simplified worldnode geometry with averaged material colors. The browser prototype can use this GLB. The production preview uses the authored stage.

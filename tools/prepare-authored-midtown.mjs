@@ -162,7 +162,21 @@ for (const node of original.nodes) {
 
 const cellSize = tactical ? 24 : 18;
 const transformScale = 0.01 / 0.0254;
-// VRF writes [Source Y, Source Z, Source X] in meters. Director uses [X,Z,-Y].
+const underground = tactical
+  ? Object.values(JSON.parse(await readFile(new URL('../shared/midtown-underground.json', import.meta.url))))
+    .map(([[minX, minY, minZ], [maxX, maxY, maxZ]]) => [
+      [minX * 0.01, minZ * 0.01, -maxY * 0.01],
+      [maxX * 0.01, maxZ * 0.01, -minY * 0.01],
+    ])
+  : [];
+
+function overlapsUnderground(a, b, c) {
+  return underground.some(([min, max]) => min.every((value, axis) =>
+    Math.max(a[axis], b[axis], c[axis]) >= value
+      && Math.min(a[axis], b[axis], c[axis]) <= max[axis]));
+}
+
+// VRF writes [Source Y, Source Z, Source X] in meters. Multiviewer uses [X,Z,-Y].
 function frame(data, vertex, matrix, direction = false) {
   const i = vertex * 3;
   const x = data[i], y = data[i + 1], z = data[i + 2];
@@ -241,6 +255,7 @@ for (const { node, primitive, indices } of groups.values()) {
   const normalsMatrix = normalTransform(matrix);
   if (normalsMatrix.sign === 0) continue;
   const triangles = [];
+  const undergroundTriangles = [];
   const unique = new Map();
   const normal = attr.NORMAL == null ? null : readAccessor(attr.NORMAL);
   const tex = attr.TEXCOORD_0 == null ? null : readAccessor(attr.TEXCOORD_0);
@@ -274,8 +289,13 @@ for (const { node, primitive, indices } of groups.values()) {
       const y = (p[1] + q[1] + r[1]) / 3;
       const z = (p[2] + q[2] + r[2]) / 3;
       // Keep the playable world and its skyline. Discard geometry from separate distant rooms.
+      let destination = triangles;
       if (tactical) {
-        if (Math.abs(x) > 135 || Math.abs(z) > 125 || y < -2 || y > 44) continue;
+        if (Math.abs(x) > 135 || Math.abs(z) > 125 || y > 44) continue;
+        if (y < -2) {
+          if (!overlapsUnderground(p, q, r)) continue;
+          destination = undergroundTriangles;
+        }
       } else if (Math.abs(x) > 160 || Math.abs(z) > 145 || y < -28 || y > 115) {
         continue;
       }
@@ -284,26 +304,34 @@ for (const { node, primitive, indices } of groups.values()) {
       const edges = unique.get(a);
       if (edges.has(pair)) continue;
       edges.add(pair);
-      if (normalsMatrix.sign < 0) triangles.push(a, c, b);
-      else triangles.push(a, b, c);
+      if (normalsMatrix.sign < 0) destination.push(a, c, b);
+      else destination.push(a, b, c);
     }
   }
-  if (!triangles.length) continue;
+  if (!triangles.length && !undergroundTriangles.length) continue;
   const material = packMaterial(primitive.material);
   const remap = new Map();
   const list = [];
-  const localIndices = Uint32Array.from(triangles, (id) => {
+  function localIndex(id) {
     if (!remap.has(id)) {
       remap.set(id, list.length);
       list.push(id);
     }
     return remap.get(id);
-  });
+  }
+  const localIndices = Uint32Array.from(triangles, localIndex);
+  const preservedIndices = Uint32Array.from(undergroundTriangles, localIndex);
   const pos = Float32Array.from(list.flatMap(point));
   const normals = normal
     ? Float32Array.from(list.flatMap((id) => frame(normal, id, normalsMatrix.matrix, true)))
     : new Float32Array(pos.length);
-  repairedNormals += repairNormals(pos, localIndices, normals);
+  let normalIndices = localIndices;
+  if (preservedIndices.length) {
+    normalIndices = new Uint32Array(localIndices.length + preservedIndices.length);
+    normalIndices.set(localIndices);
+    normalIndices.set(preservedIndices, localIndices.length);
+  }
+  repairedNormals += repairNormals(pos, normalIndices, normals);
   if (tactical && normals && result.materials[material]?.extras?.directorDepthBias) {
     for (let v = 0; v < list.length; v++) {
       pos[v * 3] += normals[v * 3] * 0.025;
@@ -313,10 +341,11 @@ for (const { node, primitive, indices } of groups.values()) {
   }
   const uv = tex ? Float32Array.from(list.flatMap((id) => [tex[id*2], tex[id*2+1]])) : null;
   const colors = packVertexColors(primitive, list, m);
-  let selected = localIndices;
+  const surfaces = [localIndices, preservedIndices];
   // Simplify each source surface before partitioning it for culling.
   // Independent simplification of cells can pull shared triangles apart.
-  if (uv && normals && localIndices.length >= (tactical ? 90 : 240)
+  const minimumIndices = tactical ? 90 : 240;
+  if (uv && normals && surfaces.some((indices) => indices.length >= minimumIndices)
     && (tactical || (m.alphaMode ?? 'OPAQUE') === 'OPAQUE')) {
     const weights = tactical ? [0.08, 0.08, 0.15, 0.15, 0.15] : [0.15, 0.15, 0.2, 0.2, 0.2];
     if (lightmapped) weights.push(...(tactical ? [1.5, 1.5] : [8, 8]));
@@ -338,23 +367,32 @@ for (const { node, primitive, indices } of groups.values()) {
         attrib[next + 2] = colors[v * 4 + 2] / 255;
       }
     }
-    const target = Math.max(24, Math.floor(localIndices.length * (tactical ? 0.08 : 0.10) / 3) * 3);
-    const error = tactical ? 0.14 : 0.065;
-    const flags = tactical ? ['Permissive', 'ErrorAbsolute'] : opaqueSimplifyFlags;
-    [selected] = MeshoptSimplifier.simplifyWithAttributes(
-      localIndices, pos, 3, attrib, stride, weights, null, target, error, flags,
-    );
+    for (const [index, indices] of surfaces.entries()) {
+      if (indices.length < minimumIndices) continue;
+      const isUnderground = index === 1;
+      const ratio = isUnderground ? 0.25 : tactical ? 0.08 : 0.10;
+      const error = isUnderground ? 0.025 : tactical ? 0.14 : 0.065;
+      const target = Math.max(24, Math.floor(indices.length * ratio / 3) * 3);
+      const flags = tactical ? ['Permissive', 'ErrorAbsolute'] : opaqueSimplifyFlags;
+      // The seam shared by the two partitions must stay fixed.
+      if (preservedIndices.length) flags.push('LockBorder');
+      [surfaces[index]] = MeshoptSimplifier.simplifyWithAttributes(
+        indices, pos, 3, attrib, stride, weights, null, target, error, flags,
+      );
+    }
   }
   const cells = new Map();
-  for (let i = 0; i < selected.length; i += 3) {
-    const a = selected[i] * 3, b = selected[i + 1] * 3, c = selected[i + 2] * 3;
-    const x = (pos[a] + pos[b] + pos[c]) / 3;
-    const z = (pos[a + 2] + pos[b + 2] + pos[c + 2]) / 3;
-    const key = `${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`;
-    if (!cells.has(key)) cells.set(key, []);
-    cells.get(key).push(selected[i], selected[i + 1], selected[i + 2]);
+  for (const indices of surfaces) {
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+      const x = (pos[a] + pos[b] + pos[c]) / 3;
+      const z = (pos[a + 2] + pos[b + 2] + pos[c + 2]) / 3;
+      const key = `${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(indices[i], indices[i + 1], indices[i + 2]);
+    }
+    kept += indices.length / 3;
   }
-  kept += selected.length / 3;
   for (const [cell, cellTriangles] of cells) {
     const key = `${cell}:${material}:${!!normals}:${!!uv}:${!!uv1}:${withTangent}:${lightmapped}`;
     if (!parts.has(key)) parts.set(key, []);

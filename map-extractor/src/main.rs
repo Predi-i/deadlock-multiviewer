@@ -17,6 +17,14 @@ fn kv_str<'a>(v: &'a KvValue, key: &str) -> Option<&'a str> {
     v.get(key).and_then(KvValue::as_string)
 }
 
+type Bounds = [[f32; 3]; 2];
+
+fn overlaps_bounds([min, max]: Bounds, bounds: &[Bounds]) -> bool {
+    bounds.iter().any(|[other_min, other_max]| {
+        (0..3).all(|axis| max[axis] >= other_min[axis] && min[axis] <= other_max[axis])
+    })
+}
+
 fn kv_f32_slice(v: &KvValue) -> Option<Vec<f32>> {
     let arr = v.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
@@ -689,6 +697,16 @@ fn main() -> Result<()> {
             all_indices.extend_from_slice(&[base_idx, base_idx + 1, base_idx + 2]);
         };
 
+        let underground: HashMap<String, Bounds> =
+            serde_json::from_str(include_str!("../../shared/midtown-underground.json"))?;
+        let underground: Vec<_> = underground
+            .into_values()
+            .filter_map(|[min, mut max]| {
+                // The ordinary physics crop already reaches the central tunnels and arena.
+                max[2] = max[2].min(-1500.0);
+                (min[2] < max[2]).then_some([min, max])
+            })
+            .collect();
         let in_arena = |p: [f32; 3]| p[0].abs() <= 12500.0 && p[1].abs() <= 12500.0 && p[2] >= -1500.0 && p[2] <= 3800.0;
 
         let mut mesh_tris = 0usize;
@@ -721,8 +739,17 @@ fn main() -> Result<()> {
                         if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
                             continue;
                         }
-                        if in_arena(verts[i0]) || in_arena(verts[i1]) || in_arena(verts[i2]) {
+                        let [a, b, c] = [verts[i0], verts[i1], verts[i2]];
+                        if in_arena(a) || in_arena(b) || in_arena(c) {
                             cropped_tris.extend_from_slice(&[i0 as u32, i1 as u32, i2 as u32]);
+                        } else {
+                            let min = std::array::from_fn(|axis| a[axis].min(b[axis]).min(c[axis]));
+                            let max = std::array::from_fn(|axis| a[axis].max(b[axis]).max(c[axis]));
+                            if overlaps_bounds([min, max], &underground) {
+                                // Keep original triangles for the deep route below the normal crop.
+                                push_tri(a, b, c);
+                                mesh_tris += 1;
+                            }
                         }
                     }
 
@@ -788,14 +815,16 @@ fn main() -> Result<()> {
                                 let cx = 0.5 * (mn[0] + mx[0]);
                                 let cy = 0.5 * (mn[1] + mx[1]);
                                 let cz = 0.5 * (mn[2] + mx[2]);
-                                if !in_arena([cx, cy, cz]) {
+                                let bounds = [[mn[0], mn[1], mn[2]], [mx[0], mx[1], mx[2]]];
+                                let deep_route = cz < -1500.0 && overlaps_bounds(bounds, &underground);
+                                if !in_arena([cx, cy, cz]) && !deep_route {
                                     continue;
                                 }
                                 let sx = mx[0] - mn[0];
                                 let sy = mx[1] - mn[1];
                                 let sz = mx[2] - mn[2];
                                 // Skip tiny prop/railing crumbs (< 64 units) so buildings & solid cover stay crisp & light
-                                if sx.max(sy).max(sz) < 64.0 {
+                                if sx.max(sy).max(sz) < 64.0 && !deep_route {
                                     continue;
                                 }
                             }
