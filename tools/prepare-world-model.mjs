@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { compactGridModel, encodeGlb } from './compact-grid-model.mjs';
+import { compactGridModel, encodeGlb, pruneWorldAnimations, simplifyGridMeshes, stripGridMaps } from './compact-grid-model.mjs';
 
 const [input, metadata, full, grid, dependencies] = process.argv.slice(2);
 if (!dependencies) throw new Error('Usage: prepare-world-model <input.glb> <model-data.txt> <full.glb> <grid.glb> <npm directory>');
@@ -108,22 +108,13 @@ await writeFile(full, encodeGlb(doc, Buffer.concat(chunks, length)));
 for (const image of originalImages) {
   if (image.uri && !image.uri.startsWith('data:')) image.uri = 'grid-' + image.uri;
 }
-for (const mesh of visibleMeshes) {
-  for (const primitive of doc.meshes[mesh].primitives) {
-    if (primitive.indices == null || (primitive.mode ?? 4) !== 4) continue;
-    const indexCount = doc.accessors[primitive.indices].count;
-    if (indexCount < 900) continue;
-    const positions = primitive.attributes.POSITION;
-    const vertexCount = doc.accessors[positions].count;
-    const vertices = Float32Array.from({ length: vertexCount * 3 }, (_, i) => row(positions, Math.floor(i / 3), i % 3, 3));
-    const indices = Uint32Array.from({ length: indexCount }, (_, i) => row(primitive.indices, i, 0, 1));
-    const target = 3 * Math.min(1400, Math.max(180, Math.floor(indexCount / 3 * 0.12)));
-    if (target >= indexCount) continue;
-    const [simplified] = MeshoptSimplifier.simplify(indices, vertices, 3, target, 0.04, []);
-    if (simplified.length >= indexCount) continue;
-    const bytes = Buffer.alloc(simplified.length * 4);
-    for (const [i, index] of simplified.entries()) bytes.writeUInt32LE(index, i * 4);
-    primitive.indices = append(bytes, 5125, 'SCALAR', simplified.length, 34963);
-  }
-}
-await writeFile(grid, encodeGlb(doc, compactGridModel(doc, Buffer.concat(chunks, length))));
+stripGridMaps(doc);
+const breakable = /^(?:item_|.*crate|.*urn|.*box)/i.test(basename(input, '.glb'));
+pruneWorldAnimations(doc, { breakable });
+const simplifiedBinary = simplifyGridMeshes(
+  doc,
+  Buffer.concat(chunks, length),
+  { totalTriBudget: breakable ? 120 : 850, minPrimTris: breakable ? 20 : 80, sloppyError: 0.14 },
+  MeshoptSimplifier,
+);
+await writeFile(grid, encodeGlb(doc, compactGridModel(doc, simplifiedBinary)));

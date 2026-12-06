@@ -331,11 +331,11 @@ async function prepare(file, data, { lod = false } = {}) {
       pos[i * 3 + 2] = posTable.value(i, 2);
     }
     const srcTris = rawIndices.length / 3;
-    const targetTris = Math.min(2600, Math.max(Math.min(srcTris, 600), Math.floor(srcTris * 0.08)));
+    const targetTris = Math.min(1400, Math.max(Math.min(srcTris, 120), Math.floor(srcTris * 0.12)));
     const targetCount = targetTris * 3;
     let [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.04, ['LockBorder']);
-    if (simplified.length > rawIndices.length * 0.55) {
-      [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.08, []);
+    if (simplified.length > targetCount * 1.15) {
+      [simplified] = MeshoptSimplifier.simplifySloppy(simplified, pos, 3, undefined, targetCount, 0.10);
     }
     return simplified;
   }
