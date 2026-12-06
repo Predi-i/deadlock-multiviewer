@@ -2,6 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { compactGridModel, encodeGlb } from './compact-grid-model.mjs';
 
 const [input, metadata, full, grid, dependencies] = process.argv.slice(2);
 if (!dependencies) throw new Error('Usage: prepare-world-model <input.glb> <model-data.txt> <full.glb> <grid.glb> <npm directory>');
@@ -91,25 +92,6 @@ for (const mesh of doc.meshes) {
   }
 }
 
-async function save(path) {
-  const binPadding = (4 - length % 4) % 4;
-  doc.buffers[0].byteLength = length;
-  const json = Buffer.from(JSON.stringify(doc));
-  const jsonPadding = (4 - json.length % 4) % 4;
-  const header = Buffer.alloc(20);
-  header.writeUInt32LE(0x46546c67, 0);
-  header.writeUInt32LE(2, 4);
-  header.writeUInt32LE(28 + json.length + jsonPadding + length + binPadding, 8);
-  header.writeUInt32LE(json.length + jsonPadding, 12);
-  header.writeUInt32LE(0x4e4f534a, 16);
-  const binHeader = Buffer.alloc(8);
-  binHeader.writeUInt32LE(length + binPadding, 0);
-  binHeader.writeUInt32LE(0x004e4942, 4);
-  await writeFile(path, Buffer.concat([
-    header, json, Buffer.alloc(jsonPadding, 32), binHeader, ...chunks, Buffer.alloc(binPadding),
-  ]));
-}
-
 const originalImages = doc.images ?? [];
 for (const image of originalImages) {
   if (!image.uri || image.uri.startsWith('data:')) continue;
@@ -122,7 +104,7 @@ for (const image of originalImages) {
     }).png().toFile(join(dirname(destination), prefix + filename));
   }
 }
-await save(full);
+await writeFile(full, encodeGlb(doc, Buffer.concat(chunks, length)));
 for (const image of originalImages) {
   if (image.uri && !image.uri.startsWith('data:')) image.uri = 'grid-' + image.uri;
 }
@@ -144,4 +126,4 @@ for (const mesh of visibleMeshes) {
     primitive.indices = append(bytes, 5125, 'SCALAR', simplified.length, 34963);
   }
 }
-await save(grid);
+await writeFile(grid, encodeGlb(doc, compactGridModel(doc, Buffer.concat(chunks, length))));

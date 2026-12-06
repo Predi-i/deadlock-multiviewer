@@ -59,7 +59,7 @@ cargo run --release --locked --manifest-path extractor/Cargo.toml -- audit-world
 
 The audit reports observed resources, subclasses, instance scales and available sequence fields per network class. Resolve new resource IDs against the archive directory before adding paths to [the model list](../tools/world-models.json). Keep clip names and authored bind transforms intact. Record missing or unsupported appearances separately from exported ones.
 
-The preparation step uses the authored default mesh groups when the export matches the model metadata. It normalizes the four strongest skin influences and preserves the same node transforms, skin palette and clips in both render variants. The Grid variant simplifies indexed geometry and caps textures at 512 pixels per axis. The Focus variant keeps detailed geometry and caps textures at 1024 pixels per axis. Both use the same observed instance scale.
+The preparation step uses the authored default mesh groups when the export matches the model metadata. It normalizes the four strongest skin influences and preserves the same node transforms, skin palette and clips in both render variants. The Grid variant simplifies indexed geometry, packs only referenced vertices and caps textures at 512 pixels per axis. The Focus variant keeps detailed geometry and caps textures at 1024 pixels per axis. Both use the same observed instance scale. Existing prepared Grid GLBs can be compacted with `node tools/compact-grid-model.mjs <input.glb> <output.glb>`. Keep the texture files next to the result.
 
 ## Export ziplines and camera collision
 
