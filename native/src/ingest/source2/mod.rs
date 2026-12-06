@@ -8,8 +8,8 @@ mod world_entities;
 
 use self::{
     entities::{
-        CONTROLLER, HANDLE, HP, MAX_HP, PAWN, TEAM, body_heading, entity_index, pawn_position,
-        player_state, signed, unsigned,
+        CONTROLLER, HANDLE, HP, MAX_HP, PAWN, TEAM, entity_index, pawn_position, player_state,
+        scene_model, scene_rotation, scene_scale, signed, unsigned, world_object_drawn,
     },
     events::{
         DAMAGE_MSG, FIRE_BULLETS, HERO_KILLED_MSG, IMPORTANT_ABILITY_USED, MELEE_HIT_MSG,
@@ -205,9 +205,6 @@ impl Visitor for MatchVisitor {
         let mut objectives = Vec::new();
         let mut world_effects = Vec::new();
         for (index, instance) in self.world_entities.iter() {
-            if matches!(instance.kind, world_entities::Kind::Neutral) {
-                continue;
-            }
             let Some(entity) = entities.get(&index) else {
                 continue;
             };
@@ -217,7 +214,7 @@ impl Visitor for MatchVisitor {
             match instance.kind {
                 world_entities::Kind::Objective(kind) => {
                     let hp = signed(entity, HP).unwrap_or(1);
-                    if kind == ObjectiveKind::Urn || hp > 0 {
+                    if (kind == ObjectiveKind::Urn || hp > 0) && world_object_drawn(entity) {
                         objectives.push(Objective {
                             entity_index: index,
                             serial: instance.serial,
@@ -226,9 +223,9 @@ impl Visitor for MatchVisitor {
                             position,
                             hp,
                             max_hp: signed(entity, MAX_HP).unwrap_or(1).max(1),
-                            heading: (kind == ObjectiveKind::MidBoss)
-                                .then(|| body_heading(entity))
-                                .flatten(),
+                            model: scene_model(entity),
+                            rotation: scene_rotation(entity),
+                            scale: scene_scale(entity),
                         });
                     }
                 }
@@ -240,7 +237,6 @@ impl Visitor for MatchVisitor {
                     position,
                     radius: 0.,
                 }),
-                world_entities::Kind::Neutral => {}
             }
         }
         world_effects.extend(self.essence_bombs.sample(tick));

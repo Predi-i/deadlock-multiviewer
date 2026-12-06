@@ -1,29 +1,41 @@
 use super::TeamGlow;
 use crate::{
+    TICKS_PER_SECOND,
     animation::SOURCE_INCHES_PER_METER,
     director::Director,
-    match_state::ObjectiveKind,
-    spatial::{SCALE, aim, world},
+    match_state::{Objective, ObjectiveKind},
+    source2_resource::resource_id,
+    spatial::{SCALE, world},
 };
 use bevy::{
-    gltf::GltfAssetLabel,
+    animation::{
+        AnimationPlayer,
+        graph::{AnimationGraphHandle, AnimationNodeIndex},
+        transition::AnimationTransitions,
+    },
+    gltf::Gltf,
     prelude::*,
     scene::{SceneInstance, SceneSpawner},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 #[derive(Component)]
 pub(crate) struct ObjectiveMarker;
 
 #[derive(Component)]
-pub(crate) struct MidBossModel;
+pub(crate) struct WorldModel;
 
-pub(crate) struct Visual {
-    marker: Entity,
+#[derive(Default)]
+struct Visual {
+    marker: Option<Entity>,
     model: Option<Entity>,
+    model_id: Option<u64>,
+    player: Option<Entity>,
+    playing: Option<AnimationNodeIndex>,
 }
-
-const MID_BOSS: &str = "combat/midboss/midboss.glb";
 
 #[derive(Resource)]
 pub(crate) struct ObjectiveArt {
@@ -31,16 +43,33 @@ pub(crate) struct ObjectiveArt {
     spark_sphere: Handle<Mesh>,
     obj_boss: Handle<StandardMaterial>,
     obj_urn: Handle<StandardMaterial>,
-    mid_boss: Option<Handle<Scene>>,
+    model_paths: HashMap<u64, String>,
 }
+
+const MID_BOSS: &str = "models/npc/midboss/midboss.vmdl";
 
 pub(super) fn spawn(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    assets: &AssetServer,
     director: &Director,
 ) {
+    let source: Vec<&str> = serde_json::from_str(include_str!("../../../tools/world-models.json"))
+        .expect("checked-in world model list");
+    let mut model_paths = HashMap::new();
+    for path in source {
+        let name = path.rsplit('/').next().unwrap().trim_end_matches(".vmdl");
+        let asset = format!("combat/world-models/{name}/{name}.glb");
+        if director.assets.join(&asset).is_file() {
+            model_paths.insert(resource_id(path), asset);
+        }
+    }
+    let old_midboss = "combat/midboss/midboss.glb";
+    if director.assets.join(old_midboss).is_file() {
+        model_paths
+            .entry(resource_id(MID_BOSS))
+            .or_insert_with(|| old_midboss.to_owned());
+    }
     commands.insert_resource(ObjectiveArt {
         pillar: meshes.add(Cylinder::new(0.30, 3.6)),
         spark_sphere: meshes.add(Sphere::new(0.24)),
@@ -51,139 +80,317 @@ pub(super) fn spawn(
             ..default()
         }),
         obj_urn: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.35, 1.0, 0.65),
+            base_color: Color::srgb(0.35, 0.9, 0.65),
             emissive: LinearRgba::new(0.4, 2.8, 1.2, 1.),
             unlit: true,
             ..default()
         }),
-        mid_boss: director
-            .assets
-            .join(MID_BOSS)
-            .is_file()
-            .then(|| assets.load(GltfAssetLabel::Scene(0).from_asset(MID_BOSS))),
+        model_paths,
     });
+}
+
+fn marker_art<'a>(
+    obj: &Objective,
+    art: &'a ObjectiveArt,
+    glow: &'a TeamGlow,
+) -> Option<(&'a Handle<Mesh>, &'a Handle<StandardMaterial>, Transform)> {
+    let (mesh, material, scale) = match obj.kind {
+        ObjectiveKind::Guardian => (
+            &art.pillar,
+            if obj.team == 2 {
+                &glow.amber
+            } else {
+                &glow.blue
+            },
+            Vec3::new(0.85, 0.55, 0.85),
+        ),
+        ObjectiveKind::Walker => (
+            &art.pillar,
+            if obj.team == 2 {
+                &glow.amber
+            } else {
+                &glow.blue
+            },
+            Vec3::new(1.35, 0.85, 1.35),
+        ),
+        ObjectiveKind::Patron => (
+            &art.pillar,
+            if obj.team == 2 {
+                &glow.amber
+            } else {
+                &glow.blue
+            },
+            Vec3::new(1.8, 1.15, 1.8),
+        ),
+        ObjectiveKind::MidBoss => (&art.pillar, &art.obj_boss, Vec3::new(1.5, 1.1, 1.5)),
+        ObjectiveKind::LaneTrooper | ObjectiveKind::Neutral | ObjectiveKind::Breakable => {
+            return None;
+        }
+        ObjectiveKind::Urn => (&art.spark_sphere, &art.obj_urn, Vec3::splat(1.3)),
+    };
+    let hp_scale = if obj.kind == ObjectiveKind::Urn {
+        1.0
+    } else {
+        (obj.hp as f32 / obj.max_hp.max(1) as f32).clamp(0.15, 1.0)
+    };
+    let transform =
+        Transform::from_translation(world(obj.position) + Vec3::Y * (1.2 * scale.y * hp_scale))
+            .with_scale(Vec3::new(scale.x, scale.y * hp_scale, scale.z));
+    Some((mesh, material, transform))
+}
+
+fn model_pose(obj: &Objective, next: Option<&Objective>, blend: f32) -> Transform {
+    let position = world(obj.position);
+    let next_pos = next.map_or(position, |next| world(next.position));
+    let rotation = |angles: [f32; 3]| {
+        let [pitch, yaw, roll] = angles.map(f32::to_radians);
+        Quat::from_euler(
+            EulerRot::YXZ,
+            yaw + std::f32::consts::FRAC_PI_2,
+            pitch,
+            roll,
+        )
+    };
+    let angle = rotation(obj.rotation.unwrap_or_default());
+    let next_angle = next
+        .and_then(|sample| sample.rotation)
+        .map_or(angle, rotation);
+    Transform::from_translation(position.lerp(next_pos, blend))
+        .with_rotation(angle.slerp(next_angle, blend))
+        .with_scale(Vec3::splat(
+            SCALE * SOURCE_INCHES_PER_METER * obj.scale.unwrap_or(1.),
+        ))
+}
+
+struct ModelAnimation {
+    graph: Handle<AnimationGraph>,
+    idle: AnimationNodeIndex,
+    walk: AnimationNodeIndex,
+}
+
+fn animation_for(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<ModelAnimation> {
+    let clip = |names: &[&str]| {
+        names.iter().find_map(|&candidate| {
+            model.named_animations.get(candidate).or_else(|| {
+                model
+                    .named_animations
+                    .iter()
+                    .filter(|(name, _)| name.rsplit('/').next() == Some(candidate))
+                    .min_by(|(a, _), (b, _)| a.cmp(b))
+                    .map(|(_, clip)| clip)
+            })
+        })
+    };
+    let idle = clip(&[
+        "primary_idle_no_target",
+        "idle_no_target",
+        "primary_idle",
+        "boss_tier1_stand_idle",
+        "unshielded_idle",
+        "patron_sapphire_phase1_idle",
+        "idle",
+        "idle_01",
+        "stand_idle",
+        "bookmoth_idle",
+        "underhand_hover_idle",
+        "chinatown_bell_tower_sign_02_idle",
+    ])?;
+    let walk = clip(&[
+        "no_target_run_n",
+        "run_n",
+        "has_target_run_n",
+        "primary_run_n",
+        "walk_n",
+    ])
+    .unwrap_or(idle);
+    let (graph, nodes) = AnimationGraph::from_clips([idle.clone(), walk.clone()]);
+    Some(ModelAnimation {
+        graph: graphs.add(graph),
+        idle: nodes[0],
+        walk: nodes[1],
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct WorldVisuals {
+    tick: Option<i32>,
+    entities: HashMap<(i32, u32), Visual>,
+    seen: HashSet<(i32, u32)>,
+    models: HashMap<u64, Handle<Gltf>>,
+    animations: HashMap<AssetId<Gltf>, Option<ModelAnimation>>,
 }
 
 pub(crate) fn update_objectives(
     mut commands: Commands,
     director: Res<Director>,
     assets: Res<AssetServer>,
+    gltfs: Res<Assets<Gltf>>,
+    mut graphs: ResMut<Assets<AnimationGraph>>,
     spawner: Res<SceneSpawner>,
     art: Res<ObjectiveArt>,
     glow: Res<TeamGlow>,
-    mut entities: Local<HashMap<(i32, u32), Visual>>,
-    mut seen: Local<HashSet<(i32, u32)>>,
+    mut visual_state: Local<WorldVisuals>,
     mut markers: Query<
         (
             &mut Mesh3d,
             &mut MeshMaterial3d<StandardMaterial>,
             &mut Transform,
-            &mut Visibility,
         ),
-        (With<ObjectiveMarker>, Without<MidBossModel>),
+        (With<ObjectiveMarker>, Without<WorldModel>),
     >,
-    mut models: Query<(&mut Transform, Option<&SceneInstance>), With<MidBossModel>>,
+    mut models: Query<(&mut Transform, Option<&SceneInstance>), With<WorldModel>>,
+    children: Query<&Children>,
+    mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
 ) {
-    seen.clear();
-    for obj in &director.timeline.objectives {
-        let key = (obj.entity_index, obj.serial);
-        if !seen.insert(key) {
-            continue;
-        }
-        let pos = world(obj.position);
-        let (mesh, material, scale) = match obj.kind {
-            ObjectiveKind::Guardian => (
-                &art.pillar,
-                if obj.team == 2 {
-                    &glow.amber
-                } else {
-                    &glow.blue
-                },
-                Vec3::new(0.85, 0.55, 0.85),
-            ),
-            ObjectiveKind::Walker => (
-                &art.pillar,
-                if obj.team == 2 {
-                    &glow.amber
-                } else {
-                    &glow.blue
-                },
-                Vec3::new(1.35, 0.85, 1.35),
-            ),
-            ObjectiveKind::Patron => (
-                &art.pillar,
-                if obj.team == 2 {
-                    &glow.amber
-                } else {
-                    &glow.blue
-                },
-                Vec3::new(1.8, 1.15, 1.8),
-            ),
-            ObjectiveKind::MidBoss => (&art.pillar, &art.obj_boss, Vec3::new(1.5, 1.1, 1.5)),
-            ObjectiveKind::Urn => (&art.spark_sphere, &art.obj_urn, Vec3::splat(1.3)),
-        };
-        let hp_scale = if obj.kind == ObjectiveKind::Urn {
-            1.0
-        } else {
-            (obj.hp as f32 / obj.max_hp.max(1) as f32).clamp(0.15, 1.0)
-        };
-        let transform = Transform::from_translation(pos + Vec3::Y * (1.2 * scale.y * hp_scale))
-            .with_scale(Vec3::new(scale.x, scale.y * hp_scale, scale.z));
-        let visual = entities.entry(key).or_insert_with(|| Visual {
-            marker: commands
-                .spawn((
-                    ObjectiveMarker,
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(material.clone()),
-                    transform,
-                ))
-                .id(),
-            model: None,
-        });
-        let mut model_ready = false;
-        if obj.kind == ObjectiveKind::MidBoss
-            && let Some(scene) = &art.mid_boss
-            && assets.is_loaded_with_dependencies(scene.id())
-        {
-            let heading = aim(0., obj.heading.unwrap_or_default());
-            let pose = Transform::from_translation(pos)
-                .with_rotation(Quat::from_rotation_y(heading.x.atan2(heading.z)))
-                .with_scale(Vec3::splat(SCALE * SOURCE_INCHES_PER_METER));
-            let model = *visual.model.get_or_insert_with(|| {
-                commands
-                    .spawn((MidBossModel, SceneRoot(scene.clone()), pose))
-                    .id()
-            });
-            if let Ok((mut current_pose, instance)) = models.get_mut(model) {
-                current_pose.set_if_neq(pose);
-                model_ready =
-                    instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
-            }
-        }
-        if let Ok((mut current_mesh, mut current_material, mut current_pose, mut visibility)) =
-            markers.get_mut(visual.marker)
-        {
-            if current_mesh.0 != *mesh {
-                current_mesh.0 = mesh.clone();
-            }
-            if current_material.0 != *material {
-                current_material.0 = material.clone();
-            }
-            current_pose.set_if_neq(transform);
-            visibility.set_if_neq(if model_ready {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
+    let state = &mut *visual_state;
+    let timeline = &director.timeline;
+    if timeline.last_tick < state.tick {
+        for (_, visual) in state.entities.drain() {
+            commands.queue(move |world: &mut World| {
+                for entity in [visual.marker, visual.model].into_iter().flatten() {
+                    let _ = world.despawn(entity);
+                }
             });
         }
     }
-    entities.retain(|index, visual| {
-        if seen.contains(index) {
+    state.tick = timeline.last_tick;
+    state.seen.clear();
+    let next = timeline
+        .next_frame()
+        .filter(|frame| Some(frame.tick) > timeline.last_tick);
+    let blend = timeline.blend();
+    for obj in &timeline.objectives {
+        let key = (obj.entity_index, obj.serial);
+        if !state.seen.insert(key) {
+            continue;
+        }
+        let visual = state.entities.entry(key).or_default();
+        let model_id = obj
+            .model
+            .or_else(|| (obj.kind == ObjectiveKind::MidBoss).then(|| resource_id(MID_BOSS)));
+        if visual.model_id != model_id {
+            if let Some(model) = visual.model.take() {
+                commands.entity(model).despawn();
+            }
+            visual.player = None;
+            visual.playing = None;
+            visual.model_id = model_id;
+        }
+
+        let mut model_ready = false;
+        if let Some(id) = model_id
+            && let Some(path) = art.model_paths.get(&id)
+        {
+            let model_asset = state
+                .models
+                .entry(id)
+                .or_insert_with(|| assets.load(path.clone()));
+            if let Some(gltf) = gltfs.get(model_asset.id())
+                && let Some(scene) = gltf.scenes.first()
+                && assets.is_loaded_with_dependencies(model_asset.id())
+            {
+                let next_obj = next.and_then(|frame| {
+                    let index = frame
+                        .objectives
+                        .binary_search_by_key(&obj.entity_index, |sample| sample.entity_index)
+                        .ok()?;
+                    let sample = &frame.objectives[index];
+                    (sample.serial == obj.serial && sample.model == obj.model).then_some(sample)
+                });
+                let pose = model_pose(obj, next_obj, blend);
+                let model = *visual.model.get_or_insert_with(|| {
+                    commands
+                        .spawn((WorldModel, SceneRoot(scene.clone()), pose))
+                        .id()
+                });
+                if let Ok((mut current_pose, instance)) = models.get_mut(model) {
+                    current_pose.set_if_neq(pose);
+                    model_ready =
+                        instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
+                }
+                if model_ready
+                    && let Some(animation) = state
+                        .animations
+                        .entry(model_asset.id())
+                        .or_insert_with(|| animation_for(gltf, &mut graphs))
+                {
+                    if visual.player.is_none() {
+                        visual.player = children
+                            .iter_descendants(model)
+                            .find(|&child| players.contains(child));
+                    }
+                    if let Some(player) = visual.player
+                        && let Ok((mut playback, transitions)) = players.get_mut(player)
+                    {
+                        let moving = next.zip(next_obj).is_some_and(|(frame, sample)| {
+                            let dt = (frame.tick - timeline.last_tick.unwrap_or(frame.tick)) as f32
+                                / TICKS_PER_SECOND as f32;
+                            world(obj.position).distance_squared(world(sample.position))
+                                > (0.25 * dt).powi(2)
+                        });
+                        let node = if moving {
+                            animation.walk
+                        } else {
+                            animation.idle
+                        };
+                        if visual.playing != Some(node) {
+                            if let Some(mut transitions) = transitions {
+                                transitions
+                                    .play(&mut playback, node, Duration::from_millis(125))
+                                    .repeat();
+                            } else {
+                                let mut transitions = AnimationTransitions::new();
+                                transitions
+                                    .play(&mut playback, node, Duration::ZERO)
+                                    .repeat();
+                                commands.entity(player).insert((
+                                    AnimationGraphHandle(animation.graph.clone()),
+                                    transitions,
+                                ));
+                            }
+                            visual.playing = Some(node);
+                        }
+                    }
+                }
+            }
+        }
+
+        if model_ready {
+            if let Some(marker) = visual.marker.take() {
+                commands.entity(marker).despawn();
+            }
+        } else if let Some((mesh, material, pose)) = marker_art(obj, &art, &glow) {
+            if let Some(marker) = visual.marker
+                && let Ok((mut current_mesh, mut current_material, mut current_pose)) =
+                    markers.get_mut(marker)
+            {
+                if current_mesh.0 != *mesh {
+                    current_mesh.0 = mesh.clone();
+                }
+                if current_material.0 != *material {
+                    current_material.0 = material.clone();
+                }
+                current_pose.set_if_neq(pose);
+            } else {
+                visual.marker = Some(
+                    commands
+                        .spawn((
+                            ObjectiveMarker,
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(material.clone()),
+                            pose,
+                        ))
+                        .id(),
+                );
+            }
+        }
+    }
+    state.entities.retain(|key, visual| {
+        if state.seen.contains(key) {
             return true;
         }
-        commands.entity(visual.marker).despawn();
-        if let Some(model) = visual.model {
-            commands.entity(model).despawn();
+        for entity in [visual.marker, visual.model].into_iter().flatten() {
+            commands.entity(entity).despawn();
         }
         false
     });

@@ -42,6 +42,12 @@ Full rate updates all twelve tiles each render frame. Balanced updates six per f
 
 The map, rigs and lightmap-dependent draw path are checked before capture and benchmark warm-up. Steady render time and asset-ready time are distinct from the timed benchmark sample. The UI's first painted frame can precede a useful grid.
 
+## World actors
+
+Lane troopers, neutrals, towers and breakable props use the model resource, pose and scale from their SourceTV state. The same renderer handles both teams and changes model if the server updates the resource. It interpolates position and orientation between observations of the same lifetime. It hides objects when SourceTV stops transmitting their visibility or reports a hidden or destroyed state. Respawn and re-entry use the next observed state.
+
+The renderer selects authored idle and forward locomotion clips when available. It derives locomotion selection from the change in sampled positions. The reference fragment contains no usable active sequence or animation-graph state for these classes. Exact attack, spawn, break and death playback and phases need additional observed signals and same-tick client comparisons.
+
 ## Combat cues
 
 Health-loss and enemy-proximity rules highlight a tile. The default HP change threshold is 100; the operator can adjust it from the UI. Raw shot events produce short visual cues with source position and direction. Important ability events and ability-as-bullet messages can produce generic ability cues. These help identify action. Matching the complete effect, camera effect or skill animation remains the responsibility of the game client on the broadcast output.

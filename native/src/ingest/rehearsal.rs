@@ -390,6 +390,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn world_models_follow_recorded_entity_variants_and_scale() {
+        use crate::{match_state::ObjectiveKind, source2_resource::resource_id};
+
+        let replay = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !replay.is_file() {
+            return;
+        }
+        let frames = replay_frames(&replay).unwrap();
+        let objects = || frames.iter().flat_map(|frame| &frame.objectives);
+        for kind in [
+            ObjectiveKind::Breakable,
+            ObjectiveKind::LaneTrooper,
+            ObjectiveKind::Neutral,
+            ObjectiveKind::Walker,
+            ObjectiveKind::Patron,
+        ] {
+            assert!(
+                objects().any(|obj| obj.kind == kind
+                    && obj.model.is_some()
+                    && obj.scale.is_some()
+                    && obj.rotation.is_some()),
+                "{kind:?}"
+            );
+        }
+        let crate_id = resource_id("models/items/item_crate.vmdl");
+        for scale in [0.4_f32, 0.8] {
+            assert!(objects().any(|obj| obj.kind == ObjectiveKind::Breakable
+                && obj.model == Some(crate_id)
+                && obj.scale.is_some_and(|size| (size - scale).abs() < 0.001)));
+        }
+        for frame in &frames {
+            assert!(
+                frame
+                    .objectives
+                    .windows(2)
+                    .all(|pair| pair[0].entity_index < pair[1].entity_index)
+            );
+        }
+    }
+
+    #[test]
     fn essence_bomb_replays_the_projectile_warning_explosion_and_residue() {
         use crate::match_state::world_effects::WorldEffectKind as Kind;
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");

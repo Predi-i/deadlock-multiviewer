@@ -4,13 +4,11 @@ use haste::{entities::Entity, fxhash};
 use std::collections::{BTreeMap, btree_map::Entry};
 
 const BLOOD_BOMB: u64 = fxhash::hash_bytes(b"CCitadel_Projectile_BloodBomb");
-const NEUTRAL: u64 = fxhash::hash_bytes(b"CNPC_TrooperNeutral");
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Objective(ObjectiveKind),
     BloodBomb,
-    Neutral,
 }
 
 pub(super) struct Instance {
@@ -29,8 +27,6 @@ impl WorldEntities {
         let serial = entity.serial();
         let kind = if entity.serializer_name_heq(BLOOD_BOMB) {
             Kind::BloodBomb
-        } else if entity.serializer_name_heq(NEUTRAL) {
-            Kind::Neutral
         } else if let Some(kind) = classify_objective(entity) {
             Kind::Objective(kind)
         } else {
@@ -93,10 +89,13 @@ mod tests {
         let (_, bomb) = world.iter().next().unwrap();
         assert_eq!((bomb.serial, bomb.entered_tick), (1, 10));
 
-        world.observe(70, 2, Kind::Neutral, 30);
+        world.observe(70, 2, Kind::Objective(ObjectiveKind::Neutral), 30);
         let (_, neutral) = world.iter().next().unwrap();
         assert_eq!((neutral.serial, neutral.entered_tick), (2, 30));
-        assert!(matches!(neutral.kind, Kind::Neutral));
+        assert!(matches!(
+            neutral.kind,
+            Kind::Objective(ObjectiveKind::Neutral)
+        ));
         world.remove(70);
         assert_eq!(world.iter().count(), 0);
     }

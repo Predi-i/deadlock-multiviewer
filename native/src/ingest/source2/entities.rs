@@ -12,6 +12,9 @@ const NPC_WALKER: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier2");
 const NPC_PATRON: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier3");
 const NPC_PATRON_CORE: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier3Core");
 const NPC_MIDBOSS: u64 = fxhash::hash_bytes(b"CNPC_MidBoss");
+const NPC_TROOPER: u64 = fxhash::hash_bytes(b"CNPC_Trooper");
+const NPC_NEUTRAL: u64 = fxhash::hash_bytes(b"CNPC_TrooperNeutral");
+const BREAKABLE: u64 = fxhash::hash_bytes(b"CCitadel_BreakableProp");
 const PICKUP_IDOL: u64 = fxhash::hash_bytes(b"CCitadelItemPickupIdol");
 
 const SLOT: u64 = fkey_from_path(&["m_unLobbyPlayerSlot"]);
@@ -29,6 +32,14 @@ pub(in crate::ingest) const CAMERA_ANGLES: u64 = fkey_from_path(&["m_angClientCa
 pub(in crate::ingest) const EYE_ANGLES: u64 = fkey_from_path(&["m_angEyeAngles"]);
 const BODY_ROTATION: u64 =
     fkey_from_path(&["CBodyComponent", "m_skeletonInstance", "m_angRotation"]);
+const SCENE_SCALE: u64 = fkey_from_path(&["CBodyComponent", "m_skeletonInstance", "m_flScale"]);
+const MODEL: u64 = fkey_from_path(&[
+    "CBodyComponent",
+    "m_skeletonInstance",
+    "m_modelState",
+    "m_hModel",
+]);
+const ENTITY_EFFECTS: u64 = fkey_from_path(&["m_fEffects"]);
 const VEL_X: u64 = fkey_from_path(&["m_vecVelocity", "m_vecX"]);
 const VEL_Y: u64 = fkey_from_path(&["m_vecVelocity", "m_vecY"]);
 const VEL_Z: u64 = fkey_from_path(&["m_vecVelocity", "m_vecZ"]);
@@ -93,6 +104,12 @@ pub(in crate::ingest) fn classify_objective(entity: &Entity) -> Option<Objective
         Some(ObjectiveKind::Patron)
     } else if entity.serializer_name_heq(NPC_MIDBOSS) {
         Some(ObjectiveKind::MidBoss)
+    } else if entity.serializer_name_heq(NPC_TROOPER) {
+        Some(ObjectiveKind::LaneTrooper)
+    } else if entity.serializer_name_heq(NPC_NEUTRAL) {
+        Some(ObjectiveKind::Neutral)
+    } else if entity.serializer_name_heq(BREAKABLE) {
+        Some(ObjectiveKind::Breakable)
     } else if entity.serializer_name_heq(PICKUP_IDOL) {
         Some(ObjectiveKind::Urn)
     } else {
@@ -153,11 +170,36 @@ pub(in crate::ingest) fn pawn_angles(pawn: &Entity, first: u64, fallback: u64) -
 }
 
 pub(super) fn body_heading(entity: &Entity) -> Option<f32> {
-    entity
-        .get_value::<[f32; 3]>(&BODY_ROTATION)
+    scene_rotation(entity)
         // The network skeleton's local forward axis is opposite the view yaw basis.
         .map(|rotation| (rotation[1] + 180.).rem_euclid(360.))
         .filter(|value| value.is_finite())
+}
+
+pub(super) fn scene_rotation(entity: &Entity) -> Option<[f32; 3]> {
+    entity
+        .get_value::<[f32; 3]>(&BODY_ROTATION)
+        .filter(|angles| angles.iter().all(|angle| angle.is_finite()))
+}
+
+pub(super) fn scene_model(entity: &Entity) -> Option<u64> {
+    entity
+        .get_value::<u64>(&MODEL)
+        .filter(|&id| id != 0 && id != u64::MAX)
+}
+
+pub(super) fn scene_scale(entity: &Entity) -> Option<f32> {
+    entity
+        .get_value::<f32>(&SCENE_SCALE)
+        .filter(|scale| scale.is_finite() && *scale > 0.)
+}
+
+pub(super) fn world_object_drawn(entity: &Entity) -> bool {
+    const EF_NODRAW: u32 = 32;
+    const EF_NODRAW_BUT_TRANSMIT: u32 = 1024;
+    unsigned(entity, ENTITY_EFFECTS)
+        .is_none_or(|effects| effects & (EF_NODRAW | EF_NODRAW_BUT_TRANSMIT) == 0)
+        && unsigned(entity, LIFE_STATE).is_none_or(|life| life == 0)
 }
 
 fn pawn_velocity(pawn: &Entity) -> [f32; 3] {

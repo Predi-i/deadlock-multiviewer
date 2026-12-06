@@ -118,6 +118,9 @@ pub enum ObjectiveKind {
     Patron,
     MidBoss,
     Urn,
+    LaneTrooper,
+    Neutral,
+    Breakable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,7 +132,9 @@ pub struct Objective {
     pub position: [f32; 3],
     pub hp: i32,
     pub max_hp: i32,
-    pub(crate) heading: Option<f32>,
+    pub(crate) model: Option<u64>,
+    pub(crate) rotation: Option<[f32; 3]>,
+    pub(crate) scale: Option<f32>,
 }
 
 #[derive(Clone, Debug)]

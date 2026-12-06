@@ -259,7 +259,7 @@ impl Timeline {
                 })
             });
         self.shown = next;
-        self.objectives = frame.objectives.clone();
+        self.objectives.clone_from(&frame.objectives);
         self.links.clone_from(&frame.links);
         self.particles.clone_from(&frame.particles);
         self.world_effects.clone_from(&frame.world_effects);
