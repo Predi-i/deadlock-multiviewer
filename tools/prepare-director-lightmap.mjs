@@ -21,7 +21,7 @@ if (raw.length !== size * size * 12) throw new Error('Incomplete irradiance text
 const source = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
 const plane = size * size;
 // Source's irradiance atlas uses normalized scene radiance. Match the intensity
-// scale of Director's other physically lit materials.
+// scale of Multiviewer's other physically lit materials.
 const radiantScale = 4200;
 const rows = [];
 for (let y = 0; y < size; y++) {

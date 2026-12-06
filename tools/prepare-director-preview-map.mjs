@@ -22,7 +22,7 @@ const original = JSON.parse(await readFile(input, 'utf8'));
 const scene = original.scenes[original.scene ?? 0];
 const buffers = await Promise.all(original.buffers.map((buffer) => readFile(join(dirname(input), buffer.uri))));
 const result = {
-  asset: { version: '2.0', generator: 'Deadlock Director' },
+  asset: { version: '2.0', generator: 'Deadlock Multiviewer' },
   scene: 0,
   scenes: [{ name: 'Midtown preview', nodes: [] }],
   nodes: [], meshes: [], accessors: [], bufferViews: [], materials: [], buffers: [],

@@ -72,7 +72,7 @@ for (let offset = 0; offset < indices.length; offset += 12) {
 }
 
 const gltf = {
-    asset: { version: '2.0', generator: 'Deadlock Director map preparation' },
+    asset: { version: '2.0', generator: 'Deadlock Multiviewer map preparation' },
     scene: 0, scenes: [{ nodes: [] }], nodes: [], meshes: [], accessors: [], bufferViews: [], buffers: [],
     materials: [{ name: 'Midtown surface colors', pbrMetallicRoughness: { metallicFactor: 0, roughnessFactor: 0.94 } }],
 }

@@ -19,7 +19,7 @@ await MeshoptSimplifier.ready;
 const original = JSON.parse(await readFile(input, 'utf8'));
 const geometry = await Promise.all(original.buffers.map((b) => readFile(join(dirname(input), b.uri))));
 const result = {
-  asset: { version: '2.0', generator: original.asset.generator + ' / Deadlock Director' },
+  asset: { version: '2.0', generator: original.asset.generator + ' / Deadlock Multiviewer' },
   scene: 0, scenes: [{ name: 'Midtown', nodes: [] }],
   nodes: [], meshes: [], accessors: [], bufferViews: [], materials: [],
   samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 }],
