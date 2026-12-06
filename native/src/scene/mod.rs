@@ -7,7 +7,7 @@ mod links;
 pub(crate) mod map;
 pub(crate) mod objectives;
 mod particle_geometry;
-mod particle_material;
+pub(crate) mod particle_material;
 pub(crate) mod particles;
 pub(crate) mod warmup;
 

@@ -10,13 +10,27 @@ pub(crate) fn setup(
     mut images: ResMut<Assets<Image>>,
     experiment: Res<cameras::GridExperiment>,
 ) {
-    commands.spawn((Camera2d, bevy::ui::IsDefaultUiCamera));
+    commands.spawn((
+        Camera2d,
+        bevy::ui::IsDefaultUiCamera,
+        bevy::camera::visibility::RenderLayers::layer(31),
+    ));
     let (tiles, focus) = cameras::spawn(
         &mut commands,
         &mut images,
         director.preview_distance,
         experiment.indirect,
     );
+    let atlas_image = if !director.focus && director.preview_atlas && !director.visual_audit {
+        let id = images.iter().find_map(|(id, img)| {
+            (img.texture_descriptor.size.width == cameras::ATLAS_TILE_W * cameras::ATLAS_COLS
+                && img.texture_descriptor.size.height == cameras::ATLAS_TILE_H * cameras::ATLAS_ROWS)
+                .then_some(id)
+        });
+        id.and_then(|id| images.get_strong_handle(id))
+    } else {
+        None
+    };
     let regular = TextFont::default().with_font(assets.load("fonts/Barlow-Regular.ttf"));
     let semibold = TextFont::default().with_font(assets.load("fonts/Barlow-SemiBold.ttf"));
     if let Some(id) = director.active_match {
@@ -67,6 +81,7 @@ pub(crate) fn setup(
                         audit,
                         director.selected,
                         focus,
+                        None,
                         &semibold,
                         Node {
                             max_width: px(1152),
@@ -119,10 +134,30 @@ pub(crate) fn setup(
                             ))
                             .with_children(|cells| {
                                 for (i, image) in sources.iter().enumerate() {
+                                    let slot = team * 6 + i;
+                                    let (tile_img, tile_rect) = if let Some(atlas) = &atlas_image {
+                                        let col = (slot as u32 % cameras::ATLAS_COLS) as f32
+                                            * cameras::ATLAS_TILE_W as f32;
+                                        let row = (slot as u32 / cameras::ATLAS_COLS) as f32
+                                            * cameras::ATLAS_TILE_H as f32;
+                                        (
+                                            atlas.clone(),
+                                            Some(Rect::from_corners(
+                                                Vec2::new(col, row),
+                                                Vec2::new(
+                                                    col + cameras::ATLAS_TILE_W as f32,
+                                                    row + cameras::ATLAS_TILE_H as f32,
+                                                ),
+                                            )),
+                                        )
+                                    } else {
+                                        (image.clone(), None)
+                                    };
                                     camera_tile(
                                         cells,
-                                        team * 6 + i,
-                                        image.clone(),
+                                        slot,
+                                        tile_img,
+                                        tile_rect,
                                         &semibold,
                                         Node {
                                             height: percent(100),
@@ -188,6 +223,7 @@ fn camera_tile(
     bank: &mut ChildSpawnerCommands,
     slot: usize,
     image: Handle<Image>,
+    rect: Option<Rect>,
     font: &TextFont,
     mut frame: Node,
 ) {
@@ -201,7 +237,11 @@ fn camera_tile(
             // The image has its own radius so it stays inside the independently colored frame.
             frame.spawn((
                 PreviewImage(slot),
-                ImageNode::new(image),
+                ImageNode {
+                    image,
+                    rect,
+                    ..default()
+                },
                 Visibility::Hidden,
                 Node {
                     position_type: PositionType::Absolute,
@@ -259,15 +299,24 @@ pub(super) fn fit_grids(
 
 pub(super) fn fit_targets(
     director: Res<Director>,
-    previews: Query<(&ComputedNode, &ImageNode), (With<PreviewImage>, Changed<ComputedNode>)>,
+    previews: Query<
+        (&ComputedNode, &PreviewImage, &ImageNode),
+        (With<PreviewImage>, Changed<ComputedNode>),
+    >,
+    mut cameras: Query<(&cameras::Preview, &mut Projection)>,
     mut images: ResMut<Assets<Image>>,
 ) {
     if director.focus {
         return;
     }
-    for (layout, preview) in &previews {
+    let mut tile_aspect: Option<f32> = None;
+    for (layout, _, preview) in &previews {
         let size = layout.size();
         if size.min_element() <= 0. {
+            continue;
+        }
+        if preview.rect.is_some() {
+            tile_aspect = Some(size.x / size.y);
             continue;
         }
         // Keep the existing render pixel budget as the window changes shape.
@@ -284,6 +333,16 @@ pub(super) fn fit_targets(
             && let Some(image) = images.get_mut(&preview.image)
         {
             image.resize(extent);
+        }
+    }
+    if let Some(aspect) = tile_aspect {
+        for (preview, mut projection) in &mut cameras {
+            if preview.slot.is_some()
+                && let Projection::Perspective(persp) = projection.as_mut()
+                && (persp.aspect_ratio - aspect).abs() > 0.001
+            {
+                persp.aspect_ratio = aspect;
+            }
         }
     }
 }

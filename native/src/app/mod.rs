@@ -173,6 +173,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         preview_map::PreviewMapPlugin,
         crate::preview_clusters::PreviewClustersPlugin,
         crate::grid_material::GridMaterialPlugin,
+        crate::grid_atlas::GridAtlasPlugin,
     ))
     .insert_resource(ClearColor(operator::BACKGROUND))
     .insert_resource(camera_clip)

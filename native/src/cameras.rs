@@ -93,6 +93,19 @@ impl CameraBudget {
     }
 }
 
+pub(crate) const ATLAS_TILE_W: u32 = 384;
+pub(crate) const ATLAS_TILE_H: u32 = 240;
+pub(crate) const ATLAS_COLS: u32 = 4;
+pub(crate) const ATLAS_ROWS: u32 = 3;
+
+#[derive(Resource)]
+pub(crate) struct GridAtlasTarget {
+    pub(crate) image: Handle<Image>,
+}
+
+#[derive(Component, Default)]
+pub(crate) struct AtlasSlotActive(pub(crate) bool);
+
 #[derive(Component)]
 pub(crate) struct Preview {
     pub(crate) slot: Option<usize>,
@@ -144,6 +157,13 @@ pub(crate) fn spawn(
 ) -> ([Handle<Image>; SLOT_COUNT], Handle<Image>) {
     commands.insert_resource(CameraBudget::default());
     commands.insert_resource(CameraRigs::default());
+    let atlas = images.add(Image::new_target_texture(
+        ATLAS_TILE_W * ATLAS_COLS,
+        ATLAS_TILE_H * ATLAS_ROWS,
+        TextureFormat::Rgba8UnormSrgb,
+        None,
+    ));
+    commands.insert_resource(GridAtlasTarget { image: atlas });
     let tiles = std::array::from_fn(|slot| {
         create_preview(commands, images, Some(slot), preview_distance, indirect)
     });
@@ -159,7 +179,7 @@ fn create_preview(
     indirect: bool,
 ) -> Handle<Image> {
     let (width, height) = if slot.is_some() {
-        (384, 240)
+        (ATLAS_TILE_W, ATLAS_TILE_H)
     } else {
         (1280, 720)
     };
@@ -175,8 +195,10 @@ fn create_preview(
         68.
     };
     let fov_deg: f32 = if slot.is_some() { 67.0 } else { 63.0 };
+    let aspect_ratio = width as f32 / height as f32;
     let mut entity = commands.spawn((
         Preview { slot },
+        AtlasSlotActive(false),
         Camera3d::default(),
         Camera {
             order: -1,
@@ -188,6 +210,7 @@ fn create_preview(
         preview_layers(slot, false),
         Projection::Perspective(PerspectiveProjection {
             fov: fov_deg.to_radians(),
+            aspect_ratio,
             near: 0.1,
             far: distance,
             ..default()
@@ -254,17 +277,29 @@ fn death_camera(position: Vec3, yaw: f32, clip: &crate::camera_clip::CameraClip)
 pub(crate) fn update_cameras(
     director: Res<Director>,
     experiment: Option<Res<GridExperiment>>,
+    grid_atlas: Option<Res<GridAtlasTarget>>,
     map: Res<MidtownReady>,
     time: Res<Time<Real>>,
     clip: Res<crate::camera_clip::CameraClip>,
     tracks: Res<crate::ziplines::Tracks>,
     mut budget: ResMut<CameraBudget>,
     mut rigs: ResMut<CameraRigs>,
-    mut previews: Query<(&mut Preview, &mut Camera, &mut Transform, &mut RenderLayers)>,
+    mut previews: Query<(
+        &mut Preview,
+        &mut Camera,
+        &mut Transform,
+        &mut RenderLayers,
+        Option<&mut AtlasSlotActive>,
+    )>,
 ) {
+    let use_atlas =
+        grid_atlas.is_some() && !director.focus && director.preview_atlas && !director.visual_audit;
     if !map.ready() {
-        for (_, mut camera, _, _) in &mut previews {
+        for (_, mut camera, _, _, atlas_slot) in &mut previews {
             camera.is_active = false;
+            if let Some(mut s) = atlas_slot {
+                s.0 = false;
+            }
         }
         return;
     }
@@ -278,7 +313,20 @@ pub(crate) fn update_cameras(
     let next = budget.next;
     let count = budget.count;
     budget.next = (next + count) % SLOT_COUNT;
-    for (preview, mut camera, mut transform, mut layers) in &mut previews {
+    for (preview, mut camera, mut transform, mut layers, atlas_slot) in &mut previews {
+        let set_active = |active: bool| {
+            if use_atlas && preview.slot.is_some() {
+                camera.is_active = false;
+                if let Some(mut s) = atlas_slot {
+                    s.0 = active;
+                }
+            } else {
+                camera.is_active = active;
+                if let Some(mut s) = atlas_slot {
+                    s.0 = false;
+                }
+            }
+        };
         let (slot, rig_idx, is_grid) = match preview.slot {
             Some(pool_slot) if !director.focus => {
                 if let Some(experiment) = experiment
@@ -286,14 +334,14 @@ pub(crate) fn update_cameras(
                     .filter(|experiment| experiment.views.is_some())
                 {
                     if !experiment.includes_slot(pool_slot) {
-                        camera.is_active = false;
+                        set_active(false);
                         continue;
                     }
                     (pool_slot, pool_slot, true)
                 } else {
                     let offset = (pool_slot + SLOT_COUNT - next) % SLOT_COUNT;
                     if offset >= count {
-                        camera.is_active = false;
+                        set_active(false);
                         continue;
                     }
                     (pool_slot, pool_slot, true)
@@ -301,18 +349,18 @@ pub(crate) fn update_cameras(
             }
             None if director.focus => (director.selected, SLOT_COUNT, false),
             _ => {
-                camera.is_active = false;
+                set_active(false);
                 continue;
             }
         };
         let Some(own_player) = director.timeline.shown[slot].as_ref() else {
-            camera.is_active = false;
+            set_active(false);
             continue;
         };
         let rig = &mut rigs.0[rig_idx];
         if !own_player.alive() && !director.visual_audit {
             rig.following = None;
-            camera.is_active = true;
+            set_active(true);
             layers.set_if_neq(preview_layers(Some(slot), false));
             let view = director.timeline.corpse(slot).map_or(
                 DeadView::Base(own_player.team),
@@ -340,10 +388,10 @@ pub(crate) fn update_cameras(
             ..
         }) = pose(&director.timeline, slot)
         else {
-            camera.is_active = false;
+            set_active(false);
             continue;
         };
-        camera.is_active = true;
+        set_active(true);
         let raw_forward = aim(pitch, yaw);
         if rig.following != Some(slot) {
             *rig = CameraRig::default();

@@ -13,7 +13,7 @@ pub(crate) type ParticleMaterial = ExtendedMaterial<StandardMaterial, ParticleCa
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub(crate) struct ParticleCard {
     #[uniform(100)]
-    pub(super) params: Vec4,
+    pub(crate) params: Vec4,
 }
 
 impl MaterialExtension for ParticleCard {

@@ -438,7 +438,13 @@ fn benchmark(
     ziplines: Query<&ziplines::Zipline>,
     map: Res<MidtownReady>,
     warmup: Res<SceneWarmup>,
-    cameras: Query<(&Preview, &Camera, &VisibleEntities)>,
+    cameras: Query<(
+        &Preview,
+        &Camera,
+        &VisibleEntities,
+        Option<&crate::cameras::AtlasSlotActive>,
+    )>,
+    atlas_stats: Option<Res<crate::grid_atlas::GridAtlasStats>>,
     experiment: Res<GridExperiment>,
     diagnostics: Option<Res<DiagnosticsStore>>,
 ) {
@@ -521,16 +527,18 @@ fn benchmark(
             if let Some(diagnostics) = &diagnostics {
                 profile.sample(diagnostics);
             }
-            profile.visible_meshes.push(
-                cameras
-                    .iter()
-                    .filter(|(_, camera, _)| camera.is_active)
-                    .map(|(_, _, visible)| visible.get(TypeId::of::<Mesh3d>()).len())
-                    .sum::<usize>() as f64,
-            );
+            let camera_meshes: usize = cameras
+                .iter()
+                .filter(|(_, camera, _, _)| camera.is_active)
+                .map(|(_, _, visible, _)| visible.get(TypeId::of::<Mesh3d>()).len())
+                .sum();
+            let atlas_meshes = atlas_stats.as_ref().map_or(0, |s| s.drawn_items());
+            profile
+                .visible_meshes
+                .push((camera_meshes + atlas_meshes) as f64);
         }
-        for (preview, camera, _) in &cameras {
-            if camera.is_active {
+        for (preview, camera, _, atlas) in &cameras {
+            if camera.is_active || atlas.is_some_and(|s| s.0) {
                 if let Some(slot) = preview.slot {
                     benchmark.rendered_slots[slot] += 1;
                 } else {

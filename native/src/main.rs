@@ -10,6 +10,7 @@ mod director;
 mod ingest;
 mod match_state;
 mod operator;
+mod grid_atlas;
 mod grid_material;
 mod platform;
 mod preview_clusters;

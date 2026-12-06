@@ -198,18 +198,19 @@ pub(crate) fn try_load_clusters(
 }
 
 #[derive(Resource, Default)]
-struct ClusterExtractState {
-    active: bool,
-    preview_distance: f32,
-    fog_range: Vec4,
-    cull: Option<Arc<ClusterCullData>>,
-    upload: Option<Arc<Mutex<Option<ClusterUploadPayload>>>>,
+pub(crate) struct ClusterExtractState {
+    pub(crate) active: bool,
+    pub(crate) preview_distance: f32,
+    pub(crate) fog_range: Vec4,
+    pub(crate) cull: Option<Arc<ClusterCullData>>,
+    pub(crate) upload: Option<Arc<Mutex<Option<ClusterUploadPayload>>>>,
     batches: Vec<(Entity, MainEntity, usize)>,
 }
 
 fn extract_preview_clusters(
     mut state: ResMut<ClusterExtractState>,
     main: Extract<Option<Res<PreviewClustersMain>>>,
+    grid_atlas: Extract<Option<Res<crate::cameras::GridAtlasTarget>>>,
     director: Extract<Res<Director>>,
     experiment: Extract<Res<GridExperiment>>,
     map: Extract<Res<MidtownReady>>,
@@ -225,7 +226,8 @@ fn extract_preview_clusters(
     if state.upload.is_none() {
         state.upload = Some(Arc::clone(&main.upload));
     }
-    state.active = !director.focus
+    state.active = grid_atlas.is_none()
+        && !director.focus
         && director.preview_atlas
         && !director.visual_audit
         && !experiment.no_map
@@ -240,7 +242,7 @@ fn extract_preview_clusters(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ClusterPipelineKey {
+pub(crate) struct ClusterPipelineKey {
     view_key: MeshPipelineKey,
     mask: bool,
     double_sided: bool,
@@ -248,7 +250,7 @@ struct ClusterPipelineKey {
 }
 
 #[derive(Resource)]
-struct ClusterPipeline {
+pub(crate) struct ClusterPipeline {
     mesh_pipeline: MeshPipeline,
     material_layout: BindGroupLayoutDescriptor,
 }
@@ -369,15 +371,15 @@ impl SpecializedRenderPipeline for ClusterPipeline {
 }
 
 #[derive(Resource, Default)]
-struct ClusterGpuState {
-    vertex_buffer: Option<Buffer>,
-    index_buffer: Option<Buffer>,
+pub(crate) struct ClusterGpuState {
+    pub(crate) vertex_buffer: Option<Buffer>,
+    pub(crate) index_buffer: Option<Buffer>,
     indirect_buffer: Option<Buffer>,
     indirect_cap: usize,
     fog_buffer: Option<Buffer>,
     last_fog: Vec4,
     material_bind_groups: Vec<BindGroup>,
-    supports_multi_draw: bool,
+    pub(crate) supports_multi_draw: bool,
     slices: HashMap<(RetainedViewEntity, usize), (u64, u32)>,
     cpu_args: Vec<[u32; 5]>,
     mat_by_main: HashMap<MainEntity, usize>,
@@ -419,7 +421,79 @@ fn vis_intersects(pvs_words: &[u32; 128], masks: &[VisWordMask]) -> bool {
     false
 }
 
-fn prepare_preview_clusters(
+pub(crate) fn compute_pvs_words(
+    cull: &ClusterCullData,
+    cam_pos: Vec3,
+    cam_forward: Vec3,
+    pvs_words: &mut [u32; 128],
+) -> bool {
+    cull.vis
+        .fill_pvs_words(scene_to_source(cam_pos.to_array()), pvs_words)
+        || cull.vis.fill_pvs_words(
+            scene_to_source((cam_pos + cam_forward * 0.5).to_array()),
+            pvs_words,
+        )
+}
+
+pub(crate) fn cull_material_clusters(
+    cull: &ClusterCullData,
+    cam_pos: Vec3,
+    frustum: &Frustum,
+    max_dist_sq: f32,
+    has_pvs: bool,
+    pvs_words: &[u32; 128],
+    mat_idx: usize,
+    args_out: &mut Vec<[u32; 5]>,
+) -> (u64, u32) {
+    let mat = &cull.materials[mat_idx];
+    let arg_start = args_out.len() as u32;
+    let macros = &cull.macro_blocks[mat.macro_start..mat.macro_start + mat.macro_count];
+    for mb in macros {
+        if dist_sq_aabb(cam_pos, mb.min, mb.max) > max_dist_sq {
+            continue;
+        }
+        let mb_aabb = Aabb::from_min_max(Vec3::from_array(mb.min), Vec3::from_array(mb.max));
+        if !frustum.intersects_obb(&mb_aabb, &Affine3A::IDENTITY, true, false) {
+            continue;
+        }
+        if has_pvs {
+            let vs = mb.vis_start as usize;
+            let vc = mb.vis_count as usize;
+            if !vis_intersects(pvs_words, &cull.vis_masks[vs..vs + vc]) {
+                continue;
+            }
+        }
+        let cs = mb.cluster_start as usize;
+        let cc = mb.cluster_count as usize;
+        for cl in &cull.clusters[cs..cs + cc] {
+            let d2 = dist_sq_aabb(cam_pos, cl.min, cl.max);
+            if d2 > max_dist_sq {
+                continue;
+            }
+            let cl_aabb = Aabb::from_min_max(Vec3::from_array(cl.min), Vec3::from_array(cl.max));
+            if !frustum.intersects_obb(&cl_aabb, &Affine3A::IDENTITY, true, false) {
+                continue;
+            }
+            if has_pvs {
+                let vs = cl.vis_start as usize;
+                let vc = cl.vis_count as usize;
+                if !vis_intersects(pvs_words, &cull.vis_masks[vs..vs + vc]) {
+                    continue;
+                }
+            }
+            let (first_index, index_count) = if d2 > LOD1_DIST_SQ {
+                (cl.lod1_first, cl.lod1_count)
+            } else {
+                (cl.lod0_first, cl.lod0_count)
+            };
+            args_out.push([index_count, 1, first_index, 0, 0]);
+        }
+    }
+    let arg_count = args_out.len() as u32 - arg_start;
+    (arg_start as u64 * 20, arg_count)
+}
+
+pub(crate) fn prepare_preview_clusters(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
@@ -525,65 +599,21 @@ fn prepare_preview_clusters(
             .unwrap_or_else(|| view.clip_from_view * Mat4::from(view.world_from_view.affine().inverse()));
         let frustum = Frustum::from_clip_from_world(&clip_from_world);
         let cam_pos = view.world_from_view.translation();
-        let has_pvs = cull
-            .vis
-            .fill_pvs_words(scene_to_source(cam_pos.to_array()), &mut pvs_words)
-            || cull.vis.fill_pvs_words(
-                scene_to_source((cam_pos + view.world_from_view.forward() * 0.5).to_array()),
-                &mut pvs_words,
-            );
+        let has_pvs = compute_pvs_words(cull, cam_pos, *view.world_from_view.forward(), &mut pvs_words);
 
-        for (mat_idx, mat) in cull.materials.iter().enumerate() {
-            let arg_start = gpu.cpu_args.len() as u32;
-            let macros = &cull.macro_blocks[mat.macro_start..mat.macro_start + mat.macro_count];
-            for mb in macros {
-                if dist_sq_aabb(cam_pos, mb.min, mb.max) > max_dist_sq {
-                    continue;
-                }
-                let mb_aabb = Aabb::from_min_max(Vec3::from_array(mb.min), Vec3::from_array(mb.max));
-                if !frustum.intersects_obb(&mb_aabb, &Affine3A::IDENTITY, true, false) {
-                    continue;
-                }
-                if has_pvs {
-                    let vs = mb.vis_start as usize;
-                    let vc = mb.vis_count as usize;
-                    if !vis_intersects(&pvs_words, &cull.vis_masks[vs..vs + vc]) {
-                        continue;
-                    }
-                }
-                let cs = mb.cluster_start as usize;
-                let cc = mb.cluster_count as usize;
-                for cl in &cull.clusters[cs..cs + cc] {
-                    let d2 = dist_sq_aabb(cam_pos, cl.min, cl.max);
-                    if d2 > max_dist_sq {
-                        continue;
-                    }
-                    let cl_aabb =
-                        Aabb::from_min_max(Vec3::from_array(cl.min), Vec3::from_array(cl.max));
-                    if !frustum.intersects_obb(&cl_aabb, &Affine3A::IDENTITY, true, false) {
-                        continue;
-                    }
-                    if has_pvs {
-                        let vs = cl.vis_start as usize;
-                        let vc = cl.vis_count as usize;
-                        if !vis_intersects(&pvs_words, &cull.vis_masks[vs..vs + vc]) {
-                            continue;
-                        }
-                    }
-                    let (first_index, index_count) = if d2 > LOD1_DIST_SQ {
-                        (cl.lod1_first, cl.lod1_count)
-                    } else {
-                        (cl.lod0_first, cl.lod0_count)
-                    };
-                    gpu.cpu_args.push([index_count, 1, first_index, 0, 0]);
-                }
-            }
-            let arg_count = gpu.cpu_args.len() as u32 - arg_start;
-            if arg_count > 0 {
-                gpu.slices.insert(
-                    (view.retained_view_entity, mat_idx),
-                    (arg_start as u64 * 20, arg_count),
-                );
+        for mat_idx in 0..cull.materials.len() {
+            let slice = cull_material_clusters(
+                cull,
+                cam_pos,
+                &frustum,
+                max_dist_sq,
+                has_pvs,
+                &pvs_words,
+                mat_idx,
+                &mut gpu.cpu_args,
+            );
+            if slice.1 > 0 {
+                gpu.slices.insert((view.retained_view_entity, mat_idx), slice);
             }
         }
     }
