@@ -59,6 +59,17 @@ For cards with multiple enabled textures and an authored alpha reference, the co
 
 ## Prioritize shared gaps
 
+Run the catalog audit after generating a full archive import, a reference inventory with `-AllParticleAssets`, and a native program report from the staged archive. Pass one observation file per recording and add ordered traces for recordings that can establish the inputs to a rendering family.
+
+```powershell
+node tools/particle-reference/audit-catalog.mjs `
+  "$import/compiled" "$import/manifest.json" $reference $nativePrograms $auditOutput `
+  --observations "match=$observations" --trace "match=$events"
+node --test tools/particle-reference/catalog-inspection.test.mjs
+```
+
+`summary.json` ranks capabilities by candidate roots and by recorded create count. `roots.json` maps each archive root to its enabled graph closure, raw providers and scalar control-point reads, material shaders, external asset references, recorded creates, and native admission. `trace-evidence.json` records packet kinds and association of inputs through the packet that closes each network index. `Release` frees the index while the visual can continue. A position payload can carry scalar data and an authored control-point read can be satisfied by a graph write. Treat both as evidence to interpret with the graph and capture. The trace summary explicitly counts kinds that appeared without a decoded payload. Run these checks against the target game revision before promoting a family.
+
 Compare the compiler report with the graph inventory and camera visibility log. Count affected roots and replay instances separately. A root with a compiled layer can still miss a projected material or have zero usable replay anchors. A renderer class appearing in a rejected tree only measures a candidate for that class.
 
 Implement control-point writes and authored value providers ahead of additional sprite geometry. Many rejected trees already name sprite, rope or trail renderers and depend on operators that compute positions, scales or orientations. Use the headless reference snapshots to verify those calculations. Cover projected materials, model particles and scene-color effects as shared renderer features. Keep missing recorded attachment data distinct in the coverage report so an unsupported renderer and an absent input can be investigated independently.
