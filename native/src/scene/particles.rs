@@ -52,6 +52,17 @@ pub(super) fn spawn(
             .layers
             .iter()
             .map(|layer| {
+                let rope = layer.rope_profile.as_ref();
+                let material_params = if let Some(rope) = rope {
+                    Vec4::new(4., rope.texture_world_size * SCALE, layer.uv[1], 0.)
+                } else {
+                    Vec4::new(
+                        f32::from(layer.sprite_facing),
+                        layer.max_screen_size,
+                        layer.size_fade[0],
+                        layer.size_fade[1],
+                    )
+                };
                 let variants = layer
                     .textures
                     .iter()
@@ -60,7 +71,14 @@ pub(super) fn spawn(
                             .map(|step| {
                                 let age = (step as f32 + 0.5) / AGE_STEPS as f32;
                                 let frame = step * frames.len() / AGE_STEPS;
-                                let texture = load_texture(assets, frames[frame].clone(), layer.uv);
+                                let sampler_uv =
+                                    if rope.is_some_and(|rope| rope.texture_world_size > 0.) {
+                                        [2., 0.]
+                                    } else {
+                                        layer.uv
+                                    };
+                                let texture =
+                                    load_texture(assets, frames[frame].clone(), sampler_uv);
                                 let fade = sample(&layer.alpha_curve, age, 1. - age).clamp(0., 1.);
                                 let color = tint(&layer.gradient, age);
                                 let gain = layer.gain;
@@ -77,12 +95,7 @@ pub(super) fn spawn(
                                 materials.add(ParticleMaterial {
                                     base,
                                     extension: ParticleCard {
-                                        params: Vec4::new(
-                                            f32::from(layer.sprite_facing),
-                                            layer.max_screen_size,
-                                            layer.size_fade[0],
-                                            layer.size_fade[1],
-                                        ),
+                                        params: material_params,
                                     },
                                 })
                             })
@@ -95,11 +108,12 @@ pub(super) fn spawn(
                     Shape::Sprite => (1, true),
                 };
                 let mesh = meshes.add(quad_mesh(
-                    segments,
+                    rope.map_or(segments, |rope| rope.segments),
                     sprite,
                     &[],
                     layer.uv,
                     &layer.path_alpha,
+                    rope,
                 ));
                 Pool {
                     layer: layer.clone(),
@@ -139,20 +153,45 @@ fn update(
         let Some(layers) = pools.0.get_mut(&cue.resource) else {
             continue;
         };
+        let targeted = match cue.placement {
+            Placement::EmittedSprites { layer, .. } | Placement::TrackedRope { layer, .. } => {
+                Some(layer)
+            }
+            _ => None,
+        };
+        let layers = match targeted {
+            Some(layer) => layers
+                .get_mut(layer)
+                .map(std::slice::from_mut)
+                .unwrap_or_default(),
+            None => layers.as_mut_slice(),
+        };
         for pool in layers {
-            let age = (((clock - f64::from(cue.start_tick)) / TICKS_PER_SECOND) as f32
-                - pool.layer.delay)
+            if targeted.is_none() && pool.layer.stream_only {
+                continue;
+            }
+            let delay = if targeted.is_some() {
+                0.
+            } else {
+                pool.layer.delay
+            };
+            let age = (((clock - f64::from(cue.start_tick)) / TICKS_PER_SECOND) as f32 - delay)
                 / pool.layer.seconds;
             if !(0. ..1.).contains(&age) {
                 continue;
             }
             let step = (age * AGE_STEPS as f32) as usize;
-            let count = match cue.placement {
-                Placement::World { .. } | Placement::WorldBurst { .. } => {
-                    pool.layer.count.min(if director.focus { 12 } else { 6 })
+            let (count, sequence_offset) = match cue.placement {
+                Placement::EmittedSprites { first, count, .. } => {
+                    (count.min(if director.focus { 12 } else { 6 }), first)
                 }
-                _ if director.focus && pool.layer.shape != Shape::Rope => pool.layer.count.min(3),
-                _ => 1,
+                Placement::World { .. } | Placement::WorldBurst { .. } => {
+                    (pool.layer.count.min(if director.focus { 12 } else { 6 }), 0)
+                }
+                _ if director.focus && pool.layer.shape != Shape::Rope => {
+                    (pool.layer.count.min(3), 0)
+                }
+                _ => (1, 0),
             };
             let capacity = if pool.layer.shape == Shape::Rope {
                 8
@@ -166,7 +205,11 @@ fn update(
                 let Some(pose) = pose(cue, &pool.layer, age, particle, count) else {
                     continue;
                 };
-                let sequence = (cue.index as usize + particle as usize) % pool.materials.len();
+                let sequence = (cue
+                    .index
+                    .wrapping_add(sequence_offset)
+                    .wrapping_add(particle) as usize)
+                    % pool.materials.len();
                 let material = MeshMaterial3d(pool.materials[sequence][step].clone());
                 if let Some(&entity) = pool.entities.get(pool.used) {
                     let Ok((mut transform, mut visibility, mut current)) =
@@ -187,6 +230,9 @@ fn update(
                     ));
                     if pool.layer.shape == Shape::Sprite {
                         entity.insert(Aabb::from_min_max(Vec3::splat(-0.71), Vec3::splat(0.71)));
+                    } else if pool.layer.rope_profile.is_some() {
+                        let extent = Vec3::new(1., 1., 0.5);
+                        entity.insert(Aabb::from_min_max(-extent, extent));
                     }
                     pool.entities.push(entity.id());
                 }
@@ -217,8 +263,29 @@ fn pose(
         * sample(&layer.scale_curve, age, 1.).max(0.)
         * sample(&layer.renderer_scale, age, 1.).max(0.);
     match (cue.placement, layer.shape) {
-        (Placement::Rope([start, end]), Shape::Rope) => {
-            rope_pose(world(start), world(end), radius * 2.)
+        (
+            Placement::Rope([start, end])
+            | Placement::TrackedRope {
+                endpoints: [start, end],
+                ..
+            },
+            Shape::Rope,
+        ) => rope_pose(world(start), world(end), radius * 2.),
+        (Placement::EmittedSprites { origin, first, .. }, Shape::Sprite) => {
+            let ordinal = first.wrapping_add(particle);
+            let seed = ordinal
+                .wrapping_mul(0x9e37_79b9)
+                .wrapping_add(cue.index.rotate_left(13));
+            let vertical = f32::from((seed >> 16) as u16) / 32767.5 - 1.;
+            let horizontal = (1. - vertical * vertical).sqrt();
+            let theta = f32::from(seed as u16) * std::f32::consts::TAU / 65536.;
+            let (sin, cos) = theta.sin_cos();
+            let direction = Vec3::new(cos * horizontal, vertical, sin * horizontal);
+            let offset = direction * (layer.scatter * 0.75 + layer.speed * age * layer.seconds);
+            Some(
+                Transform::from_translation(world(origin) + offset * SCALE)
+                    .with_scale(Vec3::splat(radius * 2.)),
+            )
         }
         (Placement::World { origin }, Shape::Sprite) => {
             let theta = cue.index as f32 * 0.429 + particle as f32 * 2.399963;

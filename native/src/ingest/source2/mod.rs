@@ -2,6 +2,7 @@ pub(super) mod entities;
 mod essence_bomb;
 pub(super) mod events;
 mod particle_cues;
+mod particle_streams;
 mod particles;
 
 use self::{
@@ -71,6 +72,7 @@ pub(super) struct MatchVisitor {
     effects: Vec<Effect>,
     particle_links: ParticleLinks,
     particle_cues: particle_cues::ParticleCues,
+    particle_streams: particle_streams::ParticleStreams,
     essence_bombs: essence_bomb::EssenceBombs,
     last_tick: Option<i32>,
 }
@@ -85,7 +87,8 @@ impl MatchVisitor {
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
             particle_links: ParticleLinks::default(),
-            particle_cues: particle_cues::ParticleCues::new(plans),
+            particle_cues: particle_cues::ParticleCues::new(plans.cues),
+            particle_streams: particle_streams::ParticleStreams::new(plans.streams),
             essence_bombs: essence_bomb::EssenceBombs::default(),
             last_tick: None,
         }
@@ -99,6 +102,7 @@ impl Visitor for MatchVisitor {
             let idx = entity.index();
             if delta == DeltaHeader::DELETE {
                 self.particle_links.entity_deleted(idx);
+                self.particle_streams.entity_deleted(idx);
             }
             if entity.serializer_name_heq(CONTROLLER) {
                 if delta == DeltaHeader::DELETE {
@@ -123,6 +127,7 @@ impl Visitor for MatchVisitor {
             if let Ok(packet) = particles::ParticleMessage::decode(data) {
                 self.essence_bombs.apply(tick, &packet);
                 self.particle_cues.apply(tick, &packet);
+                self.particle_streams.apply(tick, &packet);
                 self.particle_links.apply(tick, packet);
             }
             return Ok(());
@@ -217,13 +222,26 @@ impl Visitor for MatchVisitor {
                     max_hp,
                 });
             }
+            let mut particles = self.particle_cues.snapshot();
+            self.particle_streams.sample(
+                tick,
+                |handle| {
+                    let entity = entities.get(&entity_index(handle)?)?;
+                    if entity.serializer_name_heq(PAWN) && !self.pawn_handles.contains_key(&handle)
+                    {
+                        return None;
+                    }
+                    pawn_position(entity)
+                },
+                &mut particles,
+            );
             let frame = Frame {
                 tick,
                 players,
                 effects: std::mem::take(&mut self.effects),
                 objectives,
                 links: self.particle_links.sample(entities, &self.pawn_handles),
-                particles: self.particle_cues.snapshot(),
+                particles,
                 world_effects: self.essence_bombs.sample(tick, entities),
             };
             if !self.sink.push(frame) {

@@ -54,6 +54,7 @@ pub(super) fn spawn(
                 gradient,
                 uv,
                 path_alpha,
+                None,
             ));
             let texture = load_texture(assets, path.to_owned(), uv);
             let glow = life_drain::INTENSITY.map(|intensity| {

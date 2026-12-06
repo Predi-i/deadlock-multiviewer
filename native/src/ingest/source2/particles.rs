@@ -22,14 +22,16 @@ pub(super) struct ParticleMessage {
     pub(super) index: Option<u32>,
     #[prost(message, optional, tag = "4")]
     pub(super) create: Option<Create>,
+    #[prost(message, optional, tag = "5")]
+    pub(super) destroy: Option<Destroy>,
     #[prost(message, optional, tag = "6")]
-    destroy_involving: Option<DestroyInvolving>,
+    pub(super) destroy_involving: Option<DestroyInvolving>,
     #[prost(message, optional, tag = "12")]
     pub(super) bind: Option<Bind>,
     #[prost(message, optional, tag = "14")]
-    visibility: Option<DrawState>,
+    pub(super) visibility: Option<DrawState>,
     #[prost(message, optional, tag = "26")]
-    destroy_named: Option<DestroyNamed>,
+    pub(super) destroy_named: Option<DestroyNamed>,
     #[prost(message, optional, tag = "30")]
     pub(super) transform: Option<ControlPointTransform>,
 }
@@ -50,28 +52,40 @@ pub(super) struct Bind {
     pub(super) point: i32,
     #[prost(uint32, optional, tag = "2")]
     pub(super) handle: Option<u32>,
+    #[prost(int32, optional, tag = "3")]
+    pub(super) attach_type: Option<i32>,
     #[prost(message, optional, tag = "5")]
-    fallback: Option<CMsgVector>,
+    pub(super) fallback: Option<CMsgVector>,
 }
 
 #[derive(prost::Message)]
-struct DrawState {
+pub(super) struct DrawState {
     #[prost(bool, tag = "1")]
-    draw: bool,
+    pub(super) draw: bool,
 }
 
 #[derive(prost::Message)]
-struct DestroyInvolving {
+pub(super) struct Destroy {
+    #[prost(bool, tag = "1")]
+    pub(super) immediate: bool,
+}
+
+#[derive(prost::Message)]
+pub(super) struct DestroyInvolving {
+    #[prost(bool, tag = "1")]
+    pub(super) immediate: bool,
     #[prost(uint32, optional, tag = "3")]
-    handle: Option<u32>,
+    pub(super) handle: Option<u32>,
 }
 
 #[derive(prost::Message)]
-struct DestroyNamed {
+pub(super) struct DestroyNamed {
     #[prost(fixed64, tag = "1")]
-    resource: u64,
+    pub(super) resource: u64,
     #[prost(uint32, optional, tag = "2")]
-    owner: Option<u32>,
+    pub(super) owner: Option<u32>,
+    #[prost(bool, tag = "3")]
+    pub(super) immediate: bool,
 }
 
 #[derive(prost::Message)]
@@ -315,6 +329,7 @@ mod tests {
                             point,
                             handle: Some(handle),
                             fallback: None,
+                            ..Default::default()
                         }),
                         ..Default::default()
                     },

@@ -1,4 +1,9 @@
+mod rope;
+mod streaming;
 mod world;
+
+pub(crate) use rope::RopeProfile;
+pub(crate) use streaming::{Emission, StreamLayer, StreamPlans, StreamShape};
 
 use crate::{TICKS_PER_SECOND, source2_resource::resource_id};
 use anyhow::{Context, Result, ensure};
@@ -10,7 +15,22 @@ use std::{
 };
 
 pub(crate) const PACK: &str = "combat/particles";
-pub(crate) type FeedPlans = BTreeMap<u64, Plan>;
+pub(crate) type CuePlans = BTreeMap<u64, Plan>;
+
+#[derive(Default)]
+pub(crate) struct FeedPlans {
+    pub(crate) cues: CuePlans,
+    pub(crate) streams: StreamPlans,
+}
+
+impl<const N: usize> From<[(u64, Plan); N]> for FeedPlans {
+    fn from(entries: [(u64, Plan); N]) -> Self {
+        Self {
+            cues: entries.into(),
+            ..Self::default()
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FeedTrigger {
@@ -77,6 +97,7 @@ pub(crate) struct Layer {
     pub(crate) gradient: Vec<(f32, [u8; 3])>,
     pub(crate) alpha_curve: Vec<Knot>,
     pub(crate) path_alpha: Vec<Knot>,
+    pub(crate) rope_profile: Option<RopeProfile>,
     pub(crate) scale_curve: Vec<Knot>,
     pub(crate) renderer_scale: Vec<Knot>,
     pub(crate) gain: f32,
@@ -89,12 +110,14 @@ pub(crate) struct Layer {
     pub(crate) scatter: f32,
     pub(crate) radius_from_point: bool,
     pub(crate) speed: f32,
+    pub(crate) stream_only: bool,
 }
 
 pub(crate) struct Program {
     pub(crate) trigger: Trigger,
     pub(crate) layers: Vec<Layer>,
     plan: Option<Plan>,
+    streams: Vec<StreamLayer>,
     unsupported: BTreeSet<String>,
 }
 
@@ -133,10 +156,19 @@ impl Catalog {
     }
 
     pub(crate) fn plans(&self) -> FeedPlans {
-        self.0
-            .iter()
-            .filter_map(|(&id, program)| Some((id, program.plan?)))
-            .collect()
+        FeedPlans {
+            cues: self
+                .0
+                .iter()
+                .filter_map(|(&id, program)| Some((id, program.plan?)))
+                .collect(),
+            streams: self
+                .0
+                .iter()
+                .filter(|(_, program)| !program.streams.is_empty())
+                .map(|(&id, program)| (id, program.streams.clone().into()))
+                .collect(),
+        }
     }
 
     pub(crate) fn write_report(&self, path: &Path) -> Result<()> {
@@ -211,6 +243,7 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
     let mut pending = VecDeque::from([(entry.source.clone(), 0., root, true)]);
     let mut visited = BTreeSet::new();
     let mut layers = Vec::new();
+    let mut streams = Vec::new();
     let mut unsupported = BTreeSet::new();
     while let Some((path, delay, data, root)) = pending.pop_front() {
         if !visited.insert(path.clone()) {
@@ -245,11 +278,16 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                 unsupported.insert(format!("{path}#{index}: scene refraction"));
                 continue;
             }
+            let stream = (trigger == Trigger::World)
+                .then(|| streaming::layer(&data, class))
+                .flatten();
             let shape = match (trigger, class) {
                 (Trigger::Points, "C_OP_RenderRopes") if path_binding == points => Shape::Rope,
                 (Trigger::Link, "C_OP_RenderRopes") if path_binding.is_some() => Shape::Rope,
                 (Trigger::GunShot, "C_OP_RenderTrails") if root => Shape::Trail,
                 (Trigger::World, "C_OP_RenderSprites") if world_sprite => Shape::Sprite,
+                (Trigger::World, "C_OP_RenderSprites") if stream.is_some() => Shape::Sprite,
+                (Trigger::World, "C_OP_RenderRopes") if stream.is_some() => Shape::Rope,
                 (Trigger::GunShot | Trigger::WorldBurst, "C_OP_RenderSprites") if point_burst => {
                     Shape::Sprite
                 }
@@ -285,10 +323,35 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                     continue;
                 }
             }
-            match compile_layer(package, &data, renderer, shape, texture, world_sprite) {
+            match compile_layer(
+                package,
+                &data,
+                renderer,
+                shape,
+                texture,
+                world_sprite || stream.is_some(),
+            ) {
                 Ok(mut layer) => {
                     layer.delay = delay;
                     layer.additive = additive;
+                    if let Some((stream_shape, emission, begin)) = stream {
+                        let legacy_world = world_sprite && shape == Shape::Sprite;
+                        layer.stream_only = !legacy_world;
+                        streams.push(StreamLayer {
+                            layer: layers.len(),
+                            shape: stream_shape,
+                            emission,
+                            delay: (delay + begin) * TICKS_PER_SECOND as f32,
+                            lifetime: layer.seconds * TICKS_PER_SECOND as f32,
+                            max_live: data["m_nMaxParticles"]
+                                .as_i64()
+                                .unwrap_or(1000)
+                                .clamp(1, 32) as u32,
+                            // World-origin bursts already have a legacy cue. The stream
+                            // handles that same graph only when it is entity-attached.
+                            attached_only: legacy_world,
+                        });
+                    }
                     layers.push(layer);
                 }
                 Err(error) => {
@@ -344,7 +407,7 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
             trigger: FeedTrigger::GunShot,
             ticks,
         }),
-        Trigger::World => Some(Plan {
+        Trigger::World if layers.iter().any(|layer| !layer.stream_only) => Some(Plan {
             trigger: FeedTrigger::World,
             ticks,
         }),
@@ -352,12 +415,13 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
             trigger: FeedTrigger::WorldBurst,
             ticks,
         }),
-        Trigger::Link => None,
+        Trigger::Link | Trigger::World => None,
     };
     Ok(Program {
         trigger,
         layers,
         plan,
+        streams,
         unsupported,
     })
 }
@@ -368,7 +432,7 @@ fn compile_layer(
     renderer: &Value,
     shape: Shape,
     texture: &str,
-    world_sprite: bool,
+    authored_alpha: bool,
 ) -> Result<Layer> {
     ensure!(
         resource_path(texture, ".vtex"),
@@ -452,7 +516,12 @@ fn compile_layer(
     } else {
         Vec::new()
     };
-    let radius = float_init(0).map_or(8., |value| number(value, 8.))
+    let default_radius = if shape == Shape::Rope && authored_alpha {
+        number(&data["m_flConstantRadius"], 8.)
+    } else {
+        8.
+    };
+    let radius = float_init(0).map_or(default_radius, |value| number(value, default_radius))
         * if renderer_scale.is_empty() {
             number(scale, 1.)
         } else {
@@ -470,7 +539,17 @@ fn compile_layer(
         .iter()
         .chain(operators)
         .find_map(|op| op["m_InputValue"]["m_Gradient"]["m_Stops"].as_array());
-    let gradient = if let Some(stops) = stops {
+    let rope_profile = if shape == Shape::Rope && authored_alpha {
+        Some(rope::compile(data, renderer)?)
+    } else {
+        None
+    };
+    let gradient = if rope_profile
+        .as_ref()
+        .is_some_and(|profile| !profile.tint.is_empty())
+    {
+        Vec::new()
+    } else if let Some(stops) = stops {
         stops
             .iter()
             .filter_map(|stop| Some((number(&stop["m_flPosition"], 0.), rgb(&stop["m_Color"])?)))
@@ -507,11 +586,13 @@ fn compile_layer(
             Knot::linear(1., 0.),
         ];
     }
-    if world_sprite && alpha_curve.is_empty() {
-        alpha_curve = world::alpha_curve(
-            operators,
-            float_init(7).map_or(1., |input| number(input, 1.)),
-        );
+    if authored_alpha && alpha_curve.is_empty() {
+        let alpha = float_init(7).map_or(1., |input| number(input, 1.));
+        alpha_curve = if rope_profile.is_some() {
+            rope::temporal_alpha(operators, alpha)
+        } else {
+            world::alpha_curve(operators, alpha)
+        };
     }
     let mut scale_curve = curve(0);
     if scale_curve.is_empty()
@@ -545,6 +626,7 @@ fn compile_layer(
         path_alpha: float_init(7)
             .filter(|input| input["m_nType"] == "PF_TYPE_PARTICLE_NUMBER_NORMALIZED")
             .map_or_else(Vec::new, knots),
+        rope_profile,
         scale_curve,
         renderer_scale,
         gain: number(&renderer["m_flOverbrightFactor"], 1.).clamp(0.1, 8.),
@@ -562,6 +644,7 @@ fn compile_layer(
             && spread["m_nControlPoint"] == 1,
         speed: ((number(&sphere["m_fSpeedMin"], 0.) + number(&sphere["m_fSpeedMax"], 0.)) * 0.5)
             .clamp(0., 1600.),
+        stream_only: false,
     })
 }
 

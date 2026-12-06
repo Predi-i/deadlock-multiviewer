@@ -12,7 +12,26 @@ fn vertex(input: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let transform = mesh_functions::get_world_from_local(input.instance_index);
     var fade = 1.0;
-    if card.x != 0.0 {
+    var uv = input.uv;
+    if card.x == 4.0 {
+        let axis = transform[2].xyz;
+        let tangent = normalize(axis);
+        let center = transform[3].xyz;
+        let spine = center + input.position.z * axis;
+        var right = cross(tangent, view.world_position - center);
+        if dot(right, right) < 0.00001 {
+            right = cross(tangent, view.world_from_view[1].xyz);
+        }
+        if dot(right, right) < 0.00001 {
+            right = cross(tangent, view.world_from_view[0].xyz);
+        }
+        right = normalize(right);
+        out.world_position = vec4<f32>(spine + right * input.position.x * length(transform[0].xyz), 1.0);
+        out.world_normal = cross(right, tangent);
+        if card.y > 0.0 {
+            uv.y = (uv.y - card.z) * length(axis) / card.y + card.z;
+        }
+    } else if card.x != 0.0 {
         let center = transform[3].xyz;
         let edge = transform[0].xyz;
         let width = length(edge);
@@ -45,7 +64,7 @@ fn vertex(input: Vertex) -> VertexOutput {
         out.world_normal = mesh_functions::mesh_normal_local_to_world(input.normal, input.instance_index);
     }
     out.position = position_world_to_clip(out.world_position.xyz);
-    out.uv = input.uv;
+    out.uv = uv;
     out.color = vec4<f32>(input.color.rgb, input.color.a * fade);
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = input.instance_index;

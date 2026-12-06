@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::{entities::entity_index, particles::ParticleMessage};
 use crate::{
-    content::particle_programs::{FeedPlans, FeedTrigger, Plan},
+    content::particle_programs::{CuePlans, FeedTrigger, Plan},
     match_state::{
         Effect, EffectKind,
         particles::{ParticleCue, Placement},
@@ -31,7 +31,7 @@ struct GunShot {
 
 #[derive(Default)]
 pub(super) struct ParticleCues {
-    plans: FeedPlans,
+    plans: CuePlans,
     pending: BTreeMap<u32, Pending>,
     released: Vec<Pending>,
     shots: Vec<GunShot>,
@@ -39,7 +39,7 @@ pub(super) struct ParticleCues {
 }
 
 impl ParticleCues {
-    pub(super) fn new(plans: FeedPlans) -> Self {
+    pub(super) fn new(plans: CuePlans) -> Self {
         Self {
             plans,
             ..Self::default()
