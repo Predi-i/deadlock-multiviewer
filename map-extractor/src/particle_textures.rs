@@ -10,16 +10,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     for request in requests {
         let texture = request["texture"].as_str().context("missing texture")?;
         let mask = request["mask"].as_str().context("missing channel mask")?;
-        let stem = texture
-            .strip_suffix(".vtex")
-            .context("expected a .vtex resource")?;
-        ensure!(
-            stem.split('/').all(|segment| !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))),
-            "invalid texture path {texture}"
-        );
+        let stem = texture_stem(texture)?;
         let source = Path::new(directory).join(stem);
         let name = source
             .file_name()
@@ -51,6 +42,21 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn texture_stem(texture: &str) -> Result<&str> {
+    let stem = texture
+        .strip_suffix(".vtex")
+        .context("expected a .vtex resource")?;
+    ensure!(
+        stem.split('/').all(|segment| !segment.is_empty()
+            && !segment.ends_with('.')
+            && segment
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))),
+        "invalid texture path {texture}"
+    );
+    Ok(stem)
 }
 
 fn channel([r, g, b, a]: [u8; 4], mode: &str) -> Result<[u8; 4]> {
@@ -86,5 +92,21 @@ mod tests {
             channel([45, 205, 231, 66], "a").unwrap(),
             [255, 255, 255, 66]
         );
+    }
+
+    #[test]
+    fn authored_numbered_texture_paths_keep_their_basename() {
+        assert_eq!(
+            texture_stem("materials/particle/ghosts/ghost_anim.004.vtex").unwrap(),
+            "materials/particle/ghosts/ghost_anim.004"
+        );
+        for path in [
+            "../escape.vtex",
+            "materials/./escape.vtex",
+            "C:/escape.vtex",
+            "/escape.vtex",
+        ] {
+            assert!(texture_stem(path).is_err());
+        }
     }
 }
