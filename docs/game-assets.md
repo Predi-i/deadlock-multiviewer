@@ -48,6 +48,17 @@ The combat export copies the original default tracer, muzzle and Life Drain rope
 ./tools/export-director-combat.ps1 -Viewer $heroViewer -GameArchive $gameArchive -Localization $localization -WorkMultiviewery $work
 ```
 
+## Export world actors
+
+The world model list covers the resource IDs found in the initial Midtown capture and includes known Guardian, Mid Boss and endgame Watcher assets. The exporter reads the local main game archive and stages each GLB with its texture dependencies under `combat/world-models`. Normal package staging includes this directory.
+
+```powershell
+./tools/export-world-models.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkDirectory "$work/world-models"
+cargo run --release --locked --manifest-path extractor/Cargo.toml -- audit-world native/assets/demo/broadcast.bin "$work/world-audit.json"
+```
+
+The audit reports observed resources, subclasses, instance scales and available sequence fields per network class. Resolve new resource IDs against the archive directory before adding paths to [the model list](../tools/world-models.json). Keep clip names and authored bind transforms intact. Record missing or unsupported appearances separately from exported ones.
+
 ## Export ziplines and camera collision
 
 These tools use the archives read by `map-extractor`. Its current [main function](../map-extractor/src/main.rs) contains machine-specific archive defaults. Adjust `map_vpk_path` and `pak_vpk_path` to the local game archives before building the extractor on another machine and pass explicit output paths as below.

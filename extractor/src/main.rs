@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
 mod particle_audit;
+mod world_audit;
 
 const CTRL_HASH: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
 
@@ -318,6 +319,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|mode| mode == "audit-particles") {
         return particle_audit::run(&args[2..]);
+    }
+    if args.get(1).is_some_and(|mode| mode == "audit-world") {
+        return world_audit::run(&args[2..]);
     }
     let demo_path = args.get(1).context("Usage: <demo.dem> <out.json> [sample_interval]")?;
     let out_path = args.get(2).map(String::as_str).unwrap_or("match_frames.json");
