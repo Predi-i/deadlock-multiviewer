@@ -1182,14 +1182,20 @@ fn prepare_grid_atlas(
         let bg_idx = if let Some(&idx) = gpu.mesh_bg_cache.get(&bg_key) {
             idx
         } else {
-            let (b_view, b_samp) = item
-                .base_tex
-                .and_then(|id| gpu_images.get(id))
-                .map_or((&fb_view, &fb_samp), |img| (&img.texture_view, &img.sampler));
-            let (e_view, e_samp) = item
-                .emissive_tex
-                .and_then(|id| gpu_images.get(id))
-                .map_or((&fb_view, &fb_samp), |img| (&img.texture_view, &img.sampler));
+            // A missing texture slot uses white. A requested image may still be uploading.
+            // Wait for that image so a transient fallback is never cached as its bind group.
+            let texture = |id| match id {
+                Some(id) => gpu_images
+                    .get(id)
+                    .map(|img| (&img.texture_view, &img.sampler)),
+                None => Some((&fb_view, &fb_samp)),
+            };
+            let Some((b_view, b_samp)) = texture(item.base_tex) else {
+                continue;
+            };
+            let Some((e_view, e_samp)) = texture(item.emissive_tex) else {
+                continue;
+            };
             let bone_buffer = if let Some(buf_id) = item.bone_buf {
                 let Some(gb) = gpu_buffers.get(buf_id) else {
                     continue;
