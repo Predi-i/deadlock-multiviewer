@@ -12,8 +12,13 @@ mod match_state;
 mod operator;
 mod grid_material;
 mod platform;
+mod preview_clusters;
+#[path = "../../shared/preview_clusters.rs"]
+mod preview_clusters_format;
 mod preview_map;
 mod scene;
+#[path = "../../shared/voxel_vis.rs"]
+mod voxel_vis;
 #[path = "../../shared/source2_resource.rs"]
 mod source2_resource;
 mod spatial;

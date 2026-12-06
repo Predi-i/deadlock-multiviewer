@@ -169,7 +169,11 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
                 ..default()
             }),
     )
-    .add_plugins((preview_map::PreviewMapPlugin, crate::grid_material::GridMaterialPlugin))
+    .add_plugins((
+        preview_map::PreviewMapPlugin,
+        crate::preview_clusters::PreviewClustersPlugin,
+        crate::grid_material::GridMaterialPlugin,
+    ))
     .insert_resource(ClearColor(operator::BACKGROUND))
     .insert_resource(camera_clip)
     .insert_resource(hero_stances)

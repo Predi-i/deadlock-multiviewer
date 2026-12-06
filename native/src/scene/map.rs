@@ -175,7 +175,7 @@ pub(crate) struct MidtownReady {
     spawned: bool,
     failed: bool,
     ready: bool,
-    focus_visible: bool,
+    pub(crate) focus_visible: bool,
 }
 
 fn load_city(assets: &AssetServer, path: &'static str) -> Handle<Scene> {
@@ -282,15 +282,17 @@ pub(crate) fn check_midtown(assets: Res<AssetServer>, mut map: ResMut<MidtownRea
     if map.ready || map.failed {
         return;
     }
-    let Some(scene) = &map.scene else {
-        return;
+    let scene_loaded = if let Some(scene) = &map.scene {
+        let id = scene.id();
+        map.failed = matches!(assets.get_load_state(id), Some(LoadState::Failed(_)))
+            || matches!(
+                assets.get_recursive_dependency_load_state(id),
+                Some(RecursiveDependencyLoadState::Failed(_))
+            );
+        assets.is_loaded_with_dependencies(id)
+    } else {
+        true
     };
-    let id = scene.id();
-    map.failed = matches!(assets.get_load_state(id), Some(LoadState::Failed(_)))
-        || matches!(
-            assets.get_recursive_dependency_load_state(id),
-            Some(RecursiveDependencyLoadState::Failed(_))
-        );
     map.failed |= map.atlas.as_ref().is_some_and(|atlas| {
         matches!(
             assets.get_load_state(atlas.id()),
@@ -304,7 +306,7 @@ pub(crate) fn check_midtown(assets: Res<AssetServer>, mut map: ResMut<MidtownRea
         )
     });
     map.ready = map.spawned
-        && assets.is_loaded_with_dependencies(id)
+        && scene_loaded
         && map
             .atlas
             .as_ref()
@@ -346,27 +348,51 @@ pub(super) fn spawn(commands: &mut Commands, assets: &AssetServer, director: &Di
                 },
             ));
         }
-        let scene = load_city(
-            assets,
-            if director.preview_atlas {
-                preview_map::PREVIEW_ASSET
-            } else {
-                MIDTOWN_ASSET
-            },
-        );
-        let entity = commands
-            .spawn((
-                SceneRoot(scene.clone()),
-                Visibility::Inherited,
-                MapScene {
-                    preview: director.preview_atlas,
-                    supplementary: false,
+        if director.preview_atlas
+            && let Some(atlas) = &map.atlas
+            && let Some(pages) = crate::preview_clusters::try_load_clusters(
+                commands,
+                assets,
+                &director.assets,
+                atlas,
+            )
+        {
+            map.preview_textures = pages;
+            map.spawned = true;
+            map.root = Some(
+                commands
+                    .spawn((
+                        Visibility::Inherited,
+                        MapScene {
+                            preview: true,
+                            supplementary: false,
+                        },
+                    ))
+                    .id(),
+            );
+        } else {
+            let scene = load_city(
+                assets,
+                if director.preview_atlas {
+                    preview_map::PREVIEW_ASSET
+                } else {
+                    MIDTOWN_ASSET
                 },
-            ))
-            .observe(midtown_spawned)
-            .id();
-        map.root = Some(entity);
-        map.scene = Some(scene);
+            );
+            let entity = commands
+                .spawn((
+                    SceneRoot(scene.clone()),
+                    Visibility::Inherited,
+                    MapScene {
+                        preview: director.preview_atlas,
+                        supplementary: false,
+                    },
+                ))
+                .observe(midtown_spawned)
+                .id();
+            map.root = Some(entity);
+            map.scene = Some(scene);
+        }
     }
     commands.insert_resource(map);
 }
