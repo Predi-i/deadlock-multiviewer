@@ -31,3 +31,18 @@ dotnet run --project tools/particle-reference --configuration Release -- `
 - The audit reports entity attachment bindings without pose data, fallback positions, interpolated transforms applied as individual samples, and commands whose payload is not available in the trace. The runner has no live entity poses, exact game collision, game frame lighting or official-client render passes. Unsupported operators and missing inputs need to be resolved before treating a snapshot as an appearance reference.
 
 To compare repeatability, run the same input twice and compare the `samples`. To reproduce a single tick, request that tick alone. The runner reconstructs its state from the beginning of the trace in both cases. This checks replay from the beginning and supplies a baseline for a future cached seek implementation.
+
+## Stage all observed graphs for the native renderer
+
+Use the observations file from the audit to stage graphs in a separate local asset directory. All paths refer to the archives the operator supplies.
+
+```powershell
+cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- `
+  import-particle-effects $gameArchive $observations $newImport `
+  --archive $mapArchive --archive $coreArchive --extract-all
+./tools/export-director-particles.ps1 -Viewer $viewer -GameArchive $gameArchive `
+  -AdditionalArchives @($mapArchive, $coreArchive) -Imported $newImport `
+  -WorkDirectory $workDirectory -Assets $assetDirectory -AllImported
+```
+
+`-AllImported` stages each extracted root and keeps explicit bindings for the roots already in `tools/particle-programs.json`. The native loader admits supported layers and prints rejected root diagnostics. It recognizes compatible instantaneous world-space sprite layers from the graph. Those layers activate only for a world-origin create with a recorded CP0 position. A same-tick release frees the network index and lets the burst run for its layer lifetime. Pooled draw entities are allocated only when a cue is used. Draw order, depth feathering, lifetime variation and movement use the current native approximation. Scene refraction, multiple active textures, screen-space graphs and conditional children require further renderer support.

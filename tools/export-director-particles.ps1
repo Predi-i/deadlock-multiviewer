@@ -7,15 +7,28 @@ param(
     [string]$Assets = (Join-Path $PSScriptRoot '..\native\assets'),
     [string]$Programs = (Join-Path $PSScriptRoot 'particle-programs.json'),
     [string]$MapExtractor = (Join-Path $PSScriptRoot '..\map-extractor\target\release\deadlock-map-extractor.exe'),
-    [string[]]$Sources
+    [string[]]$Sources,
+    [switch]$AllImported
 )
 
 $ErrorActionPreference = 'Stop'
-$catalog = if ($Sources) { @($Sources | Sort-Object -Unique | ForEach-Object { @{ source = $_ } }) }
-    else { Get-Content -Raw -LiteralPath $Programs | ConvertFrom-Json -AsHashtable }
+if ($Sources -and $AllImported) { throw 'Choose either -Sources or -AllImported.' }
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $Imported 'manifest.json') | ConvertFrom-Json -AsHashtable
+$recipes = if (!$Sources) { Get-Content -Raw -LiteralPath $Programs | ConvertFrom-Json -AsHashtable }
+$catalog = if ($AllImported) {
+    $bySource = @{}
+    foreach ($recipe in $recipes) { $bySource[$recipe.source] = $recipe }
+    foreach ($source in $manifest.extracted_roots) {
+        if ($bySource.ContainsKey($source)) { $bySource[$source] }
+        else { @{ source = $source } }
+    }
+} elseif ($Sources) {
+    $Sources | Sort-Object -Unique | ForEach-Object { @{ source = $_ } }
+} else { $recipes }
+if (!$catalog) { throw 'The import contains no extracted particle roots.' }
 $stage = New-Item -ItemType Directory -Path (Join-Path $WorkDirectory 'particle-stage')
 $archives = @($GameArchive) + @($AdditionalArchives)
-$assetManifest = (Get-Content -Raw -LiteralPath (Join-Path $Imported 'manifest.json') | ConvertFrom-Json -AsHashtable).assets
+$assetManifest = $manifest.assets
 $textures = @{}
 $masks = @{}
 $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -57,8 +70,22 @@ while ($pending.Count -gt 0) {
 }
 if ($textures.Count -eq 0) { throw 'No referenced particle textures were found in the imported package.' }
 foreach ($archive in ($textures.Keys | Sort-Object)) {
-    & $Viewer -i $archives[$archive] -f (($textures[$archive] | Sort-Object) -join ',') -d -o $stage.FullName -q
-    if ($LASTEXITCODE -ne 0) { throw "Unable to decode the particle textures from $($archives[$archive])." }
+    $batch = [Collections.Generic.List[string]]::new()
+    $filterLength = 0
+    $decode = {
+        & $Viewer -i $archives[$archive] -f ($batch -join ',') -d -o $stage.FullName -q
+        if ($LASTEXITCODE -ne 0) { throw "Unable to decode the particle textures from $($archives[$archive])." }
+    }
+    foreach ($texture in ($textures[$archive] | Sort-Object)) {
+        if ($filterLength + $texture.Length -gt 12000 -and $batch.Count -gt 0) {
+            & $decode
+            $batch.Clear()
+            $filterLength = 0
+        }
+        $batch.Add($texture)
+        $filterLength += $texture.Length + 1
+    }
+    if ($batch.Count) { & $decode }
 }
 if ($masks.Count -gt 0) {
     $maskList = Join-Path $WorkDirectory 'particle-mask-list.json'

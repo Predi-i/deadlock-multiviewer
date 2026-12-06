@@ -11,9 +11,8 @@ pub(super) const PARTICLE_MANAGER: u32 = 145;
 
 // Match 147950421 calls ability_life_drain as this resource creates instance
 // 84005. Its first two entity bindings match the authored beam and damage event.
-const LIFE_DRAIN_RESOURCE: u64 = crate::source2_resource::resource_id(
-    "particles/abilities/ghost/ghost_life_drain.vpcf",
-);
+const LIFE_DRAIN_RESOURCE: u64 =
+    crate::source2_resource::resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
 
 #[derive(prost::Message)]
 pub(super) struct ParticleMessage {
@@ -39,6 +38,8 @@ pub(super) struct ParticleMessage {
 pub(super) struct Create {
     #[prost(fixed64, tag = "1")]
     pub(super) resource: u64,
+    #[prost(int32, optional, tag = "2")]
+    pub(super) attach_type: Option<i32>,
     #[prost(uint32, optional, tag = "3")]
     pub(super) owner: Option<u32>,
 }
@@ -298,6 +299,7 @@ mod tests {
                     create: Some(Create {
                         resource: LIFE_DRAIN_RESOURCE,
                         owner: Some(85),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -357,6 +359,7 @@ mod tests {
                 create: Some(Create {
                     resource: 128,
                     owner: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

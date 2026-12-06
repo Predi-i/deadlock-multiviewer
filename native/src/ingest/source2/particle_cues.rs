@@ -9,6 +9,8 @@ use crate::{
     },
 };
 
+const WORLD_ORIGIN_ATTACHMENT: i32 = 8;
+
 struct Pending {
     index: u32,
     resource: u64,
@@ -56,6 +58,11 @@ impl ParticleCues {
                 let Some(&plan) = self.plans.get(&create.resource) else {
                     return;
                 };
+                if plan.trigger == FeedTrigger::World
+                    && create.attach_type != Some(WORLD_ORIGIN_ATTACHMENT)
+                {
+                    return;
+                }
                 self.pending.insert(
                     index,
                     Pending {
@@ -72,10 +79,15 @@ impl ParticleCues {
             5 => {
                 if let Some((pending, bind)) =
                     self.pending.get_mut(&index).zip(packet.bind.as_ref())
-                    && pending.plan.trigger == FeedTrigger::GunShot
                     && bind.point == 0
                 {
-                    pending.owner = bind.handle.or(pending.owner);
+                    match pending.plan.trigger {
+                        FeedTrigger::GunShot => pending.owner = bind.handle.or(pending.owner),
+                        FeedTrigger::World => {
+                            self.pending.remove(&index);
+                        }
+                        _ => {}
+                    }
                 }
             }
             7 => {
@@ -95,12 +107,16 @@ impl ParticleCues {
             27 => {
                 if let Some((pending, transform)) =
                     self.pending.get_mut(&index).zip(packet.transform.as_ref())
-                    && let Some(points) = match pending.plan.trigger {
-                        FeedTrigger::Rope(points) => Some(points),
-                        FeedTrigger::WorldBurst => Some([0, 1]),
+                    && let Some(slot) = match pending.plan.trigger {
+                        FeedTrigger::Rope(points) => {
+                            points.iter().position(|&point| point == transform.point)
+                        }
+                        FeedTrigger::WorldBurst => {
+                            [0, 1].iter().position(|&point| point == transform.point)
+                        }
+                        FeedTrigger::World => (transform.point == 0).then_some(0),
                         FeedTrigger::GunShot => None,
                     }
-                    && let Some(slot) = points.iter().position(|&point| point == transform.point)
                     && let Some(position) = transform.position
                 {
                     let position = [position.x(), position.y(), position.z()];
@@ -150,6 +166,12 @@ impl ParticleCues {
                     }
                     Placement::WorldBurst { origin, radius }
                 }
+                FeedTrigger::World => {
+                    let Some(origin) = pending.points[0] else {
+                        return;
+                    };
+                    Placement::World { origin }
+                }
                 FeedTrigger::GunShot => {
                     let Some(shooter) = pending.owner.and_then(entity_index) else {
                         return;
@@ -191,5 +213,86 @@ impl ParticleCues {
 
     pub(super) fn snapshot(&self) -> Vec<ParticleCue> {
         self.active.iter().map(|(cue, _)| *cue).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::source2::particles::{Bind, ControlPointTransform, Create};
+    use haste::valveprotos::common::CMsgVector;
+
+    #[test]
+    fn world_sprites_use_the_recorded_origin_and_survive_release() {
+        let mut cues = ParticleCues::new(BTreeMap::from([(
+            1,
+            Plan {
+                trigger: FeedTrigger::World,
+                ticks: 8,
+            },
+        )]));
+        let packet = |kind| {
+            let mut packet = ParticleMessage::default();
+            packet.index = Some(12);
+            packet.kind = kind;
+            packet
+        };
+        let create = |attach_type| {
+            let mut packet = packet(0);
+            packet.create = Some(Create {
+                resource: 1,
+                attach_type,
+                ..Default::default()
+            });
+            packet
+        };
+        let point = |point: i32, x: f32| {
+            let mut packet = packet(27);
+            packet.transform = Some(ControlPointTransform {
+                point,
+                position: Some(CMsgVector {
+                    x: Some(x),
+                    y: Some(30.),
+                    ..Default::default()
+                }),
+            });
+            packet
+        };
+        let release = packet(9);
+
+        // An entity attachment and a world effect with only a parameter CP produce no sprite.
+        cues.apply(9, &create(Some(2)));
+        cues.apply(9, &point(0, -1.));
+        cues.apply(9, &release);
+        cues.apply(9, &create(Some(WORLD_ORIGIN_ATTACHMENT)));
+        cues.apply(9, &point(1, -2.));
+        cues.apply(9, &release);
+        cues.finish_tick(9);
+        assert!(cues.snapshot().is_empty());
+
+        let mut bind = Bind::default();
+        bind.handle = Some(20);
+        let mut rebind = packet(5);
+        rebind.bind = Some(bind);
+        cues.apply(10, &create(Some(WORLD_ORIGIN_ATTACHMENT)));
+        cues.apply(10, &point(0, -3.));
+        cues.apply(10, &rebind);
+        cues.apply(10, &release);
+        cues.finish_tick(10);
+        assert!(cues.snapshot().is_empty());
+
+        for (tick, x) in [(11, 42.), (12, 44.)] {
+            cues.apply(tick, &create(Some(WORLD_ORIGIN_ATTACHMENT)));
+            cues.apply(tick, &point(0, x));
+            cues.apply(tick, &release);
+            cues.finish_tick(tick);
+        }
+        let snapshot = cues.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        for (cue, x) in snapshot.iter().zip([42., 44.]) {
+            assert!(matches!(cue.placement, Placement::World { origin } if origin == [x, 30., 0.]));
+        }
+        cues.finish_tick(20);
+        assert!(cues.snapshot().is_empty());
     }
 }

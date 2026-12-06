@@ -1,3 +1,5 @@
+mod world;
+
 use crate::{TICKS_PER_SECOND, source2_resource::resource_id};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -14,6 +16,7 @@ pub(crate) type FeedPlans = BTreeMap<u64, Plan>;
 pub(crate) enum FeedTrigger {
     Rope([i32; 2]),
     GunShot,
+    World,
     WorldBurst,
 }
 
@@ -29,6 +32,7 @@ pub(crate) enum Trigger {
     Points,
     GunShot,
     Link,
+    World,
     WorldBurst,
 }
 
@@ -188,25 +192,22 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
     };
     let root = read(&entry.source)?;
     let points = path_points(&root);
-    let trigger = entry
-        .trigger
-        .or_else(|| {
-            if points.is_some()
-                && ops(&root, "m_Renderers")
-                    .iter()
-                    .any(|op| op["_class"] == "C_OP_RenderRopes")
-            {
-                Some(Trigger::Points)
-            } else if ops(&root, "m_Renderers")
+    let trigger = entry.trigger.unwrap_or_else(|| {
+        if points.is_some()
+            && ops(&root, "m_Renderers")
                 .iter()
-                .any(|op| op["_class"] == "C_OP_RenderTrails")
-            {
-                Some(Trigger::GunShot)
-            } else {
-                None
-            }
-        })
-        .context("No supported replay anchor for this root")?;
+                .any(|op| op["_class"] == "C_OP_RenderRopes")
+        {
+            Trigger::Points
+        } else if ops(&root, "m_Renderers")
+            .iter()
+            .any(|op| op["_class"] == "C_OP_RenderTrails")
+        {
+            Trigger::GunShot
+        } else {
+            Trigger::World
+        }
+    });
     let mut pending = VecDeque::from([(entry.source.clone(), 0., root, true)]);
     let mut visited = BTreeSet::new();
     let mut layers = Vec::new();
@@ -215,20 +216,40 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
         if !visited.insert(path.clone()) {
             continue;
         }
+        if trigger == Trigger::World
+            && (data["m_bScreenSpaceEffect"] == true
+                || enabled_ops(&data, "m_PreEmissionOperators")
+                    .next()
+                    .is_some())
+        {
+            unsupported.insert(format!(
+                "{path}: requires a screen or control-point evaluator"
+            ));
+            continue;
+        }
         let path_binding = path_points(&data);
         let point_burst = ops(&data, "m_Initializers")
             .iter()
             .any(|op| op["_class"] == "C_INIT_CreateWithinSphereTransform");
+        let world_sprite = trigger == Trigger::World && world::supports_world_sprite(&data);
         for (index, renderer) in ops(&data, "m_Renderers").iter().enumerate() {
             let class = renderer["_class"].as_str().unwrap_or("unknown renderer");
+            if renderer["m_bDisableOperator"] == true {
+                continue;
+            }
             if renderer["m_bOnlyRenderInEffectsBloomPass"] == true {
                 unsupported.insert(format!("{path}#{index}: bloom pass"));
+                continue;
+            }
+            if trigger == Trigger::World && renderer["m_bRefract"] == true {
+                unsupported.insert(format!("{path}#{index}: scene refraction"));
                 continue;
             }
             let shape = match (trigger, class) {
                 (Trigger::Points, "C_OP_RenderRopes") if path_binding == points => Shape::Rope,
                 (Trigger::Link, "C_OP_RenderRopes") if path_binding.is_some() => Shape::Rope,
                 (Trigger::GunShot, "C_OP_RenderTrails") if root => Shape::Trail,
+                (Trigger::World, "C_OP_RenderSprites") if world_sprite => Shape::Sprite,
                 (Trigger::GunShot | Trigger::WorldBurst, "C_OP_RenderSprites") if point_burst => {
                     Shape::Sprite
                 }
@@ -260,8 +281,11 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                 > 1
             {
                 unsupported.insert(format!("{path}#{index}: secondary texture inputs"));
+                if trigger == Trigger::World {
+                    continue;
+                }
             }
-            match compile_layer(package, &data, renderer, shape, texture) {
+            match compile_layer(package, &data, renderer, shape, texture, world_sprite) {
                 Ok(mut layer) => {
                     layer.delay = delay;
                     layer.additive = additive;
@@ -277,6 +301,13 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                 continue;
             }
             if let Some(name) = child["m_ChildRef"].as_str() {
+                if trigger == Trigger::World
+                    && (child["m_bEndCap"] == true
+                        || child["m_nGroupID"].as_i64().unwrap_or(0) != 0)
+                {
+                    unsupported.insert(format!("{name}: gated child"));
+                    continue;
+                }
                 if visited.contains(name) {
                     continue;
                 }
@@ -313,6 +344,10 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
             trigger: FeedTrigger::GunShot,
             ticks,
         }),
+        Trigger::World => Some(Plan {
+            trigger: FeedTrigger::World,
+            ticks,
+        }),
         Trigger::WorldBurst => Some(Plan {
             trigger: FeedTrigger::WorldBurst,
             ticks,
@@ -326,12 +361,14 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
         unsupported,
     })
 }
+
 fn compile_layer(
     package: &Path,
     data: &Value,
     renderer: &Value,
     shape: Shape,
     texture: &str,
+    world_sprite: bool,
 ) -> Result<Layer> {
     ensure!(
         resource_path(texture, ".vtex"),
@@ -470,6 +507,12 @@ fn compile_layer(
             Knot::linear(1., 0.),
         ];
     }
+    if world_sprite && alpha_curve.is_empty() {
+        alpha_curve = world::alpha_curve(
+            operators,
+            float_init(7).map_or(1., |input| number(input, 1.)),
+        );
+    }
     let mut scale_curve = curve(0);
     if scale_curve.is_empty()
         && let Some(growth) = operators
@@ -538,6 +581,12 @@ fn knots(provider: &Value) -> Vec<Knot> {
 
 fn ops<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn enabled_ops<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    ops(value, key)
+        .iter()
+        .filter(|op| op["m_bDisableOperator"] != true)
 }
 
 fn rgb(value: &Value) -> Option<[u8; 3]> {
