@@ -22,7 +22,7 @@ pub(crate) fn run_particle_report() -> Option<anyhow::Result<()>> {
         let catalog = crate::content::particle_programs::Catalog::load(assets)?;
         catalog.write_report(std::path::Path::new(&report))?;
         if let Some(runtime) = runtime {
-            catalog.write_runtime_catalog(assets, std::path::Path::new(&runtime))?;
+            catalog.write_runtime_catalog(std::path::Path::new(&runtime))?;
         }
         Ok(())
     })())

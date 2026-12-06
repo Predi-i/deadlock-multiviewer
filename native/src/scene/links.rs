@@ -37,10 +37,8 @@ pub(super) fn spawn(
         crate::source2_resource::resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
     let imported = director
         .particle_catalog
-        .0
-        .get(&captured)
-        .filter(|program| program.trigger == crate::content::particle_programs::Trigger::Link)
-        .map(|program| program.layers.as_slice());
+        .program(captured)
+        .filter(|program| program.trigger == crate::content::particle_programs::Trigger::Link);
     let legacy_gradient = [life_drain::TARGET_COLOR, life_drain::SOURCE_COLOR];
     let mut art = Vec::new();
     let mut spawn_layer =
@@ -79,8 +77,8 @@ pub(super) fn spawn(
             }
             art.push(DrainLayer { glow, width });
         };
-    if let Some(layers) = imported {
-        for layer in layers {
+    if let Some(program) = imported {
+        for layer in &program.layers {
             spawn_layer(
                 &layer.textures[0][0],
                 &layer.gradient,

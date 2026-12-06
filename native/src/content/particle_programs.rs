@@ -1,14 +1,16 @@
+mod catalog;
 mod control_points;
 mod rope;
 mod streaming;
 mod texture_inputs;
 mod world;
 
+pub(crate) use catalog::Catalog;
 pub(crate) use control_points::{ControlWrite, PointTransform};
 pub(crate) use rope::RopeProfile;
 pub(crate) use streaming::{Emission, StreamLayer, StreamPlans, StreamShape};
 
-use crate::{TICKS_PER_SECOND, source2_resource::resource_id};
+use crate::TICKS_PER_SECOND;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +27,7 @@ pub(crate) type CuePlans = BTreeMap<u64, Plan>;
 pub(crate) struct FeedPlans {
     pub(crate) cues: CuePlans,
     pub(crate) streams: StreamPlans,
+    pub(crate) catalog: Option<Catalog>,
 }
 
 impl<const N: usize> From<[(u64, Plan); N]> for FeedPlans {
@@ -121,84 +124,9 @@ pub(crate) struct Layer {
 pub(crate) struct Program {
     pub(crate) trigger: Trigger,
     pub(crate) layers: Vec<Layer>,
-    plan: Option<Plan>,
-    streams: Vec<StreamLayer>,
+    pub(crate) plan: Option<Plan>,
+    pub(crate) streams: Arc<[StreamLayer]>,
     unsupported: BTreeSet<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct Catalog(pub(crate) BTreeMap<u64, Program>);
-
-impl Catalog {
-    pub(crate) fn load(assets: &Path) -> Result<Self> {
-        let package = assets.join(PACK);
-        let file = package.join("catalog.json");
-        if !file.is_file() {
-            return Ok(Self::default());
-        }
-        let entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(file)?)?;
-        let mut programs = BTreeMap::new();
-        for entry in entries {
-            ensure!(
-                resource_path(&entry.source, ".vpcf"),
-                "Invalid particle source {}",
-                entry.source
-            );
-            let id = resource_id(&entry.source);
-            ensure!(
-                !programs.contains_key(&id),
-                "Duplicate particle program {}",
-                entry.source
-            );
-            match compile(&package, &entry) {
-                Ok(program) => {
-                    programs.insert(id, program);
-                }
-                Err(error) => eprintln!("Particle {}: {error:#}", entry.source),
-            }
-        }
-        Ok(Self(programs))
-    }
-
-    pub(crate) fn plans(&self) -> FeedPlans {
-        FeedPlans {
-            cues: self
-                .0
-                .iter()
-                .filter_map(|(&id, program)| Some((id, program.plan?)))
-                .collect(),
-            streams: self
-                .0
-                .iter()
-                .filter(|(_, program)| !program.streams.is_empty())
-                .map(|(&id, program)| (id, program.streams.clone().into()))
-                .collect(),
-        }
-    }
-
-    pub(crate) fn write_report(&self, path: &Path) -> Result<()> {
-        use serde_json::json;
-        let report: BTreeMap<_, _> = self.0.iter().map(|(id, program)| {
-            let layers: Vec<_> = program.layers.iter().map(|layer| json!({
-                "shape": match layer.shape { Shape::Rope => "rope", Shape::Trail => "trail", Shape::Sprite => "sprite" },
-                "radius_inches": layer.radius, "seconds": layer.seconds, "delay": layer.delay,
-                "additive": layer.additive, "uv": layer.uv, "source_texture": layer.textures[0][0],
-                "max_screen_size": layer.max_screen_size, "size_fade": layer.size_fade, "tint_stops": layer.gradient,
-            })).collect();
-            (format!("{id:016x}"), json!({"layers": layers, "unsupported": program.unsupported}))
-        }).collect();
-        let file = std::fs::File::create_new(path)?;
-        serde_json::to_writer_pretty(file, &report)?;
-        Ok(())
-    }
-
-    pub(crate) fn write_runtime_catalog(&self, assets: &Path, output: &Path) -> Result<()> {
-        let input = assets.join(PACK).join("catalog.json");
-        let mut entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(input)?)?;
-        entries.retain(|entry| self.0.contains_key(&resource_id(&entry.source)));
-        serde_json::to_writer_pretty(std::fs::File::create_new(output)?, &entries)?;
-        Ok(())
-    }
 }
 
 fn path_points(data: &Value) -> Option<[i32; 2]> {
@@ -235,7 +163,7 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
         );
         Ok(data)
     };
-    let root = read(&entry.source)?;
+    let root = Arc::new(read(&entry.source)?);
     let points = path_points(&root);
     let trigger = entry.trigger.unwrap_or_else(|| {
         if points.is_some()
@@ -253,21 +181,21 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
             Trigger::World
         }
     });
+    let mut definitions = BTreeMap::from([(entry.source.clone(), root.clone())]);
     let mut pending = VecDeque::from([(
         entry.source.clone(),
         0.,
         root,
         true,
         Arc::<[ControlWrite]>::from([]),
+        Vec::<String>::new(),
     )]);
-    let mut visited = BTreeSet::new();
     let mut layers = Vec::new();
     let mut streams = Vec::new();
     let mut unsupported = BTreeSet::new();
-    while let Some((path, delay, data, root, inherited_writes)) = pending.pop_front() {
-        if !visited.insert(path.clone()) {
-            continue;
-        }
+    while let Some((path, delay, data, root, inherited_writes, mut ancestors)) = pending.pop_front()
+    {
+        ancestors.push(path.clone());
         if trigger == Trigger::World && data["m_bScreenSpaceEffect"] == true {
             unsupported.insert(format!("{path}: screen-space effect"));
             continue;
@@ -390,16 +318,26 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
                     unsupported.insert(format!("{name}: gated child"));
                     continue;
                 }
-                if visited.contains(name) {
+                if ancestors.iter().any(|ancestor| ancestor == name) {
+                    unsupported.insert(format!("{path}: cyclic child {name}"));
                     continue;
                 }
-                match read(name) {
+                let definition = match definitions.get(name) {
+                    Some(data) => Ok(data.clone()),
+                    None => read(name).map(|data| {
+                        let data = Arc::new(data);
+                        definitions.insert(name.to_owned(), data.clone());
+                        data
+                    }),
+                };
+                match definition {
                     Ok(data) => pending.push_back((
                         name.to_owned(),
                         delay + number(&child["m_flDelay"], 0.).max(0.),
                         data,
                         false,
                         writes.clone(),
+                        ancestors.clone(),
                     )),
                     Err(error) => {
                         unsupported.insert(format!("{name}: {error:#}"));
@@ -441,7 +379,7 @@ fn compile(package: &Path, entry: &Entry) -> Result<Program> {
         trigger,
         layers,
         plan,
-        streams,
+        streams: streams.into(),
         unsupported,
     })
 }

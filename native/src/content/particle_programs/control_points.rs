@@ -1,4 +1,5 @@
 mod expressions;
+mod scalar_expression;
 
 use bevy::math::{Quat, Vec3};
 use serde_json::Value;
@@ -9,6 +10,7 @@ use super::{
     streaming::{literal, point, vector},
 };
 use expressions::VectorExpression;
+use scalar_expression::ScalarExpression;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PointTransform {
@@ -156,6 +158,7 @@ enum Operation {
         value: Vector,
     },
     Expression(VectorExpression),
+    ScalarComponent(ScalarExpression),
 }
 
 impl ControlWrite {
@@ -183,13 +186,22 @@ impl ControlWrite {
         if self.once {
             *once = position;
         }
-        points[usize::from(self.output)].position = position;
+        if position.is_some() || !matches!(self.operation, Operation::ScalarComponent(_)) {
+            points[usize::from(self.output)].position = position;
+        }
     }
 
     fn position(self, sample: &Sample<'_>) -> Option<Vec3> {
         let (input, value) = match self.operation {
             Operation::Position { input, value } => (input, value),
             Operation::Expression(expr) => return expr.evaluate(sample),
+            Operation::ScalarComponent(expr) => {
+                let mut position = sample.points[usize::from(self.output)]
+                    .position
+                    .unwrap_or_default();
+                position[expr.axis] = expr.evaluate(sample)?;
+                return Some(position);
+            }
         };
         let value = value.get(sample, 0)?;
         let Some((cp, oriented)) = input else {
@@ -224,6 +236,7 @@ pub(super) fn compile(
         let compile_op = match class {
             "C_OP_SetSingleControlPointPosition" => compile_single,
             "C_OP_SetControlPointToVectorExpression" => compile_expression,
+            "C_OP_SetControlPointFieldToScalarExpression" => compile_scalar_expression,
             _ => return Err(format!("unsupported pre-emission operator {class}")),
         };
         if op
@@ -268,6 +281,15 @@ fn compile_expression(op: &Value, starts_at: f32) -> Option<ControlWrite> {
         operation: Operation::Expression(VectorExpression::read(op)?),
         starts_at,
         once: op["m_bRunOnce"] == true,
+    })
+}
+
+fn compile_scalar_expression(op: &Value, starts_at: f32) -> Option<ControlWrite> {
+    Some(ControlWrite {
+        output: point(op["m_nOutputCP"].as_i64().unwrap_or(2))?,
+        operation: Operation::ScalarComponent(ScalarExpression::read(op)?),
+        starts_at,
+        once: false,
     })
 }
 
@@ -333,5 +355,30 @@ mod tests {
             seed: 0,
         };
         assert_eq!(Scalar::read(&authored).unwrap().get(&sample, 0), Some(500.));
+    }
+
+    #[test]
+    fn scalar_expression_uses_system_age_and_recorded_component_without_overwriting_other_axes() {
+        let graph = json!({"m_PreEmissionOperators": [{
+            "_class": "C_OP_SetControlPointFieldToScalarExpression",
+            "m_nExpression": "SCALAR_EXPRESSION_DIVIDE", "m_nOutputCP": 13,
+            "m_flInput1": {"m_nType": "PF_TYPE_COLLECTION_AGE"},
+            "m_flInput2": {"m_nType": "PF_TYPE_CONTROL_POINT_COMPONENT",
+                "m_nControlPoint": 2, "m_nVectorComponent": 1}
+        }]});
+        let starts_at = 4.;
+        let writes = compile(&graph, starts_at, Arc::from([])).unwrap();
+        let mut points = [PointTransform::default(); 64];
+        points[13].position = Some(Vec3::new(0., 5., 6.));
+        let mut once = None;
+        let elapsed = starts_at + 2. * TICKS_PER_SECOND as f32;
+        writes[0].apply(elapsed, 0, &mut points, &mut once);
+        assert_eq!(points[13].position, Some(Vec3::new(0., 5., 6.)));
+        points[2].position = Some(Vec3::new(379.8425, 8., 0.));
+        writes[0].apply(elapsed, 0, &mut points, &mut once);
+        assert_eq!(points[13].position, Some(Vec3::new(0.25, 5., 6.)));
+        points[2].position = Some(Vec3::new(379.8425, 4., 0.));
+        writes[0].apply(elapsed, 0, &mut points, &mut once);
+        assert_eq!(points[13].position, Some(Vec3::new(0.5, 5., 6.)));
     }
 }

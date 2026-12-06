@@ -4,7 +4,10 @@ mod points;
 mod tests;
 
 use bevy::math::{Quat, Vec3};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use self::{
     layer::LayerState,
@@ -12,7 +15,7 @@ use self::{
 };
 use super::{entities::entity_index, particles::ParticleMessage};
 use crate::{
-    content::particle_programs::{PointTransform, StreamPlans},
+    content::particle_programs::{PointTransform, StreamLayer, StreamPlans},
     match_state::particles::ParticleCue,
 };
 
@@ -91,6 +94,10 @@ impl ParticleStreams {
             plans,
             ..Self::default()
         }
+    }
+
+    pub(super) fn add_plan(&mut self, resource: u64, plan: Arc<[StreamLayer]>) {
+        self.plans.insert(resource, plan);
     }
 
     pub(super) fn apply(&mut self, tick: i32, packet: &ParticleMessage) {

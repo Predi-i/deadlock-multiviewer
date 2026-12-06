@@ -32,6 +32,7 @@ struct GunShot {
 #[derive(Default)]
 pub(super) struct ParticleCues {
     plans: CuePlans,
+    capture_shots: bool,
     pending: BTreeMap<u32, Pending>,
     released: Vec<Pending>,
     shots: Vec<GunShot>,
@@ -39,11 +40,17 @@ pub(super) struct ParticleCues {
 }
 
 impl ParticleCues {
-    pub(super) fn new(plans: CuePlans) -> Self {
+    pub(super) fn new(plans: CuePlans, deferred_programs: bool) -> Self {
         Self {
+            capture_shots: deferred_programs || !plans.is_empty(),
             plans,
             ..Self::default()
         }
+    }
+
+    pub(super) fn add_plan(&mut self, resource: u64, plan: Plan) {
+        self.capture_shots |= plan.trigger == FeedTrigger::GunShot;
+        self.plans.insert(resource, plan);
     }
 
     pub(super) fn apply(&mut self, tick: i32, packet: &ParticleMessage) {
@@ -130,7 +137,7 @@ impl ParticleCues {
     }
 
     pub(super) fn shot(&mut self, shot: &Effect) {
-        if !self.plans.is_empty()
+        if self.capture_shots
             && shot.kind == EffectKind::Shot
             && let Some(shooter) = shot.shot.shooter
         {
@@ -220,17 +227,66 @@ impl ParticleCues {
 mod tests {
     use super::*;
     use crate::ingest::source2::particles::{Bind, ControlPointTransform, Create};
+    use crate::match_state::ShotDetails;
     use haste::valveprotos::common::CMsgVector;
 
     #[test]
-    fn world_sprites_use_the_recorded_origin_and_survive_release() {
-        let mut cues = ParticleCues::new(BTreeMap::from([(
+    fn a_deferred_muzzle_keeps_the_shot_before_its_first_particle_create() {
+        let mut cues = ParticleCues::new(CuePlans::new(), true);
+        let origin = [14., 25., 36.];
+        let angles = [5., 30.];
+        cues.shot(&Effect {
+            tick: 20,
+            kind: EffectKind::Shot,
+            team: 2,
+            slot: Some(12),
+            target_slot: None,
+            amount: 0,
+            position: origin,
+            angles,
+            ability_name: None,
+            shot: ShotDetails {
+                shooter: Some(81),
+                ..Default::default()
+            },
+        });
+        cues.add_plan(
             1,
             Plan {
-                trigger: FeedTrigger::World,
+                trigger: FeedTrigger::GunShot,
                 ticks: 8,
             },
-        )]));
+        );
+        cues.apply(
+            20,
+            &ParticleMessage {
+                index: Some(12),
+                kind: 0,
+                create: Some(Create {
+                    resource: 1,
+                    owner: Some(81),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        cues.finish_tick(20);
+        assert!(matches!(cues.snapshot().as_slice(), [cue]
+            if matches!(cue.placement, Placement::Shot { origin: at, angles: aim } if at == origin && aim == angles)));
+    }
+
+    #[test]
+    fn world_sprites_use_the_recorded_origin_and_survive_release() {
+        let mut cues = ParticleCues::new(
+            BTreeMap::from([(
+                1,
+                Plan {
+                    trigger: FeedTrigger::World,
+                    ticks: 8,
+                },
+            )]),
+            false,
+        );
         let packet = |kind| {
             let mut packet = ParticleMessage::default();
             packet.index = Some(12);

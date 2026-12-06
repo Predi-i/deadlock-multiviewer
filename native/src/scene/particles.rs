@@ -120,7 +120,7 @@ fn prepare(
 ) {
     let mut prepare = |id| {
         if let std::collections::btree_map::Entry::Vacant(entry) = pools.0.entry(id)
-            && let Some(program) = director.particle_catalog.0.get(&id)
+            && let Some(program) = director.particle_catalog.program(id)
             && program.trigger != Trigger::Link
         {
             entry.insert(

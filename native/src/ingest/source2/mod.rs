@@ -18,7 +18,7 @@ use self::{
 };
 use super::{Message, SAMPLE_INTERVAL, send};
 use crate::{
-    content::particle_programs::FeedPlans,
+    content::particle_programs::{Catalog, FeedPlans},
     match_state::{
         Effect, Frame, Objective, ObjectiveKind,
         world_effects::{WorldEffect, WorldEffectKind},
@@ -32,7 +32,7 @@ use haste::{
 use particles::{PARTICLE_MANAGER, ParticleLinks};
 use prost::Message as _;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -77,6 +77,8 @@ pub(super) struct MatchVisitor {
     particle_links: ParticleLinks,
     particle_cues: particle_cues::ParticleCues,
     particle_streams: particle_streams::ParticleStreams,
+    particle_catalog: Option<Catalog>,
+    resolved_particles: HashSet<u64>,
     essence_bombs: essence_bomb::EssenceBombs,
     last_tick: Option<i32>,
 }
@@ -91,10 +93,27 @@ impl MatchVisitor {
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
             particle_links: ParticleLinks::default(),
-            particle_cues: particle_cues::ParticleCues::new(plans.cues),
+            particle_cues: particle_cues::ParticleCues::new(plans.cues, plans.catalog.is_some()),
             particle_streams: particle_streams::ParticleStreams::new(plans.streams),
+            particle_catalog: plans.catalog,
+            resolved_particles: HashSet::new(),
             essence_bombs: essence_bomb::EssenceBombs::default(),
             last_tick: None,
+        }
+    }
+
+    fn resolve_particle(&mut self, resource: u64) {
+        if let Some(catalog) = &self.particle_catalog
+            && self.resolved_particles.insert(resource)
+            && let Some(program) = catalog.program(resource)
+        {
+            if let Some(plan) = program.plan {
+                self.particle_cues.add_plan(resource, plan);
+            }
+            if !program.streams.is_empty() {
+                self.particle_streams
+                    .add_plan(resource, program.streams.clone());
+            }
         }
     }
 }
@@ -130,6 +149,11 @@ impl Visitor for MatchVisitor {
         let tick = ctx.tick();
         if kind == PARTICLE_MANAGER {
             if let Ok(packet) = particles::ParticleMessage::decode(data) {
+                if packet.kind == 0
+                    && let Some(create) = &packet.create
+                {
+                    self.resolve_particle(create.resource);
+                }
                 self.essence_bombs.apply(tick, &packet);
                 self.particle_cues.apply(tick, &packet);
                 self.particle_streams.apply(tick, &packet);

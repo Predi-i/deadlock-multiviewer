@@ -324,7 +324,8 @@ mod tests {
         }
         let catalog = Catalog::load(&assets).unwrap();
         let muzzle = resource_id("particles/weapon_fx/bull/bull_muzzle_flash.vpcf");
-        let layers = &catalog.0[&muzzle].layers;
+        let program = catalog.program(muzzle).unwrap();
+        let layers = &program.layers;
         for texture in ["/sparks/", "/smoke1/", "/glows/"] {
             assert!(layers.iter().any(|layer| {
                 layer
