@@ -18,6 +18,11 @@ fn angle_diff_deg(target: f32, current: f32) -> f32 {
     (target - current + 180.).rem_euclid(360.) - 180.
 }
 
+fn pose_elapsed(previous: Option<f64>, clock: f64) -> Option<f32> {
+    let seconds = (clock - previous?) / TICKS_PER_SECOND;
+    (0. ..=0.25).contains(&seconds).then_some(seconds as f32)
+}
+
 pub(super) fn animate(
     mut commands: Commands,
     director: Res<Director>,
@@ -42,9 +47,9 @@ pub(super) fn animate(
     mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
-    let dt = time.delta_secs().clamp(0.0001, 0.1);
     let mut targets = Vec::with_capacity(5);
     for (root, parent, mut motion, mut root_transform, visibility, has_scene) in &mut instances {
+        motion.cable_blend = 0.;
         let Ok((actor, actor_transform, actor_vis)) = actors.get(parent.parent()) else {
             continue;
         };
@@ -151,24 +156,27 @@ pub(super) fn animate(
             continue;
         }
         let clock = director.timeline.clock;
-        let step = motion
-            .pose_clock
-            .replace(clock)
-            .map_or(0., |then| (clock - then) / TICKS_PER_SECOND);
-        if !(0. ..=0.25).contains(&step) {
+        let step = pose_elapsed(motion.pose_clock.replace(clock), clock);
+        if step == Some(0.) {
+            player.pause_all();
+            continue;
+        }
+        if step.is_none() {
             motion.pose_blend.clear(&mut player);
             motion.weapon_blend.clear(&mut player);
+            motion.gait = Gait::Idle;
             motion.stride_phase = 0.;
-            motion.velocity = actor.velocity;
         }
-        let clock_rate = if (0. ..=0.25).contains(&step) && time.delta_secs() > 0. {
-            step as f32 / time.delta_secs()
+        let elapsed = step.unwrap_or(0.);
+        let smoothing = |rate: f32| step.map_or(1., |dt| 1. - (-rate * dt).exp());
+        let clock_rate = if time.delta_secs() > 0. {
+            elapsed / time.delta_secs()
         } else {
             0.
         };
 
         let position = actor_transform.translation;
-        motion.velocity = motion.velocity.lerp(actor.velocity, 1. - (-18. * dt).exp());
+        motion.velocity = motion.velocity.lerp(actor.velocity, smoothing(18.));
         let ground_velocity = motion.velocity.with_y(0.);
         let speed = ground_velocity.length();
         let forward = actor_transform.rotation * Vec3::Z;
@@ -259,7 +267,7 @@ pub(super) fn animate(
                     forward,
                     crouched: flags.ducked,
                     sprinting: flags.sprinting,
-                    elapsed: step.clamp(0., 0.1) as f32,
+                    elapsed,
                 },
                 &mut targets,
             );
@@ -305,8 +313,9 @@ pub(super) fn animate(
         let fade = if full_body { 24. } else { 15. };
         motion
             .pose_blend
-            .update(&mut player, &targets, 1. - (-fade * dt).exp(), clock_rate);
+            .update(&mut player, &targets, smoothing(fade), clock_rate);
         motion.gait = wanted;
+        motion.cable_blend = smoothing(20.);
         motion.cable_grip = if wanted.is_zipline() {
             contact.map(|point| actor_transform.rotation.inverse() * (point - position))
         } else {
@@ -343,7 +352,7 @@ pub(super) fn animate(
             weapon_pose,
             target_pitch,
             playback::shot_age(clock, playback),
-            dt,
+            smoothing(24.),
             clock_rate,
         ) {
             0.
@@ -356,8 +365,7 @@ pub(super) fn animate(
                 wanted,
                 Gait::Death | Gait::Stun | Gait::Zipline | Gait::ZiplineBoosted | Gait::Slide
             );
-        motion.aim_weight +=
-            (f32::from(apply_procedural) - motion.aim_weight) * (1. - (-18. * dt).exp());
+        motion.aim_weight += (f32::from(apply_procedural) - motion.aim_weight) * smoothing(18.);
 
         let missing_direction = !stride_active
             && !present[wanted as usize]
@@ -424,7 +432,7 @@ pub(super) fn animate(
                 (fwd_lean, strafe_bank, 0.0)
             }
         };
-        let blend = 1. - (-16. * dt).exp();
+        let blend = smoothing(16.);
         let yaw_delta = (target_motion_yaw - motion.motion_yaw + std::f32::consts::PI)
             .rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
@@ -455,7 +463,7 @@ fn drive_additive(
     weapon_pose: bool,
     pitch: f32,
     shot: Option<f32>,
-    dt: f32,
+    alpha: f32,
     clock_rate: f32,
 ) -> bool {
     let stance = match gait {
@@ -512,6 +520,20 @@ fn drive_additive(
             sample: Sample::At(time),
         });
     }
-    blend.update(player, &poses, 1. - (-24. * dt).exp(), clock_rate);
+    blend.update(player, &poses, alpha, clock_rate);
     aim_pose
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pose_time_stays_still_at_the_same_tick_and_keeps_late_frames() {
+        assert_eq!(pose_elapsed(Some(112100.), 112100.), Some(0.));
+        assert_eq!(pose_elapsed(Some(112100.), 112112.), Some(0.1875));
+        assert_eq!(pose_elapsed(Some(112100.), 112099.), None);
+        assert_eq!(pose_elapsed(Some(112100.), 112117.), None);
+        assert_eq!(pose_elapsed(None, 112100.), None);
+    }
 }

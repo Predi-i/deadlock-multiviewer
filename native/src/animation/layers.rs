@@ -72,7 +72,6 @@ pub(super) fn restore_aim_layer(
 }
 
 pub(super) fn apply_aim_layer(
-    time: Res<Time>,
     mut motions: Query<(Entity, &mut Motion, &Visibility)>,
     mut transforms: Query<&mut Transform>,
 ) {
@@ -101,9 +100,7 @@ pub(super) fn apply_aim_layer(
                     .map(|wrist| (contact - wrist).clamp_length_max(0.45))
             })
             .unwrap_or_default();
-        motion.cable_offset = motion
-            .cable_offset
-            .lerp(target, 1. - (-20. * time.delta_secs()).exp());
+        motion.cable_offset = motion.cable_offset.lerp(target, motion.cable_blend);
         if let Ok(mut transform) = transforms.get_mut(root) {
             transform.translation = Vec3::Y * motion.pose_height + motion.cable_offset;
         }
