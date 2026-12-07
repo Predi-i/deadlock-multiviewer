@@ -322,6 +322,7 @@ pub(in crate::ingest) fn player_state(
         body_yaw,
         hp,
         max_hp,
+        animation: Default::default(),
         flags: PlayerFlags {
             alive,
             on_ground,

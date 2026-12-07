@@ -50,6 +50,10 @@ impl Gait {
                 | Self::CrouchRight
         )
     }
+
+    pub(super) fn is_air_dash(self) -> bool {
+        matches!(self, Self::DashAirForward | Self::DashAirBack | Self::DashAirLeft | Self::DashAirRight)
+    }
 }
 
 pub(super) fn directional_gait(

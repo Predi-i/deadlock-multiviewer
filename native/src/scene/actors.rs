@@ -282,8 +282,7 @@ pub(crate) fn update_actors(
         if let Some(mut pose) = actor_pose {
             pose.flags.ziplining &= pose.flags.alive && tracks.near_cable(pose.position);
             let [eye_pitch, eye_yaw] = pose.eye_angles;
-            let body_offset = (pose.body_yaw - eye_yaw + 180.).rem_euclid(360.) - 180.;
-            let body_yaw = eye_yaw + body_offset.clamp(-28., 28.);
+            let body_yaw = pose.body_yaw;
             let body_fwd =
                 if pose.flags.ziplining && pose.velocity.with_y(0.).length_squared() > 0.5 {
                     pose.velocity.with_y(0.).normalize()

@@ -107,7 +107,7 @@ pub(super) fn apply_aim_layer(
         if let Ok(mut transform) = transforms.get_mut(root) {
             transform.translation = Vec3::Y * motion.pose_height + motion.cable_offset;
         }
-        if motion.rig.is_none() || motion.aim_bones.is_empty() {
+        if motion.rig.is_none() || motion.aim_bones.is_empty() || motion.authored_action {
             continue;
         }
         if matches!(

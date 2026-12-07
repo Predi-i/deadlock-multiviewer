@@ -1,6 +1,7 @@
 mod clips;
 mod gait;
 mod layers;
+mod playback;
 mod update;
 
 use self::gait::Gait;
@@ -43,6 +44,9 @@ pub(crate) struct Motion {
     gait: Gait,
     rig: Option<Entity>,
     melee_tick: Option<i32>,
+    playback_tick: Option<i32>,
+    playback_duration: f32,
+    authored_action: bool,
     aim_bones: Vec<AimBoneChain>,
     muzzle: Option<Entity>,
     pose_joints: [Option<Entity>; 4],
@@ -66,6 +70,9 @@ impl Motion {
             gait: Gait::Idle,
             rig: None,
             melee_tick: None,
+            playback_tick: None,
+            playback_duration: 0.,
+            authored_action: false,
             aim_bones: Vec::new(),
             muzzle: None,
             pose_joints: [None; 4],

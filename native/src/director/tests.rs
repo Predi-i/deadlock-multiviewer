@@ -7,6 +7,7 @@ use super::*;
 fn players() -> Vec<Player> {
     (1..=12)
         .map(|slot| Player {
+            animation: Default::default(),
             slot,
             team: if slot < 7 { 2 } else { 3 },
             hero: u32::from(slot),

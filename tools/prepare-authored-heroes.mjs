@@ -2,6 +2,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { attachHeroSockets } from './hero-attachments.mjs';
 
 const args = process.argv.slice(2);
 let lodDir = null;
@@ -22,6 +23,9 @@ const require = createRequire(join(resolve(dependencies), 'package.json'));
 const { mat4, quat, vec3 } = require('gl-matrix');
 const sharp = require('sharp');
 const { MeshoptSimplifier } = await import(pathToFileURL(require.resolve('meshoptimizer/simplifier')));
+const heroActions = JSON.parse(await readFile(new URL('./hero-action-clips.json', import.meta.url), 'utf8'));
+const isWeaponPoseBone = (name = '') =>
+  /^(?:spine(?:_[0-9]+|[0-9]+)?|clavicle_[lr]|arm_(?:upper|lower)_[lr]|hand_[lr]|neck(?:_[0-9]+|[0-9]+)?|head)$/i.test(name);
 await MeshoptSimplifier.ready;
 await mkdir(destination, { recursive: true });
 if (lodDir) await mkdir(lodDir, { recursive: true });
@@ -74,6 +78,39 @@ const clipNames = {
   death: ['death_01', 'death_static_1', 'death_generic', 'death_in_air', 'death_running_2', 'death_idle_01',
     'knockdown_large_intro', 'knockdown_large_start', 'knockdown_large', 'knockdown_large_loop', 'knockdown_large_loop_on_ground'],
 };
+
+const readyClips = {
+  sprint: ['primary_sprint_n', 'weapon_sprint_n', 'out_of_combat_run_n', 'sprint_n'],
+  jump: ['jump_ground', 'primary_jump', 'jump_start'],
+  rise: ['in_air_loop_up', 'jump_upwards_loop', 'in_air_loop_apex'],
+  fall: ['in_air_loop_down', 'jump_downwards_loop', 'in_air_loop_apex'],
+  land: ['land_from_jump', 'land_light', 'land_n', 'land'],
+  reload_idle: ['reload_idle', 'reload_stand_idle', 'primary_stand_reload'],
+  reload_run: ['reload_run', 'primary_run_reload'],
+  reload_crouch: ['reload_crouch_idle', 'primary_crouch_reload'],
+  reload_air: ['reload_in_air', 'reload_air'],
+};
+
+const additiveClips = {
+  shoot_idle: ['shoot_idle', 'idle_shoot', 'shoot_idle_r', 'shoot_idle_l', 'shoot_idle_additive'],
+  shoot_run: ['shoot_run', 'shoot_run_r', 'shoot_run_l', 'shoot_run_additive'],
+  shoot_crouch: ['shoot_crouch_idle', 'shoot_crouch'],
+  shoot_air: ['shoot_in_air', 'shoot_air'],
+  aim_idle: ['aim_weapon_idle', 'aim_idle'],
+  aim_idle_up: ['aim_weapon_idle_up', 'aim_idle_up'],
+  aim_idle_down: ['aim_weapon_idle_down', 'aim_idle_down'],
+  aim_run: ['aim_weapon_run', 'aim_run'],
+  aim_run_up: ['aim_weapon_run_up', 'aim_run_up'],
+  aim_run_down: ['aim_weapon_run_down', 'aim_run_down'],
+  aim_crouch: ['aim_weapon_crouch', 'aim_weapon_crouch_idle', 'aim_crouch'],
+  aim_crouch_up: ['aim_weapon_crouch_up', 'aim_weapon_crouch_idle_up', 'aim_crouch_up'],
+  aim_crouch_down: ['aim_weapon_crouch_down', 'aim_weapon_crouch_idle_down', 'aim_crouch_down'],
+};
+
+const diagonalClips = Object.fromEntries(['ne', 'nw', 'se', 'sw'].flatMap((direction) => [
+  [`run_${direction}`, ['primary_run', 'weapon_run', 'item_run', 'run', 'out_of_combat_run'].map((name) => `${name}_${direction}`)],
+  [`crouch_${direction}`, ['weapon_crouch_run', 'item_crouch_run', 'primary_crouch_walk', 'weapon_crouch_run_cartoony'].map((name) => `${name}_${direction}`)],
+]));
 
 function anchorCloth(nodes) {
   const parents = new Map(nodes.flatMap((node, id) => (node.children ?? []).map((child) => [child, id])));
@@ -137,7 +174,7 @@ function defaultMeshes(data, meshes) {
   return visible;
 }
 
-async function prepare(file, data, { lod = false } = {}) {
+async function prepare(file, data, { lod = false, actions = {} } = {}) {
   const jsonLength = file.readUInt32LE(12);
   const doc = JSON.parse(file.toString('utf8', 20, 20 + jsonLength));
   const binary = file.subarray(28 + jsonLength);
@@ -260,7 +297,7 @@ async function prepare(file, data, { lod = false } = {}) {
     const action = state === 'death' || state === 'melee';
     const removeTravel = duration > 0 && Math.hypot(dx, dz) >= 0.30
       && (action || Math.hypot(w0[0], w0[2]) <= 0.25);
-    const moving = /^(forward|back|left|right|crouch_(forward|back|left|right)|zipline|wall_|dash_|air)/.test(state);
+    const moving = /^(forward|back|left|right|crouch_(forward|back|left|right|[ns][ew])|run_|sprint|zipline|wall_|dash_|air)/.test(state);
     if (!removeTravel && !moving) return null;
     const output = Buffer.alloc(count * 12);
     for (let i = 0; i < count; ++i) {
@@ -541,7 +578,8 @@ async function prepare(file, data, { lod = false } = {}) {
   const clipsByName = new Map();
   for (const clip of originalClips) {
     const name = clip.name.split('/').at(-1).toLowerCase();
-    if (!clipsByName.has(name)) clipsByName.set(name, clip);
+    if (!clipsByName.has(name)) clipsByName.set(name, []);
+    clipsByName.get(name).push(clip);
   }
   const prefix = originalNodes[0].name.toLowerCase();
   // Apply travel correction above the entire rig so separately animated props follow the body.
@@ -552,8 +590,23 @@ async function prepare(file, data, { lod = false } = {}) {
     input: addAccessor(Buffer.alloc(4), 5126, 'SCALAR', 1, { min: [0], max: [0] }),
     output: addAccessor(Buffer.alloc(12), 5126, 'VEC3', 1),
   };
-  doc.animations = Object.entries(clipNames).flatMap(([state, choices]) => {
-    const candidates = choices.map((name) => clipsByName.get(name) ?? clipsByName.get(`${prefix}_${name}`)).filter(Boolean);
+  const roles = [
+    ...Object.entries(clipNames),
+    ...Object.entries(readyClips),
+    ...Object.entries(diagonalClips),
+    ...Object.entries(additiveClips).map(([name, choices]) => [`add/${name}`, choices]),
+    ...Object.entries(actions).flatMap(([slot, { ability, ...phases }]) =>
+      Object.entries(phases).map(([phase, choices]) => [`action/${slot}/${ability}/${phase}`, choices])),
+  ];
+  doc.animations = roles.flatMap(([state, choices]) => {
+    const additive = state.startsWith('add/');
+    const preferGraphClip = state.includes('/');
+    const candidates = choices.flatMap((name) => {
+      const matches = [...(clipsByName.get(name) ?? []), ...(clipsByName.get(`${prefix}_${name}`) ?? [])]
+        .filter((clip) => Boolean(clip.extras?.additive) === additive && !clip.extras?.additive_composed);
+      if (preferGraphClip) matches.sort((a, b) => Number(b.name.includes('/')) - Number(a.name.includes('/')));
+      return matches;
+    });
     const clip = state === 'death' ? candidates.find(endsOnGround) ?? candidates[0] : candidates[0];
     if (!clip) return [];
     used.add(state);
@@ -583,20 +636,27 @@ async function prepare(file, data, { lod = false } = {}) {
       // The replay owns world translation. Keep the root's basis rotation from the
       // clip because external Source clips express the pelvis in that local basis.
       const root = target.name?.toLowerCase() === 'root_motion';
+      // These controls require the game's pose graph and IK. In VRF 21.2 some
+      // root-space delta tracks also contain a full basis change and bind offset.
+      // Layer only local rotations on the deforming upper-body chain we can evaluate.
+      if (additive && (c.target.path !== 'rotation' || !isWeaponPoseBone(target.name))) continue;
       if (root && c.target.path === 'translation') continue;
       const parent = nodeParents.get(c.target.node);
       const underRootMotion = parent != null && doc.nodes[parent]?.name?.toLowerCase() === 'root_motion';
       const isPelvis = c.target.path === 'translation' && target.name === 'pelvis'
         && (sceneRoots.includes(parent) || underRootMotion);
-      if (isPelvis) actorOffset = inPlaceOffset(s, underRootMotion ? rootBasis : null, state);
+      if (isPelvis && !additive) actorOffset = inPlaceOffset(s, underRootMotion ? rootBasis : null, state);
       const sampler = samplers.push({
         ...s, input: copyAccessor(s.input),
         output: copyAccessor(s.output),
       }) - 1;
       channels.push({ ...c, sampler });
     }
-    const sampler = samplers.push(actorOffset ?? zeroOffset) - 1;
-    channels.push({ sampler, target: { node: actorRoot, path: 'translation' } });
+    if (!channels.length) return [];
+    if (!additive) {
+      const sampler = samplers.push(actorOffset ?? zeroOffset) - 1;
+      channels.push({ sampler, target: { node: actorRoot, path: 'translation' } });
+    }
     return [{ name: state, channels, samplers }];
   });
   if (lod) {
@@ -654,6 +714,7 @@ async function prepare(file, data, { lod = false } = {}) {
       delete img.uri;
     }
   }
+  attachHeroSockets(doc, data);
   doc.buffers = [{ byteLength: length }];
   const gltf = Buffer.from(JSON.stringify(doc));
   const jsonPadding = Buffer.alloc((4 - gltf.length % 4) % 4, 0x20);
@@ -690,13 +751,13 @@ for (const name of (await readdir(source)).filter((name) =>
     ]);
     const { output, stats } = lodOnly
       ? { output: null, stats: { clips: [], stance: {} } }
-      : await prepare(file, data, { lod: false });
+      : await prepare(file, data, { lod: false, actions: heroActions[heroId] });
     if (!lodOnly) {
       await writeFile(join(destination, name), output);
       stances[heroId] = stats.stance;
     }
     if (lodDir) {
-      const lodRes = await prepare(file, data, { lod: true });
+      const lodRes = await prepare(file, data, { lod: true, actions: heroActions[heroId] });
       await writeFile(join(lodDir, name), lodRes.output);
       stats.lodTriangles = lodRes.stats.triangles;
       if (lodOnly) stats.clips = lodRes.stats.clips;

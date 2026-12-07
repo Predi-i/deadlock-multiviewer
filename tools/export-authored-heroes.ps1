@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)] [string]$GameArchive,
     [Parameter(Mandatory)] [string]$WorkDirectory,
     [string]$ModelList = (Join-Path $PSScriptRoot '..\web\data\heroes_models.json'),
-    [int[]]$HeroIds
+    [int[]]$HeroIds,
+    [switch]$AllAnimations
 )
 
 $ErrorActionPreference = 'Stop'
@@ -80,10 +81,15 @@ $result = $rows | ForEach-Object -Parallel {
     $modelName = [IO.Path]::GetFileNameWithoutExtension($path)
     $withPrefix = $clipNames | ForEach-Object { "${modelName}_$_" }
     $filter = ($clipNames + $withPrefix) -join ','
-    & $using:tool -i $using:archive -f $path -o $target --gltf_export_format glb --gltf_textures_adapt --gltf_animation_list $filter -q *> $log
+    [string[]]$animationArgs = if ($using:AllAnimations) {
+        @('--gltf_export_animations')
+    } else {
+        @('--gltf_animation_list', $filter)
+    }
+    & $using:tool -i $using:archive -f $path -o $target --gltf_export_format glb --gltf_textures_adapt @animationArgs -q *> $log
     $exitCode = $LASTEXITCODE
     if ($exitCode -eq 0 -and (Test-Path -LiteralPath $target)) {
-        & $using:tool -i $using:archive -f $path --block DATA |
+        & $using:tool -i $using:archive -f $path --block 'DATA,MDAT' |
             Set-Content -Encoding utf8 -LiteralPath (Join-Path $using:groups "$id.txt")
         $exitCode = $LASTEXITCODE
     } else {

@@ -1,3 +1,4 @@
+mod animation;
 pub(super) mod entities;
 mod essence_bomb;
 pub(super) mod events;
@@ -29,6 +30,7 @@ use haste::{
     demostream::CmdHeader,
     entities::{DeltaHeader, Entity},
     parser::{Context, Visitor},
+    valveprotos::deadlock::CCitadelUserMessageDamage,
 };
 use particles::{PARTICLE_MANAGER, ParticleLinks};
 use prost::Message as _;
@@ -76,6 +78,7 @@ pub(super) struct MatchVisitor {
     pawn_slots: HashMap<i32, (u8, u8)>,
     pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
+    ability_contacts: HashSet<i32>,
     particle_links: ParticleLinks,
     particle_cues: particle_cues::ParticleCues,
     particle_streams: particle_streams::ParticleStreams,
@@ -94,6 +97,7 @@ impl MatchVisitor {
             pawn_slots: HashMap::new(),
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
+            ability_contacts: HashSet::new(),
             particle_links: ParticleLinks::default(),
             particle_cues: particle_cues::ParticleCues::new(plans.cues, plans.catalog.is_some()),
             particle_streams: particle_streams::ParticleStreams::new(plans.streams),
@@ -175,7 +179,16 @@ impl Visitor for MatchVisitor {
                 })
             }
             IMPORTANT_ABILITY_USED => ability_effect(ctx, tick, data, &self.pawn_slots),
-            DAMAGE_MSG => damage_effect(tick, data, &self.pawn_slots),
+            DAMAGE_MSG => CCitadelUserMessageDamage::decode(data).ok().and_then(|damage| {
+                if damage.damage() > 0
+                    && let Some(victim) = damage.entindex_victim.and_then(|id| entity_index(id as u32))
+                    && self.pawn_slots.contains_key(&victim)
+                    && let Some(ability) = damage.entindex_ability.and_then(|id| entity_index(id as u32))
+                {
+                    self.ability_contacts.insert(ability);
+                }
+                damage_effect(tick, &damage, &self.pawn_slots)
+            }),
             HERO_KILLED_MSG => kill_effect(ctx, tick, data, &self.pawn_slots),
             MELEE_HIT_MSG => melee_effect(ctx, tick, data, &self.pawn_slots),
             _ => None,
@@ -225,12 +238,14 @@ impl Visitor for MatchVisitor {
             else {
                 continue;
             };
-            if let Some(player) = player_state(controller, pawn, tick) {
+            if let Some(mut player) = player_state(controller, pawn, tick) {
+                player.animation = animation::pawn_animation(entities, pawn, &self.ability_contacts);
                 self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
                 self.pawn_handles.insert(handle, player.slot);
                 players.push(player);
             }
         }
+        self.ability_contacts.clear();
         players.sort_unstable_by_key(|player| player.slot);
         let mut objectives = Vec::new();
         let mut projectiles = Vec::new();

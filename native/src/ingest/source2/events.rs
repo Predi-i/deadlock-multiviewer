@@ -167,10 +167,9 @@ pub(in crate::ingest) fn ability_effect(
 
 pub(in crate::ingest) fn damage_effect(
     tick: i32,
-    data: &[u8],
+    dmg: &CCitadelUserMessageDamage,
     pawn_slots: &HashMap<i32, (u8, u8)>,
 ) -> Option<Effect> {
-    let dmg = CCitadelUserMessageDamage::decode(data).ok()?;
     let amount = dmg.damage.unwrap_or(0);
     if amount <= 0 {
         return None;

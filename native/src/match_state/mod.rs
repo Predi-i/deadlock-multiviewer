@@ -1,3 +1,4 @@
+pub(crate) mod animation;
 pub(crate) mod links;
 pub(crate) mod particles;
 pub(crate) mod pose;
@@ -66,6 +67,7 @@ pub struct Player {
     pub hp: i32,
     pub max_hp: i32,
     pub flags: PlayerFlags,
+    pub(crate) animation: animation::PawnAnimation,
 }
 
 impl Player {

@@ -32,13 +32,13 @@ node tools/prepare-director-preview-map.mjs "$work/grid-dds/midtown.gltf" "$work
 Use the compatible Source 2 Viewer CLI and the local main game archive. The successful hero export used Source 2 Viewer 21.2. The map viewer can also be supplied if it supports the same CLI flags and model version.
 
 ```powershell
-./tools/export-authored-heroes.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkMultiviewery $work
+./tools/export-authored-heroes.ps1 -Viewer $heroViewer -GameArchive $gameArchive -WorkDirectory $work -AllAnimations
 node tools/prepare-authored-heroes.mjs "$work/hero-exports" native/assets/heroes "$work/node-deps" "$work/groups" --lod native/assets/heroes-lod --stances native/assets/hero-stances.json
 ```
 
-[The export script](../tools/export-authored-heroes.ps1) matches the [hero ID and model path list](../web/data/heroes_models.json) to model resources actually present in the archive and skips the generic test model. It exports GLB geometry, selected game animation clips and a DATA dump of each model's authored mesh groups. The presence of a model in the lookup table alone does not establish that it is available in every game build.
+[The export script](../tools/export-authored-heroes.ps1) matches the [hero ID and model path list](../web/data/heroes_models.json) to model resources present in the archive and skips the generic test model. `-AllAnimations` includes the authored ability phases, directional movement and weapon poses used by the viewer. The `DATA` and `MDAT` dumps supply mesh groups and model attachment transforms.
 
-[Hero preparation](../tools/prepare-authored-heroes.mjs) reads the authored default mesh group using a 64-bit mask, keeps the intended visible geometry and separates geometry into skin palettes within the GPU joint limit. It normalizes the strongest four influences as needed, retains compatible bind pose and animation tracks, and embeds resized original textures. Output is `<hero-id>.glb`; optional additional arguments after the group directory select individual hero IDs for targeted iteration. The verified build had **50 hero GLBs**. The app maps their IDs to display labels through [hero-names.json](../native/assets/hero-names.json). Re-export changed hero IDs after game updates and check a representative motion clip as well as standing poses.
+[Hero preparation](../tools/prepare-authored-heroes.mjs) reads the authored default mesh group using a 64-bit mask, keeps the intended visible geometry and separates geometry into skin palettes within the GPU joint limit. It normalizes the strongest four influences as needed, retains compatible bind pose and animation tracks, and embeds resized original textures. Both model variants include the `idol`, `carry` and `ability_apply` attachments under the authored bones. Output is `<hero-id>.glb`. Optional additional arguments after the group directory select individual hero IDs for targeted iteration. The verified build had **50 hero GLBs** in each variant. Re-export changed hero IDs after game updates and run `node --test tools/hero-animation-assets.test.mjs tools/hero-dash-assets.test.mjs`.
 
 ## Combat textures and names
 

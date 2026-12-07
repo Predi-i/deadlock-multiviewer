@@ -1,3 +1,4 @@
+use super::animation::{AbilityPlayback, AnimationPlayback};
 use super::links::EffectLink;
 use super::particles::ParticleCue;
 use super::projectiles::Projectile;
@@ -30,6 +31,7 @@ pub(crate) struct Timeline {
     pub(crate) world_effects: Vec<WorldEffect>,
     deaths: [Option<Death>; SLOT_COUNT],
     pub(crate) last_melee: [Option<i32>; SLOT_COUNT],
+    pub(crate) animation: [AnimationPlayback; SLOT_COUNT],
     pub(crate) ult_glow: [f32; SLOT_COUNT],
     pending_effects: VecDeque<Effect>,
     effects: Vec<Effect>,
@@ -53,6 +55,7 @@ impl Timeline {
             world_effects: Vec::new(),
             deaths: std::array::from_fn(|_| None),
             last_melee: [None; SLOT_COUNT],
+            animation: std::array::from_fn(|_| AnimationPlayback::default()),
             ult_glow: [0.; SLOT_COUNT],
             pending_effects: VecDeque::new(),
             effects: Vec::new(),
@@ -74,6 +77,7 @@ impl Timeline {
         self.world_effects.clear();
         self.deaths.fill_with(|| None);
         self.last_melee.fill(None);
+        self.animation.fill_with(AnimationPlayback::default);
         self.ult_glow.fill(0.);
         self.pending_effects.clear();
         self.effects.clear();
@@ -146,6 +150,7 @@ impl Timeline {
                     self.shown.fill(None);
                     self.deaths.fill_with(|| None);
                     self.last_melee.fill(None);
+                    self.animation.fill_with(AnimationPlayback::default);
                 } else {
                     self.clock += delta_seconds * TICKS_PER_SECOND;
                 }
@@ -238,6 +243,39 @@ impl Timeline {
                 .filter(|current| current.same_player(player));
             if !player.alive() || current.is_none_or(|current| !current.alive()) {
                 self.last_melee[index] = None;
+                self.animation[index] = AnimationPlayback::default();
+            }
+            if player.alive() {
+                let playback = &mut self.animation[index];
+                let previous = current.filter(|old| old.alive());
+                for (slot, (ability, action)) in player
+                    .animation
+                    .abilities
+                    .iter()
+                    .zip(&mut playback.abilities)
+                    .enumerate()
+                {
+                    *action = ability.and_then(|sample| {
+                        AbilityPlayback::update(
+                            previous.and_then(|old| old.animation.abilities[slot]),
+                            sample,
+                            *action,
+                            frame.tick,
+                            player.flags.on_ground,
+                        )
+                    });
+                }
+                if player.animation.reloading {
+                    playback.reload_tick.get_or_insert(frame.tick);
+                } else {
+                    playback.reload_tick = None;
+                }
+                if !player.flags.on_ground {
+                    playback.airborne_tick.get_or_insert(frame.tick);
+                    playback.landed_tick = None;
+                } else if playback.airborne_tick.take().is_some() {
+                    playback.landed_tick = Some(frame.tick);
+                }
             }
             if player.alive()
                 && player.flags.melee
@@ -262,6 +300,22 @@ impl Timeline {
             next[index] = Some(player.clone());
         }
         for effect in &frame.effects {
+            if let Some(playback) = effect
+                .slot
+                .and_then(|slot| slot.checked_sub(1))
+                .map(usize::from)
+                .filter(|&index| next.get(index).is_some_and(|p| p.as_ref().is_some_and(Player::alive)))
+                .and_then(|index| self.animation.get_mut(index))
+            {
+                if effect.kind == EffectKind::Shot {
+                    playback.shot_tick = Some(effect.tick);
+                }
+                if matches!(effect.kind, EffectKind::Ability | EffectKind::Ultimate)
+                    && let Some(name) = &effect.ability_name
+                {
+                    playback.last_cast = Some((effect.tick, name.clone()));
+                }
+            }
             if effect.kind == EffectKind::Shot {
                 self.pending_effects.push_back(effect.clone());
             }
@@ -272,6 +326,11 @@ impl Timeline {
                     .and_then(|slot| self.ult_glow.get_mut(usize::from(slot)))
             {
                 *glow = 1.6;
+            }
+        }
+        for (pose, player) in self.animation.iter_mut().zip(&next) {
+            if player.is_none() {
+                *pose = AnimationPlayback::default();
             }
         }
         self.roster_valid = frame.players.len() == SLOT_COUNT

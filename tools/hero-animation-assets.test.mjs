@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, readSync } from 'node:fs';
+import test from 'node:test';
+import { attachHeroSockets } from './hero-attachments.mjs';
+
+const assets = new URL('../native/assets/', import.meta.url);
+const authored = JSON.parse(readFileSync(new URL('./hero-action-clips.json', import.meta.url), 'utf8'));
+
+function modelJson(path) {
+  const file = openSync(path, 'r');
+  try {
+    const header = Buffer.alloc(20);
+    assert.equal(readSync(file, header), header.length);
+    assert.equal(header.readUInt32LE(0), 0x46546c67);
+    const json = Buffer.alloc(header.readUInt32LE(12));
+    assert.equal(readSync(file, json), json.length);
+    return JSON.parse(json);
+  } finally {
+    closeSync(file);
+  }
+}
+
+const animations = (model) => new Map(model.animations.map((clip) => [
+  clip.name,
+  clip.channels.map(({ target }) => ({ bone: model.nodes[target.node].name, path: target.path })),
+]));
+
+const attachments = (model) => ['idol', 'carry', 'ability_apply'].map((name) => {
+  const index = model.nodes.findIndex((node) => node.name === `attachment_${name}`);
+  const parent = model.nodes.find((node) => node.children?.includes(index));
+  assert.ok(parent, `missing parent for ${name}`);
+  return { ...model.nodes[index], parent: parent.name };
+});
+
+test('expanded hero clips and attachments match between Grid and detailed models', {
+  skip: !existsSync(new URL('heroes/', assets)) && 'requires the locally exported hero assets',
+}, () => {
+  const heroes = readdirSync(new URL('heroes/', assets)).filter((name) => /^\d+\.glb$/.test(name));
+  assert.ok(heroes.length > 0);
+  for (const name of heroes) {
+    const detailedModel = modelJson(new URL(`heroes/${name}`, assets));
+    const gridModel = modelJson(new URL(`heroes-lod/${name}`, assets));
+    const detailed = animations(detailedModel);
+    const grid = animations(gridModel);
+    assert.deepEqual(grid, detailed, `${name} Grid clips`);
+    assert.deepEqual(attachments(gridModel), attachments(detailedModel), `${name} Grid attachments`);
+    const abilityClips = [...detailed].filter(([key]) => key.startsWith('action/'));
+    const hero = name.replace('.glb', '');
+    const expected = Object.entries(authored[hero] ?? {}).flatMap(([slot, phases]) =>
+      Object.keys(phases).filter((phase) => phase !== 'ability').map((phase) =>
+        `action/${slot}/${phases.ability}/${phase}`));
+    assert.deepEqual(abilityClips.map(([key]) => key).sort(), expected.sort(), name);
+    for (const [key, targets] of detailed) {
+      if (key.startsWith('add/')) {
+        assert.ok(targets.every(({ bone, path }) => path === 'rotation'
+          && !/(?:^root_motion$|^pelvis$|IKTARGET)/i.test(bone)), `${name} ${key}`);
+      }
+    }
+  }
+});
+
+test('model attachments preserve the authored parent and local transform', () => {
+  const model = { nodes: [{ name: 'pelvis' }, { name: 'spine_2' }] };
+  attachHeroSockets(model, `
+    key = "idol"
+    value =
+    {
+      m_influenceNames = [ "spine_2", "", "" ]
+      m_vInfluenceRotations = [ [ 0.5, 0.5, 0.5, 0.5 ], [ 0, 0, 0, 1 ] ]
+      m_vInfluenceOffsets = [ [ 10, -20, 0 ], [ 0, 0, 0 ] ]
+      m_bInfluenceRootTransform = [ false, false, false ]
+      m_nInfluences = 1
+    }
+  `);
+  assert.deepEqual(model.nodes[1].children, [2]);
+  assert.deepEqual(model.nodes[2], {
+    name: 'attachment_idol',
+    translation: [0.254, -0.508, 0],
+    rotation: [0.5, 0.5, 0.5, 0.5],
+  });
+});

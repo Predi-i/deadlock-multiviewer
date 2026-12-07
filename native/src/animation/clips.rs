@@ -1,3 +1,4 @@
+use crate::match_state::animation::SIGNATURE_SLOTS;
 use bevy::{gltf::Gltf, prelude::*};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path};
@@ -64,6 +65,26 @@ pub(super) struct AnimationSet {
     pub(super) indices: [AnimationNodeIndex; CLIPS.len()],
     pub(super) clips: [Handle<AnimationClip>; CLIPS.len()],
     pub(super) present: [bool; CLIPS.len()],
+    pub(super) actions: [Option<ActionClips>; SIGNATURE_SLOTS],
+    pub(super) extras: HashMap<Box<str>, Clip>,
+    pub(super) additive: HashMap<Box<str>, Clip>,
+}
+
+#[derive(Clone)]
+pub(super) struct Clip {
+    pub(super) node: AnimationNodeIndex,
+    handle: Handle<AnimationClip>,
+}
+
+impl Clip {
+    pub(super) fn duration(&self, clips: &Assets<AnimationClip>) -> f32 {
+        clips.get(&self.handle).map_or(0., AnimationClip::duration)
+    }
+}
+
+pub(super) struct ActionClips {
+    pub(super) ability: Box<str>,
+    pub(super) phases: HashMap<Box<str>, Clip>,
 }
 
 impl AnimationSet {
@@ -117,12 +138,82 @@ impl AnimationSet {
                 _ => idle.clone(),
             }
         });
-        let (graph, indices) = AnimationGraph::from_clips(clips.iter().cloned());
+        let mut graph = AnimationGraph::new();
+        let composed = graph.add_additive_blend(1., graph.root);
+        let mut anims: Vec<_> = model.named_animations.iter().collect();
+        anims.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let mut additive = HashMap::new();
+        // Bevy combines children by ascending index and left-multiplies each
+        // rotation. Put weapon deltas and aim before the base pose.
+        for prefix in ["add/shoot_", "add/aim_"] {
+            let parent = if prefix == "add/aim_" {
+                graph.add_blend(1., composed)
+            } else {
+                composed
+            };
+            for &(name, clip) in &anims {
+                if name.starts_with(prefix) {
+                    let node = graph.add_clip(clip.clone(), 1., parent);
+                    additive.insert(
+                        name["add/".len()..].into(),
+                        Clip {
+                            node,
+                            handle: clip.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let base = graph.add_blend(1., composed);
+        let indices = std::array::from_fn(|index| graph.add_clip(clips[index].clone(), 1., base));
+        let mut actions = std::array::from_fn(|_| None);
+        let mut extras = HashMap::new();
+        for (name, handle) in anims {
+            if let Some(action) = name.strip_prefix("action/") {
+                let mut parts = action.split('/');
+                let (Some(slot), Some(ability), Some(phase)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Some(slot) = slot
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|slot| actions.get_mut(slot))
+                else {
+                    continue;
+                };
+                let action = slot.get_or_insert_with(|| ActionClips {
+                    ability: ability.into(),
+                    phases: HashMap::new(),
+                });
+                let node = graph.add_clip(handle.clone(), 1., base);
+                action.phases.insert(
+                    phase.into(),
+                    Clip {
+                        node,
+                        handle: handle.clone(),
+                    },
+                );
+            } else if !name.starts_with("add/") && !CLIPS.contains(&name.as_ref()) {
+                let node = graph.add_clip(handle.clone(), 1., base);
+                extras.insert(
+                    name.as_ref().into(),
+                    Clip {
+                        node,
+                        handle: handle.clone(),
+                    },
+                );
+            }
+        }
         Some(Self {
             graph: graphs.add(graph),
-            indices: indices.try_into().ok()?,
+            indices,
             clips,
             present,
+            actions,
+            extras,
+            additive,
         })
     }
 }

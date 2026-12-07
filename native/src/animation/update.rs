@@ -3,6 +3,7 @@ use super::{
     clips::{AnimationSet, HeroStances},
     gait::{Gait, air_dash_gait, directional_gait, wall_gait},
     layers::{find_aim_bones, parents_to_root},
+    playback,
 };
 use crate::{TICKS_PER_SECOND, director::Director, scene::actors::Actor, ziplines::Tracks};
 use bevy::{
@@ -59,6 +60,8 @@ pub(super) fn animate(
             motion.rig = None;
             motion.gait = Gait::Idle;
             motion.pose_joints = [None; 4];
+            motion.playback_tick = None;
+            motion.playback_duration = 0.;
         }
         if motion.rig.is_none() {
             let Some(animation_root) = children
@@ -161,6 +164,7 @@ pub(super) fn animate(
 
         let locomotion =
             directional_gait(ground_velocity, speed, forward, motion.gait, flags.ducked);
+        let legacy = set.actions.iter().all(Option::is_none);
         let wanted = if !flags.alive {
             Gait::Death
         } else if riding_zip {
@@ -171,7 +175,8 @@ pub(super) fn animate(
             }
         } else if flags.stunned && present[Gait::Stun as usize] {
             Gait::Stun
-        } else if (flags.ult_active || director.timeline.ult_glow[actor.slot] > 0.4)
+        } else if legacy
+            && (flags.ult_active || director.timeline.ult_glow[actor.slot] > 0.4)
             && present[Gait::Ult as usize]
         {
             Gait::Ult
@@ -181,7 +186,7 @@ pub(super) fn animate(
             Gait::Slide
         } else if flags.wall_sliding {
             wall_gait(ground_velocity, forward)
-        } else if (flags.channeling || flags.casting) && present[Gait::Cast as usize] {
+        } else if legacy && (flags.channeling || flags.casting) && present[Gait::Cast as usize] {
             Gait::Cast
         } else if flags.air_dashing {
             air_dash_gait(ground_velocity, forward)
@@ -193,23 +198,79 @@ pub(super) fn animate(
             locomotion
         };
 
-        let node = indices[wanted as usize];
+        let playback = &director.timeline.animation[actor.slot];
+        let timed = director.timeline.shown[actor.slot]
+            .as_ref()
+            .and_then(|player| {
+                playback::select(
+                    set,
+                    &clips,
+                    wanted,
+                    player,
+                    playback,
+                    flags.on_ground,
+                    speed,
+                    director.timeline.clock,
+                )
+            });
+        let movement = if wanted == Gait::Air {
+            set.extras.get(if actor.velocity.y > 0.6 {
+                "rise"
+            } else {
+                "fall"
+            })
+        } else if wanted == Gait::Forward && flags.sprinting {
+            set.extras.get("sprint")
+        } else if wanted.is_stride() {
+            let along = ground_velocity.dot(forward);
+            let sideways = ground_velocity.dot(forward.cross(Vec3::Y));
+            let ratio = along.abs() / sideways.abs().max(0.001);
+            if (0.50..=2.0).contains(&ratio) {
+                let direction = match (along >= 0., sideways >= 0.) {
+                    (true, true) => "ne",
+                    (true, false) => "nw",
+                    (false, true) => "se",
+                    (false, false) => "sw",
+                };
+                let prefix = if flags.ducked { "crouch" } else { "run" };
+                set.extras.get(format!("{prefix}_{direction}").as_str())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let node = timed.map_or_else(
+            || movement.map_or(indices[wanted as usize], |clip| clip.node),
+            |pose| pose.node,
+        );
+        motion.authored_action =
+            timed.is_some_and(|pose| pose.action) || matches!(wanted, Gait::Cast | Gait::Ult);
         motion.cable_grip = if wanted.is_zipline() {
             contact.map(|point| actor_transform.rotation.inverse() * (point - position))
         } else {
             None
         };
         let melee_tick = melee.map(|(tick, _)| tick);
-        if wanted != motion.gait || (wanted == Gait::Melee && motion.melee_tick != melee_tick) {
-            let stride_time = (motion.gait.is_stride() && wanted.is_stride())
-                .then(|| {
-                    let old_duration = duration(motion.gait);
-                    let current = player.animation(indices[motion.gait as usize])?;
-                    (old_duration > 0.)
-                        .then(|| current.seek_time() / old_duration * duration(wanted))
-                })
-                .flatten();
+        let playback_tick = timed.map(|pose| pose.tick);
+        let old_node = transitions.get_main_animation();
+        let new_duration = movement.map_or_else(|| duration(wanted), |clip| clip.duration(&clips));
+        if old_node != Some(node)
+            || playback_tick != motion.playback_tick
+            || (wanted == Gait::Melee && motion.melee_tick != melee_tick)
+        {
+            let stride_time = (motion.gait.is_stride()
+                && wanted.is_stride()
+                && motion.playback_tick.is_none()
+                && timed.is_none())
+            .then(|| {
+                let old_duration = motion.playback_duration;
+                let current = player.animation(old_node?)?;
+                (old_duration > 0.).then(|| current.seek_time() / old_duration * new_duration)
+            })
+            .flatten();
             let fade_ms = match wanted {
+                _ if timed.is_some() => 45,
                 Gait::Slide | Gait::DashGround | Gait::Melee | Gait::Ult => 75,
                 Gait::Air
                 | Gait::DashAirForward
@@ -219,16 +280,20 @@ pub(super) fn animate(
                 _ => 125,
             };
             let anim = transitions.play(&mut player, node, Duration::from_millis(fade_ms));
-            if !matches!(
-                wanted,
-                Gait::Death
-                    | Gait::DashGround
-                    | Gait::Melee
-                    | Gait::DashAirForward
-                    | Gait::DashAirBack
-                    | Gait::DashAirLeft
-                    | Gait::DashAirRight
-            ) {
+            if timed.is_none()
+                && !matches!(
+                    wanted,
+                    Gait::Death
+                        | Gait::DashGround
+                        | Gait::Melee
+                        | Gait::DashAirForward
+                        | Gait::DashAirBack
+                        | Gait::DashAirLeft
+                        | Gait::DashAirRight
+                        | Gait::Cast
+                        | Gait::Ult
+                )
+            {
                 anim.repeat();
             }
             let start_time = match wanted {
@@ -241,9 +306,11 @@ pub(super) fn animate(
             if let Some(start_time) = start_time {
                 anim.seek_to(start_time);
             }
-            motion.gait = wanted;
             motion.melee_tick = melee_tick;
+            motion.playback_tick = playback_tick;
+            motion.playback_duration = new_duration;
         }
+        motion.gait = wanted;
         if let Some(active) = player.animation_mut(node) {
             let rate = match wanted {
                 Gait::Forward | Gait::Back | Gait::Left | Gait::Right => {
@@ -260,7 +327,11 @@ pub(super) fn animate(
                 | Gait::Air => 1.0,
                 _ => 1.05,
             };
-            active.set_speed(rate);
+            if let Some(pose) = timed {
+                active.set_speed(0.).set_seek_time(pose.time);
+            } else {
+                active.set_speed(rate);
+            }
         }
 
         // Keep the gun stance in the clip and steer the spine only for gameplay aim.
@@ -282,6 +353,19 @@ pub(super) fn animate(
         let target_pitch = ((actor.aim_pitch + 180.).rem_euclid(360.) - 180.)
             .clamp(-65., 65.)
             .to_radians();
+        let target_pitch = if drive_additive(
+            &mut player,
+            set,
+            &clips,
+            wanted,
+            motion.authored_action,
+            target_pitch,
+            playback::shot_age(director.timeline.clock, playback),
+        ) {
+            0.
+        } else {
+            target_pitch
+        };
 
         let missing_direction = !present[wanted as usize]
             && matches!(
@@ -301,6 +385,7 @@ pub(super) fn animate(
             0.
         };
         let (target_lean_x, target_lean_z, target_drop_y) = match wanted {
+            _ if timed.is_some() || movement.is_some() => (0., 0., 0.),
             Gait::Death if !present[Gait::Death as usize] => {
                 let fall = (actor.death_age.unwrap_or_default() / 0.65).clamp(0., 1.);
                 (-1.47 * fall * fall, 0.15 * fall, 0.22 * fall)
@@ -366,4 +451,61 @@ pub(super) fn animate(
         root_transform.translation = Vec3::Y * motion.pose_height;
         root_transform.scale = motion.base_scale;
     }
+}
+
+fn drive_additive(
+    player: &mut AnimationPlayer,
+    set: &AnimationSet,
+    clips: &Assets<AnimationClip>,
+    gait: Gait,
+    full_body: bool,
+    pitch: f32,
+    shot: Option<f32>,
+) -> bool {
+    let weapon_pose = !full_body
+        && (gait.is_stride() || matches!(gait, Gait::Idle | Gait::CrouchIdle | Gait::Air));
+    let stance = match gait {
+        Gait::CrouchIdle
+        | Gait::CrouchForward
+        | Gait::CrouchBack
+        | Gait::CrouchLeft
+        | Gait::CrouchRight => "crouch",
+        Gait::Air => "air",
+        _ if gait.is_stride() => "run",
+        _ => "idle",
+    };
+    let overlay = |prefix| set.additive.get(format!("{prefix}_{stance}").as_str());
+    let aim = overlay("aim").or_else(|| set.additive.get("aim_idle"));
+    let signed = if pitch < 0. { "up" } else { "down" };
+    let extreme = set
+        .additive
+        .get(format!("aim_{stance}_{signed}").as_str())
+        .or_else(|| set.additive.get(format!("aim_idle_{signed}").as_str()));
+    let aim_pose = weapon_pose && aim.is_some() && extreme.is_some();
+    let aim_weight = (pitch.abs() / 60_f32.to_radians()).min(1.);
+    let shot_clip = overlay("shoot").or_else(|| set.additive.get("shoot_idle"));
+    for (name, clip) in &set.additive {
+        let weight_and_time = if aim_pose && aim.is_some_and(|aim| aim.node == clip.node) {
+            Some((1. - aim_weight, 0.))
+        } else if aim_pose && extreme.is_some_and(|aim| aim.node == clip.node) {
+            Some((aim_weight, 0.))
+        } else if weapon_pose
+            && name.starts_with("shoot_")
+            && shot_clip.is_some_and(|shot_clip| shot_clip.node == clip.node)
+        {
+            shot.filter(|&t| t < clip.duration(clips)).map(|t| (1., t))
+        } else {
+            None
+        };
+        if let Some((weight, time)) = weight_and_time.filter(|(weight, _)| *weight > 0.) {
+            player
+                .play(clip.node)
+                .set_weight(weight)
+                .set_speed(0.)
+                .set_seek_time(time);
+        } else {
+            player.stop(clip.node);
+        }
+    }
+    aim_pose
 }

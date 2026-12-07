@@ -1,0 +1,218 @@
+use super::entities::{entity_index, unsigned};
+use crate::match_state::animation::{AbilityMotion, AbilityPhase, PawnAnimation};
+use haste::{
+    entities::{Entity, EntityContainer, fkey_from_path},
+    fxhash,
+};
+use std::collections::HashSet;
+
+const ABILITIES: u64 = fkey_from_path(&["m_CCitadelAbilityComponent", "m_vecAbilities"]);
+const WINDUP: u64 = fkey_from_path(&["m_CCitadelAbilityComponent", "m_hCastDelayingAbility"]);
+const CHANNEL: u64 = fkey_from_path(&["m_CCitadelAbilityComponent", "m_hChannellingAbility"]);
+const ABILITY_SLOT: u64 = fkey_from_path(&["m_eAbilitySlot"]);
+const ACTIVE_REASONS: u64 = fkey_from_path(&["m_enActiveReasonBits"]);
+const IN_CAST_DELAY: u64 = fkey_from_path(&["m_bInCastDelay"]);
+const CHANNELING: u64 = fkey_from_path(&["m_bChanneling"]);
+const CAST_DONE: u64 = fkey_from_path(&["m_flCastCompletedTime"]);
+const RELOADING: u64 = fkey_from_path(&["m_bInReload"]);
+const ZOOMED: u64 = fkey_from_path(&["m_bIsZoomed"]);
+const CHARGE_HIT: u64 = fkey_from_path(&["m_bHitSomethingStunnable"]);
+const CHARGE_START: u64 = fkey_from_path(&["m_flChargeStartTime"]);
+const CHARGE_FAST_START: u64 = fkey_from_path(&["m_flFastChargeStartTime"]);
+const LASH_CRASH: u64 = fkey_from_path(&["m_bIsCrashingDown"]);
+const PRIMARY_WEAPON: u32 = 21;
+
+pub(super) fn pawn_animation(
+    entities: &EntityContainer,
+    pawn: &Entity,
+    contacts: &HashSet<i32>,
+) -> PawnAnimation {
+    let mut result = PawnAnimation::default();
+    let windup = unsigned(pawn, WINDUP);
+    let channel = unsigned(pawn, CHANNEL);
+    let len = unsigned(pawn, ABILITIES).unwrap_or_default();
+    for index in 0..len.min(128) {
+        let key = fxhash::add_u64_to_hash(ABILITIES, fxhash::add_u64_to_hash(0, u64::from(index)));
+        let Some(handle) = unsigned(pawn, key) else {
+            continue;
+        };
+        let Some(ability) = entity_index(handle)
+            .and_then(|index| entities.get(&index))
+            .filter(|entity| entity.serial() & 0x3ff == handle >> 14)
+        else {
+            continue;
+        };
+        // The entity decoder exposes the unsigned wire word for this enum.
+        // Signature slots are sent as 0, 2, 4, 6 and the primary weapon as 42.
+        let Some(slot) = unsigned(ability, ABILITY_SLOT).filter(|word| word & 1 == 0) else {
+            continue;
+        };
+        let slot = slot >> 1;
+        if slot == PRIMARY_WEAPON {
+            result.reloading = ability.get_value(&RELOADING).unwrap_or(false);
+            result.zoomed = ability.get_value(&ZOOMED).unwrap_or(false);
+        }
+        let Some(action) = result.abilities.get_mut(slot as usize) else {
+            continue;
+        };
+        let reasons = unsigned(ability, ACTIVE_REASONS).unwrap_or_default();
+        let charge_start = ability
+            .get_value::<f32>(&CHARGE_START)
+            .filter(|time| *time > 0.);
+        let phase = if windup == Some(handle)
+            || reasons & 1 != 0
+            || ability.get_value(&IN_CAST_DELAY).unwrap_or(false)
+        {
+            AbilityPhase::Windup
+        } else if channel == Some(handle)
+            || reasons & (2 | 16) != 0
+            || ability.get_value(&CHANNELING).unwrap_or(false)
+            || ability.get_value(&LASH_CRASH).unwrap_or(false)
+            || charge_start.is_some()
+        {
+            AbilityPhase::Active
+        } else if reasons & 4 != 0 {
+            AbilityPhase::Recovery
+        } else {
+            AbilityPhase::Idle
+        };
+        *action = Some(AbilityMotion {
+            handle,
+            completed: ability
+                .get_value::<f32>(&CAST_DONE)
+                .filter(|time| time.is_finite())
+                .unwrap_or_default(),
+            phase,
+            hit: contacts.contains(&ability.index()),
+            hit_on_release: ability.get_value(&CHARGE_HIT).unwrap_or(false),
+            intro: charge_start.and_then(|start| {
+                let fast = ability.get_value::<f32>(&CHARGE_FAST_START)?;
+                let intro = fast - start;
+                (intro.is_finite() && intro > 0.).then_some(intro)
+            }),
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::source2::entities::{CONTROLLER, HANDLE, PAWN};
+    use anyhow::Result;
+    use haste::{
+        broadcast::BroadcastFile,
+        demofile::DemoFile,
+        parser::{Context, Parser, Visitor},
+    };
+    use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path};
+
+    #[derive(Default)]
+    struct Observed {
+        window: Option<(i32, i32)>,
+        latest: BTreeMap<(u32, usize), AbilityMotion>,
+        casts: BTreeMap<(u32, usize), Vec<i32>>,
+        windups: BTreeMap<(u32, usize), Vec<i32>>,
+        reloads: usize,
+    }
+
+    impl Visitor for &mut Observed {
+        fn on_tick_end(&mut self, ctx: &Context) -> Result<()> {
+            let tick = ctx.tick();
+            if self
+                .window
+                .is_some_and(|(first, last)| !(first..=last).contains(&tick))
+            {
+                return Ok(());
+            }
+            let Some(entities) = ctx.entities() else {
+                return Ok(());
+            };
+            const HERO_ID: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_nHeroID"]);
+            for (_, ctrl) in entities
+                .iter()
+                .filter(|(_, e)| e.serializer_name_heq(CONTROLLER))
+            {
+                let Some(hero) = unsigned(ctrl, HERO_ID).filter(|&hero| hero != 0) else {
+                    continue;
+                };
+                let Some(pawn) = unsigned(ctrl, HANDLE)
+                    .and_then(entity_index)
+                    .and_then(|index| entities.get(&index))
+                    .filter(|entity| entity.serializer_name_heq(PAWN))
+                else {
+                    continue;
+                };
+                let input = pawn_animation(entities, pawn, &HashSet::new());
+                self.reloads += usize::from(input.reloading);
+                for (slot, sample) in input.abilities.into_iter().enumerate() {
+                    let Some(sample) = sample else {
+                        continue;
+                    };
+                    let key = (hero, slot);
+                    let previous = self.latest.insert(key, sample);
+                    if previous
+                        .is_some_and(|p| sample.completed > 0. && p.completed != sample.completed)
+                    {
+                        self.casts.entry(key).or_default().push(tick);
+                    }
+                    if sample.phase == AbilityPhase::Windup
+                        && previous.is_none_or(|p| p.phase != sample.phase)
+                    {
+                        self.windups.entry(key).or_default().push(tick);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn packaged_broadcast_recovers_signature_casts_and_reload() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !path.is_file() {
+            return Ok(());
+        }
+        let reader = BufReader::new(File::open(path)?);
+        let mut observed = Observed::default();
+        Parser::from_stream_with_visitor(BroadcastFile::start_reading(reader), &mut observed)?
+            .run_to_end()?;
+        assert!(
+            observed.latest.len() >= 40,
+            "abilities from all visible heroes"
+        );
+        assert!(observed.reloads > 0, "primary weapon reload data");
+        let geist = observed.casts.get(&(4, 0)).expect("Geist's Blood Bomb");
+        assert!(geist.contains(&112141), "observed cast ticks {geist:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn official_replay_recovers_lash_and_abrams_cast_timing() -> Result<()> {
+        let Some(path) = std::env::var_os("DEADLOCK_ANIMATION_REPLAY") else {
+            return Ok(());
+        };
+        let mut observed = Observed {
+            window: Some((2308, 7190)),
+            ..Default::default()
+        };
+        let reader = BufReader::new(File::open(path)?);
+        Parser::from_stream_with_visitor(DemoFile::start_reading(reader)?, &mut observed)?
+            .run_to_end()?;
+        let lash = observed.casts.get(&(31, 0)).expect("Lash's Ground Strike");
+        let abrams = observed
+            .casts
+            .get(&(6, 1))
+            .expect("Abrams's Shoulder Charge");
+        assert!(lash.contains(&2333), "observed cast ticks {lash:?}");
+        assert!(abrams.contains(&7169), "observed cast ticks {abrams:?}");
+        assert!(
+            observed
+                .windups
+                .get(&(31, 0))
+                .is_some_and(|ticks| { ticks.iter().any(|&tick| (2317..2333).contains(&tick)) }),
+            "Ground Strike starts before the completion event"
+        );
+        Ok(())
+    }
+}
