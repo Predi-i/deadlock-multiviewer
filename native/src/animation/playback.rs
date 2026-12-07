@@ -19,6 +19,12 @@ pub(super) struct TimedPose {
     pub(super) overlay: bool,
 }
 
+#[derive(Default)]
+pub(super) struct TimedLayers {
+    pub(super) body: Option<TimedPose>,
+    pub(super) overlay: Option<TimedPose>,
+}
+
 #[derive(Clone, Copy)]
 enum Playback {
     Once,
@@ -38,6 +44,7 @@ fn at(
 ) -> Option<TimedPose> {
     let clip = clip?;
     let duration = clip.duration(clips);
+    let elapsed = elapsed * clip.speed;
     if elapsed < 0. || duration <= 0. {
         return None;
     }
@@ -50,7 +57,7 @@ fn at(
         node: clip.node,
         time,
         action: true,
-        overlay: false,
+        overlay: clip.overlay,
     })
 }
 
@@ -97,7 +104,7 @@ fn action(
                 None
             };
             let start_time = if let Some(clip) = start {
-                let duration = clip.duration(clips);
+                let duration = clip.duration(clips) / clip.speed;
                 let intro = current.intro.unwrap_or(duration);
                 let elapsed = age(clock, state.use_tick);
                 if elapsed < intro
@@ -153,14 +160,21 @@ pub(super) fn select(
     on_ground: bool,
     speed: f32,
     clock: f64,
-) -> Option<TimedPose> {
+) -> TimedLayers {
     if matches!(
         base,
         Gait::Death | Gait::Stun | Gait::Zipline | Gait::ZiplineBoosted
     ) {
-        return None;
+        return TimedLayers::default();
     }
-    let network = playback
+    let mut actions = [None::<(i32, TimedPose)>; 2];
+    let mut offer = |tick, pose: TimedPose| {
+        let layer = &mut actions[usize::from(pose.overlay)];
+        if layer.is_none_or(|(previous, _)| tick >= previous) {
+            *layer = Some((tick, pose));
+        }
+    };
+    for (tick, pose) in playback
         .abilities
         .iter()
         .zip(&set.actions)
@@ -171,10 +185,8 @@ pub(super) fn select(
             action(authored.as_ref()?, clips, state, sample, on_ground, clock)
                 .map(|pose| (state.use_tick, pose))
         })
-        .max_by_key(|(tick, _)| *tick)
-        .map(|(_, pose)| pose);
-    if let Some(pose) = network {
-        return Some(pose);
+    {
+        offer(tick, pose);
     }
     if let Some((tick, name)) = &playback.last_cast
         && let Some((slot, authored)) = set.actions.iter().enumerate().find_map(|(slot, entry)| {
@@ -194,9 +206,12 @@ pub(super) fn select(
             age(clock, *tick),
             Playback::Once,
         ) {
-            return Some(pose);
+            offer(*tick, pose);
         }
     }
+    let [body, overlay] = actions.map(|entry| entry.map(|(_, pose)| pose));
+    let ability_playing = body.is_some() || overlay.is_some();
+    let mut layers = TimedLayers { body, overlay };
     let motion = match base {
         Gait::Air => playback.airborne_tick.map(|tick| ("jump", tick)),
         _ if base.is_stride() || matches!(base, Gait::Idle | Gait::CrouchIdle) => {
@@ -204,7 +219,8 @@ pub(super) fn select(
         }
         _ => None,
     };
-    if let Some((name, tick)) = motion
+    if layers.body.is_none()
+        && let Some((name, tick)) = motion
         && let Some(mut pose) = at(
             set.extras.get(name),
             clips,
@@ -213,12 +229,17 @@ pub(super) fn select(
         )
     {
         pose.action = false;
-        return Some(pose);
+        layers.body = Some(pose);
     }
-    if matches!(base, Gait::Slide | Gait::Melee | Gait::DashGround) || base.is_air_dash() {
-        return None;
+    if ability_playing
+        || matches!(base, Gait::Slide | Gait::Melee | Gait::DashGround)
+        || base.is_air_dash()
+    {
+        return layers;
     }
-    let tick = playback.reload_tick?;
+    let Some(tick) = playback.reload_tick else {
+        return layers;
+    };
     let name = if base == Gait::Air {
         "reload_air"
     } else if player.flags.ducked {
@@ -234,10 +255,14 @@ pub(super) fn select(
         .or_else(|| set.extras.get("upper/reload_idle"));
     let stationary = matches!(base, Gait::Idle | Gait::CrouchIdle);
     let clip = upper.or_else(|| stationary.then(|| set.extras.get("reload_idle")).flatten());
-    at(clip, clips, age(clock, tick), Playback::Once).map(|mut pose| {
-        pose.overlay = upper.is_some();
-        pose
-    })
+    if let Some(pose) = at(clip, clips, age(clock, tick), Playback::Once) {
+        if pose.overlay {
+            layers.overlay = Some(pose);
+        } else if layers.body.is_none() {
+            layers.body = Some(pose);
+        }
+    }
+    layers
 }
 
 pub(super) fn shot_age(clock: f64, playback: &AnimationPlayback) -> Option<f32> {

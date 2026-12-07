@@ -2,6 +2,7 @@ mod blend;
 mod clips;
 mod gait;
 mod layers;
+mod overlay;
 mod playback;
 mod stride;
 mod update;

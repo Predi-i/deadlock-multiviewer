@@ -25,7 +25,13 @@ impl PoseBlend {
         }
     }
 
-    pub(super) fn update(&mut self, player: &mut AnimationPlayer, target: &[Pose], alpha: f32) {
+    pub(super) fn update(
+        &mut self,
+        player: &mut AnimationPlayer,
+        target: &[Pose],
+        alpha: f32,
+        clock_rate: f32,
+    ) {
         let alpha = if self.0.is_empty() { 1. } else { alpha };
         for pose in &mut self.0 {
             let next = target.iter().find(|next| next.node == pose.node);
@@ -52,20 +58,22 @@ impl PoseBlend {
             let active = player.play(pose.node).set_weight(pose.weight);
             match pose.sample {
                 Sample::Loop(speed) => {
-                    active.repeat().set_speed(speed);
+                    active.resume().repeat().set_speed(speed * clock_rate);
                 }
                 Sample::Once(speed) => {
-                    active.set_speed(speed);
+                    active.resume().set_speed(speed * clock_rate);
                 }
                 Sample::At(time) => {
-                    active.set_speed(0.).set_seek_time(time);
+                    // A running Bevy player wraps an exact end-of-clip seek to
+                    // frame zero, even when its playback speed is zero.
+                    active.pause().set_seek_time(time);
                 }
                 Sample::Stride { time, rate } => {
                     active.repeat();
                     if selected {
-                        active.set_speed(0.).set_seek_time(time);
+                        active.pause().set_seek_time(time);
                     } else {
-                        active.set_speed(rate);
+                        active.resume().set_speed(rate * clock_rate);
                     }
                 }
             }
@@ -91,14 +99,41 @@ mod tests {
         };
         let mut player = AnimationPlayer::default();
         let mut blend = PoseBlend::default();
-        blend.update(&mut player, &pose(a), 0.1);
+        blend.update(&mut player, &pose(a), 0.1, 1.);
         player.animation_mut(a).unwrap().set_seek_time(0.37);
-        blend.update(&mut player, &pose(b), 0.2);
+        blend.update(&mut player, &pose(b), 0.2, 1.);
         assert!((player.animation(a).unwrap().weight() - 0.8).abs() < 1e-5);
-        blend.update(&mut player, &pose(a), 0.1);
+        blend.update(&mut player, &pose(a), 0.1, 1.);
         let active = player.animation(a).unwrap();
         assert!((active.weight() - 0.82).abs() < 1e-5);
         assert_eq!(active.seek_time(), 0.37);
         assert!((active.weight() + player.animation(b).unwrap().weight() - 1.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sampled_end_pose_holds_and_elapsed_clips_follow_replay_rate() {
+        let held = AnimationNodeIndex::new(1);
+        let looped = AnimationNodeIndex::new(2);
+        let mut player = AnimationPlayer::default();
+        let mut blend = PoseBlend::default();
+        let poses = [
+            Pose {
+                node: held,
+                weight: 0.5,
+                sample: Sample::At(0.35),
+            },
+            Pose {
+                node: looped,
+                weight: 0.5,
+                sample: Sample::Loop(1.),
+            },
+        ];
+        blend.update(&mut player, &poses, 1., 0.5);
+        let animation = player.animation(held).unwrap();
+        assert!(animation.is_paused());
+        assert_eq!(animation.seek_time(), 0.35);
+        assert_eq!(player.animation(looped).unwrap().speed(), 0.5);
+        blend.update(&mut player, &poses, 1., 0.);
+        assert_eq!(player.animation(looped).unwrap().speed(), 0.);
     }
 }

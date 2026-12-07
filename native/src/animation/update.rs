@@ -37,7 +37,7 @@ pub(super) fn animate(
     names: Query<&Name>,
     parents: Query<&ChildOf>,
     models: Res<Assets<Gltf>>,
-    clips: Res<Assets<AnimationClip>>,
+    mut clips: ResMut<Assets<AnimationClip>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
     mut players: Query<&mut AnimationPlayer>,
@@ -76,10 +76,9 @@ pub(super) fn animate(
             };
             let model_id = motion.model.id();
             if let std::collections::hash_map::Entry::Vacant(entry) = sets.entry(model_id) {
-                let Some(set) = models
-                    .get(model_id)
-                    .and_then(|model| AnimationSet::new(model, &mut graphs))
-                else {
+                let Some(set) = models.get(model_id).and_then(|model| {
+                    AnimationSet::new(model, &mut graphs, &mut clips, stances.0.get(&motion.hero))
+                }) else {
                     continue;
                 };
                 entry.insert(set);
@@ -96,6 +95,7 @@ pub(super) fn animate(
                     sample: Sample::Loop(1.),
                 }],
                 1.,
+                0.,
             );
             commands
                 .entity(animation_root)
@@ -150,8 +150,6 @@ pub(super) fn animate(
             player.pause_all();
             continue;
         }
-        player.resume_all();
-
         let clock = director.timeline.clock;
         let step = motion
             .pose_clock
@@ -163,6 +161,11 @@ pub(super) fn animate(
             motion.stride_phase = 0.;
             motion.velocity = actor.velocity;
         }
+        let clock_rate = if (0. ..=0.25).contains(&step) && time.delta_secs() > 0. {
+            step as f32 / time.delta_secs()
+        } else {
+            0.
+        };
 
         let position = actor_transform.translation;
         motion.velocity = motion.velocity.lerp(actor.velocity, 1. - (-18. * dt).exp());
@@ -218,7 +221,7 @@ pub(super) fn animate(
         let playback = &director.timeline.animation[actor.slot];
         let timed = director.timeline.shown[actor.slot]
             .as_ref()
-            .and_then(|player| {
+            .map(|player| {
                 playback::select(
                     set,
                     &clips,
@@ -229,7 +232,8 @@ pub(super) fn animate(
                     speed,
                     director.timeline.clock,
                 )
-            });
+            })
+            .unwrap_or_default();
         let movement = (wanted == Gait::Air)
             .then(|| {
                 set.extras.get(if actor.velocity.y > 0.6 {
@@ -241,10 +245,10 @@ pub(super) fn animate(
             .flatten();
         let stance = stances.0.get(&motion.hero);
         targets.clear();
-        let full_body = timed.is_some_and(|pose| pose.action && !pose.overlay)
-            || matches!(wanted, Gait::Cast | Gait::Ult);
+        let full_body =
+            timed.body.is_some_and(|pose| pose.action) || matches!(wanted, Gait::Cast | Gait::Ult);
         let stride_active = wanted.is_stride()
-            && timed.is_none_or(|pose| pose.overlay)
+            && timed.body.is_none()
             && stride::mix(
                 set,
                 &clips,
@@ -260,7 +264,7 @@ pub(super) fn animate(
                 &mut targets,
             );
         if !stride_active {
-            if let Some(pose) = timed.filter(|pose| !pose.overlay) {
+            if let Some(pose) = timed.body {
                 targets.push(Pose {
                     node: pose.node,
                     weight: 1.,
@@ -291,22 +295,17 @@ pub(super) fn animate(
                 });
             }
         }
-        if let Some(pose) = timed.filter(|pose| pose.overlay) {
-            // Preserve a locomotion contribution on joints outside the reload mask.
-            let reload_weight = 0.9;
-            for target in &mut targets {
-                target.weight *= 1. - reload_weight;
-            }
+        if let Some(pose) = timed.overlay {
             targets.push(Pose {
                 node: pose.node,
-                weight: reload_weight,
+                weight: 1.,
                 sample: Sample::At(pose.time),
             });
         }
         let fade = if full_body { 24. } else { 15. };
         motion
             .pose_blend
-            .update(&mut player, &targets, 1. - (-fade * dt).exp());
+            .update(&mut player, &targets, 1. - (-fade * dt).exp(), clock_rate);
         motion.gait = wanted;
         motion.cable_grip = if wanted.is_zipline() {
             contact.map(|point| actor_transform.rotation.inverse() * (point - position))
@@ -333,7 +332,7 @@ pub(super) fn animate(
             .clamp(-65., 65.)
             .to_radians();
         let weapon_pose = !full_body
-            && !timed.is_some_and(|pose| pose.overlay)
+            && timed.overlay.is_none()
             && (wanted.is_stride() || matches!(wanted, Gait::Idle | Gait::CrouchIdle | Gait::Air));
         let target_pitch = if drive_additive(
             &mut player,
@@ -345,12 +344,14 @@ pub(super) fn animate(
             target_pitch,
             playback::shot_age(clock, playback),
             dt,
+            clock_rate,
         ) {
             0.
         } else {
             target_pitch
         };
         let apply_procedural = !full_body
+            && timed.overlay.is_none()
             && !matches!(
                 wanted,
                 Gait::Death | Gait::Stun | Gait::Zipline | Gait::ZiplineBoosted | Gait::Slide
@@ -377,7 +378,7 @@ pub(super) fn animate(
             0.
         };
         let (target_lean_x, target_lean_z, target_drop_y) = match wanted {
-            _ if stride_active || timed.is_some() || movement.is_some() => (0., 0., 0.),
+            _ if stride_active || timed.body.is_some() || movement.is_some() => (0., 0., 0.),
             Gait::Death if !present[Gait::Death as usize] => {
                 let fall = (actor.death_age.unwrap_or_default() / 0.65).clamp(0., 1.);
                 (-1.47 * fall * fall, 0.15 * fall, 0.22 * fall)
@@ -455,6 +456,7 @@ fn drive_additive(
     pitch: f32,
     shot: Option<f32>,
     dt: f32,
+    clock_rate: f32,
 ) -> bool {
     let stance = match gait {
         Gait::CrouchIdle
@@ -510,6 +512,6 @@ fn drive_additive(
             sample: Sample::At(time),
         });
     }
-    blend.update(player, &poses, 1. - (-24. * dt).exp());
+    blend.update(player, &poses, 1. - (-24. * dt).exp(), clock_rate);
     aim_pose
 }

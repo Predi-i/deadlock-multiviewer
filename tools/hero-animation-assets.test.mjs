@@ -2,9 +2,19 @@ import assert from 'node:assert/strict';
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, readSync } from 'node:fs';
 import test from 'node:test';
 import { attachHeroSockets } from './hero-attachments.mjs';
+import { resolveBoneMask } from './hero-action-layers.mjs';
 
 const assets = new URL('../native/assets/', import.meta.url);
 const authored = JSON.parse(readFileSync(new URL('./hero-action-clips.json', import.meta.url), 'utf8'));
+
+test('authored bone weights feather intermediate joints and preserve excluded branches', () => {
+  const bones = ['root', 'pelvis', 'leg', 'ankle', 'spine', 'chest', 'hand'];
+  const parents = [-1, 0, 1, 2, 1, 4, 5];
+  const weights = resolveBoneMask(bones, parents, new Map([
+    ['pelvis', 0.25], ['leg', 0], ['chest', 1],
+  ]));
+  assert.deepEqual([...weights.values()], [0, 0.25, 0, 0, 0.625, 1, 1]);
+});
 
 function modelJson(path) {
   const file = openSync(path, 'r');

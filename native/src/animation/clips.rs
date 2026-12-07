@@ -1,3 +1,4 @@
+use super::overlay;
 use crate::match_state::animation::SIGNATURE_SLOTS;
 use bevy::{gltf::Gltf, prelude::*};
 use serde::Deserialize;
@@ -41,6 +42,14 @@ pub(super) struct StanceEntry {
     pub(super) forward: f32,
     #[serde(default)]
     pub(super) stride: HashMap<Box<str>, StrideEntry>,
+    #[serde(default)]
+    actions: HashMap<Box<str>, ActionLayer>,
+}
+
+#[derive(Deserialize)]
+struct ActionLayer {
+    speed: f32,
+    weights: Option<Vec<(Vec<Box<str>>, f32)>>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -82,6 +91,8 @@ pub(super) struct AnimationSet {
 pub(super) struct Clip {
     pub(super) node: AnimationNodeIndex,
     handle: Handle<AnimationClip>,
+    pub(super) speed: f32,
+    pub(super) overlay: bool,
 }
 
 impl Clip {
@@ -96,7 +107,12 @@ pub(super) struct ActionClips {
 }
 
 impl AnimationSet {
-    pub(super) fn new(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<Self> {
+    pub(super) fn new(
+        model: &Gltf,
+        graphs: &mut Assets<AnimationGraph>,
+        assets: &mut Assets<AnimationClip>,
+        stance: Option<&StanceEntry>,
+    ) -> Option<Self> {
         let idle = model
             .named_animations
             .get("idle")
@@ -167,6 +183,8 @@ impl AnimationSet {
                         Clip {
                             node,
                             handle: clip.clone(),
+                            speed: 1.,
+                            overlay: false,
                         },
                     );
                 }
@@ -195,21 +213,49 @@ impl AnimationSet {
                     ability: ability.into(),
                     phases: HashMap::new(),
                 });
+                let recipe = stance.and_then(|stance| stance.actions.get(name.as_ref()));
+                let weights = recipe.and_then(|recipe| recipe.weights.as_deref());
+                let overlay = if let Some(weights) = weights {
+                    let clip = overlay::masked_clip(assets.get(handle)?, Some(weights));
+                    if clip.is_none() {
+                        warn!("Hero action mask has no matching joints: {name}");
+                    }
+                    clip
+                } else {
+                    None
+                };
+                let masked = overlay.is_some();
+                let handle = overlay.map_or_else(|| handle.clone(), |clip| assets.add(clip));
+                let speed = recipe
+                    .map(|recipe| recipe.speed)
+                    .filter(|speed| speed.is_finite() && *speed > 0.)
+                    .unwrap_or(1.);
                 let node = graph.add_clip(handle.clone(), 1., base);
                 action.phases.insert(
                     phase.into(),
                     Clip {
                         node,
-                        handle: handle.clone(),
+                        handle,
+                        speed,
+                        overlay: masked,
                     },
                 );
             } else if !name.starts_with("add/") && !CLIPS.contains(&name.as_ref()) {
+                let reload = name.starts_with("upper/reload_");
+                let handle = if reload {
+                    let clip = overlay::masked_clip(assets.get(handle)?, None)?;
+                    assets.add(clip)
+                } else {
+                    handle.clone()
+                };
                 let node = graph.add_clip(handle.clone(), 1., base);
                 extras.insert(
                     name.as_ref().into(),
                     Clip {
                         node,
-                        handle: handle.clone(),
+                        handle,
+                        speed: 1.,
+                        overlay: reload,
                     },
                 );
             }

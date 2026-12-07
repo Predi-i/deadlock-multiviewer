@@ -10,6 +10,20 @@ Legacy sequences and compiled animation clips can put the same pose in different
 
 The renderer blends neighboring directions on one gait cycle. It uses each rig's low-foot trajectory to estimate stride length and align left-foot contact across directions. It advances the shared cycle from match time and horizontal speed. Existing clip weights fade through interrupted transitions. Reload clips affect the upper body while the underlying gait continues. Aim extremes are relative to the neutral pose and recoil returns to identity. [Gait sampling](../native/src/animation/stride.rs) · [Blend state](../native/src/animation/blend.rs)
 
+Directly sampled poses hold the requested keyframe, including the final key of a windup or death. Free-running clips advance at the replay clock's rate. This keeps them aligned with the rest of the replay during buffering, capture and playback speed changes.
+
+## Authored action layers
+
+Asset preparation can read the original graph and skeleton data alongside the GLB export. It matches the actual source clip by resource path and uses a static state mask or clip speed when its observed uses agree. The renderer applies fractional joint weights to an action overlay while locomotion, airborne poses and landings continue underneath. A movement ability can still override the base pose. Reloads use the same overlay blending with the exported upper-body channels. Conditional masks and ambiguous clip uses retain the existing selection path. [Graph metadata extraction](../tools/hero-action-layers.mjs) · [Overlay blending](../native/src/animation/overlay.rs)
+
+To include the verified action metadata in the generated hero stances, dump the original DATA blocks from the archive and pass the dump directory to asset preparation.
+
+```powershell
+& $viewer -i $archive -f 'animgraphs/animgraph2/' -e 'vnmgraph_c' --block DATA > "$work/animgraph-data.txt"
+& $viewer -i $archive -e 'vnmskel_c' --block DATA > "$work/animgraph-skeletons.txt"
+node tools/prepare-authored-heroes.mjs "$work/hero-exports" "$work/heroes" "$dependencies" "$work/groups" --lod "$work/heroes-lod" --stances "$work/hero-stances.json" --graph-dumps "$work"
+```
+
 ## Authored examples
 
 The installed build 6899 resolves these variants of the shared AnimGraph 2 hero graph.

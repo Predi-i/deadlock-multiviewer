@@ -3,28 +3,32 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { attachHeroSockets } from './hero-attachments.mjs';
+import { readActionLayers } from './hero-action-layers.mjs';
 import { prepareHeroPoseBasis } from './hero-pose-basis.mjs';
 
 const args = process.argv.slice(2);
 let lodDir = null;
 let stancesPath = null;
+let graphDumps = null;
 let lodOnly = false;
 const positional = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--lod' && args[i + 1]) lodDir = args[++i];
   else if (args[i] === '--stances' && args[i + 1]) stancesPath = args[++i];
+  else if (args[i] === '--graph-dumps' && args[i + 1]) graphDumps = args[++i];
   else if (args[i] === '--lod-only') lodOnly = true;
   else positional.push(args[i]);
 }
 const [source, destination, dependencies, metadata, ...only] = positional;
 if (!source || !destination || !dependencies || !metadata) {
-  throw new Error('Usage: node tools/prepare-authored-heroes.mjs <VRF GLB folder> <output folder> <npm folder with gl-matrix, sharp, meshoptimizer> <VRF model DATA dumps> [hero ids...] [--lod <lod folder>] [--stances <json path>]');
+  throw new Error('Usage: node tools/prepare-authored-heroes.mjs <VRF GLB folder> <output folder> <npm folder with gl-matrix, sharp, meshoptimizer> <VRF model DATA dumps> [hero ids...] [--lod <lod folder>] [--stances <json path>] [--graph-dumps <folder>]');
 }
 const require = createRequire(join(resolve(dependencies), 'package.json'));
 const { mat4, quat, vec3 } = require('gl-matrix');
 const sharp = require('sharp');
 const { MeshoptSimplifier } = await import(pathToFileURL(require.resolve('meshoptimizer/simplifier')));
 const heroActions = JSON.parse(await readFile(new URL('./hero-action-clips.json', import.meta.url), 'utf8'));
+const actionLayer = graphDumps ? await readActionLayers(graphDumps) : () => null;
 const isWeaponPoseBone = (name = '') =>
   /^(?:spine(?:_[0-9]+|[0-9]+)?|clavicle_[lr]|arm_(?:upper|lower)_[lr]|hand_[lr]|neck(?:_[0-9]+|[0-9]+)?|head)$/i.test(name);
 await MeshoptSimplifier.ready;
@@ -504,6 +508,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
   const originalClips = doc.animations ?? [];
   const used = new Set();
   const stance = {};
+  const actionSources = new Map();
   function samplePose(clip, progress) {
     const pose = originalNodes.map((n) => ({
       t: n.translation ? [...n.translation] : [0, 0, 0],
@@ -612,6 +617,10 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
     const clip = state === 'death' ? candidates.find(endsOnGround) ?? candidates[0] : candidates[0];
     if (!clip) return [];
     used.add(state);
+    if (state.startsWith('action/')) {
+      const recipe = actionLayer(clip.name);
+      if (recipe?.weights || (recipe && recipe.pace !== 1)) actionSources.set(state, recipe);
+    }
     if (state === 'idle' || state === 'forward') {
       stance[state] = computeStanceYaw(clip);
     }
@@ -720,6 +729,23 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
   const pose = prepareHeroPoseBasis(doc, Buffer.concat(buffers, length), { mat4, quat, vec3 });
   length = pose.binary.length;
   stance.stride = pose.stride;
+  if (actionSources.size) {
+    const parents = new Map(doc.nodes.flatMap((node, id) => (node.children ?? []).map((child) => [child, id])));
+    const path = (node) => {
+      const names = [];
+      for (let id = node; id !== undefined; id = parents.get(id)) names.push(doc.nodes[id].name ?? `GltfNode${id}`);
+      return names.reverse();
+    };
+    stance.actions = Object.fromEntries(doc.animations.flatMap((clip) => {
+      const recipe = actionSources.get(clip.name);
+      if (!recipe) return [];
+      const weights = recipe.weights && [...new Set(clip.channels.map(({ target }) => target.node))].flatMap((node) => {
+        const weight = recipe.weights.get(doc.nodes[node].name?.toLowerCase());
+        return weight > 0 ? [[path(node), weight]] : [];
+      });
+      return [[clip.name, { speed: recipe.pace, ...(weights?.length ? { weights } : {}) }]];
+    }));
+  }
   doc.buffers = [{ byteLength: length }];
   const gltf = Buffer.from(JSON.stringify(doc));
   const jsonPadding = Buffer.alloc((4 - gltf.length % 4) % 4, 0x20);
