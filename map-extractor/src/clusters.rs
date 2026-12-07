@@ -44,39 +44,77 @@ fn read_f32_3(b: &[u8]) -> [f32; 3] {
 }
 
 fn simplify_cluster_lod1(vertices: &[ClusterVertex], lod0_tris: &[u32]) -> Option<Vec<u32>> {
-    let tri_count = lod0_tris.len() / 3;
-    if tri_count < 24 {
+    if lod0_tris.len() / 3 < 24 {
         return None;
     }
-    let mut map: HashMap<u32, u32> = HashMap::new();
-    let mut rev: Vec<u32> = Vec::new();
-    let mut local_pos: Vec<u8> = Vec::new();
-    let mut local_idx = Vec::with_capacity(lod0_tris.len());
-    for &gi in lod0_tris {
-        let li = *map.entry(gi).or_insert_with(|| {
-            let id = rev.len() as u32;
-            rev.push(gi);
-            for f in vertices[gi as usize].position {
-                local_pos.extend_from_slice(&f.to_le_bytes());
-            }
-            id
-        });
-        local_idx.push(li);
+    let mut by_surface: BTreeMap<[u8; 4], Vec<u32>> = BTreeMap::new();
+    for tri in lod0_tris.chunks_exact(3) {
+        let surf = vertices[tri[0] as usize].surface;
+        let same_surface = vertices[tri[1] as usize].surface == surf
+            && vertices[tri[2] as usize].surface == surf;
+        if !same_surface {
+            return None;
+        }
+        by_surface.entry(surf).or_default().extend_from_slice(tri);
     }
-    let target = (tri_count / 2).max(16) * 3;
-    let adapter = meshopt::VertexDataAdapter::new(&local_pos, 12, 0).ok()?;
-    let simplified = meshopt::simplify(
-        &local_idx,
-        &adapter,
-        target,
-        0.04,
-        meshopt::SimplifyOptions::LockBorder,
-        None,
-    );
-    if simplified.len() < 3 || simplified.len() > lod0_tris.len() * 80 / 100 {
-        return None;
+
+    let mut out = Vec::with_capacity(lod0_tris.len());
+    let mut any_simplified = false;
+    let weights = [0.25_f32, 0.25, 0.25, 0.25, 0.25];
+    let opts = meshopt::SimplifyOptions::LockBorder | meshopt::SimplifyOptions::ErrorAbsolute;
+
+    for (_surf, group_tris) in by_surface {
+        let tri_count = group_tris.len() / 3;
+        if tri_count < 24 {
+            out.extend_from_slice(&group_tris);
+            continue;
+        }
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        let mut rev: Vec<u32> = Vec::new();
+        let mut local_pos: Vec<u8> = Vec::new();
+        let mut local_attrs: Vec<f32> = Vec::new();
+        let mut local_idx = Vec::with_capacity(group_tris.len());
+        for &gi in &group_tris {
+            let li = *map.entry(gi).or_insert_with(|| {
+                let id = rev.len() as u32;
+                rev.push(gi);
+                let v = &vertices[gi as usize];
+                for f in v.position {
+                    local_pos.extend_from_slice(&f.to_le_bytes());
+                }
+                local_attrs.extend_from_slice(&v.uv0);
+                local_attrs.extend_from_slice(&v.normal);
+                id
+            });
+            local_idx.push(li);
+        }
+        let target = (tri_count / 2).max(16) * 3;
+        let Ok(adapter) = meshopt::VertexDataAdapter::new(&local_pos, 12, 0) else {
+            out.extend_from_slice(&group_tris);
+            continue;
+        };
+        let locks = vec![false; rev.len()];
+        let simplified = meshopt::simplify_with_attributes_and_locks(
+            &local_idx,
+            &adapter,
+            &local_attrs,
+            &weights,
+            20,
+            &locks,
+            target,
+            0.08,
+            opts,
+            None,
+        );
+        if simplified.len() >= 3 && simplified.len() <= group_tris.len() * 80 / 100 {
+            out.extend(simplified.into_iter().map(|li| rev[li as usize]));
+            any_simplified = true;
+        } else {
+            out.extend_from_slice(&group_tris);
+        }
     }
-    Some(simplified.into_iter().map(|li| rev[li as usize]).collect())
+
+    any_simplified.then_some(out)
 }
 
 pub fn run(args: &[String]) -> Result<()> {

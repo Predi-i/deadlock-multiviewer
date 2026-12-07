@@ -344,11 +344,11 @@ for (const { node, primitive, indices } of groups.values()) {
   const surfaces = [localIndices, preservedIndices];
   // Simplify each source surface before partitioning it for culling.
   // Independent simplification of cells can pull shared triangles apart.
-  const minimumIndices = tactical ? 90 : 240;
-  if (uv && normals && surfaces.some((indices) => indices.length >= minimumIndices)
-    && (tactical || (m.alphaMode ?? 'OPAQUE') === 'OPAQUE')) {
-    const weights = tactical ? [0.08, 0.08, 0.15, 0.15, 0.15] : [0.15, 0.15, 0.2, 0.2, 0.2];
-    if (lightmapped) weights.push(...(tactical ? [1.5, 1.5] : [8, 8]));
+  const minimumIndices = tactical ? 120 : 240;
+  const isOpaque = (m.alphaMode ?? 'OPAQUE') === 'OPAQUE';
+  if (uv && normals && surfaces.some((indices) => indices.length >= minimumIndices) && isOpaque) {
+    const weights = tactical ? [0.25, 0.25, 0.25, 0.25, 0.25] : [0.15, 0.15, 0.2, 0.2, 0.2];
+    if (lightmapped) weights.push(...(tactical ? [4, 4] : [8, 8]));
     if (colors) weights.push(0.35, 0.35, 0.35);
     const stride = weights.length;
     const attrib = new Float32Array(list.length * stride);
@@ -370,12 +370,14 @@ for (const { node, primitive, indices } of groups.values()) {
     for (const [index, indices] of surfaces.entries()) {
       if (indices.length < minimumIndices) continue;
       const isUnderground = index === 1;
-      const ratio = isUnderground ? 0.25 : tactical ? 0.08 : 0.10;
-      const error = isUnderground ? 0.025 : tactical ? 0.14 : 0.065;
+      const ratio = isUnderground ? 0.25 : tactical ? 0.12 : 0.10;
+      const error = isUnderground ? 0.025 : tactical ? 0.045 : 0.065;
       const target = Math.max(24, Math.floor(indices.length * ratio / 3) * 3);
-      const flags = tactical ? ['Permissive', 'ErrorAbsolute'] : opaqueSimplifyFlags;
+      const flags = tactical
+        ? ['LockBorder', 'RegularizeLight', 'ErrorAbsolute']
+        : [...opaqueSimplifyFlags];
       // The seam shared by the two partitions must stay fixed.
-      if (preservedIndices.length) flags.push('LockBorder');
+      if (preservedIndices.length && !flags.includes('LockBorder')) flags.push('LockBorder');
       [surfaces[index]] = MeshoptSimplifier.simplifyWithAttributes(
         indices, pos, 3, attrib, stride, weights, null, target, error, flags,
       );

@@ -118,22 +118,26 @@ for (const material of original.materials) {
   const key = albedoUri(material);
   if (albedo.has(key)) continue;
   const current = join(dirname(input), key);
+  const ddsCandidate = resolve(pngFolder, basename(key, '.png').replace(/\.dds$/i, '') + '.dds');
   let dds = null;
-  try {
-    dds = await readFile(current);
-  } catch {
-    // Allow reading directly from PNG folder when running from tactical midtown staging.
+  for (const path of [current, current.replace(/\.png$/i, '.dds'), ddsCandidate]) {
+    try {
+      dds = await readFile(path);
+      break;
+    } catch {
+      // Fall back to preconverted DDS or raw PNG in pngFolder.
+    }
   }
   if (dds) {
     const info = ddsInfo(dds, current);
     if (info.width === size && info.height === size && info.mips === mipLevels) {
       albedo.set(key, { dds });
     } else {
-      const source = resolve(pngFolder, basename(key, '.dds') + '.png');
+      const source = resolve(pngFolder, basename(key, '.dds').replace(/\.png$/i, '').replace(/^\d+-/, '') + '.png');
       albedo.set(key, { source, flat: info.width === 1 && info.height === 1 });
     }
   } else {
-    const source = resolve(pngFolder, basename(key, '.dds').replace(/\.png$/i, '') + '.png');
+    const source = resolve(pngFolder, basename(key, '.dds').replace(/\.png$/i, '').replace(/^\d+-/, '') + '.png');
     albedo.set(key, { source, flat: false });
   }
 }
