@@ -33,12 +33,20 @@ const CLIPS: [&str; 27] = [
     "death",
 ];
 
-#[derive(Deserialize, Default, Clone, Copy)]
+#[derive(Deserialize, Default)]
 pub(super) struct StanceEntry {
     #[serde(default)]
     pub(super) idle: f32,
     #[serde(default)]
     pub(super) forward: f32,
+    #[serde(default)]
+    pub(super) stride: HashMap<Box<str>, StrideEntry>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+pub(super) struct StrideEntry {
+    pub(super) distance: f32,
+    pub(super) phase: f32,
 }
 
 #[derive(Resource, Default)]

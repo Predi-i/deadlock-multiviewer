@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { attachHeroSockets } from './hero-attachments.mjs';
+import { prepareHeroPoseBasis } from './hero-pose-basis.mjs';
 
 const args = process.argv.slice(2);
 let lodDir = null;
@@ -600,13 +601,14 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
   ];
   doc.animations = roles.flatMap(([state, choices]) => {
     const additive = state.startsWith('add/');
-    const preferGraphClip = state.includes('/');
+    const preferGraphClip = state.includes('/') || /^(?:idle$|forward$|back$|left$|right$|crouch_|run_|sprint$|reload_)/.test(state);
     const candidates = choices.flatMap((name) => {
       const matches = [...(clipsByName.get(name) ?? []), ...(clipsByName.get(`${prefix}_${name}`) ?? [])]
         .filter((clip) => Boolean(clip.extras?.additive) === additive && !clip.extras?.additive_composed);
       if (preferGraphClip) matches.sort((a, b) => Number(b.name.includes('/')) - Number(a.name.includes('/')));
       return matches;
     });
+    if (preferGraphClip) candidates.sort((a, b) => Number(b.name.includes('/')) - Number(a.name.includes('/')));
     const clip = state === 'death' ? candidates.find(endsOnGround) ?? candidates[0] : candidates[0];
     if (!clip) return [];
     used.add(state);
@@ -715,6 +717,9 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
     }
   }
   attachHeroSockets(doc, data);
+  const pose = prepareHeroPoseBasis(doc, Buffer.concat(buffers, length), { mat4, quat, vec3 });
+  length = pose.binary.length;
+  stance.stride = pose.stride;
   doc.buffers = [{ byteLength: length }];
   const gltf = Buffer.from(JSON.stringify(doc));
   const jsonPadding = Buffer.alloc((4 - gltf.length % 4) % 4, 0x20);
@@ -729,7 +734,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
   binHeader.writeUInt32LE(length + binaryPadding.length);
   binHeader.write('BIN\0', 4);
   return {
-    output: Buffer.concat([header, gltf, jsonPadding, binHeader, ...buffers, binaryPadding]),
+    output: Buffer.concat([header, gltf, jsonPadding, binHeader, pose.binary, binaryPadding]),
     stats: {
       maxPalette, partitions: doc.skins.length, clothJoints,
       triangles: totalTriangles,

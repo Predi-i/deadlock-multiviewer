@@ -1,4 +1,4 @@
-use super::{AimBoneChain, Motion, gait::Gait};
+use super::{AimBoneChain, Motion};
 use bevy::{math::Affine3A, prelude::*};
 
 pub(super) fn find_aim_bones(
@@ -107,17 +107,11 @@ pub(super) fn apply_aim_layer(
         if let Ok(mut transform) = transforms.get_mut(root) {
             transform.translation = Vec3::Y * motion.pose_height + motion.cable_offset;
         }
-        if motion.rig.is_none() || motion.aim_bones.is_empty() || motion.authored_action {
+        if motion.rig.is_none() || motion.aim_bones.is_empty() || motion.aim_weight < 0.001 {
             continue;
         }
-        if matches!(
-            motion.gait,
-            Gait::Death | Gait::Stun | Gait::Zipline | Gait::ZiplineBoosted | Gait::Slide
-        ) {
-            continue;
-        }
-        let yaw = motion.aim_yaw_offset;
-        let pitch = motion.aim_pitch;
+        let yaw = motion.aim_yaw_offset * motion.aim_weight;
+        let pitch = motion.aim_pitch * motion.aim_weight;
         for chain in &mut motion.aim_bones {
             let mut parent_rot = Quat::IDENTITY;
             for &ancestor in &chain.ancestors {

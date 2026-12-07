@@ -15,8 +15,8 @@ use bevy::{animation::graph::AnimationNodeIndex, prelude::*};
 pub(super) struct TimedPose {
     pub(super) node: AnimationNodeIndex,
     pub(super) time: f32,
-    pub(super) tick: i32,
     pub(super) action: bool,
+    pub(super) overlay: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -33,7 +33,6 @@ fn age(clock: f64, tick: i32) -> f32 {
 fn at(
     clip: Option<&Clip>,
     clips: &Assets<AnimationClip>,
-    tick: i32,
     elapsed: f32,
     mode: Playback,
 ) -> Option<TimedPose> {
@@ -50,8 +49,8 @@ fn at(
     Some(TimedPose {
         node: clip.node,
         time,
-        tick,
         action: true,
+        overlay: false,
     })
 }
 
@@ -71,7 +70,7 @@ fn action(
         }
         find(name)
     };
-    let sample = |clip, tick, mode| at(clip, clips, tick, age(clock, tick), mode);
+    let sample = |clip, tick, mode| at(clip, clips, age(clock, tick), mode);
     if let Some(hit) = state
         .hit_tick
         .and_then(|tick| sample(find("hit"), tick, Playback::Once))
@@ -105,7 +104,6 @@ fn action(
                     && let Some(pose) = at(
                         Some(clip),
                         clips,
-                        state.use_tick,
                         elapsed / intro * duration,
                         Playback::Once,
                     )
@@ -127,7 +125,6 @@ fn action(
                 return at(
                     looping,
                     clips,
-                    state.phase_tick,
                     age(clock, state.phase_tick) - start_time,
                     Playback::Loop,
                 );
@@ -138,7 +135,6 @@ fn action(
             at(
                 cast.or_else(|| any("air_start", "start")),
                 clips,
-                state.use_tick,
                 age(clock, state.use_tick) - start_time,
                 Playback::Once,
             )
@@ -195,7 +191,6 @@ pub(super) fn select(
         if let Some(pose) = at(
             cast.or_else(|| authored.phases.get("cast")),
             clips,
-            *tick,
             age(clock, *tick),
             Playback::Once,
         ) {
@@ -213,7 +208,6 @@ pub(super) fn select(
         && let Some(mut pose) = at(
             set.extras.get(name),
             clips,
-            tick,
             age(clock, tick),
             Playback::Once,
         )
@@ -234,11 +228,16 @@ pub(super) fn select(
     } else {
         "reload_idle"
     };
-    let clip = set
+    let upper = set
         .extras
-        .get(name)
-        .or_else(|| set.extras.get("reload_idle"));
-    at(clip, clips, tick, age(clock, tick), Playback::Once)
+        .get(format!("upper/{name}").as_str())
+        .or_else(|| set.extras.get("upper/reload_idle"));
+    let stationary = matches!(base, Gait::Idle | Gait::CrouchIdle);
+    let clip = upper.or_else(|| stationary.then(|| set.extras.get("reload_idle")).flatten());
+    at(clip, clips, age(clock, tick), Playback::Once).map(|mut pose| {
+        pose.overlay = upper.is_some();
+        pose
+    })
 }
 
 pub(super) fn shot_age(clock: f64, playback: &AnimationPlayback) -> Option<f32> {

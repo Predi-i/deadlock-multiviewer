@@ -14,7 +14,28 @@ function modelJson(path) {
     assert.equal(header.readUInt32LE(0), 0x46546c67);
     const json = Buffer.alloc(header.readUInt32LE(12));
     assert.equal(readSync(file, json), json.length);
-    return JSON.parse(json);
+    const model = JSON.parse(json);
+    const binaryOffset = 28 + json.length;
+    const roots = new Map(model.nodes.flatMap((node, id) =>
+      node.name?.toLowerCase() === 'root_motion' ? [[id, node.rotation ?? [0, 0, 0, 1]]] : []));
+    for (const clip of model.animations) {
+      if (clip.name.startsWith('add/')) continue;
+      for (const { target, sampler } of clip.channels) {
+        const base = roots.get(target.node);
+        if (target.path !== 'rotation' || !base) continue;
+        const accessor = model.accessors[clip.samplers[sampler].output];
+        const view = model.bufferViews[accessor.bufferView];
+        const stride = view.byteStride ?? 16;
+        const start = binaryOffset + (view.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
+        const bytes = Buffer.alloc((accessor.count - 1) * stride + 16);
+        assert.equal(readSync(file, bytes, 0, bytes.length, start), bytes.length);
+        for (let i = 0; i < accessor.count; i++) {
+          const dot = base.reduce((sum, axis, j) => sum + axis * bytes.readFloatLE(i * stride + j * 4), 0);
+          assert.ok(Math.abs(dot) > 0.99999, `${path.pathname} ${clip.name} has a different root basis`);
+        }
+      }
+    }
+    return model;
   } finally {
     closeSync(file);
   }
@@ -54,6 +75,10 @@ test('expanded hero clips and attachments match between Grid and detailed models
       if (key.startsWith('add/')) {
         assert.ok(targets.every(({ bone, path }) => path === 'rotation'
           && !/(?:^root_motion$|^pelvis$|IKTARGET)/i.test(bone)), `${name} ${key}`);
+      }
+      assert.ok(!key.startsWith('reload_'), `${name} ${key} could replace the leg pose`);
+      if (key.startsWith('upper/reload_')) {
+        assert.ok(targets.every(({ bone }) => !/^(?:leg_|foot_|ankle_|pelvis$|root_motion$)/i.test(bone)), `${name} ${key}`);
       }
     }
   }

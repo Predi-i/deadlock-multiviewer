@@ -1,7 +1,9 @@
+mod blend;
 mod clips;
 mod gait;
 mod layers;
 mod playback;
+mod stride;
 mod update;
 
 use self::gait::Gait;
@@ -43,10 +45,11 @@ pub(crate) struct Motion {
     velocity: Vec3,
     gait: Gait,
     rig: Option<Entity>,
-    melee_tick: Option<i32>,
-    playback_tick: Option<i32>,
-    playback_duration: f32,
-    authored_action: bool,
+    pose_blend: blend::PoseBlend,
+    weapon_blend: blend::PoseBlend,
+    pose_clock: Option<f64>,
+    stride_phase: f32,
+    aim_weight: f32,
     aim_bones: Vec<AimBoneChain>,
     muzzle: Option<Entity>,
     pose_joints: [Option<Entity>; 4],
@@ -69,10 +72,11 @@ impl Motion {
             velocity: Vec3::ZERO,
             gait: Gait::Idle,
             rig: None,
-            melee_tick: None,
-            playback_tick: None,
-            playback_duration: 0.,
-            authored_action: false,
+            pose_blend: blend::PoseBlend::default(),
+            weapon_blend: blend::PoseBlend::default(),
+            pose_clock: None,
+            stride_phase: 0.,
+            aim_weight: 1.,
             aim_bones: Vec::new(),
             muzzle: None,
             pose_joints: [None; 4],

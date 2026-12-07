@@ -4,6 +4,12 @@ The viewer decodes signature-ability handles, cast delay, completion and channel
 
 The build 6899 export has 2,602 clips per asset variant, including 326 ability-phase clips across 49 of 50 rigs. Detailed and Grid models use the same clip names and phase selection. Locomotion includes directional, sprint, jump and landing clips where available. Measured aim and shot deltas layer over weapon stances, with procedural aiming disabled during full-body authored actions. Assets from the previous export can still play their generic cast and ultimate clips. [Clip catalog](../tools/hero-action-clips.json) · [Hero preparation](../tools/prepare-authored-heroes.mjs) · [Asset tests](../tools/hero-animation-assets.test.mjs)
 
+## Locomotion and transitions
+
+Legacy sequences and compiled animation clips can put the same pose in different `root_motion` bases. Asset preparation folds the animated basis into its children before the clips enter the blend graph. Standalone poses retain their placement while blends share a common joint space. Ground loops remove residual horizontal drift because the match timeline owns the actor's travel. [Pose preparation](../tools/hero-pose-basis.mjs)
+
+The renderer blends neighboring directions on one gait cycle. It uses each rig's low-foot trajectory to estimate stride length and align left-foot contact across directions. It advances the shared cycle from match time and horizontal speed. Existing clip weights fade through interrupted transitions. Reload clips affect the upper body while the underlying gait continues. Aim extremes are relative to the neutral pose and recoil returns to identity. [Gait sampling](../native/src/animation/stride.rs) · [Blend state](../native/src/animation/blend.rs)
+
 ## Authored examples
 
 The installed build 6899 resolves these variants of the shared AnimGraph 2 hero graph.
