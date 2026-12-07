@@ -3,11 +3,22 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot '..\dist\Verification'),
     [long]$MatchId,
     [double]$MinimumFps = 0,
-    [double]$MinimumCameraFps = 0
+    [double]$MinimumCameraFps = 0,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
 $executable = (Resolve-Path -LiteralPath (Join-Path $Package 'DeadlockMultiviewer.exe')).Path
+$preview = Join-Path $Package 'assets\preview\preview.gltf'
+if (Test-Path -LiteralPath $preview) {
+    & node (Join-Path $PSScriptRoot '..\tools\check-midtown-underground.mjs') $preview (Join-Path $Package 'assets\camera-collision.bin')
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged Midtown geometry and camera collision failed the underground probes.' }
+}
+elseif ($Offline) {
+    throw "Packaged Midtown preview is missing at $preview."
+}
+if ($Offline) { return }
+
 $reports = (New-Item -ItemType Directory -Force -Path $Output).FullName
 
 function Test-Multiviewer([string]$Name, [int]$Seconds, [string[]]$ExtraArguments) {
