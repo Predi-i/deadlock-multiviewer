@@ -6,8 +6,10 @@ use crate::{
     spatial::{aim, world},
 };
 use bevy::{
+    anti_alias::fxaa::Fxaa,
     camera::{RenderTarget, visibility::RenderLayers},
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
+    post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     prelude::*,
     render::{
         render_resource::TextureFormat,
@@ -93,8 +95,8 @@ impl CameraBudget {
     }
 }
 
-pub(crate) const ATLAS_TILE_W: u32 = 384;
-pub(crate) const ATLAS_TILE_H: u32 = 240;
+pub(crate) const ATLAS_TILE_W: u32 = 640;
+pub(crate) const ATLAS_TILE_H: u32 = 400;
 pub(crate) const ATLAS_COLS: u32 = 4;
 pub(crate) const ATLAS_ROWS: u32 = 3;
 
@@ -203,7 +205,7 @@ fn create_preview(
         Camera {
             order: -1,
             is_active: false,
-            clear_color: ClearColorConfig::Custom(Color::srgb(0.24, 0.31, 0.37)),
+            clear_color: ClearColorConfig::Custom(Color::srgb(0.06, 0.09, 0.145)),
             ..default()
         },
         RenderTarget::Image(image.clone().into()),
@@ -217,9 +219,9 @@ fn create_preview(
         }),
         Msaa::Off,
         DistanceFog {
-            color: Color::srgb(0.22, 0.29, 0.36),
+            color: Color::srgb(0.085, 0.115, 0.165),
             falloff: FogFalloff::Linear {
-                start: distance * 0.68,
+                start: distance * 0.62,
                 end: distance * 0.98,
             },
             ..default()
@@ -229,7 +231,23 @@ fn create_preview(
         entity.insert(NoIndirectDrawing);
     }
     if slot.is_none() {
-        entity.insert((Hdr, Tonemapping::SomewhatBoringDisplayTransform));
+        entity.insert((
+            Hdr,
+            Tonemapping::AcesFitted,
+            Bloom {
+                intensity: 0.14,
+                low_frequency_boost: 0.55,
+                low_frequency_boost_curvature: 0.85,
+                high_pass_frequency: 1.0,
+                prefilter: BloomPrefilter {
+                    threshold: 1.0,
+                    threshold_softness: 0.45,
+                },
+                composite_mode: BloomCompositeMode::Additive,
+                ..default()
+            },
+            Fxaa::default(),
+        ));
     } else {
         entity.insert(Tonemapping::None);
     }

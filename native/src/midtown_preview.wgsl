@@ -44,6 +44,34 @@ fn vertex(in: Vertex) -> Raster {
     return out;
 }
 
+fn dusk_fog_color(dir: vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let horizon_t = clamp(d.y * 2.2, 0.0, 1.0);
+    let zenith_t = pow(clamp(d.y, 0.0, 1.0), 0.55);
+    let horizon = vec3<f32>(0.21, 0.145, 0.155);
+    let mid_sky = vec3<f32>(0.068, 0.115, 0.195);
+    let zenith = vec3<f32>(0.022, 0.050, 0.115);
+    var sky = mix(horizon, mid_sky, smoothstep(0.0, 0.45, horizon_t));
+    sky = mix(sky, zenith, zenith_t);
+    return sky * 0.85;
+}
+
+fn hable_partial(x: vec3<f32>) -> vec3<f32> {
+    let A = 0.3538;
+    let B = 0.3258;
+    let C = 0.2528;
+    let D = 0.6966;
+    let F = 0.7819;
+    return (x * (A * x + vec3<f32>(C * B))) / (x * (A * x + vec3<f32>(B)) + vec3<f32>(D * F));
+}
+
+fn deadlock_filmic(hdr: vec3<f32>) -> vec3<f32> {
+    let white_point = 3.9996;
+    let scaled = min(max(hdr, vec3<f32>(0.0)) * (2.8 * 0.8992), vec3<f32>(white_point));
+    let white_scale = vec3<f32>(1.0) / hable_partial(vec3<f32>(white_point));
+    return clamp(hable_partial(scaled) * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let source = textureSample(albedo_atlas, albedo_sampler, in.albedo_uv, i32(in.surface.x)) * in.tint;
@@ -54,28 +82,29 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
 #endif
     let length2 = dot(in.normal, in.normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(0.0001, length2)), length2 > 0.0001);
-    let sun = max(dot(n, vec3<f32>(-0.35, 0.73, 0.586)), 0.0);
-    let hemi = n.y * 0.12 + 0.88;
-    var illumination = vec3<f32>((0.34 + sun * 0.42) * hemi);
-    if in.surface.z != 0u {
-        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * view.exposure, vec3<f32>(16.0));
-        let baked = irradiance / (vec3<f32>(1.0) + irradiance);
-        illumination = illumination * 0.78 + baked * 0.72;
-    }
+    let sun = max(dot(n, normalize(vec3<f32>(-0.38, 0.72, 0.58))), 0.0);
+    let hemi = n.y * 0.5 + 0.5;
+    let sky_fill = mix(vec3<f32>(0.052, 0.064, 0.092), vec3<f32>(0.135, 0.165, 0.225), hemi);
+    var illumination: vec3<f32>;
     if in.surface.w != 0u {
-        illumination = vec3<f32>(1.0);
+        illumination = vec3<f32>(1.35);
+    } else if in.surface.z != 0u {
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * view.exposure, vec3<f32>(12.0));
+        let sculpt = mix(0.76, 1.18, sun * 0.55 + hemi * 0.45);
+        illumination = irradiance * 0.48 * sculpt + sky_fill * 0.48;
+    } else {
+        illumination = sky_fill * 0.92 + vec3<f32>(0.36, 0.31, 0.27) * sun;
     }
-    // Keep baked contrast from overpowering the action in the small previews.
-    let luma = dot(source.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let clean_albedo = mix(vec3<f32>(luma), source.rgb, 0.78);
-    let linear = clean_albedo * illumination;
-    let shaded = linear / (vec3<f32>(0.64) + linear * 0.62);
-    let distance = length(view.world_position - in.world_position);
-    let fog = clamp((distance - fog_range.x) / max(fog_range.y - fog_range.x, 0.001), 0.0, 1.0);
-    let sky = vec3<f32>(0.055, 0.088, 0.125);
+    let linear = source.rgb * illumination;
+    let view_vec = in.world_position - view.world_position;
+    let distance = length(view_vec);
+    let t = clamp((distance - fog_range.x) / max(fog_range.y - fog_range.x, 0.001), 0.0, 1.0);
+    let fog = t * t * (3.0 - 2.0 * t) * 0.82;
+    let sky = dusk_fog_color(view_vec);
+    let shaded = deadlock_filmic(mix(linear, sky, fog));
 #ifdef DIRECTOR_OPAQUE
-    return vec4<f32>(mix(shaded, sky, fog), 1.0);
+    return vec4<f32>(shaded, 1.0);
 #else
-    return vec4<f32>(mix(shaded, sky, fog), source.a * (1.0 - fog));
+    return vec4<f32>(shaded, source.a * (1.0 - fog));
 #endif
 }

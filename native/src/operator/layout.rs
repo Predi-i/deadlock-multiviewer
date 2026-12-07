@@ -320,7 +320,10 @@ pub(super) fn fit_targets(
             continue;
         }
         // Keep the existing render pixel budget as the window changes shape.
-        let scale = ((384. * 240.) / (size.x * size.y)).sqrt().min(1.);
+        let scale = ((cameras::ATLAS_TILE_W as f32 * cameras::ATLAS_TILE_H as f32)
+            / (size.x * size.y))
+            .sqrt()
+            .min(1.);
         let size = ((size * scale / 4.).round() * 4.).max(Vec2::splat(4.));
         let extent = Extent3d {
             width: size.x as u32,

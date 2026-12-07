@@ -68,6 +68,22 @@ fn vertex(in: Vertex) -> VertexOutput {
     return out;
 }
 
+fn hable_partial(x: vec3<f32>) -> vec3<f32> {
+    let A = 0.3538;
+    let B = 0.3258;
+    let C = 0.2528;
+    let D = 0.6966;
+    let F = 0.7819;
+    return (x * (A * x + vec3<f32>(C * B))) / (x * (A * x + vec3<f32>(B)) + vec3<f32>(D * F));
+}
+
+fn deadlock_filmic(hdr: vec3<f32>) -> vec3<f32> {
+    let white_point = 3.9996;
+    let scaled = min(max(hdr, vec3<f32>(0.0)) * (2.8 * 0.8992), vec3<f32>(white_point));
+    let white_scale = vec3<f32>(1.0) / hable_partial(vec3<f32>(white_point));
+    return clamp(hable_partial(scaled) * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 #ifdef VERTEX_UVS_A
@@ -90,16 +106,25 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 #else
     let n = vec3<f32>(0.0, 1.0, 0.0);
 #endif
-    let sun = max(dot(n, vec3<f32>(-0.35, 0.73, 0.586)), 0.0);
-    let hemi = n.y * 0.14 + 0.86;
-    let illumination = (0.42 + sun * 0.44) * hemi;
+    let key_dir = normalize(vec3<f32>(-0.38, 0.72, 0.58));
+    let view_dir = normalize(view.world_position - in.world_position.xyz);
+    let wrapped = clamp((dot(n, key_dir) + 0.35) / 1.35, 0.0, 1.0);
+    let key_ramp = mix(wrapped, smoothstep(0.14, 0.66, wrapped), 0.55);
+    let hemi = n.y * 0.5 + 0.5;
+    let shadow_fill = mix(vec3<f32>(0.11, 0.14, 0.20), vec3<f32>(0.23, 0.28, 0.37), hemi);
+    let key_light = vec3<f32>(0.68, 0.62, 0.56) * key_ramp;
+    let half_vec = normalize(key_dir + view_dir);
+    let spec = pow(max(dot(n, half_vec), 0.0), 26.0) * 0.14 * key_ramp;
+    let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.2);
+    let rim_mask = smoothstep(0.22, 0.78, fresnel) * clamp(n.y * 0.35 + 0.75, 0.18, 1.0);
+    let rim = mix(vec3<f32>(0.28, 0.46, 0.78), vec3<f32>(0.85, 0.68, 0.52), key_ramp * 0.65) * rim_mask * 0.36;
     let emissive_sample = textureSample(emissive_texture, emissive_sampler, uv).rgb;
-    let linear = albedo.rgb * illumination + uniforms.emissive.rgb * emissive_sample;
-    let shaded = linear / (vec3<f32>(0.64) + linear * 0.62);
+    let linear = albedo.rgb * (shadow_fill + key_light) + vec3<f32>(spec) + rim + uniforms.emissive.rgb * emissive_sample * 1.45;
     let dist = length(view.world_position - in.world_position.xyz);
-    let fog = clamp((dist - uniforms.fog_range.x) / max(uniforms.fog_range.y - uniforms.fog_range.x, 0.001), 0.0, 1.0);
-    let sky = vec3<f32>(0.055, 0.088, 0.125);
-    let lit = mix(shaded, sky, fog);
+    let t = clamp((dist - uniforms.fog_range.x) / max(uniforms.fog_range.y - uniforms.fog_range.x, 0.001), 0.0, 1.0);
+    let fog = t * t * (3.0 - 2.0 * t) * 0.82;
+    let sky = vec3<f32>(0.068, 0.105, 0.165);
+    let lit = deadlock_filmic(mix(linear, sky, fog));
 #ifdef DIRECTOR_OPAQUE
     return vec4<f32>(lit, 1.0);
 #else

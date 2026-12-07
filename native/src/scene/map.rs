@@ -320,15 +320,15 @@ pub(crate) fn check_midtown(assets: Res<AssetServer>, mut map: ResMut<MidtownRea
 pub(super) fn spawn(commands: &mut Commands, assets: &AssetServer, director: &Director) {
     let baked_lighting = !director.visual_audit && director.assets.join(MIDTOWN_LIGHTMAP).is_file();
     commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(0.80, 0.87, 0.98),
-        brightness: 600.,
+        color: Color::srgb(0.68, 0.78, 0.95),
+        brightness: if baked_lighting { 480. } else { 520. },
         ..default()
     });
-    // Main key light: preview_map.wgsl uses its own baked irradiance, so bright hero lighting makes silhouettes pop cleanly without double PBR directional cost.
+    // Main key light: balanced for Midtown dusk with ACES filmic tonemapping so lightmapped walls and dynamic heroes read cleanly without shadow-cascade cost.
     commands.spawn((
         DirectionalLight {
-            color: Color::srgb(1.0, 0.92, 0.80),
-            illuminance: if baked_lighting { 3500. } else { 5000. },
+            color: Color::srgb(1.0, 0.89, 0.76),
+            illuminance: if baked_lighting { 1700. } else { 3600. },
             shadows_enabled: false,
             ..default()
         },
