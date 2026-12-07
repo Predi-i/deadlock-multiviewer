@@ -53,7 +53,15 @@ Use fresh output paths. Tick bounds are inclusive and restrict the output while 
 - Official replay **141230379** contains 105 Ground Strike and 42 Shoulder Charge events. The first events at ticks **2333** and **7169** also match changes to the corresponding ability entities' cast completion fields. Lash's graph topology changes at 2329 and again at 2337 and 2339 around the event. Abrams's topology changes at 7169 and 7170. The bounded traces contain 113 Lash and 146 Abrams pose recipes for the respective heroes. The replay's build is 6864. Confirm the graph dependency revisions before comparing poses against 6899 resources.
 - The first four dynamic bytes, read as a little-endian integer, equal the audit tick plus one in 19,316 of the 19,319 SourceTV samples. Around both official replay fixtures the same value is offset from the replay tick by 6803. Treat this as a timing observation until the header semantics and reset behavior are verified. Version 3 samples from the replay also include 64-byte dynamic blocks.
 
-The audit extracts the network containers. Decoding the task topology and sampling the resulting poses remain open. The schemas expose Source 2 sample, blend, overlay, additive, foot IK and other pose task types. Esoterica's public task serializer is a starting point for investigating the encoding. Confirm Valve's version, task IDs and bit layout against actual captures. [Esoterica task serializer](https://github.com/BobbyAnguelov/Esoterica/blob/main/Code/Engine/Animation/TaskSystem/Animation_TaskSerializer.cpp)
+The version 3 topology can be checked from the existing trace without changing its format:
+
+```powershell
+node tools/check-pose-topologies.mjs "$work/source-tv-recipes.ndjson" "$work/lash-recipes.ndjson" "$work/abrams-recipes.ndjson"
+```
+
+In the recorded version 3 topology, least significant bits come first. The first four bits give the width of task indices. The task count uses that width, followed by one four-bit type and the type's input indices for each task. An input always refers to an earlier task, and the final byte is padded with zeros. The checker verifies this layout and the observed type arities across 22,427 rows. [Topology checker](../tools/check-pose-topologies.mjs) · [Esoterica task serializer](https://github.com/BobbyAnguelov/Esoterica/blob/main/Code/Engine/Animation/TaskSystem/Animation_TaskSerializer.cpp)
+
+A bounded decode resolves Victor's transition at ticks 113170–113179. The base samples are `weapon_run_n` and `out_of_combat_run_n`, with a small `out_of_combat_run_nw` contribution on the first two ticks. The two forward clips share a normalized phase. The out-of-combat blend rises from 60 to 239 out of 255 while ordinary movement flags remain unchanged. The shared phase wraps from 65453 at tick 113173 to 1842 at tick 113174. Both source clips have a duration of 0.5333 seconds. Two single-sample Abrams recipes resolve to `ability_charge_precast` at 7170 and `ability_charge` at 7197. These checks cover resource indices, sample times and the observed task inputs. The client's final bone transforms remain the reference for validating an evaluator.
 
 ## Playback roadmap
 
