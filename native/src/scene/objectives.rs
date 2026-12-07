@@ -11,7 +11,7 @@ use crate::{
     grid_material::{GridActorMaterial, GridUnitMaterial},
     match_state::{Objective, ObjectiveKind},
     source2_resource::resource_id,
-    spatial::{SCALE, world},
+    spatial::{SCALE, model_rotation, world},
 };
 use bevy::{
     animation::{
@@ -200,19 +200,10 @@ fn marker_art<'a>(
 fn model_pose(obj: &Objective, next: Option<&Objective>, blend: f32) -> Transform {
     let position = world(obj.position);
     let next_pos = next.map_or(position, |next| world(next.position));
-    let rotation = |angles: [f32; 3]| {
-        let [pitch, yaw, roll] = angles.map(f32::to_radians);
-        Quat::from_euler(
-            EulerRot::YXZ,
-            yaw - std::f32::consts::FRAC_PI_2,
-            pitch,
-            roll,
-        )
-    };
-    let angle = rotation(obj.rotation.unwrap_or_default());
+    let angle = model_rotation(obj.rotation.unwrap_or_default());
     let next_angle = next
         .and_then(|sample| sample.rotation)
-        .map_or(angle, rotation);
+        .map_or(angle, model_rotation);
     Transform::from_translation(position.lerp(next_pos, blend))
         .with_rotation(angle.slerp(next_angle, blend))
         .with_scale(Vec3::splat(

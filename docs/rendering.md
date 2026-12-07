@@ -50,4 +50,6 @@ The renderer selects authored idle and forward locomotion clips when available. 
 
 ## Combat cues
 
+Projectile entities use one recorded trajectory for Grid and Focus. The SourceTV class table identifies projectile families. The scene interpolates position and orientation between observations with the same entity serial, uninterrupted visibility and appearance. It resolves a direct model handle or the body exported from the recorded particle definition. The installed game's null model delegates to the particle definition, including for Essence Bomb. Removal from the visible set removes the scene instance. Detonation, ground warnings and residue continue to follow their recorded effect events.
+
 Health-loss and enemy-proximity rules highlight a tile. The default HP change threshold is 100; the operator can adjust it from the UI. Raw shot events produce short visual cues with source position and direction. Important ability events and ability-as-bullet messages can produce generic ability cues. These help identify action. Matching the complete effect, camera effect or skill animation remains the responsibility of the game client on the broadcast output.

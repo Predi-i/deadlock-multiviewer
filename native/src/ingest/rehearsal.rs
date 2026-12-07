@@ -298,6 +298,7 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
             players,
             effects,
             objectives: Vec::new(),
+            projectiles: Vec::new(),
             links: Vec::new(),
             particles: Vec::new(),
             world_effects: Vec::new(),
@@ -475,7 +476,44 @@ mod tests {
     }
 
     #[test]
-    fn essence_bomb_replays_the_projectile_warning_explosion_and_residue() {
+    fn projectiles_replay_recorded_poses_and_resolve_visuals_from_particle_ids() {
+        use crate::source2_resource::resource_id;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !path.is_file() {
+            return;
+        }
+        let frames = replay_frames(&path).unwrap();
+        let at = |tick| frames.iter().find(|frame| frame.tick == tick).unwrap();
+        let ghost = resource_id("particles/abilities/ghost/ghost_blood_bomb_projectile.vpcf");
+        let flask = resource_id("particles/abilities/warden/warden_flask_grenade_projectile.vpcf");
+        let fireball =
+            resource_id("particles/npc/tier2boss/tier2boss_barrage_fireball_projectile.vpcf");
+        for resource in [ghost, flask, fireball] {
+            assert!(frames.windows(2).any(|pair| {
+                pair[0].projectiles.iter().any(|first| {
+                    first.appearance.model.is_none()
+                        && first.appearance.particle == Some(resource)
+                        && pair[1].projectiles.iter().any(|next| {
+                            first.identity() == next.identity() && first.position != next.position
+                        })
+                })
+            }), "projectile {resource:016x} should move");
+        }
+        assert!(frames.iter().any(|frame| frame.projectiles.len() > 1));
+        for (start, detonation) in [(112141, 112247), (112597, 112656), (113909, 113975)] {
+            let launch = at(start).projectiles.iter()
+                .find(|sample| sample.appearance.particle == Some(ghost))
+                .unwrap();
+            assert!(!at(detonation).projectiles.iter().any(|sample| launch.identity() == sample.identity()));
+        }
+        for frame in &frames {
+            assert!(frame.projectiles.windows(2).all(|pair| pair[0].entity_index < pair[1].entity_index));
+        }
+    }
+
+    #[test]
+    fn essence_bomb_replays_recorded_warning_explosion_and_residue() {
         use crate::match_state::world_effects::WorldEffectKind as Kind;
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
         if !path.is_file() {

@@ -42,11 +42,22 @@ node tools/prepare-authored-heroes.mjs "$work/hero-exports" native/assets/heroes
 
 ## Combat textures and names
 
-The combat export copies the original default tracer, muzzle and Life Drain rope textures, plus the Essence Bomb model and ground-effect textures, to `native/assets/combat`. It builds the ability label lookup from the supplied English localization files.
+The combat export copies the original default tracer, muzzle and Life Drain rope textures, plus the Essence Bomb ground-effect textures, to `native/assets/combat`. It builds the ability label lookup from the supplied English localization files.
 
 ```powershell
 ./tools/export-director-combat.ps1 -Viewer $heroViewer -GameArchive $gameArchive -Localization $localization -WorkMultiviewery $work
 ```
+
+## Export projectile appearances
+
+Audit replay files and SourceTV fragments together. The audit discovers projectile serializer names from each recording and counts the observed model and particle-definition handles. Supply the installed game archive and any supplemental archives containing the referenced assets.
+
+```powershell
+cargo run --release --locked --manifest-path extractor/Cargo.toml -- audit-projectiles "$work/projectiles.json" native/assets/demo/broadcast.bin $replay
+node tools/export-projectile-models.mjs $heroViewer $mapExtractor "$work/projectiles.json" native/assets/combat/projectiles "$work/projectile-export" $gameArchive $midtownArchive $coreArchive
+```
+
+The exporter writes self-contained GLBs for direct model handles and for model renderers reached through particle definitions. When a particle supplies a sprite body, the exporter stages the authored texture and its basic radius and tint. The generated catalog maps particle IDs to these appearances and the output reports unresolved IDs. Use matching game and capture builds to minimize absent assets. Model particles use their bind pose and base material. Trail simulation, model material overrides and multi-layer sprite playback are outside this appearance pass.
 
 ## Export world actors
 

@@ -1,6 +1,7 @@
 pub(crate) mod links;
 pub(crate) mod particles;
 pub(crate) mod pose;
+pub(crate) mod projectiles;
 pub(crate) mod world_effects;
 
 use std::sync::Arc;
@@ -143,6 +144,7 @@ pub struct Frame {
     pub players: Vec<Player>,
     pub effects: Vec<Effect>,
     pub objectives: Vec<Objective>,
+    pub(crate) projectiles: Vec<projectiles::Projectile>,
     pub(crate) links: Vec<links::EffectLink>,
     pub(crate) particles: Vec<particles::ParticleCue>,
     pub(crate) world_effects: Vec<world_effects::WorldEffect>,

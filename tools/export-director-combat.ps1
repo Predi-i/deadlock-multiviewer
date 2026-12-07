@@ -22,10 +22,6 @@ Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/tile/tile_electr
 $bombTextures = 'materials/particle/smoke1/smoke1.vtex_c,materials/particle/particle_smokegrenade_color_tga_2ad3f78e.vtex_c,materials/particle/swoop_01.vtex_c'
 & $Viewer -i $GameArchive -f $bombTextures -d -o $textures -q
 if ($LASTEXITCODE -ne 0) { throw 'Unable to export the Essence Bomb textures.' }
-$bombModel = 'models/props/dota_import/dota_import_mine.vmdl_c'
-& $Viewer -i $GameArchive -f $bombModel --gltf_export_format glb -o $textures -q
-if ($LASTEXITCODE -ne 0) { throw 'Unable to export the Essence Bomb model.' }
-Copy-Item -LiteralPath (Join-Path $textures 'models/props/dota_import/dota_import_mine.glb') -Destination (Join-Path $destination 'essence-bomb.glb')
 Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/smoke1/smoke1_seq0.png') -Destination (Join-Path $destination 'essence-bomb-flash.png')
 Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/particle_smokegrenade_color_tga_2ad3f78e.png') -Destination (Join-Path $destination 'essence-bomb-residue.png')
 Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/swoop_01.png') -Destination (Join-Path $destination 'essence-bomb-warning-detail.png')

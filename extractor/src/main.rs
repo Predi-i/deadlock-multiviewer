@@ -12,6 +12,8 @@ use std::io::{BufReader, BufWriter};
 
 mod animation_audit;
 mod particle_audit;
+#[path = "../../shared/source2_projectiles.rs"]
+mod source2_projectiles;
 mod world_audit;
 
 const CTRL_HASH: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
@@ -318,6 +320,9 @@ impl Visitor for &mut ExtractorVisitor {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|mode| mode == "audit-projectiles") {
+        return world_audit::projectiles(&args[2..]);
+    }
     if args.get(1).is_some_and(|mode| mode == "audit-animation") {
         return animation_audit::run(&args[2..]);
     }

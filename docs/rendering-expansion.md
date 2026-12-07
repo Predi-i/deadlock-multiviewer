@@ -91,7 +91,8 @@ Use the same match event and camera framing for official-client screenshots. For
 The existing rehearsal tests establish the Blood Bomb and neutral-link baselines if `native/assets/demo/broadcast.bin` is present. Verify that file before running them because they return early when it is absent. Add world lifecycle assertions to the same trace. The asset test checks the current hero exports and catches regressions while changing transform handling.
 
 ```powershell
-cargo test --release --locked --manifest-path native/Cargo.toml essence_bomb_replays_the_projectile_warning_explosion_and_residue
+cargo test --release --locked --manifest-path native/Cargo.toml projectiles_replay_recorded_poses_and_resolve_visuals_from_particle_ids
+cargo test --release --locked --manifest-path native/Cargo.toml essence_bomb_replays_recorded_warning_explosion_and_residue
 cargo test --release --locked --manifest-path native/Cargo.toml life_drain_tracks_the_recorded_neutral_target_and_rewinds
 node --test tools/hero-dash-assets.test.mjs
 ```

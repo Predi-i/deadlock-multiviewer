@@ -9,6 +9,7 @@ pub(crate) mod objectives;
 mod particle_geometry;
 pub(crate) mod particle_material;
 pub(crate) mod particles;
+mod projectiles;
 pub(crate) mod warmup;
 
 use crate::director::Director;
@@ -39,6 +40,7 @@ pub(crate) fn register(app: &mut App) {
     hero_bounds::register(app);
     essence_bomb::register(app);
     particles::register(app);
+    projectiles::register(app);
     particle_material::register(app);
 }
 

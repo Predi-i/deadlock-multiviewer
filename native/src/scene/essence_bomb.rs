@@ -3,7 +3,7 @@ mod warning;
 
 use crate::{
     content::essence_bomb as recipe, director::Director,
-    match_state::world_effects::WorldEffectKind as Kind, spatial::SCALE,
+    match_state::world_effects::WorldEffectKind as Kind, spatial::{SCALE, world},
 };
 
 const POOL_PER_PHASE: usize = 12;
@@ -18,17 +18,6 @@ pub(super) fn spawn(
     assets: &AssetServer,
     director: &Director,
 ) {
-    if director.assets.join(recipe::MODEL).is_file() {
-        let scene = assets.load(GltfAssetLabel::Scene(0).from_asset(recipe::MODEL));
-        for _ in 0..POOL_PER_PHASE {
-            commands.spawn((
-                BombVisual(Kind::EssenceBomb),
-                SceneRoot(Handle::clone(&scene)),
-                Transform::default(),
-                Visibility::Hidden,
-            ));
-        }
-    }
     warning::spawn(
         commands,
         meshes,
@@ -97,13 +86,12 @@ fn update(
     director: Res<Director>,
     mut visuals: Query<(&BombVisual, &mut Transform, &mut Visibility)>,
 ) {
-    let active = director.timeline.world_effects();
-    let mut effects = [None; POOL_PER_PHASE * 4];
-    let mut counts = [0; 4];
-    for (effect, position) in active {
+    let mut effects = [None; POOL_PER_PHASE * 3];
+    let mut counts = [0; 3];
+    for &effect in &director.timeline.world_effects {
         let kind = effect.kind as usize;
         if counts[kind] < POOL_PER_PHASE {
-            effects[kind * POOL_PER_PHASE + counts[kind]] = Some((effect, position));
+            effects[kind * POOL_PER_PHASE + counts[kind]] = Some(effect);
             counts[kind] += 1;
         }
     }
@@ -112,16 +100,14 @@ fn update(
         let kind = visual.0 as usize;
         let sample = effects[kind * POOL_PER_PHASE + counts[kind]];
         counts[kind] += 1;
-        let Some((effect, position)) = sample else {
+        let Some(effect) = sample else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
         let radius = effect.radius * SCALE;
+        let position = world(effect.position);
         let age = (director.timeline.clock - f64::from(effect.start_tick)).max(0.) as f32;
         let pose = match effect.kind {
-            Kind::EssenceBomb => Transform::from_translation(position).with_scale(Vec3::splat(
-                SCALE * crate::animation::SOURCE_INCHES_PER_METER,
-            )),
             Kind::Explosion => {
                 let progress = (age / recipe::FLASH_TICKS as f32).clamp(0., 1.);
                 Transform::from_translation(position + Vec3::Y * (0.25 + 0.65 * progress))

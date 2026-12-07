@@ -21,16 +21,18 @@ use crate::{
     content::particle_programs::{Catalog, FeedPlans},
     match_state::{
         Effect, Frame, Objective, ObjectiveKind,
-        world_effects::{WorldEffect, WorldEffectKind},
+        projectiles::{Projectile, ProjectileAppearance},
     },
 };
 use anyhow::{Result, bail};
 use haste::{
+    demostream::CmdHeader,
     entities::{DeltaHeader, Entity},
     parser::{Context, Visitor},
 };
 use particles::{PARTICLE_MANAGER, ParticleLinks};
 use prost::Message as _;
+use crate::source2_projectiles::{NULL_MODEL, particle_def};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{
@@ -119,6 +121,10 @@ impl MatchVisitor {
 }
 
 impl Visitor for MatchVisitor {
+    fn on_cmd(&mut self, _: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+        self.world_entities.read_command(header, data)
+    }
+
     fn on_entity(&mut self, ctx: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
         if delta != DeltaHeader::UPDATE {
             let idx = entity.index();
@@ -227,7 +233,7 @@ impl Visitor for MatchVisitor {
         }
         players.sort_unstable_by_key(|player| player.slot);
         let mut objectives = Vec::new();
-        let mut world_effects = Vec::new();
+        let mut projectiles = Vec::new();
         for (index, instance) in self.world_entities.iter() {
             let Some(entity) = entities.get(&index) else {
                 continue;
@@ -253,17 +259,25 @@ impl Visitor for MatchVisitor {
                         });
                     }
                 }
-                world_entities::Kind::BloodBomb => world_effects.push(WorldEffect {
-                    index: index as u32,
-                    serial: Some(instance.serial),
-                    kind: WorldEffectKind::EssenceBomb,
-                    start_tick: instance.entered_tick,
-                    position,
-                    radius: 0.,
-                }),
+                world_entities::Kind::Projectile => {
+                    if world_object_drawn(entity) {
+                        projectiles.push(Projectile {
+                            entity_index: index,
+                            serial: instance.serial,
+                            visible_since: instance.visible_since,
+                            appearance: ProjectileAppearance {
+                                model: scene_model(entity).filter(|&id| id != NULL_MODEL),
+                                particle: particle_def(entity),
+                            },
+                            position,
+                            rotation: scene_rotation(entity),
+                            scale: scene_scale(entity),
+                        });
+                    }
+                }
             }
         }
-        world_effects.extend(self.essence_bombs.sample(tick));
+        let world_effects = self.essence_bombs.sample(tick).collect::<Vec<_>>();
         let mut particles = self.particle_cues.snapshot();
         self.particle_streams.sample(
             tick,
@@ -288,6 +302,7 @@ impl Visitor for MatchVisitor {
         if self.last_tick.is_none()
             && players.is_empty()
             && objectives.is_empty()
+            && projectiles.is_empty()
             && world_effects.is_empty()
             && particles.is_empty()
             && links.is_empty()
@@ -301,6 +316,7 @@ impl Visitor for MatchVisitor {
             players,
             effects: std::mem::take(&mut self.effects),
             objectives,
+            projectiles,
             links,
             particles,
             world_effects,

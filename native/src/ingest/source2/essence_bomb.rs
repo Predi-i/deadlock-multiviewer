@@ -14,10 +14,8 @@ struct Area {
 }
 
 impl Area {
-    fn sample(&self, index: u32) -> Option<WorldEffect> {
+    fn sample(&self) -> Option<WorldEffect> {
         Some(WorldEffect {
-            index,
-            serial: None,
             kind: self.kind,
             start_tick: self.start_tick,
             position: self.position?,
@@ -60,7 +58,7 @@ impl EssenceBombs {
             9 => {
                 // Release frees the network index. Authored one-shots keep playing locally.
                 if let Some(area) = self.areas.remove(&index)
-                    && let Some(effect) = area.sample(index)
+                    && let Some(effect) = area.sample()
                 {
                     let lifetime = match effect.kind {
                         WorldEffectKind::Warning => recipe::ARM_TICKS,
@@ -100,8 +98,8 @@ impl EssenceBombs {
     pub(super) fn sample(&mut self, tick: i32) -> impl Iterator<Item = WorldEffect> + '_ {
         self.released.retain(|(end, _)| tick < *end);
         self.areas
-            .iter()
-            .filter_map(|(&index, area)| area.sample(index))
+            .values()
+            .filter_map(Area::sample)
             .chain(self.released.iter().map(|(_, effect)| *effect))
     }
 }

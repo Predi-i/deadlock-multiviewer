@@ -1,5 +1,6 @@
 use super::links::EffectLink;
 use super::particles::ParticleCue;
+use super::projectiles::Projectile;
 use super::world_effects::WorldEffect;
 use super::{Effect, EffectKind, Frame, Objective, Player};
 use crate::{SLOT_COUNT, TICKS_PER_SECOND, spatial::world};
@@ -23,9 +24,10 @@ pub(crate) struct Timeline {
     buffer: VecDeque<Frame>,
     pub(crate) shown: [Option<Player>; SLOT_COUNT],
     pub(crate) objectives: Vec<Objective>,
+    pub(super) projectiles: Vec<Projectile>,
     pub(super) links: Vec<EffectLink>,
     pub(crate) particles: Vec<ParticleCue>,
-    pub(super) world_effects: Vec<WorldEffect>,
+    pub(crate) world_effects: Vec<WorldEffect>,
     deaths: [Option<Death>; SLOT_COUNT],
     pub(crate) last_melee: [Option<i32>; SLOT_COUNT],
     pub(crate) ult_glow: [f32; SLOT_COUNT],
@@ -45,6 +47,7 @@ impl Timeline {
             buffer: VecDeque::new(),
             shown: std::array::from_fn(|_| None),
             objectives: Vec::new(),
+            projectiles: Vec::new(),
             links: Vec::new(),
             particles: Vec::new(),
             world_effects: Vec::new(),
@@ -65,6 +68,7 @@ impl Timeline {
         self.buffer.clear();
         self.shown.fill(None);
         self.objectives.clear();
+        self.projectiles.clear();
         self.links.clear();
         self.particles.clear();
         self.world_effects.clear();
@@ -97,6 +101,11 @@ impl Timeline {
     }
 
     pub(crate) fn upcoming_particles(&self) -> impl Iterator<Item = u64> + '_ {
+        self.upcoming_frames()
+            .flat_map(|frame| frame.particles.iter().map(|cue| cue.resource))
+    }
+
+    pub(super) fn upcoming_frames(&self) -> impl Iterator<Item = &Frame> + '_ {
         let replay = match self.source {
             Source::Demo => &self.replay[self.replay_index..],
             Source::Live => &[],
@@ -110,7 +119,6 @@ impl Timeline {
             .iter()
             .chain(buffered)
             .take_while(move |frame| until.is_none_or(|tick| frame.tick <= tick))
-            .flat_map(|frame| frame.particles.iter().map(|cue| cue.resource))
     }
 
     pub(crate) fn advance(&mut self, delta_seconds: f64, map_ready: bool) {
@@ -277,6 +285,7 @@ impl Timeline {
             });
         self.shown = next;
         self.objectives.clone_from(&frame.objectives);
+        self.projectiles.clone_from(&frame.projectiles);
         self.links.clone_from(&frame.links);
         self.particles.clone_from(&frame.particles);
         self.world_effects.clone_from(&frame.world_effects);
