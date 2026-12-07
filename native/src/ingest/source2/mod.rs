@@ -1,10 +1,12 @@
 mod animation;
+mod carried_souls;
 pub(super) mod entities;
 mod essence_bomb;
 pub(super) mod events;
 mod particle_cues;
 mod particle_streams;
 mod particles;
+mod pickups;
 mod world_entities;
 
 use self::{
@@ -21,7 +23,7 @@ use super::{Message, SAMPLE_INTERVAL, send};
 use crate::{
     content::particle_programs::{Catalog, FeedPlans},
     match_state::{
-        Effect, Frame, Objective, ObjectiveKind,
+        Effect, Frame, Objective,
         projectiles::{Projectile, ProjectileAppearance},
     },
 };
@@ -75,10 +77,12 @@ pub(super) struct MatchVisitor {
     sink: FrameSink,
     controllers: BTreeSet<i32>,
     world_entities: world_entities::WorldEntities,
+    pickups: pickups::WorldPickups,
     pawn_slots: HashMap<i32, (u8, u8)>,
     pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
     ability_contacts: HashSet<i32>,
+    carried_souls: carried_souls::CarriedSouls,
     particle_links: ParticleLinks,
     particle_cues: particle_cues::ParticleCues,
     particle_streams: particle_streams::ParticleStreams,
@@ -94,10 +98,12 @@ impl MatchVisitor {
             sink,
             controllers: BTreeSet::new(),
             world_entities: world_entities::WorldEntities::default(),
+            pickups: pickups::WorldPickups::default(),
             pawn_slots: HashMap::new(),
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
             ability_contacts: HashSet::new(),
+            carried_souls: carried_souls::CarriedSouls::default(),
             particle_links: ParticleLinks::default(),
             particle_cues: particle_cues::ParticleCues::new(plans.cues, plans.catalog.is_some()),
             particle_streams: particle_streams::ParticleStreams::new(plans.streams),
@@ -134,10 +140,15 @@ impl Visitor for MatchVisitor {
             let idx = entity.index();
             if delta == DeltaHeader::DELETE {
                 self.world_entities.remove(idx);
+                self.pickups.remove(idx);
+                if entity.serializer_name_heq(PAWN) {
+                    self.carried_souls.remove_pawn(idx);
+                }
                 self.particle_links.entity_deleted(idx);
                 self.particle_streams.entity_deleted(idx);
             } else if delta == DeltaHeader::CREATE {
                 self.world_entities.enter(ctx.tick(), entity);
+                self.pickups.enter(ctx.tick(), entity);
             }
             if entity.serializer_name_heq(CONTROLLER) {
                 if delta == DeltaHeader::DELETE {
@@ -152,6 +163,7 @@ impl Visitor for MatchVisitor {
 
     fn on_entity_leave(&mut self, _ctx: &Context, index: i32) -> Result<()> {
         self.world_entities.leave(index);
+        self.pickups.leave(index);
         Ok(())
     }
 
@@ -167,6 +179,7 @@ impl Visitor for MatchVisitor {
                 self.essence_bombs.apply(tick, &packet);
                 self.particle_cues.apply(tick, &packet);
                 self.particle_streams.apply(tick, &packet);
+                self.carried_souls.apply(tick, &packet);
                 self.particle_links.apply(tick, packet);
             }
             return Ok(());
@@ -191,6 +204,10 @@ impl Visitor for MatchVisitor {
             }),
             HERO_KILLED_MSG => kill_effect(ctx, tick, data, &self.pawn_slots),
             MELEE_HIT_MSG => melee_effect(ctx, tick, data, &self.pawn_slots),
+            pickups::RETURN_IDOL_MSG => {
+                self.pickups.on_user_message(kind, data);
+                None
+            }
             _ => None,
         };
         if let Some(effect) = effect {
@@ -240,6 +257,7 @@ impl Visitor for MatchVisitor {
             };
             if let Some(mut player) = player_state(controller, pawn, tick) {
                 player.animation = animation::pawn_animation(entities, pawn, &self.ability_contacts);
+                player.soul_bag = self.carried_souls.sample(handle);
                 self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
                 self.pawn_handles.insert(handle, player.slot);
                 players.push(player);
@@ -247,6 +265,24 @@ impl Visitor for MatchVisitor {
         }
         self.ability_contacts.clear();
         players.sort_unstable_by_key(|player| player.slot);
+        let mut carrier_poses = HashMap::with_capacity(self.pawn_slots.len());
+        for (&pawn_idx, &(slot, team)) in &self.pawn_slots {
+            if let Some(player) = players.iter().find(|p| p.slot == slot) {
+                let picking_up_idol = entities
+                    .get(&pawn_idx)
+                    .is_some_and(|pawn| entities::modifier_bit(pawn, 154));
+                carrier_poses.insert(
+                    pawn_idx,
+                    pickups::CarrierPose {
+                        slot: Some(slot),
+                        team,
+                        position: player.position,
+                        yaw: player.body_yaw,
+                        picking_up_idol,
+                    },
+                );
+            }
+        }
         let mut objectives = Vec::new();
         let mut projectiles = Vec::new();
         for (index, instance) in self.world_entities.iter() {
@@ -259,7 +295,7 @@ impl Visitor for MatchVisitor {
             match instance.kind {
                 world_entities::Kind::Objective(kind) => {
                     let hp = signed(entity, HP).unwrap_or(1);
-                    if (kind == ObjectiveKind::Urn || hp > 0) && world_object_drawn(entity) {
+                    if hp > 0 && world_object_drawn(entity) {
                         objectives.push(Objective {
                             entity_index: index,
                             serial: instance.serial,
@@ -314,6 +350,9 @@ impl Visitor for MatchVisitor {
             .sample(entities, &self.pawn_handles, |index| {
                 self.world_entities.visible(index)
             });
+        let (pickups, urns, urn_return, rifts) =
+            self.pickups
+                .snapshot(tick, |index| entities.get(&index), &carrier_poses);
         if self.last_tick.is_none()
             && players.is_empty()
             && objectives.is_empty()
@@ -321,6 +360,10 @@ impl Visitor for MatchVisitor {
             && world_effects.is_empty()
             && particles.is_empty()
             && links.is_empty()
+            && pickups.is_empty()
+            && urns.is_empty()
+            && urn_return.is_none()
+            && rifts.is_empty()
             && self.effects.is_empty()
         {
             return Ok(());
@@ -335,6 +378,10 @@ impl Visitor for MatchVisitor {
             links,
             particles,
             world_effects,
+            pickups,
+            urns,
+            urn_return,
+            rifts,
         };
         if !self.sink.push(frame) {
             bail!("Live input stopped");

@@ -8,6 +8,7 @@ fn players() -> Vec<Player> {
     (1..=12)
         .map(|slot| Player {
             animation: Default::default(),
+            soul_bag: None,
             slot,
             team: if slot < 7 { 2 } else { 3 },
             hero: u32::from(slot),
@@ -37,6 +38,10 @@ fn death_camera_keeps_its_own_corpse_until_base_or_respawn() {
         links: Vec::new(),
         particles: Vec::new(),
         world_effects: Vec::new(),
+        pickups: Vec::new(),
+        urns: Vec::new(),
+        urn_return: None,
+        rifts: Vec::new(),
     };
     frame.players[6].hp = 0;
     director.latch(&frame);
@@ -69,6 +74,10 @@ fn melee_start_survives_the_end_of_a_short_replay_flag() {
         links: Vec::new(),
         particles: Vec::new(),
         world_effects: Vec::new(),
+        pickups: Vec::new(),
+        urns: Vec::new(),
+        urn_return: None,
+        rifts: Vec::new(),
     };
     director.latch(&frame);
     frame.tick = 112472;
@@ -101,6 +110,10 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         links: Vec::new(),
         particles: Vec::new(),
         world_effects: Vec::new(),
+        pickups: Vec::new(),
+        urns: Vec::new(),
+        urn_return: None,
+        rifts: Vec::new(),
     });
     assert!(!director.timeline.roster_valid);
     let mut roster = players();
@@ -114,6 +127,10 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         links: Vec::new(),
         particles: Vec::new(),
         world_effects: Vec::new(),
+        pickups: Vec::new(),
+        urns: Vec::new(),
+        urn_return: None,
+        rifts: Vec::new(),
     });
     assert!(!director.timeline.roster_valid);
 }

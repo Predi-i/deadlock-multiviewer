@@ -1,0 +1,43 @@
+{
+  "models": {
+    "sewer": "models/npc/sewer_beast/sewer.vmdl",
+    "powerup_01": "models/props_gameplay/powerup/powerup_01.vmdl",
+    "powerup_idol": "models/props_gameplay/powerup_idol/powerup_idol.vmdl",
+    "soul_container": "models/props_gameplay/soul_container/soul_container.vmdl",
+    "idol_urn": "models/props_gameplay/idol_urn/idol_urn.vmdl",
+    "rejuv": "models/props_gameplay/rejuv/rejuv.vmdl",
+    "rejuv_crystal": "models/props_gameplay/rejuv/rejuv_crystal.vmdl",
+    "koth_rift_model_fx": "models/particle/koth_rift_model_fx.vmdl",
+    "generic_cylinder_fx_model": "models/particle/generic_cylinder_fx_model.vmdl",
+    "sphere": "models/particle/sphere.vmdl",
+    "powerup_armor_tome": "models/props_gameplay/powerup_tomes/powerup_armor_tome.vmdl",
+    "powerup_battle_tome": "models/props_gameplay/powerup_tomes/powerup_battle_tome.vmdl",
+    "powerup_cooldown_tome": "models/props_gameplay/powerup_tomes/powerup_cooldown_tome.vmdl",
+    "powerup_damage_tome": "models/props_gameplay/powerup_tomes/powerup_damage_tome.vmdl",
+    "powerup_health_tome": "models/props_gameplay/powerup_tomes/powerup_health_tome.vmdl",
+    "powerup_movespeed_tome": "models/props_gameplay/powerup_tomes/powerup_movespeed_tome.vmdl",
+    "powerup_spirit_tome": "models/props_gameplay/powerup_tomes/powerup_spirit_tome.vmdl",
+    "powerup_spiritrange_tome": "models/props_gameplay/powerup_tomes/powerup_spiritrange_tome.vmdl",
+    "powerup_spiritresist_tome": "models/props_gameplay/powerup_tomes/powerup_spiritresist_tome.vmdl",
+    "powerup_weapon_tome": "models/props_gameplay/powerup_tomes/powerup_weapon_tome.vmdl"
+  },
+  "textures": {
+    "powerup_icon_6.png": "materials/particle/generic/generic_powerup_icons.vtex#6",
+    "powerup_icon_7.png": "materials/particle/generic/generic_powerup_icons.vtex#7",
+    "powerup_icon_8.png": "materials/particle/generic/generic_powerup_icons.vtex#8",
+    "powerup_icon_9.png": "materials/particle/generic/generic_powerup_icons.vtex#9",
+    "powerup_icon_10.png": "materials/particle/generic/generic_powerup_icons.vtex#10",
+    "powerup_icon_11.png": "materials/particle/generic/generic_powerup_icons.vtex#11",
+    "powerup_icon_12.png": "materials/particle/generic/generic_powerup_icons.vtex#12",
+    "rejuv_pyramid_crystal.png": "materials/particle/model/rejuv_pyramid_crystal_vmat_g_tcolor_c90ffdcc.vtex",
+    "generic_rangefinder.png": "materials/particle/generic/generic_rangefinder_psd_93e87dab.vtex",
+    "koth_cylinder_noise.png": "materials/particle/noise/noise_lava_02_psd_14900bf2.vtex",
+    "koth_cylinder_ramp.png": "materials/particle/ramp/ramp_center_psd_804e534b.vtex",
+    "koth_ground_rift.png": "materials/particle/abilities/viscous/viscous_puddle_psd_5ef50280.vtex",
+    "particle_ring_wave.png": "materials/particle/particle_ring_wave.vtex",
+    "beam_generic_2.png": "materials/particle/beam_generic_2.vtex",
+    "glow07.png": "materials/particle/glows/glow07.vtex",
+    "generic_soul_orb.png": "materials/models/particle/generic_soul_orb_vmat_g_tcolor_7d46cca1.vtex",
+    "generic_soul_orb_enemy.png": "materials/models/particle/generic_soul_orb_enemy_vmat_g_tcolor_a5b5596f.vtex"
+  }
+}

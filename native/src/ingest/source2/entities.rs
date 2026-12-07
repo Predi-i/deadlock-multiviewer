@@ -21,7 +21,6 @@ const NPC_TROOPER: u64 = fxhash::hash_bytes(b"CNPC_Trooper");
 const NPC_NEUTRAL: u64 = fxhash::hash_bytes(b"CNPC_TrooperNeutral");
 const NPC_SINNERS_SACRIFICE: u64 = fxhash::hash_bytes(b"CNPC_Neutral_SinnersSacrifice");
 const BREAKABLE: u64 = fxhash::hash_bytes(b"CCitadel_BreakableProp");
-const PICKUP_IDOL: u64 = fxhash::hash_bytes(b"CCitadelItemPickupIdol");
 
 const SLOT: u64 = fkey_from_path(&["m_unLobbyPlayerSlot"]);
 const NAME: u64 = fkey_from_path(&["m_iszPlayerName"]);
@@ -126,8 +125,6 @@ pub(in crate::ingest) fn classify_objective(entity: &Entity) -> Option<Objective
         Some(ObjectiveKind::Neutral)
     } else if entity.serializer_name_heq(BREAKABLE) {
         Some(ObjectiveKind::Breakable)
-    } else if entity.serializer_name_heq(PICKUP_IDOL) {
-        Some(ObjectiveKind::Urn)
     } else {
         None
     }
@@ -229,7 +226,7 @@ fn pawn_velocity(pawn: &Entity) -> [f32; 3] {
     }
 }
 
-fn modifier_bit(pawn: &Entity, bit: usize) -> bool {
+pub(super) fn modifier_bit(pawn: &Entity, bit: usize) -> bool {
     let word = bit / 32;
     let mask = 1_u32 << (bit % 32);
     if word >= 12 {
@@ -323,6 +320,7 @@ pub(in crate::ingest) fn player_state(
         hp,
         max_hp,
         animation: Default::default(),
+        soul_bag: None,
         flags: PlayerFlags {
             alive,
             on_ground,

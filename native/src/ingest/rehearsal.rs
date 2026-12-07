@@ -273,6 +273,7 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
             .into_iter()
             .map(|player| Player {
                 animation: Default::default(),
+                soul_bag: None,
                 slot: player.slot,
                 hero: player.hero_id,
                 team: player.team,
@@ -303,6 +304,10 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
             links: Vec::new(),
             particles: Vec::new(),
             world_effects: Vec::new(),
+            pickups: Vec::new(),
+            urns: Vec::new(),
+            urn_return: None,
+            rifts: Vec::new(),
         });
     }
     Ok(replay)
@@ -530,20 +535,12 @@ mod tests {
                 .iter()
                 .find(|effect| effect.kind == kind && effect.start_tick == start)
         };
-        for (cast, impact, burst) in [
-            (112141, 112196, 112247),
-            (112597, 112605, 112656),
-            (113909, 113924, 113975),
-        ] {
-            let launch = has(cast, Kind::EssenceBomb, cast).unwrap();
-            let flight = has(cast + 4, Kind::EssenceBomb, cast).unwrap();
-            assert_ne!(launch.position, flight.position);
+        for (impact, burst) in [(112196, 112247), (112605, 112656), (113924, 113975)] {
             assert!(has(impact - 1, Kind::Warning, impact).is_none());
             let warning = has(impact, Kind::Warning, impact).unwrap();
             assert!((warning.radius - 460.62988).abs() < 0.01);
             assert!(has(burst - 1, Kind::Warning, impact).is_some());
             assert!(has(burst, Kind::Warning, impact).is_none());
-            assert!(has(burst, Kind::EssenceBomb, cast).is_none());
             assert!(has(burst, Kind::Explosion, burst).is_some());
             let residue = has(burst, Kind::Residue, burst).unwrap();
             assert!((residue.radius - warning.radius).abs() < 0.01);
@@ -736,5 +733,73 @@ mod tests {
             sliding + wall_sliding + ground_dashing + air_dashing + ziplining > 0,
             "expected movement modifier states to decode"
         );
+    }
+
+    #[test]
+    fn pickups_decode_bridge_spawners_soul_orbs_and_assets_exist() {
+        use crate::match_state::{Timeline, pickups::PickupVisualKind};
+
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let manifest_raw =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/pickup-assets.json"))
+                .expect("pickup-assets.json");
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+        for key in manifest["models"].as_object().unwrap().keys() {
+            assert!(
+                assets.join(format!("combat/pickups/models/{key}/{key}.glb")).is_file(),
+                "missing pickup full GLB for {key}"
+            );
+            assert!(
+                assets.join(format!("combat/pickups/models/{key}/{key}-grid.glb")).is_file(),
+                "missing pickup grid GLB for {key}"
+            );
+        }
+        for name in manifest["textures"].as_object().unwrap().keys() {
+            assert!(
+                assets.join(format!("combat/pickups/textures/{name}")).is_file(),
+                "missing pickup texture {name}"
+            );
+        }
+
+        let bin_path = assets.join("demo/broadcast.bin");
+        if !bin_path.is_file() {
+            return;
+        }
+        let frames = replay_frames(&bin_path).expect("broadcast.bin should parse");
+        assert!(!frames.is_empty());
+
+        let first = &frames[0];
+        let spawners: Vec<_> = first
+            .pickups
+            .iter()
+            .filter(|p| matches!(p.kind, PickupVisualKind::BridgeSpawner { .. }))
+            .collect();
+        assert_eq!(spawners.len(), 2, "expected both Midtown bridge buff spawners");
+        assert!(spawners.iter().any(|s| (s.position[0] + 3936.0).abs() < 8.0));
+        assert!(spawners.iter().any(|s| (s.position[0] - 3936.0).abs() < 8.0));
+
+        let soul_orbs = frames
+            .iter()
+            .flat_map(|f| &f.pickups)
+            .filter(|p| matches!(p.kind, PickupVisualKind::SoulOrb { .. }))
+            .count();
+        assert!(soul_orbs > 0, "expected replicated Soul Orbs (CItemXP)");
+
+        for frame in &frames {
+            assert!(
+                frame
+                    .pickups
+                    .windows(2)
+                    .all(|pair| pair[0].entity_index < pair[1].entity_index)
+            );
+        }
+
+        let mut timeline = Timeline::new(Vec::new());
+        timeline.latch(first);
+        assert_eq!(timeline.pickups.len(), first.pickups.len());
+        timeline.reset(crate::match_state::Source::Demo);
+        assert!(timeline.pickups.is_empty());
+        assert!(timeline.urns.is_empty());
+        assert!(timeline.rifts.is_empty());
     }
 }

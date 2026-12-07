@@ -1,4 +1,5 @@
 pub(crate) mod actors;
+mod carried_souls;
 pub(crate) mod effects;
 mod essence_bomb;
 mod grid_objectives;
@@ -9,7 +10,11 @@ pub(crate) mod objectives;
 mod particle_geometry;
 pub(crate) mod particle_material;
 pub(crate) mod particles;
+mod pickup_visuals;
+mod pickups;
 mod projectiles;
+mod rift;
+mod urn;
 pub(crate) mod warmup;
 
 use crate::director::Director;
@@ -40,7 +45,12 @@ pub(crate) fn register(app: &mut App) {
     hero_bounds::register(app);
     essence_bomb::register(app);
     particles::register(app);
+    pickup_visuals::register(app);
+    carried_souls::register(app);
+    pickups::register(app);
     projectiles::register(app);
+    rift::register(app);
+    urn::register(app);
     particle_material::register(app);
 }
 
@@ -53,7 +63,11 @@ fn apply_grid_isolation(
     mut objectives: Query<
         &mut Visibility,
         (
-            Or<(With<objectives::WorldModel>, With<objectives::ObjectiveMarker>)>,
+            Or<(
+                With<objectives::WorldModel>,
+                With<objectives::ObjectiveMarker>,
+                With<pickup_visuals::PickupVisual>,
+            )>,
             Without<map::MapScene>,
         ),
     >,
@@ -64,6 +78,7 @@ fn apply_grid_isolation(
             Without<map::MapScene>,
             Without<objectives::WorldModel>,
             Without<objectives::ObjectiveMarker>,
+            Without<pickup_visuals::PickupVisual>,
         ),
     >,
     mut effects: Query<
@@ -73,6 +88,7 @@ fn apply_grid_isolation(
             Without<map::MapScene>,
             Without<objectives::WorldModel>,
             Without<objectives::ObjectiveMarker>,
+            Without<pickup_visuals::PickupVisual>,
             Without<actors::Actor>,
         ),
     >,
@@ -108,6 +124,7 @@ pub(crate) fn setup(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut card_materials: ResMut<Assets<particle_material::ParticleMaterial>>,
     experiment: Res<crate::cameras::GridExperiment>,
 ) {
     map::spawn(&mut commands, &assets, &director);
@@ -150,5 +167,31 @@ pub(crate) fn setup(
         &director,
     );
     objectives::spawn(&mut commands, &mut meshes, &mut materials, &director);
+    let pickup_catalog = crate::content::pickups::PickupCatalog::load(
+        &director.assets,
+        director.focus,
+        &assets,
+    );
+    let pickup_common = pickup_visuals::init_common_art(&mut meshes);
+    pickups::spawn(
+        &mut commands,
+        &pickup_catalog,
+        &mut materials,
+        &mut card_materials,
+    );
+    urn::spawn(
+        &mut commands,
+        &pickup_catalog,
+        &mut materials,
+        &mut card_materials,
+    );
+    rift::spawn(
+        &mut commands,
+        &pickup_catalog,
+        &mut materials,
+        &mut card_materials,
+    );
+    commands.insert_resource(pickup_catalog);
+    commands.insert_resource(pickup_common);
     commands.insert_resource(glow);
 }

@@ -65,7 +65,9 @@ fn vertex(input: Vertex) -> VertexOutput {
     }
     out.position = position_world_to_clip(out.world_position.xyz);
     out.uv = uv;
+#ifdef VERTEX_COLORS
     out.color = vec4<f32>(input.color.rgb, input.color.a * fade);
+#endif
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = input.instance_index;
 #endif

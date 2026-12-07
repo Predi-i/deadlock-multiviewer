@@ -1,7 +1,9 @@
 use super::animation::{AbilityPlayback, AnimationPlayback};
 use super::links::EffectLink;
 use super::particles::ParticleCue;
+use super::pickups::{UrnItem, UrnReturnAltar, WorldPickup};
 use super::projectiles::Projectile;
+use super::rift::RiftState;
 use super::world_effects::WorldEffect;
 use super::{Effect, EffectKind, Frame, Objective, Player};
 use crate::{SLOT_COUNT, TICKS_PER_SECOND, spatial::world};
@@ -29,6 +31,10 @@ pub(crate) struct Timeline {
     pub(super) links: Vec<EffectLink>,
     pub(crate) particles: Vec<ParticleCue>,
     pub(crate) world_effects: Vec<WorldEffect>,
+    pub(crate) pickups: Vec<WorldPickup>,
+    pub(crate) urns: Vec<UrnItem>,
+    pub(crate) urn_return: Option<UrnReturnAltar>,
+    pub(crate) rifts: Vec<RiftState>,
     deaths: [Option<Death>; SLOT_COUNT],
     pub(crate) last_melee: [Option<i32>; SLOT_COUNT],
     pub(crate) animation: [AnimationPlayback; SLOT_COUNT],
@@ -53,6 +59,10 @@ impl Timeline {
             links: Vec::new(),
             particles: Vec::new(),
             world_effects: Vec::new(),
+            pickups: Vec::new(),
+            urns: Vec::new(),
+            urn_return: None,
+            rifts: Vec::new(),
             deaths: std::array::from_fn(|_| None),
             last_melee: [None; SLOT_COUNT],
             animation: std::array::from_fn(|_| AnimationPlayback::default()),
@@ -75,6 +85,10 @@ impl Timeline {
         self.links.clear();
         self.particles.clear();
         self.world_effects.clear();
+        self.pickups.clear();
+        self.urns.clear();
+        self.urn_return = None;
+        self.rifts.clear();
         self.deaths.fill_with(|| None);
         self.last_melee.fill(None);
         self.animation.fill_with(AnimationPlayback::default);
@@ -348,6 +362,10 @@ impl Timeline {
         self.links.clone_from(&frame.links);
         self.particles.clone_from(&frame.particles);
         self.world_effects.clone_from(&frame.world_effects);
+        self.pickups.clone_from(&frame.pickups);
+        self.urns.clone_from(&frame.urns);
+        self.urn_return = frame.urn_return;
+        self.rifts.clone_from(&frame.rifts);
         self.last_tick = Some(frame.tick);
     }
     pub(crate) fn corpse(&self, slot: usize) -> Option<(&Player, f32)> {

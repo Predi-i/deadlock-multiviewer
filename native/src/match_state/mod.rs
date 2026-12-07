@@ -1,8 +1,10 @@
 pub(crate) mod animation;
 pub(crate) mod links;
 pub(crate) mod particles;
+pub(crate) mod pickups;
 pub(crate) mod pose;
 pub(crate) mod projectiles;
+pub(crate) mod rift;
 pub(crate) mod world_effects;
 
 use std::sync::Arc;
@@ -68,6 +70,7 @@ pub struct Player {
     pub max_hp: i32,
     pub flags: PlayerFlags,
     pub(crate) animation: animation::PawnAnimation,
+    pub(crate) soul_bag: Option<pickups::CarriedSoulBag>,
 }
 
 impl Player {
@@ -120,7 +123,6 @@ pub enum ObjectiveKind {
     Walker,
     Patron,
     MidBoss,
-    Urn,
     LaneTrooper,
     Neutral,
     Breakable,
@@ -150,6 +152,10 @@ pub struct Frame {
     pub(crate) links: Vec<links::EffectLink>,
     pub(crate) particles: Vec<particles::ParticleCue>,
     pub(crate) world_effects: Vec<world_effects::WorldEffect>,
+    pub(crate) pickups: Vec<pickups::WorldPickup>,
+    pub(crate) urns: Vec<pickups::UrnItem>,
+    pub(crate) urn_return: Option<pickups::UrnReturnAltar>,
+    pub(crate) rifts: Vec<rift::RiftState>,
 }
 
 mod timeline;

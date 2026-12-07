@@ -43,3 +43,9 @@ The audit extracts the network containers. Decoding the task topology and sampli
 4. **Compare against the official client.** Match game build, pawn, view and tick. Compare action order, impact timing, the pelvis, head, hands, feet and weapon anchors. Include Lash grounded and dropped from several heights, Abrams ground and airborne charge, hit and miss, Geist moving while casting, Holliday zipline transitions, ordinary directional movement, reload, stun and death. Repeat the checks whenever the archive or recipe version changes. Measure frame-time tails with all twelve cameras active.
 
 The current clip catalog provides an interim approximation. Full spectator pose matching still depends on decoding and evaluating the recorded tasks, including masks, 2D blends and constraints.
+
+## Carried items
+
+The Urn uses the carrier model's `idol` attachment. The carrying effect in build 6899 initializes the model renderer's radius to `0.7`, which the viewer applies to the carried model. The ground Urn uses its replicated scene scale.
+
+The carried Soul Bag uses the `carry` attachment on the current rig. The `holding_gold_neutral` particle binds to the owning pawn. Its first control-point component updates as the player's haunted souls change. The viewer applies the authored model scale `0.5 + 0.75 * (clamp(CP1.x, 1, 3) - 1)` independently for each particle instance. The dropped bag uses its replicated entity scale. Match 147950421 records growth and shrinkage on two distinct carrier instances. [Recorded size assertions](../native/src/ingest/source2/carried_souls.rs)

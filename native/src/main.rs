@@ -22,6 +22,8 @@ mod scene;
 mod voxel_vis;
 #[path = "../../shared/source2_resource.rs"]
 mod source2_resource;
+#[path = "../../shared/source2_pickups.rs"]
+mod source2_pickups;
 #[path = "../../shared/source2_projectiles.rs"]
 mod source2_projectiles;
 mod spatial;
