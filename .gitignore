@@ -18,6 +18,7 @@ Thumbs.db
 # Game archives and generated render assets
 *.vpk
 /native/surfaces/
+/native/assets/cache/
 /native/assets/midtown/
 /native/assets/preview/
 /native/assets/heroes/

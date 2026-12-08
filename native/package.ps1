@@ -11,10 +11,9 @@ if (-not $NoBuild) {
 }
 
 $binary = Join-Path $PSScriptRoot 'target\release\deadlock-multiviewer.exe'
-$assetFolders = @('midtown', 'heroes', 'demo', 'fonts')
-$assetFiles = @('ziplines.json', 'hero-names.json', 'camera-collision.bin')
-$requiredAssets = $assetFiles + @('midtown\midtown.gltf', 'midtown\midtown.bin',
-    'midtown\textures', 'heroes', 'demo\player-poses.ndjson', 'fonts\Barlow-Regular.ttf',
+$assetFolders = @('heroes', 'demo', 'fonts')
+$assetFiles = @('hero-names.json')
+$requiredAssets = $assetFiles + @('heroes', 'demo\player-poses.ndjson', 'fonts\Barlow-Regular.ttf',
     'fonts\Barlow-SemiBold.ttf')
 if (Test-Path -LiteralPath (Join-Path $AssetSource 'heroes-lod')) {
     $assetFolders += 'heroes-lod'
@@ -24,10 +23,6 @@ if (Test-Path -LiteralPath (Join-Path $AssetSource 'combat')) {
 }
 if (Test-Path -LiteralPath (Join-Path $AssetSource 'hero-stances.json')) {
     $assetFiles += 'hero-stances.json'
-}
-if (Test-Path -LiteralPath (Join-Path $AssetSource 'preview')) {
-    $assetFolders += 'preview'
-    $requiredAssets += @('midtown\lightmap.dds', 'preview\preview.gltf', 'preview\preview.bin')
 }
 foreach ($required in (@($binary) + ($requiredAssets | ForEach-Object { Join-Path $AssetSource $_ }))) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Required package input is missing: $required" }

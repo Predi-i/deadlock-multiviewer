@@ -2,10 +2,10 @@ use crate::{
     cameras::GridExperiment,
     director::Director,
     grid_material::fog_range_for,
+    map_vpk::materials::{LightmapData, TextureArrayData},
     preview_clusters_format::{
-        ClusterEntry, ClusterMacroBlock, PreviewClustersArchive, VisWordMask,
+        ClusterEntry, ClusterMacroBlock, PreviewClustersRaw, VisWordMask,
     },
-    preview_map,
     scene::map::MidtownReady,
     voxel_vis::{VoxelVisibility, scene_to_source},
 };
@@ -56,14 +56,11 @@ use bevy::{
 };
 use std::{
     collections::HashMap,
-    fs::File,
-    io::BufReader,
-    path::Path,
     sync::{Arc, Mutex},
 };
 
 const CLUSTERS_SHADER: Handle<Shader> = uuid_handle!("8e5d0c91-52f8-4f66-a3d3-907aa4530001");
-const LOD1_DIST_SQ: f32 = 28.0 * 28.0;
+pub(crate) const LOD1_DIST_SQ: f32 = 16.0 * 16.0;
 
 pub(crate) struct PreviewClustersPlugin;
 
@@ -132,44 +129,31 @@ pub(crate) struct PreviewClustersMain {
     pub(crate) upload: Arc<Mutex<Option<ClusterUploadPayload>>>,
 }
 
-pub(crate) fn try_load_clusters(
+pub(crate) fn load_clusters_from_vpk(
     commands: &mut Commands,
-    assets: &AssetServer,
-    assets_dir: &Path,
-    lightmap_handle: &Handle<Image>,
-) -> Option<Vec<Handle<Image>>> {
-    let clusters_path = assets_dir.join("preview/preview-clusters.bin");
-    let vis_path = assets_dir.join("preview/preview-vis.bin");
-    if !clusters_path.is_file() || !vis_path.is_file() {
-        return None;
-    }
+    images: &mut Assets<Image>,
+    archive: PreviewClustersRaw,
+    vis: VoxelVisibility,
+    albedo_pages: Vec<TextureArrayData>,
+    lightmap: LightmapData,
+) -> (Handle<Image>, Vec<Handle<Image>>) {
+    let lightmap_handle = images.add(lightmap.to_bevy_image());
+    let page_handles: Vec<Handle<Image>> = albedo_pages
+        .into_iter()
+        .map(|page| images.add(page.to_bevy_image()))
+        .collect();
 
-    let vis = VoxelVisibility::read_from(&mut BufReader::with_capacity(
-        1024 * 1024,
-        File::open(vis_path).ok()?,
-    ))
-    .ok()?;
-    let archive = PreviewClustersArchive::read_raw_from(&mut BufReader::with_capacity(
-        4 * 1024 * 1024,
-        File::open(clusters_path).ok()?,
-    ))
-    .ok()?;
-
-    let mut page_map: HashMap<String, Handle<Image>> = HashMap::new();
-    let mut page_handles = Vec::new();
     let mut materials = Vec::with_capacity(archive.materials.len());
-
     for (mat_idx, m) in archive.materials.iter().enumerate() {
-        let handle = page_map
-            .entry(m.page_uri.clone())
-            .or_insert_with(|| {
-                let h = preview_map::load_albedo(assets, format!("preview/{}", m.page_uri));
-                page_handles.push(h.clone());
-                h
-            })
-            .clone();
+        let page_idx = m
+            .page_uri
+            .strip_prefix("albedo-")
+            .and_then(|s| s.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(page_handles.len().saturating_sub(1));
         materials.push(ClusterMaterialCpu {
-            page_id: handle.id(),
+            page_id: page_handles[page_idx].id(),
             mask: m.mask,
             double_sided: m.double_sided,
             depth_bias: m.depth_bias,
@@ -194,12 +178,13 @@ pub(crate) fn try_load_clusters(
         }))),
     });
 
-    Some(page_handles)
+    (lightmap_handle, page_handles)
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct ClusterExtractState {
     pub(crate) active: bool,
+    pub(crate) focus: bool,
     pub(crate) preview_distance: f32,
     pub(crate) fog_range: Vec4,
     pub(crate) cull: Option<Arc<ClusterCullData>>,
@@ -226,15 +211,17 @@ fn extract_preview_clusters(
     if state.upload.is_none() {
         state.upload = Some(Arc::clone(&main.upload));
     }
-    state.active = grid_atlas.is_none()
-        && !director.focus
-        && director.preview_atlas
-        && !director.visual_audit
-        && !experiment.no_map
-        && !map.focus_visible
-        && map.ready();
-    state.preview_distance = director.preview_distance;
-    state.fog_range = fog_range_for(director.preview_distance);
+    let use_grid_atlas =
+        grid_atlas.is_some() && !director.focus && director.preview_atlas && !director.visual_audit;
+    state.active = !use_grid_atlas && !director.visual_audit && !experiment.no_map && map.ready();
+    state.focus = director.focus;
+    let dist = if director.focus {
+        180.0
+    } else {
+        director.preview_distance
+    };
+    state.preview_distance = dist;
+    state.fog_range = fog_range_for(dist);
     state.batches.clear();
     for (re, me, b) in &batch_q {
         state.batches.push((re, MainEntity::from(me), b.0));
@@ -413,6 +400,9 @@ fn dist_sq_aabb(p: Vec3, min: [f32; 3], max: [f32; 3]) -> f32 {
 
 #[inline]
 fn vis_intersects(pvs_words: &[u32; 128], masks: &[VisWordMask]) -> bool {
+    if masks.is_empty() {
+        return true;
+    }
     for &vw in masks {
         if (pvs_words[vw.word as usize] & vw.mask) != 0 {
             return true;
@@ -435,11 +425,13 @@ pub(crate) fn compute_pvs_words(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cull_material_clusters(
     cull: &ClusterCullData,
     cam_pos: Vec3,
     frustum: &Frustum,
     max_dist_sq: f32,
+    lod1_dist_sq: f32,
     has_pvs: bool,
     pvs_words: &[u32; 128],
     mat_idx: usize,
@@ -481,7 +473,7 @@ pub(crate) fn cull_material_clusters(
                     continue;
                 }
             }
-            let (first_index, index_count) = if d2 > LOD1_DIST_SQ {
+            let (first_index, index_count) = if d2 > lod1_dist_sq {
                 (cl.lod1_first, cl.lod1_count)
             } else {
                 (cl.lod0_first, cl.lod0_count)
@@ -591,6 +583,11 @@ pub(crate) fn prepare_preview_clusters(
     }
 
     let max_dist_sq = (state.preview_distance + 1.5).powi(2);
+    let lod1_dist_sq = if state.focus {
+        f32::INFINITY
+    } else {
+        LOD1_DIST_SQ
+    };
     let mut pvs_words = [0u32; 128];
 
     for view in &views {
@@ -607,6 +604,7 @@ pub(crate) fn prepare_preview_clusters(
                 cam_pos,
                 &frustum,
                 max_dist_sq,
+                lod1_dist_sq,
                 has_pvs,
                 &pvs_words,
                 mat_idx,

@@ -8,6 +8,7 @@ mod content;
 mod diagnostics;
 mod director;
 mod ingest;
+mod map_vpk;
 mod match_state;
 mod operator;
 mod particles;
@@ -17,7 +18,6 @@ mod platform;
 mod preview_clusters;
 #[path = "../../shared/preview_clusters.rs"]
 mod preview_clusters_format;
-mod preview_map;
 mod scene;
 #[path = "../../shared/voxel_vis.rs"]
 mod voxel_vis;

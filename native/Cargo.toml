@@ -8,6 +8,9 @@ accesskit = "0.21"
 anyhow = "1"
 bevy = { version = "0.18.1", default-features = false, features = ["std", "3d_bevy_render", "ui_bevy_render", "bevy_winit", "default_font", "multi_threaded", "png", "jpeg", "dds"] }
 haste = { path = "../../reference/haste", features = ["broadcast", "deadlock"] }
+image = { version = "0.25", default-features = false }
+lz4_flex = "0.11"
+meshopt = "0.6.2"
 source2-model = { path = "../../deadlock-mod-manager/packages/source2-model" }
 prost = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "native-tls"] }

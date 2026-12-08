@@ -1488,6 +1488,7 @@ fn prepare_grid_atlas(
                 slot.pos,
                 &slot.frustum,
                 max_dist_sq,
+                crate::preview_clusters::LOD1_DIST_SQ,
                 has_pvs,
                 &pvs_words,
                 mat_idx,

@@ -1,4 +1,4 @@
-use super::{input, map};
+use super::input;
 use crate::{
     director::Director,
     ingest::{Relay, watch_log},
@@ -22,7 +22,7 @@ pub(crate) fn register(app: &mut App, path: PathBuf) {
         next_poll: Instant::now(),
         last_relay: None,
     })
-    .add_systems(Update, poll.after(input::input).before(map::check_midtown));
+    .add_systems(Update, poll.after(input::input).before(crate::scene::actors::update_actors));
 }
 
 fn poll(

@@ -7,7 +7,7 @@ pub(crate) use watch::register as register_watch;
 
 use crate::{
     director::read_feed,
-    scene::{self, map, warmup},
+    scene::{self, warmup},
 };
 use bevy::prelude::*;
 
@@ -24,7 +24,7 @@ pub(crate) fn register(app: &mut App) {
         .add_systems(Startup, layout::setup.after(scene::setup))
         .add_systems(
             Update,
-            input::input.after(read_feed).before(map::check_midtown),
+            input::input.after(read_feed).before(crate::scene::actors::update_actors),
         )
         .add_systems(
             Update,

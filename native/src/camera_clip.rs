@@ -1,5 +1,4 @@
 use bevy::{math::Vec3A, prelude::*};
-use std::path::Path;
 
 const CLEARANCE: f32 = 0.10;
 const LEAF_MAX: usize = 8;
@@ -45,37 +44,6 @@ impl CameraClip {
         let mut nodes = Vec::with_capacity(triangles.len() / 2 + 16);
         build_bvh(&mut triangles, 0, &mut nodes);
         Self { triangles, nodes }
-    }
-
-    pub(super) fn load(path: &Path) -> anyhow::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        anyhow::ensure!(
-            bytes.get(..4) == Some(b"DLC1"),
-            "Unrecognized camera collision data"
-        );
-        let header = bytes
-            .get(4..8)
-            .ok_or_else(|| anyhow::anyhow!("Truncated camera collision header"))?;
-        let count = u32::from_le_bytes(header.try_into()?) as usize;
-        anyhow::ensure!(
-            bytes.len() == 8 + count * 18,
-            "Truncated camera collision geometry"
-        );
-        let mut triangles = Vec::with_capacity(count);
-        for triangle in bytes[8..].chunks_exact(18) {
-            let points = std::array::from_fn(|point| {
-                crate::spatial::world(std::array::from_fn(|axis| {
-                    let offset = point * 6 + axis * 2;
-                    f32::from(i16::from_le_bytes([triangle[offset], triangle[offset + 1]]))
-                }))
-            });
-            let [a, b, c] = points;
-            if (b - a).cross(c - a).length_squared() < 1e-10 {
-                continue;
-            }
-            triangles.push(points);
-        }
-        Ok(Self::from_triangles(triangles))
     }
 
     pub(super) fn camera_position(&self, origin: Vec3, desired: Vec3) -> Vec3 {

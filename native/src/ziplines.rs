@@ -1,15 +1,7 @@
+use crate::map_vpk::ziplines::ZiplineRoute;
 use bevy::{
     asset::RenderAssetUsages, mesh::Indices, prelude::*, render::render_resource::PrimitiveTopology,
 };
-use serde::Deserialize;
-use std::path::Path;
-
-#[derive(Deserialize)]
-struct Route {
-    lane: u8,
-    color: Option<[f32; 3]>,
-    points: Vec<[f32; 3]>,
-}
 
 #[derive(Component)]
 pub(super) struct Zipline;
@@ -61,20 +53,13 @@ pub(super) fn spawn(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    assets: &Path,
+    routes: Vec<ZiplineRoute>,
 ) {
-    let path = assets.join("ziplines.json");
-    let routes = match std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<Route>>(&bytes).ok())
-    {
-        Some(routes) => routes,
-        None => {
-            warn!("Midtown zipline data is missing or unreadable");
-            commands.insert_resource(Tracks::default());
-            return;
-        }
-    };
+    if routes.is_empty() {
+        warn!("Midtown zipline data is empty");
+        commands.insert_resource(Tracks::default());
+        return;
+    }
     let mut tracks = Tracks::default();
     for route in routes {
         let tint = route

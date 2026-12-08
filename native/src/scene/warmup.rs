@@ -252,12 +252,11 @@ fn render_progress(
     work.rendered_frames = if missing_images == 0
         && missing_meshes == 0
         && work.pending_pipelines == 0
-        && !uploading
-        && work.previous_counts == Some(counts)
     {
         work.rendered_frames.saturating_add(1)
     } else {
         0
     };
+    let _ = (counts, uploading);
     work.previous_counts = Some(counts);
 }

@@ -1,0 +1,777 @@
+use anyhow::{Context, Result};
+use bevy::{
+    asset::RenderAssetUsages,
+    image::{Image, ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+};
+use image::{ImageBuffer, Rgba, imageops::FilterType};
+use source2_model::{
+    Resource,
+    kv3::{self, KvValue},
+    vpk_extract::VpkArchive,
+    vtex::{VtexFormat, VtexHeader},
+};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+};
+
+const BC7_PAGE_SIZE: u32 = 512;
+const BC7_MIPS: u32 = 10; // 512..=1
+const RGBA_PAGE_SIZE: u32 = 256;
+const RGBA_MIPS: u32 = 9; // 256..=1
+const MAX_LAYERS_PER_PAGE: usize = 256;
+const EXTRA_COMPRESSED_MIP_SIZE: u32 = 4;
+
+const ATLAS_MAGIC: &[u8; 4] = b"DMTA";
+const LIGHTMAP_MAGIC: &[u8; 4] = b"DMLM";
+
+#[derive(Clone, Debug)]
+pub(crate) struct TextureArrayData {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) layers: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) is_bc7: bool,
+    pub(crate) data: Vec<u8>,
+}
+
+impl TextureArrayData {
+    pub(crate) fn to_bevy_image(self) -> Image {
+        let format = if self.is_bc7 {
+            TextureFormat::Bc7RgbaUnormSrgb
+        } else {
+            TextureFormat::Rgba8UnormSrgb
+        };
+        let mut img = Image::new(
+            Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: self.layers.max(1),
+            },
+            TextureDimension::D2,
+            self.data,
+            format,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        img.texture_descriptor.mip_level_count = self.mip_levels;
+        img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            anisotropy_clamp: 1,
+            ..ImageSamplerDescriptor::linear()
+        });
+        img
+    }
+
+    pub(crate) fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        w.write_all(ATLAS_MAGIC)?;
+        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&self.width.to_le_bytes())?;
+        w.write_all(&self.height.to_le_bytes())?;
+        w.write_all(&self.layers.to_le_bytes())?;
+        w.write_all(&self.mip_levels.to_le_bytes())?;
+        w.write_all(&[u8::from(self.is_bc7), 0, 0, 0])?;
+        w.write_all(&(self.data.len() as u64).to_le_bytes())?;
+        w.write_all(&self.data)?;
+        Ok(())
+    }
+
+    pub(crate) fn read_from<R: Read>(r: &mut R) -> Result<Self> {
+        let mut hdr = [0u8; 36];
+        r.read_exact(&mut hdr)?;
+        anyhow::ensure!(&hdr[0..4] == ATLAS_MAGIC, "Invalid texture array magic");
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        anyhow::ensure!(ver == 1, "Unsupported texture array version {ver}");
+        let width = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let height = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let layers = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let mip_levels = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+        let is_bc7 = hdr[24] != 0;
+        let data_len = u64::from_le_bytes(hdr[28..36].try_into().unwrap()) as usize;
+        let mut data = vec![0u8; data_len];
+        r.read_exact(&mut data)?;
+        Ok(Self {
+            width,
+            height,
+            layers,
+            mip_levels,
+            is_bc7,
+            data,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LightmapData {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) data: Vec<u8>,
+}
+
+impl LightmapData {
+    pub(crate) fn to_bevy_image(self) -> Image {
+        let mut img = Image::new(
+            Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            self.data,
+            TextureFormat::Bc6hRgbUfloat,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        img.texture_descriptor.mip_level_count = 1;
+        img.sampler = ImageSampler::linear();
+        img
+    }
+
+    pub(crate) fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        w.write_all(LIGHTMAP_MAGIC)?;
+        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&self.width.to_le_bytes())?;
+        w.write_all(&self.height.to_le_bytes())?;
+        w.write_all(&(self.data.len() as u64).to_le_bytes())?;
+        w.write_all(&self.data)?;
+        Ok(())
+    }
+
+    pub(crate) fn read_from<R: Read>(r: &mut R) -> Result<Self> {
+        let mut hdr = [0u8; 24];
+        r.read_exact(&mut hdr)?;
+        anyhow::ensure!(&hdr[0..4] == LIGHTMAP_MAGIC, "Invalid lightmap magic");
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        anyhow::ensure!(ver == 1, "Unsupported lightmap version {ver}");
+        let width = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let height = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let data_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+        let mut data = vec![0u8; data_len];
+        r.read_exact(&mut data)?;
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+}
+
+pub(crate) fn extract_lightmap(map_vpk: &VpkArchive) -> Result<LightmapData> {
+    let bytes = map_vpk
+        .extract_entry("maps/dl_midtown/lightmaps/directional_irradiance_sh2_dc.vtex_c")
+        .context("Extracting directional_irradiance_sh2_dc.vtex_c")?;
+    let res = Resource::parse(bytes)?;
+    let hdr = VtexHeader::parse(&res)?;
+    anyhow::ensure!(
+        hdr.format == VtexFormat::Bc6h,
+        "Expected BC6H lightmap, got {:?}",
+        hdr.format
+    );
+    let width = u32::from(hdr.width);
+    let height = u32::from(hdr.height);
+    let expected = (width as usize).div_ceil(4) * (height as usize).div_ceil(4) * 16;
+    let payload = extract_vtex_mip_raw(&hdr, &res.data, 0, expected)?;
+    Ok(LightmapData {
+        width,
+        height,
+        data: payload,
+    })
+}
+
+fn rd_u32(d: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?))
+}
+
+fn vtex_compressed_mip_sizes(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<usize>> {
+    let e = hdr
+        .extra
+        .iter()
+        .find(|e| e.kind == EXTRA_COMPRESSED_MIP_SIZE)?;
+    let count = rd_u32(data, e.offset + 4)? as usize;
+    let mut sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        sizes.push(rd_u32(data, e.offset + 8 + i * 4)? as usize);
+    }
+    Some(sizes)
+}
+
+fn bc7_mip_size(w: u32, h: u32) -> usize {
+    (w as usize).div_ceil(4) * (h as usize).div_ceil(4) * 16
+}
+
+fn extract_vtex_mip_raw(
+    hdr: &VtexHeader,
+    data: &[u8],
+    target_level: u32,
+    expected_uncompressed: usize,
+) -> Result<Vec<u8>> {
+    let mips = hdr.num_mip_levels.max(1) as u32;
+    let target_level = target_level.min(mips - 1);
+    let compressed_sizes = vtex_compressed_mip_sizes(hdr, data);
+
+    let mut on_disk = Vec::with_capacity(mips as usize);
+    for level in 0..mips {
+        let w = (u32::from(hdr.width) >> level).max(1);
+        let h = (u32::from(hdr.height) >> level).max(1);
+        let unc = bc7_mip_size(w, h);
+        let stored = compressed_sizes
+            .as_ref()
+            .and_then(|s| s.get(level as usize).copied())
+            .unwrap_or(unc);
+        on_disk.push((unc, stored));
+    }
+
+    let mut cursor = hdr.data_offset;
+    for level in (0..mips).rev() {
+        let (unc, stored) = on_disk[level as usize];
+        let slice = data
+            .get(cursor..cursor + stored)
+            .context("vtex mip data out of bounds")?;
+        if level == target_level {
+            let bytes = if stored != unc {
+                lz4_flex::block::decompress(slice, unc)
+                    .map_err(|e| anyhow::anyhow!("vtex lz4 decompress: {e}"))?
+            } else {
+                slice.to_vec()
+            };
+            anyhow::ensure!(
+                bytes.len() >= expected_uncompressed,
+                "vtex mip too short: {} < {}",
+                bytes.len(),
+                expected_uncompressed
+            );
+            return Ok(bytes[..expected_uncompressed].to_vec());
+        }
+        cursor += stored;
+    }
+    anyhow::bail!("Requested mip {target_level} not found")
+}
+
+/// Extract a full 512x512 BC7 mip chain (10 mips: 512..=1) directly from a square BC7 `.vtex_c`.
+fn try_extract_bc7_512_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
+    if hdr.format != VtexFormat::Bc7 {
+        return None;
+    }
+    let w = u32::from(hdr.width);
+    let h = u32::from(hdr.height);
+    if w != h {
+        return None;
+    }
+    let total_bytes: usize = (0..BC7_MIPS)
+        .map(|m| bc7_mip_size((BC7_PAGE_SIZE >> m).max(1), (BC7_PAGE_SIZE >> m).max(1)))
+        .sum();
+
+    // Solid 4x4 BC7 texture: tile its single 16-byte block across all mips.
+    if w == 4 && h == 4 {
+        let block = extract_vtex_mip_raw(hdr, data, 0, 16).ok()?;
+        let mut out = Vec::with_capacity(total_bytes);
+        for _ in 0..(total_bytes / 16) {
+            out.extend_from_slice(&block);
+        }
+        return Some(out);
+    }
+
+    if w < BC7_PAGE_SIZE || !w.is_power_of_two() {
+        return None;
+    }
+    let start_level = (w / BC7_PAGE_SIZE).trailing_zeros();
+    let mips = hdr.num_mip_levels.max(1) as u32;
+    if start_level >= mips {
+        return None;
+    }
+
+    let compressed_sizes = vtex_compressed_mip_sizes(hdr, data);
+    let mut on_disk = Vec::with_capacity(mips as usize);
+    for level in 0..mips {
+        let mw = (w >> level).max(1);
+        let mh = (h >> level).max(1);
+        let unc = bc7_mip_size(mw, mh);
+        let stored = compressed_sizes
+            .as_ref()
+            .and_then(|s| s.get(level as usize).copied())
+            .unwrap_or(unc);
+        on_disk.push((unc, stored));
+    }
+
+    // Walk stored order (smallest -> largest) and collect raw slices for levels >= start_level.
+    let mut level_bytes: Vec<Option<Vec<u8>>> = vec![None; BC7_MIPS as usize];
+    let mut cursor = hdr.data_offset;
+    for level in (0..mips).rev() {
+        let (unc, stored) = on_disk[level as usize];
+        let slice = data.get(cursor..cursor + stored)?;
+        cursor += stored;
+        if level >= start_level {
+            let out_mip = (level - start_level) as usize;
+            if out_mip < BC7_MIPS as usize {
+                let bytes = if stored != unc {
+                    lz4_flex::block::decompress(slice, unc).ok()?
+                } else {
+                    slice.to_vec()
+                };
+                if bytes.len() >= unc {
+                    level_bytes[out_mip] = Some(bytes[..unc].to_vec());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(total_bytes);
+    let mut last_block: Option<[u8; 16]> = None;
+    for mip in 0..BC7_MIPS as usize {
+        let dim = (BC7_PAGE_SIZE >> mip).max(1);
+        let expected = bc7_mip_size(dim, dim);
+        if let Some(bytes) = &level_bytes[mip] {
+            if bytes.len() >= 16 {
+                last_block = Some(bytes[..16].try_into().unwrap());
+            }
+            out.extend_from_slice(&bytes[..expected]);
+        } else if let Some(block) = last_block {
+            // Pad missing tail mips (e.g. 2x2 and 1x1) with the 4x4 block.
+            for _ in 0..(expected / 16) {
+                out.extend_from_slice(&block);
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn build_rgba8_256_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
+    let decoded = hdr.decode_preview(data, RGBA_PAGE_SIZE).ok()?;
+    let mut current: Vec<u8> =
+        if decoded.width == RGBA_PAGE_SIZE && decoded.height == RGBA_PAGE_SIZE {
+            decoded.rgba
+        } else {
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+                ImageBuffer::from_raw(decoded.width, decoded.height, decoded.rgba)?;
+            image::imageops::resize(&img, RGBA_PAGE_SIZE, RGBA_PAGE_SIZE, FilterType::Triangle)
+                .into_raw()
+        };
+
+    let mut out = Vec::with_capacity((RGBA_PAGE_SIZE * RGBA_PAGE_SIZE * 4 * 4 / 3) as usize);
+    let mut dim = RGBA_PAGE_SIZE;
+    for _ in 0..RGBA_MIPS {
+        out.extend_from_slice(&current);
+        if dim == 1 {
+            break;
+        }
+        let next_dim = (dim / 2).max(1);
+        let mut next = vec![0u8; (next_dim * next_dim * 4) as usize];
+        for y in 0..next_dim {
+            for x in 0..next_dim {
+                let mut sum = [0u32; 4];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(dim - 1);
+                        let sy = (y * 2 + dy).min(dim - 1);
+                        let idx = ((sy * dim + sx) * 4) as usize;
+                        for c in 0..4 {
+                            sum[c] += u32::from(current[idx + c]);
+                        }
+                    }
+                }
+                let dst = ((y * next_dim + x) * 4) as usize;
+                for c in 0..4 {
+                    next[dst + c] = ((sum[c] + 2) / 4) as u8;
+                }
+            }
+        }
+        current = next;
+        dim = next_dim;
+    }
+    Some(out)
+}
+
+fn solid_white_rgba_chain() -> Vec<u8> {
+    let total: usize = (0..RGBA_MIPS)
+        .map(|m| {
+            let d = (RGBA_PAGE_SIZE >> m).max(1) as usize;
+            d * d * 4
+        })
+        .sum();
+    vec![255u8; total]
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedMaterial {
+    pub(crate) skip: bool,
+    pub(crate) page_idx: usize,
+    pub(crate) layer: u8,
+    pub(crate) mask: bool,
+    pub(crate) alpha_cutoff_u8: u8,
+    pub(crate) double_sided: bool,
+    pub(crate) depth_bias: i32,
+    pub(crate) unlit: bool,
+    pub(crate) tint: [f32; 4],
+    pub(crate) use_vertex_color: bool,
+    pub(crate) vertex_color_strength: f32,
+}
+
+pub(crate) struct MaterialAtlasBuilder {
+    bc7_pages: Vec<Vec<Vec<u8>>>,
+    rgba_pages: Vec<Vec<Vec<u8>>>,
+    tex_to_slot: HashMap<String, (bool, usize, u8)>, // (is_bc7, kind_page_idx, layer)
+    mat_cache: HashMap<String, ResolvedMaterial>,
+}
+
+impl MaterialAtlasBuilder {
+    pub(crate) fn new() -> Self {
+        // Reserve RGBA page 0, layer 0 as solid white fallback.
+        Self {
+            bc7_pages: Vec::new(),
+            rgba_pages: vec![vec![solid_white_rgba_chain()]],
+            tex_to_slot: HashMap::new(),
+            mat_cache: HashMap::new(),
+        }
+    }
+
+    fn push_bc7(&mut self, chain: Vec<u8>) -> (bool, usize, u8) {
+        if self
+            .bc7_pages
+            .last()
+            .is_none_or(|p| p.len() >= MAX_LAYERS_PER_PAGE)
+        {
+            self.bc7_pages.push(Vec::new());
+        }
+        let page_idx = self.bc7_pages.len() - 1;
+        let layer = self.bc7_pages[page_idx].len() as u8;
+        self.bc7_pages[page_idx].push(chain);
+        (true, page_idx, layer)
+    }
+
+    fn push_rgba(&mut self, chain: Vec<u8>) -> (bool, usize, u8) {
+        if self
+            .rgba_pages
+            .last()
+            .is_none_or(|p| p.len() >= MAX_LAYERS_PER_PAGE)
+        {
+            self.rgba_pages.push(Vec::new());
+        }
+        let page_idx = self.rgba_pages.len() - 1;
+        let layer = self.rgba_pages[page_idx].len() as u8;
+        self.rgba_pages[page_idx].push(chain);
+        (false, page_idx, layer)
+    }
+
+    fn resolve_texture(
+        &mut self,
+        tex_path: &str,
+        pak_vpk: &VpkArchive,
+        map_vpk: &VpkArchive,
+    ) -> (bool, usize, u8) {
+        let mut norm = tex_path.replace('\\', "/").to_ascii_lowercase();
+        if !norm.ends_with("_c") && norm.ends_with(".vtex") {
+            norm.push_str("_c");
+        }
+        if let Some(&slot) = self.tex_to_slot.get(&norm) {
+            return slot;
+        }
+        let slot = (|| -> Option<(bool, usize, u8)> {
+            let bytes = pak_vpk
+                .extract_entry(&norm)
+                .or_else(|_| map_vpk.extract_entry(&norm))
+                .ok()?;
+            let res = Resource::parse(bytes).ok()?;
+            let hdr = VtexHeader::parse(&res).ok()?;
+            if let Some(chain) = try_extract_bc7_512_chain(&hdr, &res.data) {
+                return Some(self.push_bc7(chain));
+            }
+            if let Some(chain) = build_rgba8_256_chain(&hdr, &res.data) {
+                return Some(self.push_rgba(chain));
+            }
+            None
+        })()
+        .unwrap_or((false, 0, 0)); // solid white fallback
+        self.tex_to_slot.insert(norm, slot);
+        slot
+    }
+
+    /// Resolve a material path into its atlas slot & render flags.
+    /// Note: `page_idx` is a temporary tagged index; call `finalize()` to get unified page indices.
+    pub(crate) fn resolve_material(
+        &mut self,
+        mat_path: &str,
+        pak_vpk: &VpkArchive,
+        map_vpk: &VpkArchive,
+    ) -> ResolvedMaterial {
+        let mut norm = mat_path.replace('\\', "/").to_ascii_lowercase();
+        if !norm.ends_with("_c") && norm.ends_with(".vmat") {
+            norm.push_str("_c");
+        }
+        if let Some(cached) = self.mat_cache.get(&norm) {
+            return cached.clone();
+        }
+        let resolved = self.parse_material(&norm, pak_vpk, map_vpk);
+        self.mat_cache.insert(norm, resolved.clone());
+        resolved
+    }
+
+    fn parse_material(
+        &mut self,
+        norm: &str,
+        pak_vpk: &VpkArchive,
+        map_vpk: &VpkArchive,
+    ) -> ResolvedMaterial {
+        let fallback = ResolvedMaterial {
+            skip: false,
+            page_idx: 0, // RGBA page 0 (tagged with high bit 0)
+            layer: 0,
+            mask: false,
+            alpha_cutoff_u8: 0,
+            double_sided: false,
+            depth_bias: 0,
+            unlit: false,
+            tint: [1.0; 4],
+            use_vertex_color: false,
+            vertex_color_strength: 1.0,
+        };
+        if norm.starts_with("materials/tools/")
+            || norm.contains("toolsnodraw")
+            || norm.contains("toolsclip")
+            || norm.contains("toolsinvisible")
+            || norm.contains("toolstrigger")
+            || norm.contains("toolsblocklight")
+            || norm.contains("toolsskybox")
+            || norm.contains("toolsplayerclip")
+            || norm.contains("toolsnpcclip")
+            || norm.contains("toolsoccluder")
+            || norm.contains("toolsskip")
+        {
+            return ResolvedMaterial {
+                skip: true,
+                ..fallback
+            };
+        }
+
+        let Ok(bytes) = pak_vpk
+            .extract_entry(norm)
+            .or_else(|_| map_vpk.extract_entry(norm))
+        else {
+            return fallback;
+        };
+        let Ok(res) = Resource::parse(bytes) else {
+            return fallback;
+        };
+        let Some(data) = res.block_bytes("DATA") else {
+            return fallback;
+        };
+        let Ok(kv) = kv3::parse(data) else {
+            return fallback;
+        };
+
+        let shader = kv
+            .get("m_shaderName")
+            .and_then(KvValue::as_string)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if shader == "tools_solid.vfx" || shader == "tools_generic.vfx" || shader == "sky.vfx" {
+            return ResolvedMaterial {
+                skip: true,
+                ..fallback
+            };
+        }
+
+        let int_param = |name: &str| -> i64 {
+            kv.get("m_intParams")
+                .and_then(KvValue::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|p| {
+                        let k = p.get("m_name").and_then(KvValue::as_string)?;
+                        k.eq_ignore_ascii_case(name)
+                            .then(|| p.get("m_nValue").and_then(KvValue::as_i64))
+                            .flatten()
+                    })
+                })
+                .unwrap_or(0)
+        };
+        let float_param = |name: &str| -> Option<f32> {
+            kv.get("m_floatParams")
+                .and_then(KvValue::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|p| {
+                        let k = p.get("m_name").and_then(KvValue::as_string)?;
+                        k.eq_ignore_ascii_case(name)
+                            .then(|| match p.get("m_flValue") {
+                                Some(KvValue::Float(f)) => Some(*f as f32),
+                                Some(KvValue::Int(i)) => Some(*i as f32),
+                                _ => None,
+                            })
+                            .flatten()
+                    })
+                })
+        };
+
+        let mut tint = [1.0f32; 4];
+        if let Some(vparams) = kv.get("m_vectorParams").and_then(KvValue::as_array) {
+            for p in vparams {
+                let name = p.get("m_name").and_then(KvValue::as_string).unwrap_or("");
+                if name.eq_ignore_ascii_case("g_vColorTint")
+                    || name.eq_ignore_ascii_case("g_vColorTint1")
+                {
+                    if let Some(arr) = p.get("m_value").and_then(KvValue::as_array) {
+                        for (i, v) in arr.iter().take(4).enumerate() {
+                            if let Some(f) = match v {
+                                KvValue::Float(f) => Some(*f as f32),
+                                KvValue::Int(n) => Some(*n as f32),
+                                _ => None,
+                            } {
+                                tint[i] = f;
+                            }
+                        }
+                    }
+                    if name.eq_ignore_ascii_case("g_vColorTint") {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut best_tex: Option<String> = None;
+        let mut best_score = i32::MIN;
+        if let Some(tparams) = kv.get("m_textureParams").and_then(KvValue::as_array) {
+            for p in tparams {
+                let name = p
+                    .get("m_name")
+                    .and_then(KvValue::as_string)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let val = p.get("m_pValue").and_then(KvValue::as_string).unwrap_or("");
+                if val.is_empty() {
+                    continue;
+                }
+                let mut score = 0;
+                if name == "g_tcolor" || name == "g_tcolor1" || name == "g_talbedo" {
+                    score += 300;
+                } else if name == "g_tcolora" || name == "g_tcolor0" {
+                    score += 250;
+                } else if name.contains("color") || name.contains("albedo") {
+                    score += 100;
+                } else {
+                    score -= 200;
+                }
+                if name.contains("normal")
+                    || name.contains("rough")
+                    || name.contains("metal")
+                    || name.contains("mask")
+                    || name.contains("ao")
+                    || name.contains("detail")
+                    || name.contains("noise")
+                    || name.contains("tint")
+                    || name.contains("emissive")
+                    || name.contains("illum")
+                {
+                    score -= 300;
+                }
+                if score > best_score && score > 0 {
+                    best_score = score;
+                    best_tex = Some(val.to_string());
+                }
+            }
+        }
+
+        let (is_bc7, kind_page, layer) = match best_tex {
+            Some(tex) => self.resolve_texture(&tex, pak_vpk, map_vpk),
+            None => (false, 0, 0),
+        };
+        // Encode BC7 pages with high bit set so we can remap cleanly in finalize().
+        let tagged_page = if is_bc7 {
+            kind_page | (1usize << 31)
+        } else {
+            kind_page
+        };
+
+        let alpha_test = int_param("F_ALPHA_TEST") != 0;
+        let translucent = int_param("F_TRANSLUCENT") != 0;
+        let mask = alpha_test || translucent;
+        let cutoff = if alpha_test {
+            float_param("g_flAlphaTestReference").unwrap_or(0.5)
+        } else if translucent {
+            0.25
+        } else {
+            0.0
+        };
+        let alpha_cutoff_u8 = (cutoff.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let double_sided = int_param("F_RENDER_BACKFACES") != 0
+            || int_param("F_TWO_SIDED") != 0
+            || shader.contains("foliage")
+            || mask;
+        let depth_bias = if shader == "citadel_overlay.vfx"
+            || int_param("F_DEPTHBIAS") != 0
+            || int_param("F_DEPTH_BIAS") != 0
+        {
+            64
+        } else {
+            0
+        };
+        let unlit = int_param("F_UNLIT") != 0
+            || int_param("F_SELF_ILLUM") != 0
+            || shader.contains("unlit")
+            || shader.contains("selfillum");
+        // In Source 2 environment_blend shaders, COLOR[0] stores multi-layer blend weights
+        // (often [0,0,0] for layer 0), NOT an albedo tint! Never multiply blend weights into color.
+        let use_vertex_color = !shader.contains("blend")
+            && !shader.starts_with("environment_")
+            && (int_param("F_VERTEX_COLOR") != 0 || int_param("F_PAINT_VERTEX_COLORS") != 0);
+        let vertex_color_strength = float_param("g_fVertexColorStrength1").unwrap_or(1.0);
+
+        ResolvedMaterial {
+            skip: false,
+            page_idx: tagged_page,
+            layer,
+            mask,
+            alpha_cutoff_u8,
+            double_sided,
+            depth_bias,
+            unlit,
+            tint,
+            use_vertex_color,
+            vertex_color_strength,
+        }
+    }
+
+    pub(crate) fn remap_page_index(&self, tagged: usize) -> usize {
+        if (tagged & (1usize << 31)) != 0 {
+            tagged & !(1usize << 31)
+        } else {
+            self.bc7_pages.len() + tagged
+        }
+    }
+
+    pub(crate) fn finalize(self) -> Vec<TextureArrayData> {
+        let mut pages = Vec::with_capacity(self.bc7_pages.len() + self.rgba_pages.len());
+        for layers in self.bc7_pages {
+            let count = layers.len() as u32;
+            let total: usize = layers.iter().map(Vec::len).sum();
+            let mut data = Vec::with_capacity(total);
+            for l in layers {
+                data.extend_from_slice(&l);
+            }
+            pages.push(TextureArrayData {
+                width: BC7_PAGE_SIZE,
+                height: BC7_PAGE_SIZE,
+                layers: count,
+                mip_levels: BC7_MIPS,
+                is_bc7: true,
+                data,
+            });
+        }
+        for layers in self.rgba_pages {
+            let count = layers.len() as u32;
+            let total: usize = layers.iter().map(Vec::len).sum();
+            let mut data = Vec::with_capacity(total);
+            for l in layers {
+                data.extend_from_slice(&l);
+            }
+            pages.push(TextureArrayData {
+                width: RGBA_PAGE_SIZE,
+                height: RGBA_PAGE_SIZE,
+                layers: count,
+                mip_levels: RGBA_MIPS,
+                is_bc7: false,
+                data,
+            });
+        }
+        pages
+    }
+}

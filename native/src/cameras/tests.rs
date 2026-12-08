@@ -34,9 +34,9 @@ fn camera_app(assets: &Path) -> App {
     app.insert_resource(director)
         .insert_resource(time)
         .insert_resource(MidtownReady::ready_for_camera_test())
-        .insert_resource(
-            crate::camera_clip::CameraClip::load(&assets.join("camera-collision.bin")).unwrap(),
-        )
+        .insert_resource(crate::camera_clip::CameraClip::from_triangles(
+            crate::map_vpk::load_or_build_collision(assets).unwrap(),
+        ))
         .init_resource::<crate::ziplines::Tracks>()
         .init_resource::<CameraRigs>()
         .init_resource::<CameraBudget>()
@@ -83,7 +83,7 @@ fn draws_body(
 fn recorded_dash_keeps_live_heroes_in_their_camera_layers() {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
     let replay = assets.join("demo/broadcast.bin");
-    if !replay.is_file() || !assets.join("camera-collision.bin").is_file() {
+    if !replay.is_file() || crate::map_vpk::midtown_vpk_paths().is_err() {
         return;
     }
     let frames = replay_frames(&replay).unwrap();
@@ -148,7 +148,7 @@ fn recorded_dash_keeps_live_heroes_in_their_camera_layers() {
 fn tight_wall_dash_keeps_every_packaged_hero_framed() {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
     let replay = assets.join("demo/broadcast.bin");
-    if !replay.is_file() || !assets.join("camera-collision.bin").is_file() {
+    if !replay.is_file() || crate::map_vpk::midtown_vpk_paths().is_err() {
         return;
     }
     let snapshots: Vec<_> = replay_frames(&replay)

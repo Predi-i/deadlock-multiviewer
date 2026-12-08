@@ -33,13 +33,7 @@ pub(crate) fn register(app: &mut App) {
     app.add_systems(Startup, setup);
     app.add_systems(
         PostUpdate,
-        (
-            apply_grid_isolation.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
-            map::set_preview_ranges
-                .after(bevy::transform::TransformSystems::Propagate)
-                .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
-                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-        ),
+        apply_grid_isolation.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
     );
     links::register(app);
     hero_bounds::register(app);
@@ -119,17 +113,25 @@ fn apply_grid_isolation(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn setup(
     mut commands: Commands,
     director: Res<Director>,
     assets: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut card_materials: ResMut<Assets<particle_material::ParticleMaterial>>,
     experiment: Res<crate::cameras::GridExperiment>,
+    mut pending_map: ResMut<map::PendingMapData>,
 ) {
-    map::spawn(&mut commands, &assets, &director);
-    crate::ziplines::spawn(&mut commands, &mut meshes, &mut materials, &director.assets);
+    let zipline_routes = map::spawn(
+        &mut commands,
+        &mut images,
+        &director,
+        pending_map.0.take(),
+    );
+    crate::ziplines::spawn(&mut commands, &mut meshes, &mut materials, zipline_routes);
     let glow = TeamGlow {
         amber: materials.add(StandardMaterial {
             base_color: AMBER,

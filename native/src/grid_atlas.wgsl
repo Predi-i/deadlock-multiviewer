@@ -126,21 +126,20 @@ fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(0.0001, length2)), length2 > 0.0001);
     let sun = max(dot(n, normalize(KEY_DIR)), 0.0);
     let hemi = n.y * 0.5 + 0.5;
-    let sky_fill = mix(vec3<f32>(0.052, 0.064, 0.092), vec3<f32>(0.135, 0.165, 0.225), hemi);
+    let sky_fill = mix(vec3<f32>(0.045, 0.058, 0.095), vec3<f32>(0.135, 0.165, 0.235), hemi);
 
     var illumination: vec3<f32>;
     if in.surface.w != 0u {
         // Unlit/emissive architectural signage & lit windows catch HDR bloom.
-        illumination = vec3<f32>(1.35);
+        illumination = vec3<f32>(1.45);
     } else if in.surface.z != 0u {
-        // Baked SH2 DC irradiance scaled to Bevy HDR units.
-        // Multiply normal sculpting so deep shadowed tunnels stay moody without washing out.
-        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * view.fog_range.z, vec3<f32>(12.0));
-        let sculpt = mix(0.76, 1.18, sun * 0.55 + hemi * 0.45);
-        illumination = irradiance * 0.48 * sculpt + sky_fill * 0.48;
+        // Raw Source 2 BC6H SH2 DC irradiance scaled to Bevy HDR units.
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * (4200.0 * view.fog_range.z), vec3<f32>(14.0));
+        let sculpt = mix(0.84, 1.14, sun * 0.55 + hemi * 0.45);
+        illumination = irradiance * 0.85 * sculpt + sky_fill * 0.16;
     } else {
         // Unlightmapped props/trims match the dusk twilight balance.
-        illumination = sky_fill * 0.92 + vec3<f32>(0.36, 0.31, 0.27) * sun;
+        illumination = sky_fill * 0.90 + vec3<f32>(0.42, 0.34, 0.28) * sun;
     }
 
     let linear = source.rgb * illumination;
