@@ -273,6 +273,7 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
             .into_iter()
             .map(|player| Player {
                 animation: Default::default(),
+                pose_recipe: None,
                 soul_bag: None,
                 slot: player.slot,
                 hero: player.hero_id,

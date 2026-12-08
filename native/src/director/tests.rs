@@ -8,6 +8,7 @@ fn players() -> Vec<Player> {
     (1..=12)
         .map(|slot| Player {
             animation: Default::default(),
+            pose_recipe: None,
             soul_bag: None,
             slot,
             team: if slot < 7 { 2 } else { 3 },

@@ -320,6 +320,7 @@ pub(in crate::ingest) fn player_state(
         hp,
         max_hp,
         animation: Default::default(),
+        pose_recipe: None,
         soul_bag: None,
         flags: PlayerFlags {
             alive,

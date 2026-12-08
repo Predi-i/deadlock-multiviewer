@@ -10,7 +10,7 @@ pub(crate) use live::{Relay, resolve_relay, run_live};
 pub(crate) use rehearsal::replay_frames;
 pub(crate) use rehearsal::replay_with_particles;
 #[cfg(windows)]
-pub(crate) use steam::run_lookup_worker;
+pub(crate) use steam::{find_deadlock, run_lookup_worker};
 
 use crate::match_state::Frame;
 use std::sync::{

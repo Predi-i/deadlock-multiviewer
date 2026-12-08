@@ -3,6 +3,7 @@ pub(crate) mod links;
 pub(crate) mod particles;
 pub(crate) mod pickups;
 pub(crate) mod pose;
+pub(crate) mod pose_recipe;
 pub(crate) mod projectiles;
 pub(crate) mod rift;
 pub(crate) mod world_effects;
@@ -70,6 +71,7 @@ pub struct Player {
     pub max_hp: i32,
     pub flags: PlayerFlags,
     pub(crate) animation: animation::PawnAnimation,
+    pub(crate) pose_recipe: Option<pose_recipe::PoseRecipe>,
     pub(crate) soul_bag: Option<pickups::CarriedSoulBag>,
 }
 

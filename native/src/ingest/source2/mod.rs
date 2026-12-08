@@ -82,6 +82,7 @@ pub(super) struct MatchVisitor {
     pawn_handles: HashMap<u32, u8>,
     effects: Vec<Effect>,
     ability_contacts: HashSet<i32>,
+    pose_recipes: animation::PoseRecipeCache,
     carried_souls: carried_souls::CarriedSouls,
     particle_links: ParticleLinks,
     particle_cues: particle_cues::ParticleCues,
@@ -103,6 +104,7 @@ impl MatchVisitor {
             pawn_handles: HashMap::new(),
             effects: Vec::new(),
             ability_contacts: HashSet::new(),
+            pose_recipes: animation::PoseRecipeCache::default(),
             carried_souls: carried_souls::CarriedSouls::default(),
             particle_links: ParticleLinks::default(),
             particle_cues: particle_cues::ParticleCues::new(plans.cues, plans.catalog.is_some()),
@@ -143,6 +145,7 @@ impl Visitor for MatchVisitor {
                 self.pickups.remove(idx);
                 if entity.serializer_name_heq(PAWN) {
                     self.carried_souls.remove_pawn(idx);
+                    self.pose_recipes.remove_pawn(idx);
                 }
                 self.particle_links.entity_deleted(idx);
                 self.particle_streams.entity_deleted(idx);
@@ -257,6 +260,7 @@ impl Visitor for MatchVisitor {
             };
             if let Some(mut player) = player_state(controller, pawn, tick) {
                 player.animation = animation::pawn_animation(entities, pawn, &self.ability_contacts);
+                player.pose_recipe = self.pose_recipes.read(pawn);
                 player.soul_bag = self.carried_souls.sample(handle);
                 self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
                 self.pawn_handles.insert(handle, player.slot);

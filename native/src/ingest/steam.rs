@@ -201,7 +201,7 @@ fn lookup_url(match_id: u64) -> Result<String> {
     }
 }
 
-pub(super) fn find_deadlock() -> Result<PathBuf> {
+pub(crate) fn find_deadlock() -> Result<PathBuf> {
     let root = steam_path()?;
     let libraries =
         fs::read_to_string(root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();

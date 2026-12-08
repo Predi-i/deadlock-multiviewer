@@ -1,10 +1,104 @@
-use super::entities::{entity_index, unsigned};
-use crate::match_state::animation::{AbilityMotion, AbilityPhase, PawnAnimation};
+use super::entities::{entity_index, signed, unsigned};
+use crate::match_state::{
+    animation::{AbilityMotion, AbilityPhase, PawnAnimation},
+    pose_recipe::PoseRecipe,
+};
 use haste::{
     entities::{Entity, EntityContainer, fkey_from_path},
+    fieldvalue::FieldValue,
     fxhash,
 };
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+const fn controller_key(field: &str) -> u64 {
+    fkey_from_path(&["CBodyComponent", "m_animationController", field])
+}
+
+const AG2_ALGORITHM: u64 = controller_key("m_nAnimationAlgorithm");
+const AG2_VERSION: u64 = controller_key("m_nSerializePoseRecipeVersionAG2");
+const AG2_GRAPH: u64 = controller_key("m_primaryGraphId");
+const AG2_SLOTS: u64 = controller_key("m_SerializePoseRecipeAG2Slots");
+const AG2_ACTIVE_SLOT: u64 = controller_key("m_nSerializePoseRecipeAG2ActiveSlot");
+const AG2_DYNAMIC: u64 = controller_key("m_SerializePoseRecipeAG2Dynamic");
+const AG2_GRAPH_ITERATION: u64 = controller_key("m_nServerGraphInstanceIteration");
+const AG2_SERIALIZATION_ITERATION: u64 =
+    controller_key("m_nServerSerializationContextIteration");
+const AG2_EXTERNAL_GRAPHS: u64 = controller_key("m_vecExternalGraphIds");
+const AG2_EXTERNAL_CLIPS: u64 = controller_key("m_vecExternalClipIds");
+const AG2_TOPOLOGY: u64 = fxhash::hash_bytes(b"m_topology");
+
+fn array_element(key: u64, index: u32) -> u64 {
+    fxhash::add_u64_to_hash(key, fxhash::add_u64_to_hash(0, u64::from(index)))
+}
+
+fn read_resource_id_vec(entity: &Entity, array: u64) -> Option<Arc<[u64]>> {
+    let len = unsigned(entity, array).filter(|&n| n > 0)?;
+    let ids: Vec<u64> = (0..len.min(256))
+        .filter_map(|index| entity.get_value::<u64>(&array_element(array, index)))
+        .collect();
+    (!ids.is_empty()).then(|| Arc::from(ids))
+}
+
+#[derive(Default)]
+pub(super) struct PoseRecipeCache {
+    topologies: HashMap<(i32, u32), Arc<[u8]>>,
+}
+
+impl PoseRecipeCache {
+    pub(super) fn remove_pawn(&mut self, pawn_idx: i32) {
+        self.topologies.retain(|&(idx, _), _| idx != pawn_idx);
+    }
+
+    pub(super) fn read(&mut self, pawn: &Entity) -> Option<PoseRecipe> {
+        let algorithm = unsigned(pawn, AG2_ALGORITHM)?;
+        let version = signed(pawn, AG2_VERSION).filter(|&v| v > 0)?;
+        let graph_id = pawn.get_value::<u64>(&AG2_GRAPH).filter(|&id| id != 0)?;
+        let active_slot = unsigned(pawn, AG2_ACTIVE_SLOT)?;
+        let slots = unsigned(pawn, AG2_SLOTS)?;
+        if active_slot >= slots {
+            return None;
+        }
+        let topology_key =
+            fxhash::add_u64_to_hash(array_element(AG2_SLOTS, active_slot), AG2_TOPOLOGY);
+        let (_, FieldValue::BinaryBlock(topology_bytes)) =
+            pawn.iter().find(|&(key, _)| *key == topology_key)?
+        else {
+            return None;
+        };
+        if topology_bytes.is_empty() {
+            return None;
+        }
+        let len = unsigned(pawn, AG2_DYNAMIC).filter(|&n| n > 0 && n <= 4096)?;
+        let mut dynamic = Vec::with_capacity(len as usize);
+        for index in 0..len {
+            dynamic.push(pawn.get_value::<u8>(&array_element(AG2_DYNAMIC, index))?);
+        }
+        let cache_key = (pawn.index(), active_slot);
+        let topology = match self.topologies.get(&cache_key) {
+            Some(cached) if cached.as_ref() == topology_bytes.as_ref() => Arc::clone(cached),
+            _ => {
+                let shared: Arc<[u8]> = Arc::from(topology_bytes.as_ref());
+                self.topologies.insert(cache_key, Arc::clone(&shared));
+                shared
+            }
+        };
+        Some(PoseRecipe {
+            algorithm,
+            version,
+            graph_id,
+            graph_iteration: signed(pawn, AG2_GRAPH_ITERATION).unwrap_or(0),
+            serialization_iteration: signed(pawn, AG2_SERIALIZATION_ITERATION).unwrap_or(0),
+            active_slot,
+            topology,
+            dynamic: dynamic.into_boxed_slice(),
+            external_graphs: read_resource_id_vec(pawn, AG2_EXTERNAL_GRAPHS),
+            external_clips: read_resource_id_vec(pawn, AG2_EXTERNAL_CLIPS),
+        })
+    }
+}
 
 const ABILITIES: u64 = fkey_from_path(&["m_CCitadelAbilityComponent", "m_vecAbilities"]);
 const WINDUP: u64 = fkey_from_path(&["m_CCitadelAbilityComponent", "m_hCastDelayingAbility"]);
