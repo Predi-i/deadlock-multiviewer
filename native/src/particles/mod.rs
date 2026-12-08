@@ -317,4 +317,353 @@ mod tests {
             visited.len()
         );
     }
+
+    #[test]
+    fn core_vpk_and_regression_invariants_hold_on_real_deadlock_assets() {
+        use super::{
+            archive::{ChannelMix, RendererDef, TextureBlendMode, select_active_textures},
+            render::{resolve_tex0_mode, resolve_tex1_mode},
+        };
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+
+        // 1. Core VPK fallback decodes textures absent from game/citadel/pak01_dir.vpk.
+        let core_glow = archive
+            .decode_texture("materials/particles/light_flare/light_glow_01.vtex")
+            .expect("light_glow_01.vtex should decode from core/pak01_dir.vpk");
+        assert!(core_glow.width > 0 && core_glow.height > 0);
+
+        // 2. m_vecColorScale parses m_LiteralColor (not defaulting to white).
+        let xp_bits = archive
+            .system_by_path("particles/generic/spirit_xp_earned_bits.vpcf")
+            .expect("compile spirit_xp_earned_bits.vpcf");
+        let bits_color = xp_bits.renderers.iter().find_map(|r| match r {
+            RendererDef::Sprites { color_blend, .. } => Some(*color_blend),
+            _ => None,
+        });
+        assert!(
+            bits_color.is_some_and(|c| c.x < 0.2 && c.y < 0.3 && c.z < 0.3),
+            "spirit_xp_earned_bits m_vecColorScale should be dark tint, got {bits_color:?}"
+        );
+
+        // 3. m_flMaxSize screen-fraction parses from FloatExpr objects.
+        let xp_ember = archive
+            .system_by_path("particles/generic/spirit_xp_earned_ember.vpcf")
+            .expect("compile spirit_xp_earned_ember.vpcf");
+        let ember_max_size = xp_ember.renderers.iter().find_map(|r| match r {
+            RendererDef::Sprites { max_size, .. } => Some(*max_size),
+            _ => None,
+        });
+        assert!(
+            ember_max_size.is_some_and(|s| s > 0.0 && s < 0.1),
+            "spirit_xp_earned_ember m_flMaxSize should be < 0.1, got {ember_max_size:?}"
+        );
+
+        // 4. C_OP_RenderTrails parses m_bIgnoreDT=true on spirit_orb_ambient_streak.
+        let orb_streak = archive
+            .system_by_path("particles/generic/spirit_orb_ambient_streak.vpcf")
+            .expect("compile spirit_orb_ambient_streak.vpcf");
+        let streak_ignore_dt = orb_streak.renderers.iter().find_map(|r| match r {
+            RendererDef::Trails { ignore_dt, .. } => Some(*ignore_dt),
+            _ => None,
+        });
+        assert_eq!(
+            streak_ignore_dt,
+            Some(true),
+            "spirit_orb_ambient_streak should parse m_bIgnoreDT=true"
+        );
+
+        // 5. Gradient textures (m_bReplaceTextureWithGradient) are preserved on dropped soul trail.
+        let dropped_trail = archive
+            .system_by_path("particles/environment/spirit_orb_dropped_ambient_trail.vpcf")
+            .expect("compile spirit_orb_dropped_ambient_trail.vpcf");
+        let mut found_gradient = false;
+        for r in &dropped_trail.renderers {
+            let textures = match r {
+                RendererDef::Sprites { textures, .. }
+                | RendererDef::Ropes { textures, .. }
+                | RendererDef::Trails { textures, .. } => textures,
+                RendererDef::Models { .. } => continue,
+            };
+            let (t0, t1) = select_active_textures(textures);
+            for t in [t0, t1].into_iter().flatten() {
+                if let Some(stops) = &t.gradient_stops {
+                    assert!(stops.len() >= 2, "gradient stops should be parsed from KV3");
+                    found_gradient = true;
+                }
+            }
+        }
+        assert!(
+            found_gradient,
+            "spirit_orb_dropped_ambient_trail must preserve its m_bReplaceTextureWithGradient mask"
+        );
+
+        // 6. Channel mix shader modes prevent opaque-square artifacts.
+        let ring_blur = archive
+            .decode_texture("materials/particle/particle_ring_blur.vtex")
+            .expect("decode particle_ring_blur.vtex");
+        assert!(
+            !ring_blur.opaque_alpha,
+            "particle_ring_blur.vtex has a real radial alpha channel"
+        );
+        assert_eq!(
+            resolve_tex0_mode(ChannelMix::RgbAlpha, ring_blur.opaque_alpha, false),
+            7,
+            "RgbAlpha with real alpha must use mode 7 (t0.a * lum), never mode 4"
+        );
+        assert_eq!(
+            resolve_tex0_mode(ChannelMix::AlphaOrLum, true, false),
+            8,
+            "AlphaOrLum on opaque-alpha texture must use mode 8 (luminance alpha)"
+        );
+        assert_eq!(
+            resolve_tex1_mode(ChannelMix::RedAsAlpha, TextureBlendMode::Subtract, false),
+            19,
+            "Subtract blend mode must encode +16 offset in tex1_mode"
+        );
+
+        // 7. ENDCAP_ON Decay / RampScalarLinearSimple must NOT kill dropped soul enemy model while alive.
+        let mut sim = ParticleSimWorld::default();
+        sim.begin_frame(0.0);
+        let dropped_enemy_id =
+            resource_id("particles/environment/spirit_orb_dropped_ambient_enemy.vpcf");
+        let cp0 = [ControlPointSample {
+            index: 0,
+            position: [0.0, 0.0, 64.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        }];
+        sim.sync_instance(
+            1,
+            dropped_enemy_id,
+            0.25,
+            false,
+            true,
+            None,
+            1.0,
+            &cp0,
+            &mut archive,
+            true,
+        );
+        for step in 1..=60 {
+            let dt = sim.begin_frame(step as f64 / 60.0);
+            sim.sync_instance(
+                1,
+                dropped_enemy_id,
+                0.25,
+                false,
+                true,
+                None,
+                1.0,
+                &cp0,
+                &mut archive,
+                true,
+            );
+            sim.step_all(dt, true);
+        }
+        let inst = sim.instances.get(&1).expect("dropped enemy orb alive");
+        let model_sub = inst
+            .subsystems
+            .iter()
+            .find(|s| s.def.path.contains("dropped_ambient_enemy_model"))
+            .expect("enemy model subsystem present");
+        assert!(
+            !model_sub.particles.is_empty(),
+            "spirit_orb_dropped_ambient_enemy_model must stay alive while not stopped (ENDCAP_ON Decay)"
+        );
+
+        // 8. SoulOrb with CP1=[4.0, 2.2, 1.0] spawns visible model particles with authored radius/alpha.
+        let orb_id = resource_id("particles/generic/spirit_orb_ambient.vpcf");
+        let orb_cps = [
+            ControlPointSample {
+                index: 0,
+                position: [0.0, 0.0, 100.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+            ControlPointSample {
+                index: 1,
+                position: [4.0, 2.2, 1.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        sim.sync_instance(
+            2,
+            orb_id,
+            0.25,
+            false,
+            true,
+            None,
+            1.0,
+            &orb_cps,
+            &mut archive,
+            true,
+        );
+        let orb_inst = sim.instances.get(&2).expect("soul orb instance");
+        let orb_model = orb_inst
+            .subsystems
+            .iter()
+            .find(|s| s.def.path.contains("spirit_orb_ambient_model"))
+            .expect("soul orb model subsystem");
+        assert!(
+            !orb_model.particles.is_empty(),
+            "spirit_orb_ambient_model should have live particles with CP1 set"
+        );
+        let mp = &orb_model.particles[0];
+        assert!(
+            mp.radius > 0.3 && mp.alpha > 0.1,
+            "spirit_orb_ambient_model particle should have non-zero radius ({}) and alpha ({})",
+            mp.radius,
+            mp.alpha
+        );
+
+        // 9. spirit_xp_earned_enemy runs parent PreEmissionOperators (CP61/CP62 HSV shift)
+        //    and PositionLock does not cancel outward particle motion.
+        let xp_enemy_id = resource_id("particles/generic/spirit_xp_earned_enemy.vpcf");
+        sim.sync_instance(
+            3,
+            xp_enemy_id,
+            0.0,
+            false,
+            true,
+            None,
+            1.0,
+            &cp0,
+            &mut archive,
+            true,
+        );
+        for step in 61..=75 {
+            let dt = sim.begin_frame(step as f64 / 60.0);
+            let moved_cp0 = [ControlPointSample {
+                index: 0,
+                position: [(step - 60) as f32 * 4.0, 0.0, 64.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            }];
+            sim.sync_instance(
+                3,
+                xp_enemy_id,
+                0.0,
+                false,
+                true,
+                None,
+                1.0,
+                &moved_cp0,
+                &mut archive,
+                true,
+            );
+            sim.step_all(dt, true);
+        }
+        let xp_inst = sim.instances.get(&3).expect("xp_enemy alive");
+        assert!(
+            xp_inst.cp_positions[61].x > 0.5 || xp_inst.cp_positions[62].length() > 0.1,
+            "spirit_xp_earned_enemy PreEmissionOperators should populate CP61/CP62, got cp61={:?} cp62={:?}",
+            xp_inst.cp_positions[61],
+            xp_inst.cp_positions[62]
+        );
+
+        // 10. All spirit_xp_earned child particle rotation speeds stay in realistic degree units
+        //     and outward particles move away from CP0 instead of being frozen by PositionLock.
+        let xp_id = resource_id("particles/generic/spirit_xp_earned.vpcf");
+        sim.sync_instance(4, xp_id, 0.0, false, true, None, 1.0, &cp0, &mut archive, true);
+        for step in 76..=95 {
+            let dt = sim.begin_frame(step as f64 / 60.0);
+            let moved_cp0 = [ControlPointSample {
+                index: 0,
+                position: [0.0, (step - 75) as f32 * 3.0, 64.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            }];
+            sim.sync_instance(
+                4,
+                xp_id,
+                0.0,
+                false,
+                true,
+                None,
+                1.0,
+                &moved_cp0,
+                &mut archive,
+                true,
+            );
+            sim.step_all(dt, true);
+        }
+        let xp_ally = sim.instances.get(&4).expect("xp_ally alive");
+        let mut max_dist_from_cp0 = 0.0f32;
+        for sub in &xp_ally.subsystems {
+            for p in &sub.particles {
+                assert!(
+                    p.rot_speed_deg.abs() <= 3600.0 && p.rotation_deg.is_finite(),
+                    "rotation values must stay bounded in degrees"
+                );
+                max_dist_from_cp0 = max_dist_from_cp0.max(p.pos.distance(xp_ally.cp_positions[0]));
+            }
+        }
+        assert!(
+            max_dist_from_cp0 > 1.0,
+            "spirit_xp_earned particles should move outward instead of being glued to CP0"
+        );
+    }
+
+    #[test]
+    fn broadcast_particle_textures_decode_across_citadel_and_core_vpks() {
+        use std::collections::BTreeSet;
+        use super::archive::{RendererDef, select_active_textures};
+
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let recording =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if !recording.is_file() {
+            return;
+        }
+        let frames = crate::ingest::replay_frames(&recording).expect("parse broadcast.bin");
+        let mut ids: BTreeSet<u64> = frames
+            .iter()
+            .flat_map(|f| f.native_particles.iter().map(|p| p.resource))
+            .collect();
+        ids.extend([
+            resource_id("particles/generic/spirit_orb_ambient.vpcf"),
+            resource_id("particles/generic/spirit_orb_ambient_enemy.vpcf"),
+            resource_id("particles/environment/spirit_orb_dropped_ambient.vpcf"),
+            resource_id("particles/environment/spirit_orb_dropped_ambient_enemy.vpcf"),
+        ]);
+
+        let mut tex_paths = BTreeSet::new();
+        for id in ids {
+            let Some(root) = archive.system_by_id(id) else {
+                continue;
+            };
+            let mut stack = vec![root];
+            while let Some(sys) = stack.pop() {
+                for r in &sys.renderers {
+                    let textures = match r {
+                        RendererDef::Sprites { textures, .. }
+                        | RendererDef::Ropes { textures, .. }
+                        | RendererDef::Trails { textures, .. } => textures,
+                        RendererDef::Models { .. } => continue,
+                    };
+                    let (t0, t1) = select_active_textures(textures);
+                    for t in [t0, t1].into_iter().flatten() {
+                        if t.gradient_stops.is_none() {
+                            tex_paths.insert(t.path.clone());
+                        }
+                    }
+                }
+                for ch in &sys.children {
+                    stack.push(std::sync::Arc::clone(&ch.system));
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for path in &tex_paths {
+            if archive.decode_texture(path).is_err() {
+                missing.push(path.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "decoded {}/{} particle textures across citadel+core VPKs; failed: {missing:#?}",
+            tex_paths.len() - missing.len(),
+            tex_paths.len()
+        );
+    }
 }

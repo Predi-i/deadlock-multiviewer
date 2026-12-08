@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use haste::valveprotos::common::{CMsgQuaternion, CMsgVector};
 
 use super::{entities::entity_index, particles::ParticleMessage};
-use crate::match_state::particles::{ControlPointSample, NativeParticleInstance};
+use crate::{
+    content::essence_bomb as essence_recipe,
+    match_state::particles::{ControlPointSample, NativeParticleInstance},
+    source2_resource::resource_id,
+};
 
 const WORLD_ORIGIN_ATTACH: i32 = 8;
 /// Keep released one-shot particle effects alive in snapshots for up to 1.5 seconds (96 ticks).
@@ -13,12 +17,27 @@ const STOPPED_TTL_TICKS: i32 = 64;
 /// Safety cap on long-lived detached instances.
 const MAX_DETACHED: usize = 192;
 
+const HOLDING_GOLD_NEUTRAL: u64 = resource_id("particles/generic/holding_gold_neutral.vpcf");
+const GHOST_LIFE_DRAIN: u64 = resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
+
+fn is_custom_rendered(resource: u64) -> bool {
+    matches!(
+        resource,
+        HOLDING_GOLD_NEUTRAL
+            | GHOST_LIFE_DRAIN
+            | essence_recipe::WARNING
+            | essence_recipe::EXPLOSION
+            | essence_recipe::RESIDUE
+    )
+}
+
 #[derive(Clone, Copy)]
 enum CpSource {
     World([f32; 3]),
     Entity {
         handle: u32,
-        fallback: Option<[f32; 3]>,
+        bind_fallback: Option<[f32; 3]>,
+        last_pos: Option<[f32; 3]>,
         attachment_offset: Option<[f32; 3]>,
         explicit_offset: [f32; 3],
     },
@@ -95,12 +114,13 @@ impl TrackedInstance {
                 CpSource::World(p) => (*p, None),
                 CpSource::Entity {
                     handle,
-                    fallback,
+                    bind_fallback,
+                    last_pos,
                     attachment_offset,
                     explicit_offset,
                 } => {
                     if let Some((ent_pos, rot)) = resolve(*handle) {
-                        if let Some(fb) = fallback.take() {
+                        if let Some(fb) = bind_fallback.take() {
                             let off = [
                                 fb[0] - ent_pos[0],
                                 fb[1] - ent_pos[1],
@@ -112,15 +132,16 @@ impl TrackedInstance {
                             }
                         }
                         let off = attachment_offset.unwrap_or([0.0; 3]);
-                        (
-                            [
-                                ent_pos[0] + off[0] + explicit_offset[0],
-                                ent_pos[1] + off[1] + explicit_offset[1],
-                                ent_pos[2] + off[2] + explicit_offset[2],
-                            ],
-                            rot,
-                        )
-                    } else if let Some(fb) = *fallback {
+                        let resolved = [
+                            ent_pos[0] + off[0] + explicit_offset[0],
+                            ent_pos[1] + off[1] + explicit_offset[1],
+                            ent_pos[2] + off[2] + explicit_offset[2],
+                        ];
+                        *last_pos = Some(resolved);
+                        (resolved, rot)
+                    } else if let Some(lp) = *last_pos {
+                        (lp, None)
+                    } else if let Some(fb) = *bind_fallback {
                         (
                             [
                                 fb[0] + explicit_offset[0],
@@ -208,12 +229,12 @@ impl NativeParticleTracker {
                         for cp in inst.points.values_mut() {
                             if let CpSource::Entity {
                                 handle: h,
-                                fallback,
+                                last_pos,
                                 ..
                             } = &mut cp.source
                                 && *h == handle
                             {
-                                *fallback = Some(pos);
+                                *last_pos = Some(pos);
                             }
                         }
                     }
@@ -254,6 +275,9 @@ impl NativeParticleTracker {
                     self.push_detached(old);
                 }
                 let Some(create) = &packet.create else { return };
+                if is_custom_rendered(create.resource) {
+                    return;
+                }
                 let id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1);
                 let mut points = BTreeMap::new();
@@ -266,7 +290,8 @@ impl NativeParticleTracker {
                         ControlPointState {
                             source: CpSource::Entity {
                                 handle,
-                                fallback: None,
+                                bind_fallback: None,
+                                last_pos: None,
                                 attachment_offset: None,
                                 explicit_offset: [0.0; 3],
                             },
@@ -310,7 +335,7 @@ impl NativeParticleTracker {
                 {
                     let cp = inst.points.entry(up.point as u8).or_default();
                     match &mut cp.source {
-                        CpSource::Entity { fallback, .. } => *fallback = Some(pos),
+                        CpSource::Entity { last_pos, .. } => *last_pos = Some(pos),
                         CpSource::World(w) => *w = pos,
                     }
                 }
@@ -333,7 +358,8 @@ impl NativeParticleTracker {
                             ControlPointState {
                                 source: CpSource::Entity {
                                     handle,
-                                    fallback,
+                                    bind_fallback: fallback,
+                                    last_pos: fallback,
                                     attachment_offset: None,
                                     explicit_offset,
                                 },
@@ -487,5 +513,114 @@ fn valid_quat(q: CMsgQuaternion) -> Option<[f32; 4]> {
         Some([arr[0] * inv, arr[1] * inv, arr[2] * inv, arr[3] * inv])
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::source2::particles::{Bind, Create, ParticleMessage, UpdateEntityPos};
+
+    fn vec3(x: f32, y: f32, z: f32) -> CMsgVector {
+        CMsgVector {
+            x: Some(x),
+            y: Some(y),
+            z: Some(z),
+            w: None,
+        }
+    }
+
+    #[test]
+    fn entity_cp_caches_last_pos_and_preserves_attachment_offset() {
+        let mut tracker = NativeParticleTracker::default();
+        let resource = resource_id("particles/generic/spirit_xp_earned.vpcf");
+        let handle = 10u32;
+
+        // CREATE + UPDATE_ENT with bind fallback 20 units above entity
+        tracker.apply(
+            1,
+            &ParticleMessage {
+                kind: 0,
+                index: Some(1),
+                create: Some(Create {
+                    resource,
+                    owner: Some(handle),
+                    attach_type: Some(0),
+                }),
+                ..Default::default()
+            },
+        );
+        tracker.apply(
+            1,
+            &ParticleMessage {
+                kind: 5,
+                index: Some(1),
+                bind: Some(Bind {
+                    point: 0,
+                    handle: Some(handle),
+                    fallback: Some(vec3(100.0, 200.0, 70.0)),
+                    offset_position: None,
+                    attach_type: None,
+                }),
+                ..Default::default()
+            },
+        );
+
+        // First snapshot resolves entity at (100, 200, 50) -> infers attachment_offset (0, 0, 20)
+        let s1 = tracker.snapshot(1, |_| Some(([100.0, 200.0, 50.0], None)));
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].points[0].position, [100.0, 200.0, 70.0]);
+
+        // UPDATE_ENTITY_POSITION (kind 14) must NOT corrupt attachment_offset when entity still resolves
+        tracker.apply(
+            2,
+            &ParticleMessage {
+                kind: 14,
+                update_entity_pos: Some(UpdateEntityPos {
+                    handle: Some(handle),
+                    position: Some(vec3(110.0, 200.0, 50.0)),
+                }),
+                ..Default::default()
+            },
+        );
+        let s2 = tracker.snapshot(2, |_| Some(([120.0, 200.0, 50.0], None)));
+        assert_eq!(s2[0].points[0].position, [120.0, 200.0, 70.0]);
+
+        // When entity is deleted (resolve returns None), effect keeps playing at cached last_pos
+        tracker.entity_deleted(3, 10);
+        let s3 = tracker.snapshot(3, |_| None);
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].points[0].position, [120.0, 200.0, 70.0]);
+    }
+
+    #[test]
+    fn custom_rendered_resources_are_excluded_from_native_tracker() {
+        let mut tracker = NativeParticleTracker::default();
+        for (idx, res) in [
+            HOLDING_GOLD_NEUTRAL,
+            GHOST_LIFE_DRAIN,
+            essence_recipe::WARNING,
+            essence_recipe::EXPLOSION,
+            essence_recipe::RESIDUE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tracker.apply(
+                1,
+                &ParticleMessage {
+                    kind: 0,
+                    index: Some(idx as u32 + 1),
+                    create: Some(Create {
+                        resource: res,
+                        owner: Some(10),
+                        attach_type: Some(0),
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        let snaps = tracker.snapshot(1, |_| Some(([0.0, 0.0, 0.0], None)));
+        assert!(snaps.is_empty(), "custom-rendered resources must not duplicate in native tracker");
     }
 }
