@@ -1,3 +1,4 @@
+pub(crate) mod ag2;
 mod blend;
 mod clips;
 mod gait;
@@ -13,21 +14,26 @@ use bevy::{gltf::Gltf, prelude::*};
 pub(crate) use clips::HeroStances;
 
 pub(crate) fn register(app: &mut App) {
-    app.add_systems(
-        Update,
-        update::animate
-            .after(actors::update_actors)
-            .before(cameras::update_cameras),
-    )
-    .add_systems(
-        PostUpdate,
-        (
-            layers::restore_aim_layer.before(bevy::app::AnimationSystems),
-            layers::apply_aim_layer
-                .after(bevy::app::AnimationSystems)
-                .before(bevy::transform::TransformSystems::Propagate),
-        ),
-    );
+    app.insert_resource(ag2::Ag2Runtime::init())
+        .add_systems(
+            Update,
+            update::animate
+                .after(actors::update_actors)
+                .before(cameras::update_cameras),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                layers::restore_aim_layer.before(bevy::app::AnimationSystems),
+                update::apply_ag2_poses
+                    .after(bevy::app::AnimationSystems)
+                    .before(layers::apply_aim_layer)
+                    .before(bevy::transform::TransformSystems::Propagate),
+                layers::apply_aim_layer
+                    .after(bevy::app::AnimationSystems)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            ),
+        );
 }
 
 pub(crate) const SOURCE_INCHES_PER_METER: f32 = 1. / 0.0254;
@@ -64,6 +70,8 @@ pub(crate) struct Motion {
     motion_yaw: f32,
     lean_angles: Vec2,
     base_scale: Vec3,
+    pub(crate) ag2_driven: bool,
+    pub(crate) ag2_slot: usize,
 }
 
 impl Motion {
@@ -92,6 +100,8 @@ impl Motion {
             motion_yaw: 0.,
             lean_angles: Vec2::ZERO,
             base_scale,
+            ag2_driven: false,
+            ag2_slot: 0,
         }
     }
 

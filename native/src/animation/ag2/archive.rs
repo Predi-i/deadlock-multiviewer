@@ -1,0 +1,710 @@
+use crate::source2_resource::resource_id;
+use anyhow::{Context as _, Result, anyhow};
+use bevy::prelude::{Quat, Vec3};
+use source2_model::{
+    kv3::{KvValue, parse as decode_kv3},
+    resource::Resource as S2Resource,
+    vpk_extract::VpkArchive,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[inline]
+pub(crate) fn norm_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// One bone's transform in raw Source 2 coordinates (Z-up, inches, uniform scale).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SourceTransform {
+    pub(crate) pos: Vec3,
+    pub(crate) scale: f32,
+    pub(crate) rot: Quat,
+}
+
+impl Default for SourceTransform {
+    fn default() -> Self {
+        Self {
+            pos: Vec3::ZERO,
+            scale: 1.0,
+            rot: Quat::IDENTITY,
+        }
+    }
+}
+
+impl SourceTransform {
+    pub(crate) const ZERO_ADDITIVE: Self = Self {
+        pos: Vec3::ZERO,
+        scale: 0.0,
+        rot: Quat::IDENTITY,
+    };
+
+    #[inline]
+    pub(crate) fn mul(self, rhs: Self) -> Self {
+        Self {
+            pos: self.pos + (self.rot * rhs.pos) * self.scale,
+            scale: self.scale * rhs.scale,
+            rot: (self.rot * rhs.rot).normalize(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inverse(self) -> Self {
+        let inv_rot = self.rot.conjugate();
+        let inv_scale = if self.scale.abs() > 1e-6 {
+            1.0 / self.scale
+        } else {
+            1.0
+        };
+        Self {
+            pos: -(inv_rot * self.pos) * inv_scale,
+            scale: inv_scale,
+            rot: inv_rot,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BoneMaskDef {
+    #[allow(dead_code)]
+    pub(crate) id: String,
+    pub(crate) weights: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Ag2Skeleton {
+    #[allow(dead_code)]
+    pub(crate) path: String,
+    pub(crate) bone_names: Vec<String>,
+    pub(crate) parent_indices: Vec<i32>,
+    pub(crate) reference_pose: Vec<SourceTransform>,
+    pub(crate) masks: Vec<BoneMaskDef>,
+    pub(crate) bone_by_lower: HashMap<String, usize>,
+}
+
+impl Ag2Skeleton {
+    pub(crate) fn bone_index_bits(&self) -> u32 {
+        bit_length(self.bone_names.len())
+    }
+
+    pub(crate) fn mask_index_bits(&self) -> u32 {
+        bit_length(self.masks.len())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuantRange {
+    pub(crate) start: f32,
+    pub(crate) length: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrackSetting {
+    pub(crate) translation: [QuantRange; 3],
+    pub(crate) scale: QuantRange,
+    pub(crate) constant_rotation: Quat,
+    pub(crate) rotation_static: bool,
+    pub(crate) translation_static: bool,
+    pub(crate) scale_static: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Ag2Clip {
+    #[allow(dead_code)]
+    pub(crate) path: String,
+    pub(crate) frame_count: usize,
+    #[allow(dead_code)]
+    pub(crate) duration: f32,
+    pub(crate) additive: bool,
+    pub(crate) compressed_pose_data: Vec<u8>,
+    pub(crate) compressed_pose_offsets: Vec<usize>,
+    pub(crate) track_settings: Vec<TrackSetting>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Ag2Graph {
+    #[allow(dead_code)]
+    pub(crate) path: String,
+    pub(crate) skeleton: Arc<Ag2Skeleton>,
+    /// Linear resource table in exact native AG2 serialization order.
+    pub(crate) resources: Vec<String>,
+}
+
+impl Ag2Graph {
+    pub(crate) fn resource_index_bits(&self) -> u32 {
+        bit_length(self.resources.len())
+    }
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+pub(crate) struct GraphKey {
+    pub(crate) graph_id: u64,
+    pub(crate) external_graphs: Vec<u64>,
+    pub(crate) external_clips: Vec<u64>,
+}
+
+struct RawGraphInfo {
+    skeleton: Option<String>,
+    resources: Vec<String>,
+}
+
+pub(crate) struct Ag2Archive {
+    vpk: VpkArchive,
+    by_id: HashMap<u64, String>,
+    raw_graphs: HashMap<String, RawGraphInfo>,
+    graphs: HashMap<GraphKey, Option<Arc<Ag2Graph>>>,
+    skeletons: HashMap<String, Option<Arc<Ag2Skeleton>>>,
+    clips: HashMap<String, Option<Arc<Ag2Clip>>>,
+}
+
+impl Ag2Archive {
+    pub(crate) fn open_default() -> Option<Self> {
+        let path = resolve_vpk_path()?;
+        match Self::open(&path) {
+            Ok(archive) => Some(archive),
+            Err(error) => {
+                eprintln!("AG2 archive unavailable at {}: {error:#}", path.display());
+                None
+            }
+        }
+    }
+
+    pub(crate) fn open(vpk_path: &Path) -> Result<Self> {
+        let vpk = VpkArchive::open(vpk_path)
+            .with_context(|| format!("Opening Deadlock VPK at {}", vpk_path.display()))?;
+        let mut by_id = HashMap::new();
+        for entry in vpk.list_entries() {
+            let lower = entry.replace('\\', "/").to_ascii_lowercase();
+            if let Some(canonical) = lower
+                .strip_suffix("_c")
+                .filter(|p| p.ends_with(".vnmgraph") || p.ends_with(".vnmclip"))
+            {
+                by_id.insert(resource_id(canonical), canonical.to_owned());
+            }
+        }
+        Ok(Self {
+            vpk,
+            by_id,
+            raw_graphs: HashMap::new(),
+            graphs: HashMap::new(),
+            skeletons: HashMap::new(),
+            clips: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn graph(
+        &mut self,
+        graph_id: u64,
+        external_graphs: Option<&[u64]>,
+        external_clips: Option<&[u64]>,
+    ) -> Option<Arc<Ag2Graph>> {
+        let key = GraphKey {
+            graph_id,
+            external_graphs: external_graphs.unwrap_or_default().to_vec(),
+            external_clips: external_clips.unwrap_or_default().to_vec(),
+        };
+        if let Some(cached) = self.graphs.get(&key) {
+            return cached.clone();
+        }
+        let loaded = self.build_graph(&key).ok().map(Arc::new);
+        self.graphs.insert(key, loaded.clone());
+        loaded
+    }
+
+    pub(crate) fn clip(&mut self, canonical_path: &str) -> Option<Arc<Ag2Clip>> {
+        if let Some(cached) = self.clips.get(canonical_path) {
+            return cached.clone();
+        }
+        let loaded = self.load_clip(canonical_path).ok().map(Arc::new);
+        self.clips
+            .insert(canonical_path.to_owned(), loaded.clone());
+        loaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hero_graph_ids(&self) -> Vec<(u64, String)> {
+        let mut out: Vec<(u64, String)> = self
+            .by_id
+            .iter()
+            .filter(|(_, path)| {
+                path.starts_with("animgraphs/animgraph2/hero/hero.vnmgraph+")
+                    && path.ends_with(".vnmgraph")
+            })
+            .filter(|(_, path)| {
+                self.load_raw_graph(path)
+                    .ok()
+                    .and_then(|g| g.skeleton)
+                    .is_some_and(|skel| self.vpk.extract_entry(&compiled_path(&skel)).is_ok())
+            })
+            .map(|(&id, path)| (id, path.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    fn build_graph(&mut self, key: &GraphKey) -> Result<Ag2Graph> {
+        let primary_path = self
+            .by_id
+            .get(&key.graph_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Unknown AG2 graph id {:016x}", key.graph_id))?;
+
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        self.collect_graph_resources(&primary_path, &mut seen, &mut order)?;
+        for &ext_id in &key.external_graphs {
+            if let Some(ext_path) = self.by_id.get(&ext_id).cloned() {
+                self.collect_graph_resources(&ext_path, &mut seen, &mut order)?;
+            }
+        }
+
+        let mut table = build_native_resource_table(&order);
+        for &clip_id in &key.external_clips {
+            if let Some(clip_path) = self.by_id.get(&clip_id).cloned()
+                && seen.insert(clip_path.clone())
+            {
+                table.push(clip_path);
+            }
+        }
+
+        let skel_path = self
+            .raw_graphs
+            .get(&primary_path)
+            .and_then(|g| g.skeleton.clone())
+            .ok_or_else(|| anyhow!("AG2 graph {primary_path} has no m_skeleton"))?;
+        let skeleton = self
+            .skeleton(&skel_path)
+            .ok_or_else(|| anyhow!("Failed to load AG2 skeleton {skel_path}"))?;
+
+        Ok(Ag2Graph {
+            path: primary_path,
+            skeleton,
+            resources: table,
+        })
+    }
+
+    fn collect_graph_resources(
+        &mut self,
+        canonical_path: &str,
+        seen: &mut HashSet<String>,
+        order: &mut Vec<String>,
+    ) -> Result<()> {
+        if !self.raw_graphs.contains_key(canonical_path) {
+            let info = self.load_raw_graph(canonical_path)?;
+            self.raw_graphs.insert(canonical_path.to_owned(), info);
+        }
+        let resources = self.raw_graphs[canonical_path].resources.clone();
+        for res in resources {
+            if !seen.insert(res.clone()) {
+                continue;
+            }
+            order.push(res.clone());
+            if res.ends_with(".vnmgraph") {
+                let _ = self.collect_graph_resources(&res, seen, order);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_raw_graph(&self, canonical_path: &str) -> Result<RawGraphInfo> {
+        let root = self.parse_kv3_data(canonical_path)?;
+        let skeleton = root
+            .get("m_skeleton")
+            .and_then(KvValue::as_string)
+            .map(normalize_canonical_path);
+        let resources = root
+            .get("m_resources")
+            .and_then(KvValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(KvValue::as_string)
+                    .map(normalize_canonical_path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(RawGraphInfo {
+            skeleton,
+            resources,
+        })
+    }
+
+    fn skeleton(&mut self, canonical_path: &str) -> Option<Arc<Ag2Skeleton>> {
+        if let Some(cached) = self.skeletons.get(canonical_path) {
+            return cached.clone();
+        }
+        let loaded = self.load_skeleton(canonical_path).ok().map(Arc::new);
+        self.skeletons
+            .insert(canonical_path.to_owned(), loaded.clone());
+        loaded
+    }
+
+    fn load_skeleton(&self, canonical_path: &str) -> Result<Ag2Skeleton> {
+        let root = self.parse_kv3_data(canonical_path)?;
+        let bone_names: Vec<String> = root
+            .get("m_boneIDs")
+            .and_then(KvValue::as_array)
+            .ok_or_else(|| anyhow!("Skeleton {canonical_path} missing m_boneIDs"))?
+            .iter()
+            .filter_map(KvValue::as_string)
+            .map(str::to_owned)
+            .collect();
+        let parent_indices: Vec<i32> = root
+            .get("m_parentIndices")
+            .and_then(KvValue::as_array)
+            .ok_or_else(|| anyhow!("Skeleton {canonical_path} missing m_parentIndices"))?
+            .iter()
+            .filter_map(KvValue::as_i64)
+            .map(|v| v as i32)
+            .collect();
+        if bone_names.len() != parent_indices.len() {
+            anyhow::bail!("Skeleton {canonical_path} bone/parent length mismatch");
+        }
+        let mut bone_by_lower = HashMap::with_capacity(bone_names.len());
+        for (idx, name) in bone_names.iter().enumerate() {
+            bone_by_lower.insert(name.to_ascii_lowercase(), idx);
+        }
+
+        let mut reference_pose = vec![SourceTransform::default(); bone_names.len()];
+        if let Some(entries) = root
+            .get("m_parentSpaceReferencePose")
+            .and_then(KvValue::as_array)
+        {
+            for (slot, entry) in reference_pose.iter_mut().zip(entries) {
+                if let Some(values) = entry.as_array()
+                    && values.len() >= 8
+                {
+                    let mut f = [0.0f32; 8];
+                    if values.iter().take(8).enumerate().all(|(i, v)| {
+                        if let Some(n) = kv_f32(v) {
+                            f[i] = n;
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        *slot = SourceTransform {
+                            pos: Vec3::new(f[0], f[1], f[2]),
+                            scale: f[3],
+                            rot: norm_quat(Quat::from_xyzw(f[4], f[5], f[6], f[7])),
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut masks = Vec::new();
+        if let Some(defs) = root.get("m_maskDefinitions").and_then(KvValue::as_array) {
+            for def in defs {
+                let id = def
+                    .get("m_ID")
+                    .and_then(KvValue::as_string)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut authored: HashMap<usize, f32> = HashMap::new();
+                if let Some(list) = def.get("m_primaryWeightList") {
+                    let ids = list.get("m_boneIDs").and_then(KvValue::as_array);
+                    let weights = list.get("m_weights").and_then(KvValue::as_array);
+                    if let (Some(ids), Some(weights)) = (ids, weights) {
+                        for (bone_val, weight_val) in ids.iter().zip(weights) {
+                            if let (Some(bname), Some(w)) =
+                                (bone_val.as_string(), kv_f32(weight_val))
+                                && let Some(&bidx) = bone_by_lower.get(&bname.to_ascii_lowercase())
+                            {
+                                authored.insert(bidx, w.clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+                let weights = resolve_bone_mask(&parent_indices, &authored);
+                masks.push(BoneMaskDef { id, weights });
+            }
+        }
+
+        Ok(Ag2Skeleton {
+            path: canonical_path.to_owned(),
+            bone_names,
+            parent_indices,
+            reference_pose,
+            masks,
+            bone_by_lower,
+        })
+    }
+
+    fn load_clip(&self, canonical_path: &str) -> Result<Ag2Clip> {
+        let root = self.parse_kv3_data(canonical_path)?;
+        let frame_count = root
+            .get("m_nNumFrames")
+            .and_then(KvValue::as_i64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| anyhow!("Clip {canonical_path} missing m_nNumFrames"))?;
+        let duration = root
+            .get("m_flDuration")
+            .and_then(kv_f32)
+            .unwrap_or(0.0);
+        let additive = root
+            .get("m_bIsAdditive")
+            .and_then(KvValue::as_bool)
+            .unwrap_or(false);
+        let compressed_pose_data = match root.get("m_compressedPoseData") {
+            Some(KvValue::Binary(bytes)) => bytes.clone(),
+            _ => anyhow::bail!("Clip {canonical_path} missing m_compressedPoseData"),
+        };
+        let compressed_pose_offsets: Vec<usize> = root
+            .get("m_compressedPoseOffsets")
+            .and_then(KvValue::as_array)
+            .ok_or_else(|| anyhow!("Clip {canonical_path} missing m_compressedPoseOffsets"))?
+            .iter()
+            .filter_map(KvValue::as_i64)
+            .filter_map(|v| usize::try_from(v).ok())
+            .collect();
+        if compressed_pose_offsets.len() != frame_count {
+            anyhow::bail!(
+                "Clip {canonical_path} offset count {} != frame count {frame_count}",
+                compressed_pose_offsets.len()
+            );
+        }
+        let tracks_kv = root
+            .get("m_trackCompressionSettings")
+            .and_then(KvValue::as_array)
+            .ok_or_else(|| anyhow!("Clip {canonical_path} missing m_trackCompressionSettings"))?;
+        let mut track_settings = Vec::with_capacity(tracks_kv.len());
+        for entry in tracks_kv {
+            track_settings.push(parse_track_setting(entry)?);
+        }
+        Ok(Ag2Clip {
+            path: canonical_path.to_owned(),
+            frame_count,
+            duration,
+            additive,
+            compressed_pose_data,
+            compressed_pose_offsets,
+            track_settings,
+        })
+    }
+
+    fn parse_kv3_data(&self, canonical_path: &str) -> Result<KvValue> {
+        let compiled = compiled_path(canonical_path);
+        let bytes = self
+            .vpk
+            .extract_entry(&compiled)
+            .with_context(|| format!("Extracting {compiled} from VPK"))?;
+        let res = S2Resource::parse(bytes)
+            .with_context(|| format!("Parsing Source 2 resource {compiled}"))?;
+        let data = res
+            .block_bytes("DATA")
+            .ok_or_else(|| anyhow!("Resource {compiled} missing DATA block"))?;
+        decode_kv3(data).with_context(|| format!("Decoding KV3 DATA in {compiled}"))
+    }
+}
+
+fn resolve_vpk_path() -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("DEADLOCK_VPK") {
+        let path = PathBuf::from(env_path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(game) = crate::ingest::find_deadlock() {
+        let pak = game.join("game/citadel/pak01_dir.vpk");
+        if pak.is_file() {
+            return Some(pak);
+        }
+    }
+    None
+}
+
+fn normalize_canonical_path(path: &str) -> String {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    lower.strip_suffix("_c").unwrap_or(&lower).to_owned()
+}
+
+fn compiled_path(canonical: &str) -> String {
+    if canonical.ends_with("_c") {
+        canonical.to_owned()
+    } else {
+        format!("{canonical}_c")
+    }
+}
+
+fn kv_f32(value: &KvValue) -> Option<f32> {
+    match value {
+        KvValue::Float(v) => Some(*v as f32),
+        KvValue::Int(v) => Some(*v as f32),
+        KvValue::UInt(v) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+fn parse_quant_range(entry: &KvValue, key: &str) -> QuantRange {
+    let obj = entry.get(key);
+    QuantRange {
+        start: obj
+            .and_then(|o| o.get("m_flRangeStart"))
+            .and_then(kv_f32)
+            .unwrap_or(0.0),
+        length: obj
+            .and_then(|o| o.get("m_flRangeLength"))
+            .and_then(kv_f32)
+            .unwrap_or(0.0),
+    }
+}
+
+fn parse_track_setting(entry: &KvValue) -> Result<TrackSetting> {
+    let constant_rotation = entry
+        .get("m_constantRotation")
+        .and_then(KvValue::as_array)
+        .filter(|arr| arr.len() >= 4)
+        .and_then(|arr| {
+            Some(
+                norm_quat(Quat::from_xyzw(
+                    kv_f32(&arr[0])?,
+                    kv_f32(&arr[1])?,
+                    kv_f32(&arr[2])?,
+                    kv_f32(&arr[3])?,
+                )),
+            )
+        })
+        .unwrap_or(Quat::IDENTITY);
+    Ok(TrackSetting {
+        translation: [
+            parse_quant_range(entry, "m_translationRangeX"),
+            parse_quant_range(entry, "m_translationRangeY"),
+            parse_quant_range(entry, "m_translationRangeZ"),
+        ],
+        scale: parse_quant_range(entry, "m_scaleRange"),
+        constant_rotation,
+        rotation_static: entry
+            .get("m_bIsRotationStatic")
+            .and_then(KvValue::as_bool)
+            .unwrap_or(true),
+        translation_static: entry
+            .get("m_bIsTranslationStatic")
+            .and_then(KvValue::as_bool)
+            .unwrap_or(true),
+        scale_static: entry
+            .get("m_bIsScaleStatic")
+            .and_then(KvValue::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+/// Esoterica / Source 2 hierarchical bone mask expansion from sparse authored weights.
+///
+/// Pass 1 linearly interpolates along every chain between two authored bones.
+/// Pass 2 propagates each bone's resolved weight top-down to unauthored descendants.
+pub(super) fn resolve_bone_mask(parents: &[i32], authored: &HashMap<usize, f32>) -> Vec<f32> {
+    let count = parents.len();
+    if authored.is_empty() {
+        return vec![1.0; count];
+    }
+    let mut result: Vec<Option<f32>> = (0..count).map(|i| authored.get(&i).copied()).collect();
+
+    // Pass 1: linear gradients between every authored bone and its nearest authored ancestor.
+    for (&bone, &to) in authored {
+        if bone >= count {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = parents[bone];
+        while cur >= 0 {
+            let ci = cur as usize;
+            if let Some(&from) = authored.get(&ci) {
+                let steps = (chain.len() + 1) as f32;
+                for (step, &idx) in chain.iter().enumerate() {
+                    if !authored.contains_key(&idx) {
+                        result[idx] = Some(to + (from - to) * (step + 1) as f32 / steps);
+                    }
+                }
+                break;
+            }
+            chain.push(ci);
+            cur = parents[ci];
+        }
+    }
+
+    // Pass 2: top-down inheritance for all unauthored descendants (and 0.0 above the first authored bone).
+    for bone in 0..count {
+        if result[bone].is_none() {
+            let p = parents[bone];
+            let inherited = if p >= 0 && (p as usize) < bone {
+                result[p as usize].unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            result[bone] = Some(inherited);
+        }
+    }
+
+    result.into_iter().map(|w| w.unwrap_or(0.0)).collect()
+}
+
+#[inline]
+pub(crate) fn bit_length(count: usize) -> u32 {
+    if count == 0 {
+        0
+    } else {
+        usize::BITS - count.leading_zeros()
+    }
+}
+
+/// Matches `animationsystem.dll` `CNmTaskSerializationContext::RebuildResourceTable` (`0x3a3bb0`).
+fn murmur3_finish_30(mut value: u64) -> usize {
+    value = (value ^ (value >> 33)).wrapping_mul(0xff51afd7ed558ccd);
+    value = (value ^ (value >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53);
+    ((value ^ (value >> 33)) & 0x3fff_ffff) as usize
+}
+
+fn build_native_resource_table(order: &[String]) -> Vec<String> {
+    if order.is_empty() {
+        return Vec::new();
+    }
+    let hashes: Vec<usize> = order
+        .iter()
+        .map(|path| murmur3_finish_30(resource_id(path)))
+        .collect();
+    let mut slots: Vec<Option<usize>> = Vec::new();
+    let mut count = 0usize;
+
+    let insert = |slots: &mut [Option<usize>], entry: usize| {
+        let mask = slots.len() - 1;
+        let home = hashes[entry] & mask;
+        if let Some(current) = slots[home] {
+            let mut probe = hashes[current] & mask;
+            while slots[probe].is_some() {
+                probe = (probe + 1) & mask;
+            }
+            slots[probe] = Some(current);
+        }
+        slots[home] = Some(entry);
+    };
+
+    for entry in 0..order.len() {
+        if (count + 1) * 4 > slots.len() * 3 {
+            let old = std::mem::take(&mut slots);
+            let min_cap = ((count + 1) * 4) / 3;
+            let size = 32usize.max(min_cap.next_power_of_two());
+            slots = vec![None; size];
+            for existing in old.into_iter().rev().flatten() {
+                insert(&mut slots, existing);
+            }
+        }
+        insert(&mut slots, entry);
+        count += 1;
+    }
+
+    slots
+        .into_iter()
+        .flatten()
+        .map(|idx| order[idx].clone())
+        .collect()
+}

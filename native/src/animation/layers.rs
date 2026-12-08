@@ -76,7 +76,7 @@ pub(super) fn apply_aim_layer(
     mut transforms: Query<&mut Transform>,
 ) {
     for (root, mut motion, visibility) in &mut motions {
-        if *visibility == Visibility::Hidden {
+        if *visibility == Visibility::Hidden || motion.ag2_driven {
             continue;
         }
         let target = motion

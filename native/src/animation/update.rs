@@ -1,12 +1,13 @@
 use super::{
     Motion,
+    ag2::{Ag2Runtime, apply::Ag2RigBinding},
     blend::{Pose, Sample},
     clips::{AnimationSet, HeroStances},
     gait::{Gait, air_dash_gait, directional_gait, wall_gait},
     layers::{find_aim_bones, parents_to_root},
     playback, stride,
 };
-use crate::{TICKS_PER_SECOND, director::Director, scene::actors::Actor, ziplines::Tracks};
+use crate::{SLOT_COUNT, TICKS_PER_SECOND, director::Director, scene::actors::Actor, ziplines::Tracks};
 use bevy::{
     animation::{AnimationPlayer, graph::AnimationGraphHandle},
     gltf::Gltf,
@@ -29,6 +30,7 @@ pub(super) fn animate(
     tracks: Res<Tracks>,
     stances: Res<HeroStances>,
     time: Res<Time>,
+    mut ag2: ResMut<Ag2Runtime>,
     mut instances: Query<(
         Entity,
         &ChildOf,
@@ -36,6 +38,7 @@ pub(super) fn animate(
         &mut Transform,
         &Visibility,
         Has<SceneRoot>,
+        Option<&Ag2RigBinding>,
     )>,
     actors: Query<(&Actor, &Transform, &Visibility), Without<Motion>>,
     children: Query<&Children>,
@@ -47,12 +50,22 @@ pub(super) fn animate(
     mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
+    let mut ag2_active = [false; SLOT_COUNT];
+    if ag2.available() {
+        for (slot, active) in ag2_active.iter_mut().enumerate() {
+            *active = ag2.update_slot(slot, &director.timeline);
+        }
+    }
+
     let mut targets = Vec::with_capacity(5);
-    for (root, parent, mut motion, mut root_transform, visibility, has_scene) in &mut instances {
+    for (root, parent, mut motion, mut root_transform, visibility, has_scene, existing_binding) in
+        &mut instances
+    {
         motion.cable_blend = 0.;
         let Ok((actor, actor_transform, actor_vis)) = actors.get(parent.parent()) else {
             continue;
         };
+        motion.ag2_slot = actor.slot;
         if !has_scene {
             // Loading a GLTF label separately can reload the file and replace the scene's entities.
             if let Some(scene) = models
@@ -89,19 +102,21 @@ pub(super) fn animate(
                 entry.insert(set);
             }
             let set = &sets[&model_id];
-            let Ok(mut player) = players.get_mut(animation_root) else {
-                continue;
-            };
-            motion.pose_blend.update(
-                &mut player,
-                &[Pose {
-                    node: set.indices[Gait::Idle as usize],
-                    weight: 1.,
-                    sample: Sample::Loop(1.),
-                }],
-                1.,
-                0.,
-            );
+            {
+                let Ok(mut player) = players.get_mut(animation_root) else {
+                    continue;
+                };
+                motion.pose_blend.update(
+                    &mut player,
+                    &[Pose {
+                        node: set.indices[Gait::Idle as usize],
+                        weight: 1.,
+                        sample: Sample::Loop(1.),
+                    }],
+                    1.,
+                    0.,
+                );
+            }
             commands
                 .entity(animation_root)
                 .insert(AnimationGraphHandle(set.graph.clone()));
@@ -134,7 +149,6 @@ pub(super) fn animate(
                 })
                 .collect();
             motion.rig = Some(animation_root);
-            continue;
         }
 
         let Some(entity) = motion.rig else {
@@ -155,6 +169,34 @@ pub(super) fn animate(
             player.pause_all();
             continue;
         }
+        if ag2_active.get(actor.slot).copied().unwrap_or(false)
+            && let Some((_, skeleton)) = ag2.slot_pose(actor.slot)
+        {
+            player.stop_all();
+            motion.ag2_driven = true;
+            motion.aim_weight = 0.;
+            motion.cable_grip = None;
+            motion.cable_offset = Vec3::ZERO;
+            motion.pose_height = 0.;
+            motion.gait = if actor.flags.ziplining {
+                if actor.flags.zipline_boosted {
+                    Gait::ZiplineBoosted
+                } else {
+                    Gait::Zipline
+                }
+            } else {
+                Gait::Idle
+            };
+            root_transform.translation = Vec3::ZERO;
+            root_transform.rotation = Quat::IDENTITY;
+            root_transform.scale = motion.base_scale;
+            if existing_binding.is_none_or(|binding| !binding.matches_skeleton(skeleton)) {
+                let binding = Ag2RigBinding::build(root, skeleton, &children, &names, &parents);
+                commands.entity(root).insert(binding);
+            }
+            continue;
+        }
+        motion.ag2_driven = false;
         let clock = director.timeline.clock;
         let step = pose_elapsed(motion.pose_clock.replace(clock), clock);
         if step == Some(0.) {
@@ -451,6 +493,23 @@ pub(super) fn animate(
         motion.pose_height += (target_drop_y - motion.pose_height) * blend;
         root_transform.translation = Vec3::Y * motion.pose_height;
         root_transform.scale = motion.base_scale;
+    }
+}
+
+pub(super) fn apply_ag2_poses(
+    ag2: Res<Ag2Runtime>,
+    mut rigs: Query<(&Motion, &Visibility, &mut Ag2RigBinding)>,
+    mut transforms: Query<&mut Transform>,
+) {
+    for (motion, visibility, mut binding) in &mut rigs {
+        if *visibility == Visibility::Hidden || !motion.ag2_driven {
+            continue;
+        }
+        if let Some((pose, skeleton)) = ag2.slot_pose(motion.ag2_slot)
+            && binding.matches_skeleton(skeleton)
+        {
+            binding.apply(pose, skeleton, &mut transforms);
+        }
     }
 }
 
