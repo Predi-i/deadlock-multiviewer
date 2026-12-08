@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::Arc,
 };
@@ -11,7 +12,7 @@ use source2_model::{
     kv3::{KvValue, parse as decode_kv3},
     resource::Resource as S2Resource,
     vpk_extract::VpkArchive,
-    vtex::{SpriteSheetSequence, VtexHeader},
+    vtex::SpriteSheetSequence,
 };
 
 use super::expr::{FloatExpr, SetMethod, VecExpr, kv_color_rgb, kv_f32, kv_vec3};
@@ -31,10 +32,45 @@ pub(crate) enum ChannelMix {
     Rgba,
     Rgb,
     Alpha,
+    AlphaOrLum,
     RedAsAlpha,
     GreenAsAlpha,
     BlueAsAlpha,
     RgbAlpha,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TextureBlendMode {
+    Multiply,
+    Mod2x,
+    Replace,
+    Add,
+    Subtract,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AnimationType {
+    FixedRate,
+    FitLifetime,
+    ManualFrames,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EndCapState {
+    Always,
+    EndCapOn,
+    EndCapOff,
+}
+
+impl EndCapState {
+    #[inline]
+    pub(crate) fn is_active(self, stopped: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::EndCapOn => stopped,
+            Self::EndCapOff => !stopped,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,14 +81,30 @@ pub(crate) enum OrientationType {
     ScreenZAligned,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GradientStop {
+    pub(crate) pos: f32,
+    pub(crate) color: [u8; 4],
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TextureInput {
     pub(crate) path: String,
+    pub(crate) gradient_stops: Option<Vec<GradientStop>>,
     pub(crate) channels: ChannelMix,
+    pub(crate) blend_mode: TextureBlendMode,
     pub(crate) blend: f32,
     pub(crate) uv_scale: [f32; 2],
-    pub(crate) uv_offset: [f32; 2],
+    pub(crate) uv_offset: [FloatExpr; 2],
+    pub(crate) uv_rotation_deg: f32,
     pub(crate) is_uv_distortion: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EmitterEntry {
+    pub(crate) emitter: EmitterDef,
+    pub(crate) endcap: EndCapState,
+    pub(crate) strength: Option<FloatExpr>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +117,86 @@ pub(crate) enum EmitterDef {
         rate: FloatExpr,
         duration: FloatExpr,
         start_time: FloatExpr,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarExprOp {
+    Add,
+    Subtract,
+    Mul,
+    Divide,
+    Input1,
+    Min,
+    Max,
+    Mod,
+    Equal,
+    Gt,
+    Lt,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PreEmissionDef {
+    SetSingleControlPointPosition {
+        cp: u8,
+        pos: VecExpr,
+        transform_cp: Option<u8>,
+        set_once: bool,
+        endcap: EndCapState,
+    },
+    HSVShiftToCP {
+        color_cp: u8,
+        enable_cp: u8,
+        output_cp: u8,
+        default_color: Vec3,
+    },
+    SetControlPointFieldToScalarExpression {
+        expr_type: ScalarExprOp,
+        input1: FloatExpr,
+        input2: FloatExpr,
+        output_cp: u8,
+        out_field: u8,
+        endcap: EndCapState,
+    },
+    RemapSpeedtoCP {
+        in_cp: u8,
+        out_cp: u8,
+        field: u8,
+        in_min: f32,
+        in_max: f32,
+        out_min: f32,
+        out_max: f32,
+    },
+    SetControlPointRotation {
+        cp: u8,
+        local_cp: Option<u8>,
+        rot_axis: VecExpr,
+        rot_rate: FloatExpr,
+    },
+    StopAfterCPDuration {
+        duration: FloatExpr,
+        destroy_immediately: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ForceDef {
+    AttractToControlPoint {
+        cp: u8,
+        force_amount: FloatExpr,
+        min_distance: FloatExpr,
+        falloff_power: f32,
+        component_scale: Vec3,
+        endcap: EndCapState,
+        strength: Option<FloatExpr>,
+    },
+    CurlNoiseForce {
+        freq: VecExpr,
+        scale: VecExpr,
+        offset: VecExpr,
+        offset_rate: VecExpr,
+        endcap: EndCapState,
+        strength: Option<FloatExpr>,
     },
 }
 
@@ -86,14 +218,14 @@ pub(crate) enum InitDef {
         radius_max: FloatExpr,
         speed_min: FloatExpr,
         speed_max: FloatExpr,
-        local_speed_min: Vec3,
-        local_speed_max: Vec3,
-        distance_bias: Vec3,
+        local_speed_min: VecExpr,
+        local_speed_max: VecExpr,
+        distance_bias: VecExpr,
     },
     CreateWithinBox {
         cp: u8,
-        min: Vec3,
-        max: Vec3,
+        min: VecExpr,
+        max: VecExpr,
     },
     RingWave {
         cp: u8,
@@ -109,8 +241,8 @@ pub(crate) enum InitDef {
     },
     PositionOffset {
         cp: u8,
-        offset_min: Vec3,
-        offset_max: Vec3,
+        offset_min: VecExpr,
+        offset_max: VecExpr,
         local_coords: bool,
     },
     RandomColor {
@@ -151,14 +283,14 @@ pub(crate) enum InitDef {
     },
     RandomYawFlip,
     InitialVelocityNoise {
-        min: Vec3,
-        max: Vec3,
+        min: VecExpr,
+        max: VecExpr,
         local_coords: bool,
         cp: u8,
     },
     VelocityRandom {
-        min: Vec3,
-        max: Vec3,
+        min: VecExpr,
+        max: VecExpr,
     },
     CreateOnModel {
         cp: u8,
@@ -179,6 +311,13 @@ pub(crate) enum InitDef {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct OpEntry {
+    pub(crate) op: OpDef,
+    pub(crate) endcap: EndCapState,
+    pub(crate) strength: Option<FloatExpr>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum OpDef {
     Decay,
     EndCapTimedDecay {
@@ -190,12 +329,16 @@ pub(crate) enum OpDef {
         lerp_time: f32,
     },
     BasicMovement {
-        gravity: Vec3,
-        drag: f32,
+        gravity: VecExpr,
+        drag: FloatExpr,
     },
     PositionLock {
         cp: u8,
         lock_rotation: bool,
+        start_time: f32,
+        end_time: f32,
+        jump_threshold: f32,
+        scale: VecExpr,
     },
     LockToBone {
         cp: u8,
@@ -224,6 +367,9 @@ pub(crate) enum OpDef {
     AlphaDecay {
         min_alpha: f32,
     },
+    RadiusDecay {
+        min_radius: f32,
+    },
     LerpScalar {
         field: u32,
         output: f32,
@@ -244,6 +390,11 @@ pub(crate) enum OpDef {
         fade_end: f32,
     },
     SpinUpdate,
+    Spin {
+        rate_deg: f32,
+        min_rate_deg: f32,
+        stop_time: f32,
+    },
     RampScalarLinearSimple {
         field: u32,
         rate: f32,
@@ -274,14 +425,37 @@ pub(crate) enum OpDef {
     },
     RotateAroundAxis {
         cp: u8,
-        rot_axis: Vec3,
-        rot_rate: f32,
+        rot_axis: VecExpr,
+        rot_rate: FloatExpr,
         local_space: bool,
     },
     MaintainSequentialPath {
         start_cp: u8,
         end_cp: u8,
         bulge: f32,
+    },
+    VectorNoise {
+        field: u32,
+        min: Vec3,
+        max: Vec3,
+        scale: f32,
+        additive: bool,
+        offset: bool,
+        anim_time_scale: f32,
+    },
+    RemapSpeed {
+        field: u32,
+        in_min: f32,
+        in_max: f32,
+        out_min: f32,
+        out_max: f32,
+        set_method: SetMethod,
+        ignore_delta: bool,
+    },
+    SetToCp {
+        cp: u8,
+        offset: Vec3,
+        offset_local: bool,
     },
 }
 
@@ -290,24 +464,31 @@ pub(crate) enum RendererDef {
     Sprites {
         textures: Vec<TextureInput>,
         blend_mode: BlendMode,
-        overbright: f32,
-        add_self: f32,
+        overbright: FloatExpr,
+        add_self: FloatExpr,
         orientation: OrientationType,
         animation_rate: f32,
+        animation_type: AnimationType,
         animate_in_fps: bool,
-        radius_scale: f32,
-        alpha_scale: f32,
+        radius_scale: FloatExpr,
+        alpha_scale: FloatExpr,
+        alpha2_field: u32,
+        hsv_shift_cp: Option<u8>,
         color_blend: Vec3,
         max_size: f32,
+        start_fade_size: f32,
+        end_fade_size: f32,
     },
     Ropes {
         textures: Vec<TextureInput>,
         blend_mode: BlendMode,
-        overbright: f32,
-        add_self: f32,
+        overbright: FloatExpr,
+        add_self: FloatExpr,
         orientation: OrientationType,
-        radius_scale: f32,
-        alpha_scale: f32,
+        radius_scale: FloatExpr,
+        alpha_scale: FloatExpr,
+        alpha2_field: u32,
+        hsv_shift_cp: Option<u8>,
         color_blend: Vec3,
         texture_v_world_size: f32,
         texture_v_scroll_rate: f32,
@@ -315,22 +496,36 @@ pub(crate) enum RendererDef {
     Trails {
         textures: Vec<TextureInput>,
         blend_mode: BlendMode,
-        overbright: f32,
-        add_self: f32,
+        overbright: FloatExpr,
+        add_self: FloatExpr,
         animation_rate: f32,
+        animation_type: AnimationType,
         animate_in_fps: bool,
-        radius_scale: f32,
-        alpha_scale: f32,
+        radius_scale: FloatExpr,
+        alpha_scale: FloatExpr,
+        alpha2_field: u32,
+        hsv_shift_cp: Option<u8>,
         color_blend: Vec3,
         max_length: f32,
         min_length: f32,
         length_fade_in: f32,
+        length_scale: f32,
+        ignore_dt: bool,
+        constrain_radius_ratio: f32,
+        radius_head_taper: FloatExpr,
+        radius_taper: FloatExpr,
+        head_alpha_scale: FloatExpr,
+        tail_alpha_scale: FloatExpr,
+        forward_shift: f32,
+        max_size: f32,
+        start_fade_size: f32,
+        end_fade_size: f32,
     },
     Models {
         models: Vec<String>,
-        scale_multiplier: f32,
+        scale_multiplier: FloatExpr,
         color_blend: Vec3,
-        alpha_scale: f32,
+        alpha_scale: FloatExpr,
         override_material: Option<String>,
     },
 }
@@ -347,13 +542,20 @@ pub(crate) struct CompiledSystem {
     pub(crate) path: String,
     pub(crate) max_particles: usize,
     pub(crate) constant_color: Vec3,
+    pub(crate) constant_normal: Vec3,
     pub(crate) constant_radius: f32,
     pub(crate) constant_alpha: f32,
     pub(crate) constant_lifespan: f32,
+    pub(crate) constant_rotation_deg: f32,
+    pub(crate) constant_rot_speed_deg: f32,
+    pub(crate) constant_sequence: u32,
     pub(crate) screen_space: bool,
-    pub(crate) emitters: Vec<EmitterDef>,
+    pub(crate) has_ropes: bool,
+    pub(crate) pre_emission: Vec<PreEmissionDef>,
+    pub(crate) emitters: Vec<EmitterEntry>,
     pub(crate) initializers: Vec<InitDef>,
-    pub(crate) operators: Vec<OpDef>,
+    pub(crate) operators: Vec<OpEntry>,
+    pub(crate) forces: Vec<ForceDef>,
     pub(crate) renderers: Vec<RendererDef>,
     pub(crate) children: Vec<ChildSystemDef>,
 }
@@ -369,13 +571,14 @@ pub(crate) struct DecodedParticleTexture {
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
     pub(crate) sequences: Vec<SpriteSheetSequence>,
-    /// True when every pixel in the texture has alpha >= 254 (luminance-keyed glow/noise).
+    /// True when every pixel in the texture has constant alpha (all ~255 or all ~0).
     pub(crate) opaque_alpha: bool,
 }
 
 pub(crate) struct VpkParticleArchive {
     vpk_path: PathBuf,
     vpk: Arc<VpkArchive>,
+    core_vpk: Option<Arc<VpkArchive>>,
     by_id: HashMap<u64, String>,
     models_by_id: HashMap<u64, String>,
     systems: HashMap<String, Option<Arc<CompiledSystem>>>,
@@ -389,6 +592,7 @@ impl VpkParticleArchive {
     }
 
     pub(crate) fn from_vpk(vpk_path: PathBuf, vpk: Arc<VpkArchive>) -> Self {
+        let core_vpk = crate::vpk::shared_core_pak01();
         let mut by_id = HashMap::new();
         let mut models_by_id = HashMap::new();
         for entry in vpk.list_entries() {
@@ -404,10 +608,23 @@ impl VpkParticleArchive {
         Self {
             vpk_path,
             vpk,
+            core_vpk,
             by_id,
             models_by_id,
             systems: HashMap::new(),
         }
+    }
+
+    fn extract_entry(&self, compiled: &str) -> Result<Vec<u8>> {
+        if let Ok(bytes) = self.vpk.extract_entry(compiled) {
+            return Ok(bytes);
+        }
+        if let Some(core) = &self.core_vpk {
+            if let Ok(bytes) = core.extract_entry(compiled) {
+                return Ok(bytes);
+            }
+        }
+        Err(anyhow!("Resource {compiled} not found in citadel or core VPK"))
     }
 
     pub(crate) fn path_for_id(&self, id: u64) -> Option<&str> {
@@ -480,11 +697,10 @@ impl VpkParticleArchive {
     pub(crate) fn decode_texture(&self, path: &str) -> Result<DecodedParticleTexture> {
         let compiled = compiled_path(&normalize_canonical(path));
         let bytes = self
-            .vpk
             .extract_entry(&compiled)
             .with_context(|| format!("Extracting texture {compiled}"))?;
         let res = S2Resource::parse(bytes)?;
-        let header = VtexHeader::parse(&res)?;
+        let header = source2_model::vtex::VtexHeader::parse(&res)?;
         let sequences = header.sprite_sheet_sequences(&res.data).unwrap_or_default();
         let decoded = header.decode_preview(&res.data, 512)?;
         // BC7 quantization can dip solid-255 alpha down to ~250, and some grayscale/glow
@@ -513,9 +729,17 @@ impl VpkParticleArchive {
             .with_context(|| format!("Decoding particle model {compiled}"))
     }
 
-    pub(crate) fn material_color_and_additive(&self, vmat_path: &str) -> (Option<String>, Option<Vec3>, bool) {
+    pub(crate) fn material_color_and_additive(
+        &self,
+        vmat_path: &str,
+    ) -> (Option<String>, Option<Vec3>, bool) {
         let canonical = normalize_canonical(vmat_path);
-        let tex = source2_model::material_color_texture(&self.vpk, &compiled_path(&canonical));
+        let compiled = compiled_path(&canonical);
+        let tex = source2_model::material_color_texture(&self.vpk, &compiled).or_else(|| {
+            self.core_vpk
+                .as_ref()
+                .and_then(|c| source2_model::material_color_texture(c, &compiled))
+        });
         let Ok(kv) = self.parse_kv3_data(&canonical) else {
             return (tex, None, false);
         };
@@ -546,7 +770,6 @@ impl VpkParticleArchive {
     fn parse_kv3_data(&self, canonical: &str) -> Result<KvValue> {
         let compiled = compiled_path(canonical);
         let bytes = self
-            .vpk
             .extract_entry(&compiled)
             .with_context(|| format!("Extracting {compiled}"))?;
         let res = S2Resource::parse(bytes)?;
@@ -567,6 +790,12 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         .get("m_ConstantColor")
         .and_then(kv_color_rgb)
         .unwrap_or(Vec3::ONE);
+    let constant_normal = kv
+        .get("m_ConstantNormal")
+        .and_then(kv_vec3)
+        .filter(|v| v.length_squared() > 1e-6)
+        .map(Vec3::normalize)
+        .unwrap_or(Vec3::Z);
     let constant_radius = kv
         .get("m_flConstantRadius")
         .and_then(kv_f32)
@@ -585,29 +814,194 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         .and_then(kv_f32)
         .unwrap_or(1.0)
         .clamp(0.05, 30.0);
+    let constant_rotation_deg = kv
+        .get("m_flConstantRotation")
+        .and_then(kv_f32)
+        .unwrap_or(0.0);
+    let constant_rot_speed_deg = kv
+        .get("m_flConstantRotationSpeed")
+        .and_then(kv_f32)
+        .unwrap_or(0.0);
+    let constant_sequence = kv
+        .get("m_nConstantSequenceNumber")
+        .and_then(KvValue::as_i64)
+        .unwrap_or(0)
+        .max(0) as u32;
     let screen_space = kv
         .get("m_bScreenSpaceEffect")
         .and_then(KvValue::as_bool)
         .unwrap_or(false);
 
-    let mut emitters = Vec::new();
-    for item in enabled_items(kv, "m_Emitters") {
+    let mut pre_emission = Vec::new();
+    for item in enabled_items(kv, "m_PreEmissionOperators") {
         let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
+        let endcap = parse_endcap_state(item);
         match cls {
-            "C_OP_InstantaneousEmitter" => {
-                emitters.push(EmitterDef::Instantaneous {
-                    count: FloatExpr::parse(item.get("m_nParticlesToEmit"), 1.0),
-                    start_time: FloatExpr::parse(item.get("m_flStartTime"), 0.0),
+            "C_OP_SetSingleControlPointPosition" => {
+                let cp = item
+                    .get("m_nCP1")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(1)
+                    .clamp(0, 63) as u8;
+                let set_once = item
+                    .get("m_bSetOnce")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false);
+                let transform_cp = item.get("m_transformInput").and_then(|t| {
+                    let ty = t
+                        .get("m_nType")
+                        .and_then(KvValue::as_string)
+                        .unwrap_or("");
+                    if ty == "PT_TYPE_INVALID" {
+                        None
+                    } else {
+                        t.get("m_nControlPoint")
+                            .and_then(KvValue::as_i64)
+                            .filter(|&v| (0..64).contains(&v))
+                            .map(|v| v as u8)
+                    }
+                });
+                let pos = VecExpr::parse(item.get("m_vecCP1Pos"), Vec3::new(128.0, 0.0, 0.0));
+                pre_emission.push(PreEmissionDef::SetSingleControlPointPosition {
+                    cp,
+                    pos,
+                    transform_cp,
+                    set_once,
+                    endcap,
                 });
             }
-            "C_OP_ContinuousEmitter" | "C_OP_NoiseEmitter" => {
-                emitters.push(EmitterDef::Continuous {
-                    rate: FloatExpr::parse(item.get("m_flEmitRate"), 20.0),
-                    duration: FloatExpr::parse(item.get("m_flEmissionDuration"), 0.0),
-                    start_time: FloatExpr::parse(item.get("m_flStartTime"), 0.0),
+            "C_OP_HSVShiftToCP" => {
+                let color_cp = item
+                    .get("m_nColorCP")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(60)
+                    .clamp(0, 63) as u8;
+                let enable_cp = item
+                    .get("m_nColorGemEnableCP")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(61)
+                    .clamp(0, 63) as u8;
+                let output_cp = item
+                    .get("m_nOutputCP")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(62)
+                    .clamp(0, 63) as u8;
+                let default_color = item
+                    .get("m_DefaultHSVColor")
+                    .and_then(kv_color_rgb)
+                    .unwrap_or(Vec3::ONE);
+                pre_emission.push(PreEmissionDef::HSVShiftToCP {
+                    color_cp,
+                    enable_cp,
+                    output_cp,
+                    default_color,
+                });
+            }
+            "C_OP_SetControlPointFieldToScalarExpression" => {
+                let expr_type = parse_scalar_expr_op(item.get("m_nExpression"));
+                let input1 = FloatExpr::parse(item.get("m_flInput1"), 0.0);
+                let input2 = FloatExpr::parse(item.get("m_flInput2"), 0.0);
+                let output_cp = item
+                    .get("m_nOutputCP")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(2)
+                    .clamp(0, 63) as u8;
+                let out_field = item
+                    .get("m_nOutVectorField")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 2) as u8;
+                pre_emission.push(PreEmissionDef::SetControlPointFieldToScalarExpression {
+                    expr_type,
+                    input1,
+                    input2,
+                    output_cp,
+                    out_field,
+                    endcap,
+                });
+            }
+            "C_OP_RemapSpeedtoCP" => {
+                let in_cp = item
+                    .get("m_nInControlPointNumber")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 63) as u8;
+                let out_raw = item
+                    .get("m_nOutControlPointNumber")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(-1);
+                if (0..64).contains(&out_raw) {
+                    pre_emission.push(PreEmissionDef::RemapSpeedtoCP {
+                        in_cp,
+                        out_cp: out_raw as u8,
+                        field: item
+                            .get("m_nField")
+                            .and_then(KvValue::as_i64)
+                            .unwrap_or(0)
+                            .clamp(0, 2) as u8,
+                        in_min: item.get("m_flInputMin").and_then(kv_f32).unwrap_or(0.0),
+                        in_max: item.get("m_flInputMax").and_then(kv_f32).unwrap_or(1.0),
+                        out_min: item.get("m_flOutputMin").and_then(kv_f32).unwrap_or(0.0),
+                        out_max: item.get("m_flOutputMax").and_then(kv_f32).unwrap_or(1.0),
+                    });
+                }
+            }
+            "C_OP_SetControlPointRotation" => {
+                let cp = item
+                    .get("m_nCP")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 63) as u8;
+                let local_cp = item
+                    .get("m_nLocalCP")
+                    .and_then(KvValue::as_i64)
+                    .filter(|&v| (0..64).contains(&v))
+                    .map(|v| v as u8);
+                let rot_axis = VecExpr::parse(item.get("m_vecRotAxis"), Vec3::Z);
+                let rot_rate = FloatExpr::parse(item.get("m_flRotRate"), 180.0);
+                pre_emission.push(PreEmissionDef::SetControlPointRotation {
+                    cp,
+                    local_cp,
+                    rot_axis,
+                    rot_rate,
+                });
+            }
+            "C_OP_StopAfterCPDuration" => {
+                pre_emission.push(PreEmissionDef::StopAfterCPDuration {
+                    duration: FloatExpr::parse(item.get("m_flDuration"), 1.0),
+                    destroy_immediately: item
+                        .get("m_bDestroyImmediately")
+                        .and_then(KvValue::as_bool)
+                        .unwrap_or(false),
                 });
             }
             _ => {}
+        }
+    }
+
+    let mut emitters = Vec::new();
+    for item in enabled_items(kv, "m_Emitters") {
+        let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
+        let endcap = parse_endcap_state(item);
+        let strength = parse_op_strength(item);
+        let emitter = match cls {
+            "C_OP_InstantaneousEmitter" => Some(EmitterDef::Instantaneous {
+                count: FloatExpr::parse(item.get("m_nParticlesToEmit"), 1.0),
+                start_time: FloatExpr::parse(item.get("m_flStartTime"), 0.0),
+            }),
+            "C_OP_ContinuousEmitter" | "C_OP_NoiseEmitter" => Some(EmitterDef::Continuous {
+                rate: FloatExpr::parse(item.get("m_flEmitRate"), 20.0),
+                duration: FloatExpr::parse(item.get("m_flEmissionDuration"), 0.0),
+                start_time: FloatExpr::parse(item.get("m_flStartTime"), 0.0),
+            }),
+            _ => None,
+        };
+        if let Some(emitter) = emitter {
+            emitters.push(EmitterEntry {
+                emitter,
+                endcap,
+                strength,
+            });
         }
     }
 
@@ -649,26 +1043,23 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     radius_max: FloatExpr::parse(item.get("m_fRadiusMax"), 0.0),
                     speed_min: FloatExpr::parse(item.get("m_fSpeedMin"), 0.0),
                     speed_max: FloatExpr::parse(item.get("m_fSpeedMax"), 0.0),
-                    local_speed_min: item
-                        .get("m_LocalCoordinateSystemSpeedMin")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
-                    local_speed_max: item
-                        .get("m_LocalCoordinateSystemSpeedMax")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
-                    distance_bias: item
-                        .get("m_vecDistanceBias")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ONE),
+                    local_speed_min: VecExpr::parse(
+                        item.get("m_LocalCoordinateSystemSpeedMin"),
+                        Vec3::ZERO,
+                    ),
+                    local_speed_max: VecExpr::parse(
+                        item.get("m_LocalCoordinateSystemSpeedMax"),
+                        Vec3::ZERO,
+                    ),
+                    distance_bias: VecExpr::parse(item.get("m_vecDistanceBias"), Vec3::ONE),
                 });
             }
             "C_INIT_CreateWithinBox" => {
                 let cp = parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber");
                 initializers.push(InitDef::CreateWithinBox {
                     cp,
-                    min: item.get("m_vecMin").and_then(kv_vec3).unwrap_or(Vec3::ZERO),
-                    max: item.get("m_vecMax").and_then(kv_vec3).unwrap_or(Vec3::ZERO),
+                    min: VecExpr::parse(item.get("m_vecMin"), Vec3::ZERO),
+                    max: VecExpr::parse(item.get("m_vecMax"), Vec3::ZERO),
                 });
             }
             "C_INIT_RingWave" => {
@@ -693,14 +1084,8 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 let cp = parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber");
                 initializers.push(InitDef::PositionOffset {
                     cp,
-                    offset_min: item
-                        .get("m_OffsetMin")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
-                    offset_max: item
-                        .get("m_OffsetMax")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
+                    offset_min: VecExpr::parse(item.get("m_OffsetMin"), Vec3::ZERO),
+                    offset_max: VecExpr::parse(item.get("m_OffsetMax"), Vec3::ZERO),
                     local_coords: item
                         .get("m_bLocalCoords")
                         .and_then(KvValue::as_bool)
@@ -783,8 +1168,10 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 let field = parse_field_output(item.get("m_nFieldOutput"), 3);
                 let input_min = FloatExpr::parse(item.get("m_nInputMin"), 0.0).eval_literal(0.0);
                 let input_max = FloatExpr::parse(item.get("m_nInputMax"), 10.0).eval_literal(10.0);
-                let output_min = FloatExpr::parse(item.get("m_flOutputMin"), 0.0).eval_literal(0.0);
-                let output_max = FloatExpr::parse(item.get("m_flOutputMax"), 1.0).eval_literal(1.0);
+                let output_min =
+                    FloatExpr::parse(item.get("m_flOutputMin"), 0.0).eval_literal(0.0);
+                let output_max =
+                    FloatExpr::parse(item.get("m_flOutputMax"), 1.0).eval_literal(1.0);
                 let set_method = item
                     .get("m_nSetMethod")
                     .map(SetMethod::parse)
@@ -804,14 +1191,8 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
             "C_INIT_InitialVelocityNoise" => {
                 let cp = parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber");
                 initializers.push(InitDef::InitialVelocityNoise {
-                    min: item
-                        .get("m_vecOutputMin")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
-                    max: item
-                        .get("m_vecOutputMax")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
+                    min: VecExpr::parse(item.get("m_vecOutputMin"), Vec3::ZERO),
+                    max: VecExpr::parse(item.get("m_vecOutputMax"), Vec3::ZERO),
                     local_coords: item
                         .get("m_bLocalSpace")
                         .and_then(KvValue::as_bool)
@@ -821,14 +1202,8 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
             }
             "C_INIT_VelocityRandom" => {
                 initializers.push(InitDef::VelocityRandom {
-                    min: item
-                        .get("m_LocalCoordinateSystemSpeedMin")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
-                    max: item
-                        .get("m_LocalCoordinateSystemSpeedMax")
-                        .and_then(kv_vec3)
-                        .unwrap_or(Vec3::ZERO),
+                    min: VecExpr::parse(item.get("m_LocalCoordinateSystemSpeedMin"), Vec3::ZERO),
+                    max: VecExpr::parse(item.get("m_LocalCoordinateSystemSpeedMax"), Vec3::ZERO),
                 });
             }
             "C_INIT_CreateOnModel" | "C_INIT_InitSkinnedPositionFromCPSnapshot" => {
@@ -884,29 +1259,28 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
     let mut operators = Vec::new();
     for item in enabled_items(kv, "m_Operators") {
         let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
-        match cls {
-            "C_OP_Decay" => operators.push(OpDef::Decay),
+        let endcap = parse_endcap_state(item);
+        let strength = parse_op_strength(item);
+        let op = match cls {
+            "C_OP_Decay" => Some(OpDef::Decay),
             "C_OP_EndCapTimedDecay" => {
                 let decay_time = item.get("m_flDecayTime").and_then(kv_f32).unwrap_or(0.25);
-                operators.push(OpDef::EndCapTimedDecay { decay_time });
+                Some(OpDef::EndCapTimedDecay { decay_time })
             }
             "C_OP_LerpEndCapScalar" => {
                 let field = parse_field_output(item.get("m_nFieldOutput"), 7);
                 let output = item.get("m_flOutput").and_then(kv_f32).unwrap_or(0.0);
                 let lerp_time = item.get("m_flLerpTime").and_then(kv_f32).unwrap_or(0.25);
-                operators.push(OpDef::LerpEndCapScalar {
+                Some(OpDef::LerpEndCapScalar {
                     field,
                     output,
                     lerp_time,
-                });
+                })
             }
             "C_OP_BasicMovement" => {
-                let gravity = item
-                    .get("m_Gravity")
-                    .and_then(kv_vec3)
-                    .unwrap_or(Vec3::ZERO);
-                let drag = item.get("m_fDrag").and_then(kv_f32).unwrap_or(0.0);
-                operators.push(OpDef::BasicMovement { gravity, drag });
+                let gravity = VecExpr::parse(item.get("m_Gravity"), Vec3::ZERO);
+                let drag = FloatExpr::parse(item.get("m_fDrag"), 0.0);
+                Some(OpDef::BasicMovement { gravity, drag })
             }
             "C_OP_PositionLock" => {
                 let cp = parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber");
@@ -914,7 +1288,23 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .get("m_bLockRot")
                     .and_then(KvValue::as_bool)
                     .unwrap_or(false);
-                operators.push(OpDef::PositionLock { cp, lock_rotation });
+                let s_min = item.get("m_flStartTime_min").and_then(kv_f32).unwrap_or(1.0);
+                let s_max = item.get("m_flStartTime_max").and_then(kv_f32).unwrap_or(s_min);
+                let e_min = item.get("m_flEndTime_min").and_then(kv_f32).unwrap_or(1.0);
+                let e_max = item.get("m_flEndTime_max").and_then(kv_f32).unwrap_or(e_min);
+                let jump_threshold = item
+                    .get("m_flJumpThreshold")
+                    .and_then(kv_f32)
+                    .unwrap_or(512.0);
+                let scale = VecExpr::parse(item.get("m_vecScale"), Vec3::ONE);
+                Some(OpDef::PositionLock {
+                    cp,
+                    lock_rotation,
+                    start_time: 0.5 * (s_min + s_max),
+                    end_time: 0.5 * (e_min + e_max),
+                    jump_threshold,
+                    scale,
+                })
             }
             "C_OP_LockToBone" => {
                 let cp = item
@@ -922,27 +1312,21 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(KvValue::as_i64)
                     .unwrap_or(0)
                     .clamp(0, 63) as u8;
-                operators.push(OpDef::LockToBone { cp });
+                Some(OpDef::LockToBone { cp })
             }
-            "C_OP_InterpolateRadius" => {
-                operators.push(OpDef::InterpolateRadius {
-                    start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
-                    end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
-                    start_scale: item.get("m_flStartScale").and_then(kv_f32).unwrap_or(1.0),
-                    end_scale: item.get("m_flEndScale").and_then(kv_f32).unwrap_or(1.0),
-                    bias: item.get("m_flBias").and_then(kv_f32).unwrap_or(0.5),
-                });
-            }
-            "C_OP_FadeInSimple" => {
-                operators.push(OpDef::FadeInSimple {
-                    fade_in_time: item.get("m_flFadeInTime").and_then(kv_f32).unwrap_or(0.25),
-                });
-            }
-            "C_OP_FadeOutSimple" => {
-                operators.push(OpDef::FadeOutSimple {
-                    fade_out_time: item.get("m_flFadeOutTime").and_then(kv_f32).unwrap_or(0.25),
-                });
-            }
+            "C_OP_InterpolateRadius" => Some(OpDef::InterpolateRadius {
+                start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
+                end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
+                start_scale: item.get("m_flStartScale").and_then(kv_f32).unwrap_or(1.0),
+                end_scale: item.get("m_flEndScale").and_then(kv_f32).unwrap_or(1.0),
+                bias: item.get("m_flBias").and_then(kv_f32).unwrap_or(0.5),
+            }),
+            "C_OP_FadeInSimple" => Some(OpDef::FadeInSimple {
+                fade_in_time: item.get("m_flFadeInTime").and_then(kv_f32).unwrap_or(0.25),
+            }),
+            "C_OP_FadeOutSimple" => Some(OpDef::FadeOutSimple {
+                fade_out_time: item.get("m_flFadeOutTime").and_then(kv_f32).unwrap_or(0.25),
+            }),
             "C_OP_FadeIn" => {
                 let lo = item.get("m_flFadeInTimeMin").and_then(kv_f32).unwrap_or(0.25);
                 let hi = item.get("m_flFadeInTimeMax").and_then(kv_f32).unwrap_or(lo);
@@ -950,10 +1334,10 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .get("m_bProportional")
                     .and_then(KvValue::as_bool)
                     .unwrap_or(true);
-                operators.push(OpDef::FadeIn {
+                Some(OpDef::FadeIn {
                     fade_in_time: 0.5 * (lo + hi),
                     proportional,
-                });
+                })
             }
             "C_OP_FadeOut" => {
                 let lo = item.get("m_flFadeOutTimeMin").and_then(kv_f32).unwrap_or(0.25);
@@ -962,110 +1346,111 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .get("m_bProportional")
                     .and_then(KvValue::as_bool)
                     .unwrap_or(true);
-                operators.push(OpDef::FadeOut {
+                Some(OpDef::FadeOut {
                     fade_out_time: 0.5 * (lo + hi),
                     proportional,
-                });
+                })
             }
-            "C_OP_AlphaDecay" => {
-                operators.push(OpDef::AlphaDecay {
-                    min_alpha: item.get("m_flMinAlpha").and_then(kv_f32).unwrap_or(0.0),
-                });
-            }
-            "C_OP_LerpScalar" => {
-                operators.push(OpDef::LerpScalar {
-                    field: parse_field_output(item.get("m_nFieldOutput"), 3),
-                    output: item.get("m_flOutput").and_then(kv_f32).unwrap_or(1.0),
-                    start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
-                    end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
-                });
-            }
-            "C_OP_FadeAndKill" => {
-                operators.push(OpDef::FadeAndKill {
-                    start_fade_in: item
-                        .get("m_flStartFadeInTime")
-                        .and_then(kv_f32)
-                        .unwrap_or(0.0),
-                    end_fade_in: item.get("m_flEndFadeInTime").and_then(kv_f32).unwrap_or(0.5),
-                    start_fade_out: item
-                        .get("m_flStartFadeOutTime")
-                        .and_then(kv_f32)
-                        .unwrap_or(0.5),
-                    end_fade_out: item
-                        .get("m_flEndFadeOutTime")
-                        .and_then(kv_f32)
-                        .unwrap_or(1.0),
-                    start_alpha: item.get("m_flStartAlpha").and_then(kv_f32).unwrap_or(1.0),
-                    end_alpha: item.get("m_flEndAlpha").and_then(kv_f32).unwrap_or(0.0),
-                });
-            }
+            "C_OP_AlphaDecay" => Some(OpDef::AlphaDecay {
+                min_alpha: item.get("m_flMinAlpha").and_then(kv_f32).unwrap_or(0.0),
+            }),
+            "C_OP_RadiusDecay" => Some(OpDef::RadiusDecay {
+                min_radius: item.get("m_flMinRadius").and_then(kv_f32).unwrap_or(1.0),
+            }),
+            "C_OP_LerpScalar" => Some(OpDef::LerpScalar {
+                field: parse_field_output(item.get("m_nFieldOutput"), 3),
+                output: item.get("m_flOutput").and_then(kv_f32).unwrap_or(1.0),
+                start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
+                end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
+            }),
+            "C_OP_FadeAndKill" => Some(OpDef::FadeAndKill {
+                start_fade_in: item
+                    .get("m_flStartFadeInTime")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.0),
+                end_fade_in: item.get("m_flEndFadeInTime").and_then(kv_f32).unwrap_or(0.5),
+                start_fade_out: item
+                    .get("m_flStartFadeOutTime")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.5),
+                end_fade_out: item
+                    .get("m_flEndFadeOutTime")
+                    .and_then(kv_f32)
+                    .unwrap_or(1.0),
+                start_alpha: item.get("m_flStartAlpha").and_then(kv_f32).unwrap_or(1.0),
+                end_alpha: item.get("m_flEndAlpha").and_then(kv_f32).unwrap_or(0.0),
+            }),
             "C_OP_ColorInterpolate" => {
                 let color_fade = item
                     .get("m_ColorFade")
                     .and_then(kv_color_rgb)
                     .unwrap_or(Vec3::ONE);
-                operators.push(OpDef::ColorInterpolate {
+                Some(OpDef::ColorInterpolate {
                     color_fade,
                     fade_start: item.get("m_flFadeStartTime").and_then(kv_f32).unwrap_or(0.0),
                     fade_end: item.get("m_flFadeEndTime").and_then(kv_f32).unwrap_or(1.0),
-                });
+                })
             }
-            "C_OP_SpinUpdate" => operators.push(OpDef::SpinUpdate),
-            "C_OP_RampScalarLinearSimple" => {
-                operators.push(OpDef::RampScalarLinearSimple {
-                    field: parse_field_output(item.get("m_nField"), 3),
-                    rate: item.get("m_Rate").and_then(kv_f32).unwrap_or(0.0),
-                    start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
-                    end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
-                });
-            }
-            "C_OP_RampScalarLinear" => {
-                operators.push(OpDef::RampScalarLinear {
-                    field: parse_field_output(item.get("m_nField"), 3),
-                    rate_min: item.get("m_RateMin").and_then(kv_f32).unwrap_or(0.0),
-                    rate_max: item.get("m_RateMax").and_then(kv_f32).unwrap_or(0.0),
-                    start_time: item.get("m_flStartTime_min").and_then(kv_f32).unwrap_or(0.0),
-                    end_time: item.get("m_flEndTime_max").and_then(kv_f32).unwrap_or(1.0),
-                });
-            }
-            "C_OP_SetFloat" => {
-                operators.push(OpDef::SetFloat {
-                    field: parse_field_output(item.get("m_nOutputField"), 3),
-                    expr: FloatExpr::parse(item.get("m_InputValue"), 1.0),
-                    set_method: item
-                        .get("m_nSetMethod")
-                        .map(SetMethod::parse)
-                        .unwrap_or(SetMethod::Set),
-                });
-            }
-            "C_OP_SetVec" => {
-                operators.push(OpDef::SetVec {
-                    field: parse_field_output(item.get("m_nOutputField"), 6),
-                    expr: VecExpr::parse(item.get("m_InputValue"), Vec3::ONE),
-                    set_method: item
-                        .get("m_nSetMethod")
-                        .map(SetMethod::parse)
-                        .unwrap_or(SetMethod::Set),
-                });
-            }
-            "C_OP_ClampScalar" => {
-                operators.push(OpDef::ClampScalar {
-                    field: parse_field_output(item.get("m_nFieldOutput"), 3),
-                    min: FloatExpr::parse(item.get("m_flOutputMin"), 0.0).eval_literal(0.0),
-                    max: FloatExpr::parse(item.get("m_flOutputMax"), 1.0).eval_literal(1.0),
-                });
-            }
+            "C_OP_SpinUpdate" => Some(OpDef::SpinUpdate),
+            "C_OP_Spin" => Some(OpDef::Spin {
+                rate_deg: item
+                    .get("m_nSpinRateDegrees")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.0),
+                min_rate_deg: item
+                    .get("m_nSpinRateMinDegrees")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.0),
+                stop_time: item
+                    .get("m_fSpinRateStopTime")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.0),
+            }),
+            "C_OP_RampScalarLinearSimple" => Some(OpDef::RampScalarLinearSimple {
+                field: parse_field_output(item.get("m_nField"), 3),
+                rate: item.get("m_Rate").and_then(kv_f32).unwrap_or(0.0),
+                start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
+                end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
+            }),
+            "C_OP_RampScalarLinear" => Some(OpDef::RampScalarLinear {
+                field: parse_field_output(item.get("m_nField"), 3),
+                rate_min: item.get("m_RateMin").and_then(kv_f32).unwrap_or(0.0),
+                rate_max: item.get("m_RateMax").and_then(kv_f32).unwrap_or(0.0),
+                start_time: item.get("m_flStartTime_min").and_then(kv_f32).unwrap_or(0.0),
+                end_time: item.get("m_flEndTime_max").and_then(kv_f32).unwrap_or(1.0),
+            }),
+            "C_OP_SetFloat" => Some(OpDef::SetFloat {
+                field: parse_field_output(item.get("m_nOutputField"), 3),
+                expr: FloatExpr::parse(item.get("m_InputValue"), 1.0),
+                set_method: item
+                    .get("m_nSetMethod")
+                    .map(SetMethod::parse)
+                    .unwrap_or(SetMethod::Set),
+            }),
+            "C_OP_SetVec" => Some(OpDef::SetVec {
+                field: parse_field_output(item.get("m_nOutputField"), 6),
+                expr: VecExpr::parse(item.get("m_InputValue"), Vec3::ONE),
+                set_method: item
+                    .get("m_nSetMethod")
+                    .map(SetMethod::parse)
+                    .unwrap_or(SetMethod::Set),
+            }),
+            "C_OP_ClampScalar" => Some(OpDef::ClampScalar {
+                field: parse_field_output(item.get("m_nFieldOutput"), 3),
+                min: FloatExpr::parse(item.get("m_flOutputMin"), 0.0).eval_literal(0.0),
+                max: FloatExpr::parse(item.get("m_flOutputMax"), 1.0).eval_literal(1.0),
+            }),
             "C_OP_MovementRotateParticleAroundAxis" => {
                 let cp = parse_transform_cp(item, "m_TransformInput", "m_nCP");
-                operators.push(OpDef::RotateAroundAxis {
+                Some(OpDef::RotateAroundAxis {
                     cp,
-                    rot_axis: item.get("m_vecRotAxis").and_then(kv_vec3).unwrap_or(Vec3::Z),
-                    rot_rate: item.get("m_flRotRate").and_then(kv_f32).unwrap_or(90.0),
+                    rot_axis: VecExpr::parse(item.get("m_vecRotAxis"), Vec3::Z),
+                    rot_rate: FloatExpr::parse(item.get("m_flRotRate"), 90.0),
                     local_space: item
                         .get("m_bLocalSpace")
                         .and_then(KvValue::as_bool)
                         .unwrap_or(false),
-                });
+                })
             }
             "C_OP_MaintainSequentialPath" | "C_OP_LockToSavedSequentialPathV2" => {
                 let params = item.get("m_PathParams");
@@ -1083,10 +1468,106 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(|p| p.get("m_flBulge"))
                     .and_then(kv_f32)
                     .unwrap_or(0.0);
-                operators.push(OpDef::MaintainSequentialPath {
+                Some(OpDef::MaintainSequentialPath {
                     start_cp,
                     end_cp,
                     bulge,
+                })
+            }
+            "C_OP_VectorNoise" => Some(OpDef::VectorNoise {
+                field: parse_field_output(item.get("m_nFieldOutput"), 6),
+                min: item
+                    .get("m_vecOutputMin")
+                    .and_then(kv_vec3)
+                    .unwrap_or(Vec3::ZERO),
+                max: item
+                    .get("m_vecOutputMax")
+                    .and_then(kv_vec3)
+                    .unwrap_or(Vec3::ONE),
+                scale: item.get("m_fl4NoiseScale").and_then(kv_f32).unwrap_or(0.1),
+                additive: item
+                    .get("m_bAdditive")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false),
+                offset: item
+                    .get("m_bOffset")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false),
+                anim_time_scale: item
+                    .get("m_flNoiseAnimationTimeScale")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.0),
+            }),
+            "C_OP_RemapSpeed" => Some(OpDef::RemapSpeed {
+                field: parse_field_output(item.get("m_nFieldOutput"), 3),
+                in_min: item.get("m_flInputMin").and_then(kv_f32).unwrap_or(0.0),
+                in_max: item.get("m_flInputMax").and_then(kv_f32).unwrap_or(1.0),
+                out_min: item.get("m_flOutputMin").and_then(kv_f32).unwrap_or(0.0),
+                out_max: item.get("m_flOutputMax").and_then(kv_f32).unwrap_or(1.0),
+                set_method: item
+                    .get("m_nSetMethod")
+                    .map(SetMethod::parse)
+                    .unwrap_or(SetMethod::Set),
+                ignore_delta: item
+                    .get("m_bIgnoreDelta")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false),
+            }),
+            "C_OP_SetToCP" => Some(OpDef::SetToCp {
+                cp: item
+                    .get("m_nControlPointNumber")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 63) as u8,
+                offset: item
+                    .get("m_vecOffset")
+                    .and_then(kv_vec3)
+                    .unwrap_or(Vec3::ZERO),
+                offset_local: item
+                    .get("m_bOffsetLocal")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false),
+            }),
+            _ => None,
+        };
+        if let Some(op) = op {
+            operators.push(OpEntry {
+                op,
+                endcap,
+                strength,
+            });
+        }
+    }
+
+    let mut forces = Vec::new();
+    for item in enabled_items(kv, "m_ForceGenerators") {
+        let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
+        let endcap = parse_endcap_state(item);
+        let strength = parse_op_strength(item);
+        match cls {
+            "C_OP_AttractToControlPoint" => {
+                let cp = parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber");
+                forces.push(ForceDef::AttractToControlPoint {
+                    cp,
+                    force_amount: FloatExpr::parse(item.get("m_fForceAmount"), 100.0),
+                    min_distance: FloatExpr::parse(item.get("m_fMinimumDistance"), 0.0),
+                    falloff_power: item.get("m_fFalloffPower").and_then(kv_f32).unwrap_or(2.0),
+                    component_scale: item
+                        .get("m_vecComponentScale")
+                        .and_then(kv_vec3)
+                        .unwrap_or(Vec3::ONE),
+                    endcap,
+                    strength,
+                });
+            }
+            "C_OP_CurlNoiseForce" => {
+                forces.push(ForceDef::CurlNoiseForce {
+                    freq: VecExpr::parse(item.get("m_vecNoiseFreq"), Vec3::splat(0.02)),
+                    scale: VecExpr::parse(item.get("m_vecNoiseScale"), Vec3::splat(1000.0)),
+                    offset: VecExpr::parse(item.get("m_vecOffset"), Vec3::ZERO),
+                    offset_rate: VecExpr::parse(item.get("m_vecOffsetRate"), Vec3::ZERO),
+                    endcap,
+                    strength,
                 });
             }
             _ => {}
@@ -1106,12 +1587,8 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     continue;
                 }
                 let blend_mode = parse_blend_mode(item);
-                let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.1, 8.0);
-                let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0)
-                    .eval_literal(0.0)
-                    .clamp(0.0, 2.0);
+                let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0);
+                let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0);
                 let orientation = if cls == "C_OP_RenderProjected" {
                     OrientationType::WorldZAligned
                 } else {
@@ -1121,22 +1598,23 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .get("m_flAnimationRate")
                     .and_then(kv_f32)
                     .unwrap_or(0.1);
+                let animation_type = parse_animation_type(item);
                 let animate_in_fps = item
                     .get("m_bAnimateInFPS")
                     .and_then(KvValue::as_bool)
                     .unwrap_or(false);
-                let radius_scale = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0)
-                    .eval_literal(1.0)
-                    .max(0.01);
-                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.0, 4.0);
-                let color_blend = item
-                    .get("m_vecColorScale")
-                    .and_then(|v| v.get("m_vLiteralValue").or(Some(v)))
-                    .and_then(kv_color_rgb)
-                    .unwrap_or(Vec3::ONE);
-                let max_size = item.get("m_flMaxSize").and_then(kv_f32).unwrap_or(5000.0);
+                let radius_scale = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0);
+                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
+                let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
+                let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
+                let color_blend =
+                    VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
+                let max_size =
+                    FloatExpr::parse(item.get("m_flMaxSize"), 5000.0).eval_literal(5000.0);
+                let start_fade_size = FloatExpr::parse(item.get("m_flStartFadeSize"), 1e8)
+                    .eval_literal(1e8);
+                let end_fade_size = FloatExpr::parse(item.get("m_flEndFadeSize"), 2e8)
+                    .eval_literal(2e8);
                 renderers.push(RendererDef::Sprites {
                     textures,
                     blend_mode,
@@ -1144,11 +1622,16 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     add_self,
                     orientation,
                     animation_rate,
+                    animation_type,
                     animate_in_fps,
                     radius_scale,
                     alpha_scale,
+                    alpha2_field,
+                    hsv_shift_cp,
                     color_blend,
                     max_size,
+                    start_fade_size,
+                    end_fade_size,
                 });
             }
             "C_OP_RenderRopes" => {
@@ -1157,24 +1640,15 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     continue;
                 }
                 let blend_mode = parse_blend_mode(item);
-                let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.1, 8.0);
-                let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0)
-                    .eval_literal(0.0)
-                    .clamp(0.0, 2.0);
+                let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0);
+                let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0);
                 let orientation = parse_orientation(item);
-                let radius_scale = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0)
-                    .eval_literal(1.0)
-                    .max(0.01);
-                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.0, 4.0);
-                let color_blend = item
-                    .get("m_vecColorScale")
-                    .and_then(|v| v.get("m_vLiteralValue").or(Some(v)))
-                    .and_then(kv_color_rgb)
-                    .unwrap_or(Vec3::ONE);
+                let radius_scale = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0);
+                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
+                let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
+                let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
+                let color_blend =
+                    VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
                 let texture_v_world_size =
                     FloatExpr::parse(item.get("m_flTextureVWorldSize"), 100.0)
                         .eval_literal(100.0)
@@ -1189,6 +1663,8 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     orientation,
                     radius_scale,
                     alpha_scale,
+                    alpha2_field,
+                    hsv_shift_cp,
                     color_blend,
                     texture_v_world_size,
                     texture_v_scroll_rate,
@@ -1200,23 +1676,14 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     continue;
                 }
                 let blend_mode = parse_blend_mode(item);
-                let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.1, 8.0);
-                let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0)
-                    .eval_literal(0.0)
-                    .clamp(0.0, 2.0);
-                let radius_scale = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0)
-                    .eval_literal(1.0)
-                    .max(0.01);
-                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.0, 4.0);
-                let color_blend = item
-                    .get("m_vecColorScale")
-                    .and_then(|v| v.get("m_vLiteralValue").or(Some(v)))
-                    .and_then(kv_color_rgb)
-                    .unwrap_or(Vec3::ONE);
+                let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0);
+                let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0);
+                let radius_scale = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0);
+                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
+                let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
+                let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
+                let color_blend =
+                    VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
                 let max_length = item
                     .get("m_flMaxLength")
                     .and_then(kv_f32)
@@ -1232,27 +1699,71 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(kv_f32)
                     .unwrap_or(0.0)
                     .max(0.0);
+                let length_scale = item
+                    .get("m_flLengthScale")
+                    .and_then(kv_f32)
+                    .unwrap_or(1.0)
+                    .max(0.0);
+                let ignore_dt = item
+                    .get("m_bIgnoreDT")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false);
+                let constrain_radius_ratio = item
+                    .get("m_flConstrainRadiusToLengthRatio")
+                    .and_then(kv_f32)
+                    .unwrap_or(1.0)
+                    .max(0.0);
+                let radius_head_taper = FloatExpr::parse(item.get("m_flRadiusHeadTaper"), 1.0);
+                let radius_taper = FloatExpr::parse(item.get("m_flRadiusTaper"), 1.0);
+                let head_alpha_scale = FloatExpr::parse(item.get("m_flHeadAlphaScale"), 1.0);
+                let tail_alpha_scale = FloatExpr::parse(item.get("m_flTailAlphaScale"), 1.0);
+                let forward_shift = item
+                    .get("m_flForwardShift")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.0)
+                    .clamp(-1.0, 1.0);
                 let animation_rate = item
                     .get("m_flAnimationRate")
                     .and_then(kv_f32)
                     .unwrap_or(0.1);
+                let animation_type = parse_animation_type(item);
                 let animate_in_fps = item
                     .get("m_bAnimateInFPS")
                     .and_then(KvValue::as_bool)
                     .unwrap_or(false);
+                let max_size =
+                    FloatExpr::parse(item.get("m_flMaxSize"), 5000.0).eval_literal(5000.0);
+                let start_fade_size = FloatExpr::parse(item.get("m_flStartFadeSize"), 1e8)
+                    .eval_literal(1e8);
+                let end_fade_size = FloatExpr::parse(item.get("m_flEndFadeSize"), 2e8)
+                    .eval_literal(2e8);
                 renderers.push(RendererDef::Trails {
                     textures,
                     blend_mode,
                     overbright,
                     add_self,
                     animation_rate,
+                    animation_type,
                     animate_in_fps,
                     radius_scale,
                     alpha_scale,
+                    alpha2_field,
+                    hsv_shift_cp,
                     color_blend,
                     max_length,
                     min_length,
                     length_fade_in,
+                    length_scale,
+                    ignore_dt,
+                    constrain_radius_ratio,
+                    radius_head_taper,
+                    radius_taper,
+                    head_alpha_scale,
+                    tail_alpha_scale,
+                    forward_shift,
+                    max_size,
+                    start_fade_size,
+                    end_fade_size,
                 });
             }
             "C_OP_RenderModels" => {
@@ -1267,17 +1778,10 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 if models.is_empty() {
                     continue;
                 }
-                let scale_multiplier = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0)
-                    .eval_literal(1.0)
-                    .max(0.01);
-                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0)
-                    .eval_literal(1.0)
-                    .clamp(0.0, 4.0);
-                let color_blend = item
-                    .get("m_vecColorScale")
-                    .and_then(|v| v.get("m_vLiteralValue").or(Some(v)))
-                    .and_then(kv_color_rgb)
-                    .unwrap_or(Vec3::ONE);
+                let scale_multiplier = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0);
+                let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
+                let color_blend =
+                    VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
                 let override_material = item
                     .get("m_hOverrideMaterial")
                     .and_then(KvValue::as_string)
@@ -1295,17 +1799,28 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         }
     }
 
+    let has_ropes = renderers
+        .iter()
+        .any(|r| matches!(r, RendererDef::Ropes { .. }));
+
     CompiledSystem {
         path: canonical.to_owned(),
         max_particles: raw_max,
         constant_color,
+        constant_normal,
         constant_radius,
         constant_alpha,
         constant_lifespan,
+        constant_rotation_deg,
+        constant_rot_speed_deg,
+        constant_sequence,
         screen_space,
+        has_ropes,
+        pre_emission,
         emitters,
         initializers,
         operators,
+        forces,
         renderers,
         children: Vec::new(),
     }
@@ -1315,7 +1830,8 @@ impl FloatExpr {
     pub(crate) fn eval_literal(&self, default: f32) -> f32 {
         match self.source {
             super::expr::FloatSource::Literal(v) => v,
-            super::expr::FloatSource::RandomUniform(lo, hi) => 0.5 * (lo + hi),
+            super::expr::FloatSource::RandomUniform(lo, hi)
+            | super::expr::FloatSource::RandomBiased { lo, hi, .. } => 0.5 * (lo + hi),
             _ => default,
         }
     }
@@ -1328,6 +1844,46 @@ fn enabled_items<'a>(kv: &'a KvValue, key: &str) -> Vec<&'a KvValue> {
         .flatten()
         .filter(|item| item.get("m_bDisableOperator").and_then(KvValue::as_bool) != Some(true))
         .collect()
+}
+
+fn parse_endcap_state(item: &KvValue) -> EndCapState {
+    match item.get("m_nOpEndCapState") {
+        Some(KvValue::String(s)) => match s.as_str() {
+            "PARTICLE_ENDCAP_ENDCAP_ON" => EndCapState::EndCapOn,
+            "PARTICLE_ENDCAP_ENDCAP_OFF" => EndCapState::EndCapOff,
+            _ => EndCapState::Always,
+        },
+        Some(KvValue::Int(1)) | Some(KvValue::UInt(1)) => EndCapState::EndCapOn,
+        Some(KvValue::Int(0)) | Some(KvValue::UInt(0)) => EndCapState::EndCapOff,
+        _ => EndCapState::Always,
+    }
+}
+
+fn parse_op_strength(item: &KvValue) -> Option<FloatExpr> {
+    let raw = item.get("m_flOpStrength")?;
+    let expr = FloatExpr::parse(Some(raw), 1.0);
+    if matches!(expr.source, super::expr::FloatSource::Literal(v) if (v - 1.0).abs() < 1e-4)
+        && matches!(expr.map, super::expr::FloatMap::Direct)
+    {
+        return None;
+    }
+    Some(expr)
+}
+
+fn parse_scalar_expr_op(v: Option<&KvValue>) -> ScalarExprOp {
+    match v.and_then(KvValue::as_string).unwrap_or("") {
+        "SCALAR_EXPRESSION_SUBTRACT" => ScalarExprOp::Subtract,
+        "SCALAR_EXPRESSION_MUL" => ScalarExprOp::Mul,
+        "SCALAR_EXPRESSION_DIVIDE" => ScalarExprOp::Divide,
+        "SCALAR_EXPRESSION_INPUT_1" => ScalarExprOp::Input1,
+        "SCALAR_EXPRESSION_MIN" => ScalarExprOp::Min,
+        "SCALAR_EXPRESSION_MAX" => ScalarExprOp::Max,
+        "SCALAR_EXPRESSION_MOD" => ScalarExprOp::Mod,
+        "SCALAR_EXPRESSION_EQUAL" => ScalarExprOp::Equal,
+        "SCALAR_EXPRESSION_GT" => ScalarExprOp::Gt,
+        "SCALAR_EXPRESSION_LT" => ScalarExprOp::Lt,
+        _ => ScalarExprOp::Add,
+    }
 }
 
 fn parse_field_output(v: Option<&KvValue>, default: u32) -> u32 {
@@ -1343,6 +1899,15 @@ fn parse_field_output(v: Option<&KvValue>, default: u32) -> u32 {
         }
     }
     default
+}
+
+fn parse_optional_cp(v: Option<&KvValue>) -> Option<u8> {
+    let i = v?.as_i64()?;
+    if (0..64).contains(&i) {
+        Some(i as u8)
+    } else {
+        None
+    }
 }
 
 fn parse_transform_cp(item: &KvValue, transform_key: &str, cp_key: &str) -> u8 {
@@ -1393,6 +1958,19 @@ fn parse_blend_mode(item: &KvValue) -> BlendMode {
     }
 }
 
+fn parse_animation_type(item: &KvValue) -> AnimationType {
+    match item.get("m_nAnimationType") {
+        Some(KvValue::String(s)) => match s.as_str() {
+            "ANIMATION_TYPE_FIT_LIFETIME" => AnimationType::FitLifetime,
+            "ANIMATION_TYPE_MANUAL_FRAMES" => AnimationType::ManualFrames,
+            _ => AnimationType::FixedRate,
+        },
+        Some(KvValue::Int(1)) | Some(KvValue::UInt(1)) => AnimationType::FitLifetime,
+        Some(KvValue::Int(2)) | Some(KvValue::UInt(2)) => AnimationType::ManualFrames,
+        _ => AnimationType::FixedRate,
+    }
+}
+
 fn parse_orientation(item: &KvValue) -> OrientationType {
     match item
         .get("m_nOrientationType")
@@ -1404,6 +1982,78 @@ fn parse_orientation(item: &KvValue) -> OrientationType {
         "PARTICLE_ORIENTATION_SCREEN_Z_ALIGNED" => OrientationType::ScreenZAligned,
         _ => OrientationType::CameraFacing,
     }
+}
+
+fn parse_texture_blend_mode(entry: &KvValue) -> TextureBlendMode {
+    match entry
+        .get("m_nTextureBlendMode")
+        .and_then(KvValue::as_string)
+        .unwrap_or("")
+    {
+        "SPRITECARD_TEXTURE_BLEND_MOD2X" => TextureBlendMode::Mod2x,
+        "SPRITECARD_TEXTURE_BLEND_REPLACE" => TextureBlendMode::Replace,
+        "SPRITECARD_TEXTURE_BLEND_ADD" => TextureBlendMode::Add,
+        "SPRITECARD_TEXTURE_BLEND_SUBTRACT" => TextureBlendMode::Subtract,
+        _ => TextureBlendMode::Multiply,
+    }
+}
+
+fn parse_gradient_stops(entry: &KvValue) -> Vec<GradientStop> {
+    let mut stops = Vec::new();
+    let arr = entry
+        .get("m_Gradient")
+        .and_then(|g| g.get("m_Stops").or(Some(g)))
+        .and_then(KvValue::as_array);
+    if let Some(arr) = arr {
+        for s in arr {
+            let pos = s
+                .get("m_flPosition")
+                .and_then(kv_f32)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let col_val = s.get("m_Color").or_else(|| s.get("m_vColor"));
+            let mut rgba = [255u8; 4];
+            if let Some(c) = col_val.and_then(KvValue::as_array) {
+                for (i, out) in rgba.iter_mut().enumerate() {
+                    if let Some(v) = c.get(i).and_then(kv_f32) {
+                        let f = if v > 1.0 { v / 255.0 } else { v };
+                        *out = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+                if c.len() == 3 {
+                    // CColorGradient stores RGB (grayscale gradients use RGB luminance as alpha).
+                    rgba[3] = rgba[0].max(rgba[1]).max(rgba[2]);
+                }
+            }
+            stops.push(GradientStop { pos, color: rgba });
+        }
+    }
+    stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    if stops.is_empty() {
+        // Fallback smooth edge-fade gradient (0 -> 1 -> 0) if KV3 stops were empty.
+        stops.push(GradientStop {
+            pos: 0.0,
+            color: [0, 0, 0, 0],
+        });
+        stops.push(GradientStop {
+            pos: 0.5,
+            color: [255, 255, 255, 255],
+        });
+        stops.push(GradientStop {
+            pos: 1.0,
+            color: [0, 0, 0, 0],
+        });
+    }
+    stops
+}
+
+fn gradient_cache_key(stops: &[GradientStop]) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for s in stops {
+        s.pos.to_bits().hash(&mut h);
+        s.color.hash(&mut h);
+    }
+    format!("__gradient__:{:016x}", h.finish())
 }
 
 fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {
@@ -1421,80 +2071,85 @@ fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {
             if ty == "SPRITECARD_TEXTURE_1D_COLOR_LOOKUP" {
                 continue;
             }
-            let Some(path) = entry
-                .get("m_hTexture")
-                .and_then(KvValue::as_string)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
+            let use_gradient = entry
+                .get("m_bReplaceTextureWithGradient")
+                .and_then(KvValue::as_bool)
+                .unwrap_or(false);
+
+            let (norm_path, gradient_stops) = if use_gradient {
+                let stops = parse_gradient_stops(entry);
+                let key = gradient_cache_key(&stops);
+                (key, Some(stops))
+            } else {
+                let Some(path) = entry
+                    .get("m_hTexture")
+                    .and_then(KvValue::as_string)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let norm = normalize_canonical(path);
+                // Keep vignette/alpha masks even if named `mask_vignette_warp.vtex`.
+                if norm.contains("warp_noise")
+                    || norm.contains("refract")
+                    || (norm.contains("_warp.") && !norm.contains("mask"))
+                {
+                    continue;
+                }
+                (norm, None)
             };
-            let norm_path = normalize_canonical(path);
-            if norm_path.contains("warp_noise")
-                || norm_path.contains("refract")
-                || norm_path.contains("_warp.")
-            {
-                continue;
-            }
+
             let channels = match entry
                 .get("m_nTextureChannels")
                 .and_then(KvValue::as_string)
                 .unwrap_or("")
             {
                 "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB" => ChannelMix::Rgb,
-                "SPRITECARD_TEXTURE_CHANNEL_MIX_A"
-                | "SPRITECARD_TEXTURE_CHANNEL_MIX_A_RGBALPHA" => ChannelMix::Alpha,
-                "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA"
-                | "SPRITECARD_TEXTURE_CHANNEL_MIX_R" => ChannelMix::RedAsAlpha,
-                "SPRITECARD_TEXTURE_CHANNEL_MIX_GALPHA"
-                | "SPRITECARD_TEXTURE_CHANNEL_MIX_G" => ChannelMix::GreenAsAlpha,
-                "SPRITECARD_TEXTURE_CHANNEL_MIX_BALPHA"
-                | "SPRITECARD_TEXTURE_CHANNEL_MIX_B" => ChannelMix::BlueAsAlpha,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_A" => ChannelMix::Alpha,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_A_RGBALPHA" => ChannelMix::AlphaOrLum,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA" | "SPRITECARD_TEXTURE_CHANNEL_MIX_R" => {
+                    ChannelMix::RedAsAlpha
+                }
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_GALPHA" | "SPRITECARD_TEXTURE_CHANNEL_MIX_G" => {
+                    ChannelMix::GreenAsAlpha
+                }
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_BALPHA" | "SPRITECARD_TEXTURE_CHANNEL_MIX_B" => {
+                    ChannelMix::BlueAsAlpha
+                }
                 "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA_RGBALPHA"
                 | "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A"
                 | "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A_RGBALPHA" => ChannelMix::RgbAlpha,
                 _ => ChannelMix::Rgba,
             };
+            let blend_mode = parse_texture_blend_mode(entry);
             let blend = FloatExpr::parse(entry.get("m_flTextureBlend"), 1.0)
                 .eval_literal(1.0)
                 .clamp(0.0, 1.0);
+            let ctrl = entry.get("m_TextureControls");
             let uv_scale = [
-                FloatExpr::parse(
-                    entry
-                        .get("m_TextureControls")
-                        .and_then(|c| c.get("m_flFinalTextureScaleU")),
-                    1.0,
-                )
-                .eval_literal(1.0),
-                FloatExpr::parse(
-                    entry
-                        .get("m_TextureControls")
-                        .and_then(|c| c.get("m_flFinalTextureScaleV")),
-                    1.0,
-                )
-                .eval_literal(1.0),
+                FloatExpr::parse(ctrl.and_then(|c| c.get("m_flFinalTextureScaleU")), 1.0)
+                    .eval_literal(1.0),
+                FloatExpr::parse(ctrl.and_then(|c| c.get("m_flFinalTextureScaleV")), 1.0)
+                    .eval_literal(1.0),
             ];
             let uv_offset = [
-                FloatExpr::parse(
-                    entry
-                        .get("m_TextureControls")
-                        .and_then(|c| c.get("m_flFinalTextureOffsetU")),
-                    0.0,
-                )
-                .eval_literal(0.0),
-                FloatExpr::parse(
-                    entry
-                        .get("m_TextureControls")
-                        .and_then(|c| c.get("m_flFinalTextureOffsetV")),
-                    0.0,
-                )
-                .eval_literal(0.0),
+                FloatExpr::parse(ctrl.and_then(|c| c.get("m_flFinalTextureOffsetU")), 0.0),
+                FloatExpr::parse(ctrl.and_then(|c| c.get("m_flFinalTextureOffsetV")), 0.0),
             ];
+            let uv_rotation_deg = FloatExpr::parse(
+                ctrl.and_then(|c| c.get("m_flFinalTextureUVRotation")),
+                0.0,
+            )
+            .eval_literal(0.0);
             out.push(TextureInput {
                 path: norm_path,
+                gradient_stops,
                 channels,
+                blend_mode,
                 blend,
                 uv_scale,
                 uv_offset,
+                uv_rotation_deg,
                 is_uv_distortion,
             });
         }
@@ -1505,14 +2160,43 @@ fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {
     {
         out.push(TextureInput {
             path: normalize_canonical(path),
+            gradient_stops: None,
             channels: ChannelMix::Rgba,
+            blend_mode: TextureBlendMode::Multiply,
             blend: 1.0,
             uv_scale: [1.0, 1.0],
-            uv_offset: [0.0, 0.0],
+            uv_offset: [FloatExpr::literal(0.0), FloatExpr::literal(0.0)],
+            uv_rotation_deg: 0.0,
             is_uv_distortion: false,
         });
     }
     out
+}
+
+/// Select up to two active (non-UV-distortion) texture layers for the 2-texture shader.
+/// If a renderer has 3+ layers (e.g. diffuse + tiled noise + gradient/vignette mask),
+/// prefer keeping the gradient or vignette/mask layer as `t1` so the sprite does not lose
+/// its soft edge mask and turn into a hard rectangle.
+pub(crate) fn select_active_textures(textures: &[TextureInput]) -> (Option<&TextureInput>, Option<&TextureInput>) {
+    let active: Vec<&TextureInput> = textures.iter().filter(|t| !t.is_uv_distortion).collect();
+    let Some(&t0) = active.first() else {
+        return (None, None);
+    };
+    if active.len() <= 2 {
+        return (Some(t0), active.get(1).copied());
+    }
+    // Prefer a gradient or vignette/mask layer from tail layers if layer 1 is just noise.
+    let mask_pick = active[1..]
+        .iter()
+        .rev()
+        .find(|t| {
+            t.gradient_stops.is_some()
+                || t.path.contains("vignette")
+                || t.path.contains("mask")
+                || t.path.contains("gradient")
+        })
+        .copied();
+    (Some(t0), mask_pick.or_else(|| active.get(1).copied()))
 }
 
 pub(crate) fn normalize_canonical(path: &str) -> String {

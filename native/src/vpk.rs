@@ -10,6 +10,7 @@ use std::{
 };
 
 static SHARED_PAK01: OnceLock<Option<Arc<VpkArchive>>> = OnceLock::new();
+static SHARED_CORE_PAK01: OnceLock<Option<Arc<VpkArchive>>> = OnceLock::new();
 
 /// Locate the Deadlock installation root directory (containing `game/citadel/...`).
 pub(crate) fn find_deadlock_root() -> Result<PathBuf> {
@@ -66,6 +67,21 @@ pub(crate) fn shared_pak01() -> Option<Arc<VpkArchive>> {
         .get_or_init(|| {
             let path = pak01_path()?;
             VpkArchive::open(&path).ok().map(Arc::new)
+        })
+        .clone()
+}
+
+/// Process-wide shared `game/core/pak01_dir.vpk` handle for Valve shared particle textures
+/// (e.g. `materials/particles/light_flare/light_glow_01.vtex`, `point_spotlight_cone.vtex`).
+pub(crate) fn shared_core_pak01() -> Option<Arc<VpkArchive>> {
+    SHARED_CORE_PAK01
+        .get_or_init(|| {
+            let root = find_deadlock_root().ok()?;
+            let core_pak = root.join("game/core/pak01_dir.vpk");
+            if !core_pak.is_file() {
+                return None;
+            }
+            VpkArchive::open(&core_pak).ok().map(Arc::new)
         })
         .clone()
 }
