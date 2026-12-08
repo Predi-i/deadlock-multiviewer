@@ -113,11 +113,15 @@ pub(crate) fn register(app: &mut App, launched_at: Instant, capture_stats: bool)
     .add_systems(Update, progress.after(cameras::update_cameras));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn progress(
     mut state: ResMut<SceneWarmup>,
     director: Res<Director>,
     map: Res<MidtownReady>,
     assets: Res<AssetServer>,
+    mut particle_engine: Option<ResMut<crate::particles::NativeParticleEngine>>,
+    mut mesh_assets: ResMut<Assets<Mesh>>,
+    mut image_assets: ResMut<Assets<Image>>,
     meshes: Query<&Mesh3d>,
     rigs: Query<&Motion>,
     actors: Query<&Actor>,
@@ -154,6 +158,15 @@ pub(crate) fn progress(
         return;
     }
     if !state.requested {
+        let mut required_images: Vec<AssetId<Image>> = map.required_images().collect();
+        if let Some(engine) = particle_engine.as_deref_mut() {
+            let particle_imgs = engine.prewarm_replay(
+                director.timeline.all_replay_particles(),
+                &mut mesh_assets,
+                &mut image_assets,
+            );
+            required_images.extend(particle_imgs);
+        }
         // Keep startup meshes alive if a rig or particle changes its render entity
         // after the request is captured but before the render-world upload.
         let mut ids: Vec<_> = meshes.iter().map(|mesh| mesh.0.clone()).collect();
@@ -162,7 +175,7 @@ pub(crate) fn progress(
         let mut work = state.render.0.lock().unwrap();
         *work = Work {
             request: Some(Request {
-                images: map.required_images().collect(),
+                images: required_images,
                 meshes: ids,
             }),
             ..default()

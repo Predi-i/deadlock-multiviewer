@@ -118,9 +118,14 @@ impl Timeline {
         !self.effects.is_empty()
     }
 
-    pub(crate) fn upcoming_particles(&self) -> impl Iterator<Item = u64> + '_ {
-        self.upcoming_frames()
-            .flat_map(|frame| frame.native_particles.iter().map(|p| p.resource))
+    pub(crate) fn all_replay_particles(&self) -> impl Iterator<Item = u64> + '_ {
+        self.replay.iter().flat_map(|frame| {
+            frame
+                .native_particles
+                .iter()
+                .map(|p| p.resource)
+                .chain(frame.projectiles.iter().filter_map(|p| p.appearance.particle))
+        })
     }
 
     pub(super) fn upcoming_frames(&self) -> impl Iterator<Item = &Frame> + '_ {

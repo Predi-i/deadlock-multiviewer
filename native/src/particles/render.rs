@@ -223,6 +223,7 @@ pub(crate) struct NativeParticleEngine {
     override_mats: HashMap<String, CachedOverrideMat>,
     model_mats: HashMap<ModelMatKey, Handle<StandardMaterial>>,
     model_pool: Vec<Entity>,
+    prewarmed: bool,
 }
 
 impl Default for NativeParticleEngine {
@@ -239,6 +240,7 @@ impl Default for NativeParticleEngine {
             override_mats: HashMap::new(),
             model_mats: HashMap::new(),
             model_pool: Vec::new(),
+            prewarmed: false,
         }
     }
 }
@@ -246,6 +248,89 @@ impl Default for NativeParticleEngine {
 impl NativeParticleEngine {
     pub(crate) fn is_available(&self) -> bool {
         self.archive.is_some()
+    }
+
+    /// Precompile and decode all particle systems, textures, and 3D particle models
+    /// referenced by the loaded replay during initial warmup to eliminate playback stutters.
+    pub(crate) fn prewarm_replay(
+        &mut self,
+        resources: impl Iterator<Item = u64>,
+        meshes: &mut Assets<Mesh>,
+        images: &mut Assets<Image>,
+    ) -> Vec<AssetId<Image>> {
+        if self.prewarmed || self.archive.is_none() {
+            return Vec::new();
+        }
+        self.prewarmed = true;
+        let mut unique: std::collections::HashSet<u64> = resources.collect();
+        unique.extend([
+            SOUL_ORB_AMBER,
+            SOUL_ORB_SAPPHIRE,
+            DROPPED_SOUL_AMBER,
+            DROPPED_SOUL_SAPPHIRE,
+        ]);
+
+        let mut tex_queue: Vec<(String, bool)> = Vec::new();
+        let mut model_queue: Vec<String> = Vec::new();
+        let mut override_queue: Vec<String> = Vec::new();
+
+        if let Some(archive) = self.archive.as_mut() {
+            for id in unique {
+                let Some(root) = archive.system_by_id(id) else {
+                    continue;
+                };
+                let mut stack = vec![root];
+                while let Some(sys) = stack.pop() {
+                    for rend in &sys.renderers {
+                        match rend {
+                            RendererDef::Sprites { textures, .. } => {
+                                for t in textures.iter().filter(|t| !t.is_uv_distortion).take(2) {
+                                    tex_queue.push((t.path.clone(), false));
+                                }
+                            }
+                            RendererDef::Ropes { textures, .. }
+                            | RendererDef::Trails { textures, .. } => {
+                                for t in textures.iter().filter(|t| !t.is_uv_distortion).take(2) {
+                                    tex_queue.push((t.path.clone(), true));
+                                }
+                            }
+                            RendererDef::Models {
+                                models,
+                                override_material,
+                                ..
+                            } => {
+                                for m in models {
+                                    model_queue.push(m.clone());
+                                }
+                                if let Some(ov) = override_material {
+                                    override_queue.push(ov.clone());
+                                }
+                            }
+                        }
+                    }
+                    for ch in &sys.children {
+                        stack.push(std::sync::Arc::clone(&ch.system));
+                    }
+                }
+            }
+        }
+
+        let mut unlimited = usize::MAX;
+        for (path, repeat) in tex_queue {
+            let _ = self.ensure_texture(&path, repeat, images, &mut unlimited);
+        }
+        for path in model_queue {
+            let _ = self.ensure_model_meshes(&path, meshes, images, &mut unlimited);
+        }
+        for path in override_queue {
+            let _ = self.get_override_mat(&path, images, &mut unlimited);
+        }
+
+        self.tex_slots
+            .iter()
+            .flatten()
+            .map(|c| c.handle.id())
+            .collect()
     }
 
     fn white_texture(&mut self, images: &mut Assets<Image>) -> Handle<Image> {
@@ -743,10 +828,11 @@ fn update_native_particles(
                             if alpha < 0.005 {
                                 continue;
                             }
-                            let rad = (p.radius * *radius_scale * inst_scale).min(*max_size) * SCALE;
+                            let rad = (p.radius * *radius_scale * inst_scale).min(200.0) * SCALE;
                             if rad < 0.002 {
                                 continue;
                             }
+                            let _ = max_size;
                             let (uv0_min, uv0_max) = sample_sheet_uv(
                                 &cached0.sequences,
                                 p.sequence,
@@ -757,6 +843,7 @@ fn update_native_particles(
                             );
                             let col = p.color * *color_blend * inst_tint;
                             let lin = Color::srgb(col.x, col.y, col.z).to_linear();
+                            let ob = overbright.clamp(0.5, 2.5);
                             sprite_draws.push((
                                 key,
                                 SpriteDraw {
@@ -773,9 +860,9 @@ fn update_native_particles(
                                         uv1_off[1] + uv1_scale[1],
                                     ],
                                     color: [
-                                        lin.red * *overbright,
-                                        lin.green * *overbright,
-                                        lin.blue * *overbright,
+                                        lin.red * ob,
+                                        lin.green * ob,
+                                        lin.blue * ob,
                                         alpha,
                                     ],
                                     flip_u: p.yaw_flip,
@@ -1289,18 +1376,16 @@ struct RibbonDraw {
     uv1_off: [f32; 2],
 }
 
-fn resolve_tex0_mode(ch: ChannelMix, opaque_alpha: bool, blend: BlendMode) -> u8 {
+fn resolve_tex0_mode(ch: ChannelMix, opaque_alpha: bool, _blend: BlendMode) -> u8 {
     match ch {
         ChannelMix::Rgb => 1,
         ChannelMix::Alpha => 2,
         ChannelMix::RedAsAlpha => 3,
         ChannelMix::RgbAlpha => 4,
         ChannelMix::Rgba | ChannelMix::ColorLookup1D => {
-            if opaque_alpha && matches!(blend, BlendMode::Alpha | BlendMode::HalfBlendAdd) {
-                4
-            } else {
-                0
-            }
+            // Luminance-key any opaque-alpha particle sprite (including additive glows)
+            // so black/dim corners never render as visible squares.
+            if opaque_alpha { 4 } else { 0 }
         }
     }
 }
@@ -1352,10 +1437,11 @@ fn particle_linear_rgba(
 ) -> [f32; 4] {
     let c = p.color * color_blend * inst_tint;
     let lin = Color::srgb(c.x, c.y, c.z).to_linear();
+    let ob = overbright.clamp(0.5, 2.5);
     [
-        lin.red * overbright,
-        lin.green * overbright,
-        lin.blue * overbright,
+        lin.red * ob,
+        lin.green * ob,
+        lin.blue * ob,
         (p.alpha * p.alpha2 * alpha_scale).clamp(0.0, 1.0),
     ]
 }

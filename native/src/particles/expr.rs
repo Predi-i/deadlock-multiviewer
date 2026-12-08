@@ -227,7 +227,7 @@ impl FloatExpr {
 
     pub(crate) fn eval(&self, ctx: &EvalCtx<'_>, rng: &mut Rng) -> f32 {
         let raw = match self.source {
-            FloatSource::Literal(v) => v,
+            FloatSource::Literal(v) => return v,
             FloatSource::RandomUniform(lo, hi) => lo + (hi - lo) * rng.next_f32(),
             FloatSource::ParticleAge => ctx.particle_age,
             FloatSource::ParticleAgeNormalized => ctx.particle_age_norm,
