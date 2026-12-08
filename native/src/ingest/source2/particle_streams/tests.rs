@@ -64,6 +64,7 @@ fn binding(point: i32, handle: u32, mode: i32, x: Option<f32>) -> ParticleMessag
             x: Some(x),
             ..Default::default()
         }),
+        offset_position: None,
     });
     packet
 }

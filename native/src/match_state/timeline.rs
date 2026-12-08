@@ -1,6 +1,6 @@
 use super::animation::{AbilityPlayback, AnimationPlayback};
 use super::links::EffectLink;
-use super::particles::ParticleCue;
+use super::particles::{NativeParticleInstance, ParticleCue};
 use super::pickups::{UrnItem, UrnReturnAltar, WorldPickup};
 use super::projectiles::Projectile;
 use super::rift::RiftState;
@@ -30,6 +30,7 @@ pub(crate) struct Timeline {
     pub(super) projectiles: Vec<Projectile>,
     pub(super) links: Vec<EffectLink>,
     pub(crate) particles: Vec<ParticleCue>,
+    pub(crate) native_particles: Vec<NativeParticleInstance>,
     pub(crate) world_effects: Vec<WorldEffect>,
     pub(crate) pickups: Vec<WorldPickup>,
     pub(crate) urns: Vec<UrnItem>,
@@ -58,6 +59,7 @@ impl Timeline {
             projectiles: Vec::new(),
             links: Vec::new(),
             particles: Vec::new(),
+            native_particles: Vec::new(),
             world_effects: Vec::new(),
             pickups: Vec::new(),
             urns: Vec::new(),
@@ -84,6 +86,7 @@ impl Timeline {
         self.projectiles.clear();
         self.links.clear();
         self.particles.clear();
+        self.native_particles.clear();
         self.world_effects.clear();
         self.pickups.clear();
         self.urns.clear();
@@ -361,6 +364,7 @@ impl Timeline {
         self.projectiles.clone_from(&frame.projectiles);
         self.links.clone_from(&frame.links);
         self.particles.clone_from(&frame.particles);
+        self.native_particles.clone_from(&frame.native_particles);
         self.world_effects.clone_from(&frame.world_effects);
         self.pickups.clone_from(&frame.pickups);
         self.urns.clone_from(&frame.urns);

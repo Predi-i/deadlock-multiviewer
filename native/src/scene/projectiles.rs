@@ -98,12 +98,16 @@ fn update(
     mut commands: Commands,
     director: Res<Director>,
     experiment: Res<GridExperiment>,
+    native_engine: Option<Res<crate::particles::NativeParticleEngine>>,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ParticleMaterial>>,
     mut transforms: Query<&mut Transform, With<ProjectileVisual>>,
     mut state: Local<Projectiles>,
 ) {
+    if native_engine.is_some_and(|e| e.is_available()) {
+        return;
+    }
     let Projectiles {
         catalog,
         visuals,

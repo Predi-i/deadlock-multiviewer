@@ -3,6 +3,7 @@ mod carried_souls;
 pub(super) mod entities;
 mod essence_bomb;
 pub(super) mod events;
+mod native_particles;
 mod particle_cues;
 mod particle_streams;
 mod particles;
@@ -87,6 +88,7 @@ pub(super) struct MatchVisitor {
     particle_links: ParticleLinks,
     particle_cues: particle_cues::ParticleCues,
     particle_streams: particle_streams::ParticleStreams,
+    native_particles: native_particles::NativeParticleTracker,
     particle_catalog: Option<Catalog>,
     resolved_particles: HashSet<u64>,
     essence_bombs: essence_bomb::EssenceBombs,
@@ -109,6 +111,7 @@ impl MatchVisitor {
             particle_links: ParticleLinks::default(),
             particle_cues: particle_cues::ParticleCues::new(plans.cues, plans.catalog.is_some()),
             particle_streams: particle_streams::ParticleStreams::new(plans.streams),
+            native_particles: native_particles::NativeParticleTracker::default(),
             particle_catalog: plans.catalog,
             resolved_particles: HashSet::new(),
             essence_bombs: essence_bomb::EssenceBombs::default(),
@@ -149,6 +152,7 @@ impl Visitor for MatchVisitor {
                 }
                 self.particle_links.entity_deleted(idx);
                 self.particle_streams.entity_deleted(idx);
+                self.native_particles.entity_deleted(ctx.tick(), idx);
             } else if delta == DeltaHeader::CREATE {
                 self.world_entities.enter(ctx.tick(), entity);
                 self.pickups.enter(ctx.tick(), entity);
@@ -182,6 +186,7 @@ impl Visitor for MatchVisitor {
                 self.essence_bombs.apply(tick, &packet);
                 self.particle_cues.apply(tick, &packet);
                 self.particle_streams.apply(tick, &packet);
+                self.native_particles.apply(tick, &packet);
                 self.carried_souls.apply(tick, &packet);
                 self.particle_links.apply(tick, packet);
             }
@@ -349,6 +354,26 @@ impl Visitor for MatchVisitor {
             },
             &mut particles,
         );
+        let native_particles = self.native_particles.snapshot(tick, |handle| {
+            let index = entity_index(handle)?;
+            let entity = entities.get(&index)?;
+            if !self.world_entities.visible(index)
+                || (entity.serializer_name_heq(PAWN) && !self.pawn_handles.contains_key(&handle))
+            {
+                return None;
+            }
+            let pos = pawn_position(entity)?;
+            let rot = scene_rotation(entity).map(|angles| {
+                let (p, y, r) = (
+                    angles[0].to_radians(),
+                    angles[1].to_radians(),
+                    angles[2].to_radians(),
+                );
+                let q = bevy::math::Quat::from_euler(bevy::math::EulerRot::ZYX, y, p, r);
+                [q.x, q.y, q.z, q.w]
+            });
+            Some((pos, rot))
+        });
         let links = self
             .particle_links
             .sample(entities, &self.pawn_handles, |index| {
@@ -363,6 +388,7 @@ impl Visitor for MatchVisitor {
             && projectiles.is_empty()
             && world_effects.is_empty()
             && particles.is_empty()
+            && native_particles.is_empty()
             && links.is_empty()
             && pickups.is_empty()
             && urns.is_empty()
@@ -381,6 +407,7 @@ impl Visitor for MatchVisitor {
             projectiles,
             links,
             particles,
+            native_particles,
             world_effects,
             pickups,
             urns,

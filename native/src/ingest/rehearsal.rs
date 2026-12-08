@@ -304,6 +304,7 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
             projectiles: Vec::new(),
             links: Vec::new(),
             particles: Vec::new(),
+            native_particles: Vec::new(),
             world_effects: Vec::new(),
             pickups: Vec::new(),
             urns: Vec::new(),

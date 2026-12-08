@@ -29,14 +29,54 @@ pub(super) struct ParticleMessage {
     pub(super) destroy: Option<Destroy>,
     #[prost(message, optional, tag = "6")]
     pub(super) destroy_involving: Option<DestroyInvolving>,
+    #[prost(message, optional, tag = "7")]
+    pub(super) update_pos: Option<UpdatePos>,
+    #[prost(message, optional, tag = "10")]
+    pub(super) update_fallback: Option<UpdatePos>,
+    #[prost(message, optional, tag = "11")]
+    pub(super) update_offset: Option<UpdateOffset>,
     #[prost(message, optional, tag = "12")]
     pub(super) bind: Option<Bind>,
     #[prost(message, optional, tag = "14")]
     pub(super) visibility: Option<DrawState>,
+    #[prost(message, optional, tag = "17")]
+    pub(super) update_entity_pos: Option<UpdateEntityPos>,
+    #[prost(message, optional, tag = "25")]
+    pub(super) tint_and_desat: Option<TintAndDesat>,
     #[prost(message, optional, tag = "26")]
     pub(super) destroy_named: Option<DestroyNamed>,
     #[prost(message, optional, tag = "30")]
     pub(super) transform: Option<ControlPointTransform>,
+}
+
+#[derive(prost::Message)]
+pub(super) struct UpdatePos {
+    #[prost(int32, tag = "1")]
+    pub(super) point: i32,
+    #[prost(message, optional, tag = "2")]
+    pub(super) position: Option<CMsgVector>,
+}
+
+#[derive(prost::Message)]
+pub(super) struct UpdateOffset {
+    #[prost(int32, tag = "1")]
+    pub(super) point: i32,
+    #[prost(message, optional, tag = "2")]
+    pub(super) origin_offset: Option<CMsgVector>,
+}
+
+#[derive(prost::Message)]
+pub(super) struct UpdateEntityPos {
+    #[prost(uint32, optional, tag = "1")]
+    pub(super) handle: Option<u32>,
+    #[prost(message, optional, tag = "2")]
+    pub(super) position: Option<CMsgVector>,
+}
+
+#[derive(prost::Message)]
+pub(super) struct TintAndDesat {
+    #[prost(fixed32, optional, tag = "1")]
+    pub(super) tint: Option<u32>,
 }
 
 #[derive(prost::Message)]
@@ -59,6 +99,8 @@ pub(super) struct Bind {
     pub(super) attach_type: Option<i32>,
     #[prost(message, optional, tag = "5")]
     pub(super) fallback: Option<CMsgVector>,
+    #[prost(message, optional, tag = "7")]
+    pub(super) offset_position: Option<CMsgVector>,
 }
 
 #[derive(prost::Message)]

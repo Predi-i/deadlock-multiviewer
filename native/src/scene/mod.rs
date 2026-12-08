@@ -45,6 +45,7 @@ pub(crate) fn register(app: &mut App) {
     hero_bounds::register(app);
     essence_bomb::register(app);
     particles::register(app);
+    crate::particles::register(app);
     pickup_visuals::register(app);
     carried_souls::register(app);
     pickups::register(app);

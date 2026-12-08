@@ -229,6 +229,7 @@ fn update_pickups(
     mut commands: Commands,
     time: Res<Time>,
     director: Res<Director>,
+    native_engine: Option<Res<crate::particles::NativeParticleEngine>>,
     catalog: Option<Res<PickupCatalog>>,
     common: Option<Res<PickupCommonArt>>,
     mats: Option<Res<PickupVisualMaterials>>,
@@ -243,6 +244,7 @@ fn update_pickups(
     let (Some(catalog), Some(common), Some(mats)) = (catalog, common, mats) else {
         return;
     };
+    let native_orbs = native_engine.is_some_and(|e| e.is_available());
     let timeline = &director.timeline;
     let next = timeline.next_frame();
     let blend = timeline.blend();
@@ -253,6 +255,14 @@ fn update_pickups(
     }
 
     for pickup in &timeline.pickups {
+        if native_orbs
+            && matches!(
+                pickup.kind,
+                PickupVisualKind::SoulOrb { .. } | PickupVisualKind::AssignedSoulOrb
+            )
+        {
+            continue;
+        }
         let tag = VariantTag::from_kind(pickup.kind, pickup.team);
         let needs_spawn = pool
             .items

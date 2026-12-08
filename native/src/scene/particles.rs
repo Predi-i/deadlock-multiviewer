@@ -148,6 +148,7 @@ fn prepare(
 fn update(
     mut commands: Commands,
     director: Res<Director>,
+    native_engine: Option<Res<crate::particles::NativeParticleEngine>>,
     pools: Option<ResMut<Pools>>,
     mut appearances: Query<
         (
@@ -158,6 +159,9 @@ fn update(
         With<ImportedParticle>,
     >,
 ) {
+    if native_engine.is_some_and(|e| e.is_available()) {
+        return;
+    }
     let Some(mut pools) = pools else { return };
     let clock = director.timeline.clock;
     for cue in &director.timeline.particles {
