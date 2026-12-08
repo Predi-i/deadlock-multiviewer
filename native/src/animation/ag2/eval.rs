@@ -336,22 +336,30 @@ fn eval_model_space_blend(
     let mut ms_b = Vec::with_capacity(n);
     a.to_model_space(skeleton, &mut ms_a);
     b.to_model_space(skeleton, &mut ms_b);
-    let mut ms_out = Vec::with_capacity(n);
+    let mut ms_rot = Vec::with_capacity(n);
+    let mut weights = Vec::with_capacity(n);
     for i in 0..n {
         let w = match mask {
             Some(m) => (weight * m[i]).clamp(0.0, 1.0),
             None => weight,
         };
-        ms_out.push(blend_transform(ms_a[i], ms_b[i], w));
+        weights.push(w);
+        ms_rot.push(slerp_shortest(ms_a[i].rot, ms_b[i].rot, w).normalize());
     }
     let mut local = Vec::with_capacity(n);
     for i in 0..n {
+        let w = weights[i];
         let p = skeleton.parent_indices[i];
-        if p >= 0 && (p as usize) < i {
-            local.push(ms_out[p as usize].inverse().mul(ms_out[i]));
+        let rot = if p >= 0 && (p as usize) < i {
+            (ms_rot[p as usize].conjugate() * ms_rot[i]).normalize()
         } else {
-            local.push(ms_out[i]);
-        }
+            ms_rot[i]
+        };
+        // Keep bone translations and scales in local space so masked upper-body overlays
+        // (e.g. walking + reloading) never detach the torso from the pelvis.
+        let pos = a.transforms[i].pos.lerp(b.transforms[i].pos, w);
+        let scale = a.transforms[i].scale + (b.transforms[i].scale - a.transforms[i].scale) * w;
+        local.push(SourceTransform { pos, scale, rot });
     }
     Ag2Pose {
         transforms: local,
@@ -617,13 +625,22 @@ pub(crate) fn evaluate_tasks(
                 }
                 src
             }
-            PoseTaskKind::Blend { weight, mask } | PoseTaskKind::OverlayBlend { weight, mask } => {
+            PoseTaskKind::Blend { weight, mask } => {
                 let a = results.get(task.dep(0))?;
                 let b = results.get(task.dep(1))?;
                 let eval_mask = mask
                     .as_deref()
                     .and_then(|ops| evaluate_bone_mask(ops, skeleton));
                 eval_local_blend(a, b, *weight, eval_mask.as_deref())
+            }
+            PoseTaskKind::OverlayBlend { weight, mask }
+            | PoseTaskKind::ModelSpaceBlend { weight, mask } => {
+                let a = results.get(task.dep(0))?;
+                let b = results.get(task.dep(1))?;
+                let eval_mask = mask
+                    .as_deref()
+                    .and_then(|ops| evaluate_bone_mask(ops, skeleton));
+                eval_model_space_blend(a, b, *weight, eval_mask.as_deref(), skeleton)
             }
             PoseTaskKind::AdditiveBlend { weight, mask } => {
                 let base = results.get(task.dep(0))?;
@@ -632,14 +649,6 @@ pub(crate) fn evaluate_tasks(
                     .as_deref()
                     .and_then(|ops| evaluate_bone_mask(ops, skeleton));
                 eval_additive_blend(base, add, *weight, eval_mask.as_deref())
-            }
-            PoseTaskKind::ModelSpaceBlend { weight, mask } => {
-                let a = results.get(task.dep(0))?;
-                let b = results.get(task.dep(1))?;
-                let eval_mask = mask
-                    .as_deref()
-                    .and_then(|ops| evaluate_bone_mask(ops, skeleton));
-                eval_model_space_blend(a, b, *weight, eval_mask.as_deref(), skeleton)
             }
             PoseTaskKind::FollowBone {
                 bone_idx,
