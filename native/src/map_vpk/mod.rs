@@ -21,7 +21,7 @@ use std::{
 };
 use ziplines::ZiplineRoute;
 
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MapCacheFingerprint {

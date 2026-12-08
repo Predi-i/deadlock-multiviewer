@@ -84,13 +84,13 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let sky_fill = mix(vec3<f32>(0.045, 0.058, 0.095), vec3<f32>(0.135, 0.165, 0.235), hemi);
     var illumination: vec3<f32>;
     if in.surface.w != 0u {
-        illumination = vec3<f32>(1.45);
+        illumination = vec3<f32>(1.15);
     } else if in.surface.z != 0u {
-        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * (4200.0 * view.exposure), vec3<f32>(14.0));
-        let sculpt = mix(0.84, 1.14, sun * 0.55 + hemi * 0.45);
-        illumination = irradiance * 0.85 * sculpt + sky_fill * 0.16;
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * (3100.0 * view.exposure), vec3<f32>(8.0));
+        let sculpt = mix(0.88, 1.10, sun * 0.50 + hemi * 0.50);
+        illumination = irradiance * 0.85 * sculpt + sky_fill * 0.14;
     } else {
-        illumination = sky_fill * 0.90 + vec3<f32>(0.42, 0.34, 0.28) * sun;
+        illumination = sky_fill * 0.72 + vec3<f32>(0.24, 0.20, 0.17) * sun;
     }
     let linear = source.rgb * illumination;
     let view_vec = in.world_position - view.world_position;

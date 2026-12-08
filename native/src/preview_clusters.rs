@@ -59,7 +59,7 @@ use std::{
 };
 
 const CLUSTERS_SHADER: Handle<Shader> = uuid_handle!("8e5d0c91-52f8-4f66-a3d3-907aa4530001");
-pub(crate) const LOD1_DIST_SQ: f32 = 16.0 * 16.0;
+pub(crate) const LOD1_DIST_SQ: f32 = 64.0 * 64.0;
 
 pub(crate) struct PreviewClustersPlugin;
 
@@ -339,7 +339,7 @@ impl SpecializedRenderPipeline for ClusterPipeline {
                 stencil: default(),
                 bias: DepthBiasState {
                     constant: key.depth_bias,
-                    slope_scale: 0.0,
+                    slope_scale: if key.depth_bias > 0 { 1.5 } else { 0.0 },
                     clamp: 0.0,
                 },
             }),
@@ -414,12 +414,25 @@ pub(crate) fn compute_pvs_words(
     cam_forward: Vec3,
     pvs_words: &mut [u32; 128],
 ) -> bool {
-    cull.vis
-        .fill_pvs_words(scene_to_source(cam_pos.to_array()), pvs_words)
-        || cull.vis.fill_pvs_words(
-            scene_to_source((cam_pos + cam_forward * 0.5).to_array()),
-            pvs_words,
-        )
+    let probes = [
+        cam_pos,
+        cam_pos + cam_forward * 1.2,
+        cam_pos - cam_forward * 0.6,
+        cam_pos + Vec3::Y * 0.8,
+        cam_pos - Vec3::Y * 0.5,
+    ];
+    pvs_words.fill(0);
+    let mut tmp = [0u32; 128];
+    for p in probes {
+        if !cull.vis.fill_pvs_words(scene_to_source(p.to_array()), &mut tmp) {
+            // Open/sky/boundary voxel (e.g. high on zipline): fall back to frustum + distance culling so nothing disappears.
+            return false;
+        }
+        for (dst, &src) in pvs_words.iter_mut().zip(tmp.iter()) {
+            *dst |= src;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

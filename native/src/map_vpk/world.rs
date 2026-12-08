@@ -900,13 +900,20 @@ fn simplify_cluster_lod1_fast(vertices: &[ClusterVertex], tris: &[u32]) -> Optio
             });
             local_idx.push(li);
         }
-        let target = (tri_count * 25 / 100).max(12) * 3;
+        let target = (tri_count * 50 / 100).max(24) * 3;
         let Ok(adapter) = meshopt::VertexDataAdapter::new(&local_pos, 12, 0) else {
             out.extend_from_slice(&group_tris);
             continue;
         };
-        let simplified = meshopt::simplify_sloppy(&local_idx, &adapter, target, 0.12, None);
-        if simplified.len() >= 3 && simplified.len() <= group_tris.len() * 80 / 100 {
+        let simplified = meshopt::simplify(
+            &local_idx,
+            &adapter,
+            target,
+            0.025,
+            meshopt::SimplifyOptions::LockBorder,
+            None,
+        );
+        if simplified.len() >= 3 && simplified.len() <= group_tris.len() * 85 / 100 {
             out.extend(simplified.into_iter().map(|li| rev[li as usize]));
             any_simplified = true;
         } else {
@@ -1280,9 +1287,17 @@ pub(crate) fn build_world_clusters(
             ) {
                 continue;
             }
-            // Skip explicitly disabled/nodraw brushes.
+            // Skip explicitly disabled/nodraw brushes and invisible blocker/trigger brushes.
             if vals.get("StartDisabled").and_then(KvValue::as_bool) == Some(true)
                 || vals.get("renderamt").and_then(KvValue::as_i64) == Some(0)
+            {
+                continue;
+            }
+            let targetname = kv_str(vals, "targetname").unwrap_or("").to_ascii_lowercase();
+            if targetname.contains("blocker")
+                || targetname.contains("trigger")
+                || targetname.contains("clip")
+                || targetname.contains("nodraw")
             {
                 continue;
             }
@@ -1290,6 +1305,10 @@ pub(crate) fn build_world_clusters(
                 continue;
             };
             if !model_ref.ends_with(".vmdl") {
+                continue;
+            }
+            let model_lower = model_ref.to_ascii_lowercase();
+            if model_lower.contains("blocker") || model_lower.contains("trigger") {
                 continue;
             }
             let norm = normalize_resource_path(model_ref);

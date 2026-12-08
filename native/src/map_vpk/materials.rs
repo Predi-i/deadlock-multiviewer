@@ -58,7 +58,7 @@ impl TextureArrayData {
         img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
             address_mode_u: ImageAddressMode::Repeat,
             address_mode_v: ImageAddressMode::Repeat,
-            anisotropy_clamp: 1,
+            anisotropy_clamp: 8,
             ..ImageSamplerDescriptor::linear()
         });
         img
@@ -565,7 +565,11 @@ impl MaterialAtlasBuilder {
             .and_then(KvValue::as_string)
             .unwrap_or("")
             .to_ascii_lowercase();
-        if shader == "tools_solid.vfx" || shader == "tools_generic.vfx" || shader == "sky.vfx" {
+        if shader == "tools_solid.vfx"
+            || shader == "tools_generic.vfx"
+            || shader == "sky.vfx"
+            || shader == "cosmic_veil.vfx"
+        {
             return ResolvedMaterial {
                 skip: true,
                 ..fallback

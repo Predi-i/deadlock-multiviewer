@@ -654,7 +654,7 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
                 stencil: default(),
                 bias: bevy::render::render_resource::DepthBiasState {
                     constant: key.depth_bias,
-                    slope_scale: 0.0,
+                    slope_scale: if key.depth_bias > 0 { 1.5 } else { 0.0 },
                     clamp: 0.0,
                 },
             }),
