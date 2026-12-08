@@ -234,7 +234,7 @@ impl Ag2Archive {
                 self.load_raw_graph(path)
                     .ok()
                     .and_then(|g| g.skeleton)
-                    .is_some_and(|skel| self.vpk.extract_entry(&compiled_path(&skel)).is_ok())
+                    .is_some_and(|skel| self.vpk.extract_entry(&crate::vpk::compiled_path(&skel)).is_ok())
             })
             .map(|(&id, path)| (id, path.clone()))
             .collect();
