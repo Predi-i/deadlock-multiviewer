@@ -53,7 +53,7 @@ impl Director {
             active_match: None,
             active_relay: None,
             focus: false,
-            preview_distance: 120.,
+            preview_distance: 95.,
             status: replay_error.map_or_else(String::new, |error| {
                 format!("Could not open replay: {error}")
             }),

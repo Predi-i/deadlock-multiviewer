@@ -34,7 +34,7 @@ impl Options {
         let mut screenshot = None;
         let mut capture_tick = None;
         let mut replay_file = None;
-        let mut preview_distance = 120.;
+        let mut preview_distance = 95.;
         let mut uncapped = false;
         let mut focus_slot = None;
         let mut seconds = 18.;
