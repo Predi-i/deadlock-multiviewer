@@ -19,7 +19,6 @@ use super::{
 };
 use crate::{
     TICKS_PER_SECOND,
-    cameras::GridExperiment,
     director::{self, Director},
     match_state::{particles::ControlPointSample, pickups::PickupVisualKind},
     source2_resource::resource_id,
@@ -478,7 +477,6 @@ struct PendingModelDraw {
 fn update_native_particles(
     mut commands: Commands,
     director: Res<Director>,
-    experiment: Res<GridExperiment>,
     mut engine: ResMut<NativeParticleEngine>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<S2ParticleMaterial>>,
@@ -499,21 +497,6 @@ fn update_native_particles(
     >,
 ) {
     if !engine.is_available() {
-        return;
-    }
-
-    let hide_all = experiment.no_effects && !director.focus;
-    if hide_all {
-        for slot in engine.batches.values() {
-            if let Ok((mut vis, _)) = batch_query.get_mut(slot.entity) {
-                vis.set_if_neq(Visibility::Hidden);
-            }
-        }
-        for &e in &engine.model_pool {
-            if let Ok((_, mut vis, _, _)) = model_query.get_mut(e) {
-                vis.set_if_neq(Visibility::Hidden);
-            }
-        }
         return;
     }
 

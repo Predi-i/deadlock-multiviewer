@@ -2,7 +2,6 @@ use super::{
     Message, send,
     source2::{FrameSink, MatchVisitor},
 };
-use crate::content::particle_programs::FeedPlans;
 use anyhow::{Context as _, Result, ensure};
 use haste::{
     broadcast::{BroadcastHttp, BroadcastHttpClientError},
@@ -102,7 +101,6 @@ pub fn run_live(
     relay: Option<Relay>,
     tx: SyncSender<Message>,
     stop: Arc<AtomicBool>,
-    plans: FeedPlans,
 ) -> Result<()> {
     let relay = match relay {
         Some(relay) => relay,
@@ -156,13 +154,10 @@ pub fn run_live(
             ) {
                 return Ok(());
             }
-            let visitor = MatchVisitor::new(
-                FrameSink::Channel {
-                    tx,
-                    stop: stop.clone(),
-                },
-                plans,
-            );
+            let visitor = MatchVisitor::new(FrameSink::Channel {
+                tx,
+                stop: stop.clone(),
+            });
             let mut parser = Parser::from_stream_with_visitor(stream, visitor)
                 .context("Could not initialize the SourceTV decoder.")?;
             while !stop.load(Ordering::Relaxed) {

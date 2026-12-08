@@ -26,6 +26,3 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 codegen-units = 1
 lto = "thin"
 strip = "debuginfo"
-
-[patch.crates-io]
-bevy_pbr = { path = "vendor/bevy_pbr" }

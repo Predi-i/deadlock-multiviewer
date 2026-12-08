@@ -1,6 +1,6 @@
 use super::animation::{AbilityPlayback, AnimationPlayback};
 use super::links::EffectLink;
-use super::particles::{NativeParticleInstance, ParticleCue};
+use super::particles::NativeParticleInstance;
 use super::pickups::{UrnItem, UrnReturnAltar, WorldPickup};
 use super::projectiles::Projectile;
 use super::rift::RiftState;
@@ -29,7 +29,6 @@ pub(crate) struct Timeline {
     pub(crate) objectives: Vec<Objective>,
     pub(super) projectiles: Vec<Projectile>,
     pub(super) links: Vec<EffectLink>,
-    pub(crate) particles: Vec<ParticleCue>,
     pub(crate) native_particles: Vec<NativeParticleInstance>,
     pub(crate) world_effects: Vec<WorldEffect>,
     pub(crate) pickups: Vec<WorldPickup>,
@@ -58,7 +57,6 @@ impl Timeline {
             objectives: Vec::new(),
             projectiles: Vec::new(),
             links: Vec::new(),
-            particles: Vec::new(),
             native_particles: Vec::new(),
             world_effects: Vec::new(),
             pickups: Vec::new(),
@@ -85,7 +83,6 @@ impl Timeline {
         self.objectives.clear();
         self.projectiles.clear();
         self.links.clear();
-        self.particles.clear();
         self.native_particles.clear();
         self.world_effects.clear();
         self.pickups.clear();
@@ -123,7 +120,7 @@ impl Timeline {
 
     pub(crate) fn upcoming_particles(&self) -> impl Iterator<Item = u64> + '_ {
         self.upcoming_frames()
-            .flat_map(|frame| frame.particles.iter().map(|cue| cue.resource))
+            .flat_map(|frame| frame.native_particles.iter().map(|p| p.resource))
     }
 
     pub(super) fn upcoming_frames(&self) -> impl Iterator<Item = &Frame> + '_ {
@@ -363,7 +360,6 @@ impl Timeline {
         self.objectives.clone_from(&frame.objectives);
         self.projectiles.clone_from(&frame.projectiles);
         self.links.clone_from(&frame.links);
-        self.particles.clone_from(&frame.particles);
         self.native_particles.clone_from(&frame.native_particles);
         self.world_effects.clone_from(&frame.world_effects);
         self.pickups.clone_from(&frame.pickups);

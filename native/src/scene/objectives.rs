@@ -295,12 +295,11 @@ pub(crate) fn update_objectives(
     mut unit_mats: Query<&mut MeshMaterial3d<GridUnitMaterial>>,
     children: Query<&Children>,
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
-    experiment: Res<crate::cameras::GridExperiment>,
     obj_assets: ObjectiveAssets,
 ) {
     let ObjectiveAssets {
-        nodes,
-        gltf_meshes: meshes,
+        nodes: _,
+        gltf_meshes: _,
         materials,
         scenes,
         clips,
@@ -540,18 +539,7 @@ pub(crate) fn update_objectives(
                 }
 
                 if !model_ready {
-                let rigid = if experiment.rigid_props
-                    && path.ends_with("-grid.glb")
-                    && obj.kind == ObjectiveKind::Breakable
-                {
-                    state
-                        .rigid_models
-                        .entry(model_asset.id())
-                        .or_insert_with(|| rigid_model(gltf, &nodes, &meshes, &materials))
-                        .as_ref()
-                } else {
-                    None
-                };
+                let rigid: Option<&RigidModel> = None;
                 if let Some(rigid) = rigid {
                     pose = pose.mul_transform(rigid.local);
                 }

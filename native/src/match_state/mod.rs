@@ -152,7 +152,6 @@ pub struct Frame {
     pub objectives: Vec<Objective>,
     pub(crate) projectiles: Vec<projectiles::Projectile>,
     pub(crate) links: Vec<links::EffectLink>,
-    pub(crate) particles: Vec<particles::ParticleCue>,
     pub(crate) native_particles: Vec<particles::NativeParticleInstance>,
     pub(crate) world_effects: Vec<world_effects::WorldEffect>,
     pub(crate) pickups: Vec<pickups::WorldPickup>,

@@ -1,33 +1,12 @@
 use super::*;
 use crate::{
-    director::ViewRate,
     ingest::replay_frames,
     match_state::{Frame, Player},
 };
 use std::{path::Path, time::Duration};
 
-#[test]
-fn fixed_grid_views_select_evenly_spaced_slots() {
-    for views in [1, 3, 6, 12] {
-        let experiment = GridExperiment {
-            views: Some(views),
-            ..default()
-        };
-        let slots: Vec<_> = (0..SLOT_COUNT)
-            .filter(|&slot| experiment.includes_slot(slot))
-            .collect();
-        assert_eq!(
-            slots,
-            (0..SLOT_COUNT)
-                .step_by(SLOT_COUNT / views)
-                .collect::<Vec<_>>()
-        );
-    }
-}
-
 fn camera_app(assets: &Path) -> App {
-    let mut director = Director::new(assets.to_owned(), Vec::new(), None);
-    director.view_rate = ViewRate::Full;
+    let director = Director::new(assets.to_owned(), Vec::new(), None);
     let mut time = Time::<Real>::default();
     time.advance_by(Duration::from_secs_f64(1. / crate::TICKS_PER_SECOND));
     let mut app = App::new();
@@ -39,7 +18,6 @@ fn camera_app(assets: &Path) -> App {
         ))
         .init_resource::<crate::ziplines::Tracks>()
         .init_resource::<CameraRigs>()
-        .init_resource::<CameraBudget>()
         .add_systems(Update, update_cameras);
     for slot in (0..SLOT_COUNT).map(Some).chain([None]) {
         app.world_mut().spawn((

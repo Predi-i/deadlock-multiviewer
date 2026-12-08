@@ -43,7 +43,6 @@ pub(crate) struct SceneWarmup {
     ready_modes: [bool; 2],
     mode: usize,
     requested: bool,
-    legacy: bool,
     launched_at: Instant,
     capture_stats: bool,
     initial_ready: bool,
@@ -58,7 +57,7 @@ pub(crate) struct SceneWarmup {
 
 impl SceneWarmup {
     pub(crate) fn hold_initial_rehearsal(&self) -> bool {
-        !self.legacy && !self.initial_ready
+        !self.initial_ready
     }
 
     pub(crate) fn show_preview(&self, director: &Director) -> bool {
@@ -66,14 +65,14 @@ impl SceneWarmup {
     }
 
     pub(crate) fn capture_ready(&self, director: &Director) -> bool {
-        self.legacy || director.visual_audit || self.ready_modes[usize::from(director.focus)]
+        self.ready_modes[usize::from(director.focus)]
     }
 
     pub(crate) fn report(&self) -> serde_json::Value {
         let mut frames = self.frames.clone();
         frames.sort_by(f32::total_cmp);
         serde_json::json!({
-            "legacy": self.legacy, "firstUpdateSeconds": self.main_at,
+            "firstUpdateSeconds": self.main_at,
             "mapAssetsSeconds": self.map_at, "gpuRequestSeconds": self.request_at,
             "gpuReadySeconds": self.gpu_at, "timedOutSeconds": self.timeout_at,
             "samples": frames.len(), "p95FrameMs": frames.get(frames.len() * 95 / 100),
@@ -84,7 +83,7 @@ impl SceneWarmup {
     }
 }
 
-pub(crate) fn register(app: &mut App, launched_at: Instant, legacy: bool, capture_stats: bool) {
+pub(crate) fn register(app: &mut App, launched_at: Instant, capture_stats: bool) {
     let render = RenderWarmup::default();
     app.sub_app_mut(RenderApp)
         .insert_resource(render.clone())
@@ -94,15 +93,12 @@ pub(crate) fn register(app: &mut App, launched_at: Instant, legacy: bool, captur
                 .in_set(RenderSystems::Render)
                 .after(bevy::render::renderer::render_system),
         );
-    if !legacy {
-        app.insert_resource(RenderAssetBytesPerFrame::new(UPLOAD_BYTES));
-    }
+    app.insert_resource(RenderAssetBytesPerFrame::new(UPLOAD_BYTES));
     app.insert_resource(SceneWarmup {
         render,
         ready_modes: [false; 2],
         mode: 0,
         requested: false,
-        legacy,
         launched_at,
         capture_stats,
         initial_ready: false,
@@ -141,7 +137,7 @@ pub(crate) fn progress(
     if state.ready_modes[mode] {
         return;
     }
-    if map.failed() || director.visual_audit {
+    if map.failed() {
         state.initial_ready = true;
         state.ready_modes[mode] = true;
         return;

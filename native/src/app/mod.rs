@@ -2,7 +2,7 @@ mod options;
 
 use crate::{
     animation, camera_clip, cameras, diagnostics,
-    director::{Director, ViewRate, read_feed},
+    director::{Director, read_feed},
     ingest, map_vpk, operator,
     scene::{self, actors, effects, map, objectives},
 };
@@ -24,23 +24,11 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         screenshot,
         capture_tick,
         replay_file,
-        visual_audit,
-        no_imported_particles,
-        legacy_startup,
         preview_distance,
-        preview_atlas,
         uncapped,
         focus_slot,
-        view_rate,
         seconds,
-        grid_experiment,
-        render_profile,
     } = options::Options::parse()?;
-    let preview_atlas = preview_atlas.unwrap_or(true);
-    anyhow::ensure!(
-        !visual_audit || replay_file.is_some(),
-        "Visual audit requires a replay file"
-    );
     let default_replay = {
         let broadcast = assets.join("demo/broadcast.bin");
         if broadcast.is_file() {
@@ -58,22 +46,9 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
                 .then_some(default_replay)
         })
     };
-    let catalog = if no_imported_particles {
-        Default::default()
-    } else {
-        crate::content::particle_programs::Catalog::load(&assets).unwrap_or_else(|error| {
-            eprintln!("Particle package: {error:#}");
-            Default::default()
-        })
-    };
-    if let Some(path) = std::env::var_os("DEADLOCK_PARTICLE_MANIFEST")
-        && let Err(error) = catalog.write_report(std::path::Path::new(&path))
-    {
-        eprintln!("Particle manifest: {error:#}");
-    }
     let (replay, replay_error) = replay_path.map_or_else(
         || (Vec::new(), None),
-        |path| match ingest::replay_with_particles(&path, catalog.plans()) {
+        |path| match ingest::replay_frames(&path) {
             Ok(frames) => (frames, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         },
@@ -106,17 +81,9 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     }));
     let hero_stances = animation::HeroStances::load(&assets);
     let mut director = Director::new(assets.clone(), replay, replay_error);
-    director.particle_catalog = catalog;
     director.capture_tick = capture_tick;
-    director.view_rate = view_rate.unwrap_or(if preview_atlas {
-        ViewRate::Full
-    } else {
-        ViewRate::Balanced
-    });
     director.focus = focus_slot.is_some();
-    director.visual_audit = visual_audit;
     director.preview_distance = preview_distance;
-    director.preview_atlas = preview_atlas;
     director.selected = focus_slot.unwrap_or(0);
     if let Some(relay) = relay {
         director.open_relay(relay);
@@ -126,7 +93,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
 
     let mut window = Window {
         title: crate::APP_NAME.into(),
-        present_mode: if uncapped || preview_atlas {
+        present_mode: if uncapped {
             PresentMode::AutoNoVsync
         } else {
             PresentMode::Fifo
@@ -164,7 +131,6 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     .insert_resource(camera_clip)
     .insert_resource(pending_map)
     .insert_resource(hero_stances)
-    .insert_resource(grid_experiment)
     .insert_resource(director)
     .add_systems(
         Update,
@@ -179,19 +145,12 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
             .chain(),
     );
     scene::register(&mut app);
-    scene::warmup::register(&mut app, launched_at, legacy_startup, report.is_some());
+    scene::warmup::register(&mut app, launched_at, report.is_some());
     animation::register(&mut app);
     operator::register(&mut app);
     if follow_watch {
         operator::register_watch(&mut app, ingest::watch_log::path()?);
     }
-    diagnostics::register(
-        &mut app,
-        report,
-        screenshot,
-        capture_tick,
-        seconds,
-        render_profile,
-    );
+    diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);
     Ok(app.run())
 }

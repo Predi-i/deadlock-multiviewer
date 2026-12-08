@@ -1,5 +1,4 @@
 use crate::{
-    cameras::GridExperiment,
     director::Director,
     grid_material::fog_range_for,
     map_vpk::materials::{LightmapData, TextureArrayData},
@@ -197,7 +196,6 @@ fn extract_preview_clusters(
     main: Extract<Option<Res<PreviewClustersMain>>>,
     grid_atlas: Extract<Option<Res<crate::cameras::GridAtlasTarget>>>,
     director: Extract<Res<Director>>,
-    experiment: Extract<Res<GridExperiment>>,
     map: Extract<Res<MidtownReady>>,
     batch_q: Extract<Query<(RenderEntity, Entity, &ClusterBatchEntity)>>,
 ) {
@@ -211,9 +209,8 @@ fn extract_preview_clusters(
     if state.upload.is_none() {
         state.upload = Some(Arc::clone(&main.upload));
     }
-    let use_grid_atlas =
-        grid_atlas.is_some() && !director.focus && director.preview_atlas && !director.visual_audit;
-    state.active = !use_grid_atlas && !director.visual_audit && !experiment.no_map && map.ready();
+    let use_grid_atlas = grid_atlas.is_some() && !director.focus;
+    state.active = !use_grid_atlas && map.ready();
     state.focus = director.focus;
     let dist = if director.focus {
         180.0

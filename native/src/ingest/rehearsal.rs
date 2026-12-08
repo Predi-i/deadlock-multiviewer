@@ -2,7 +2,6 @@ use super::{
     is_ultimate_name,
     source2::{FrameSink, MatchVisitor, entities::entity_index},
 };
-use crate::content::particle_programs::FeedPlans;
 use crate::match_state::{Effect, EffectKind, Frame, Player, PlayerFlags, ShotDetails};
 use anyhow::{Context as _, Result, bail};
 use haste::{broadcast::BroadcastFile, parser::Parser};
@@ -84,13 +83,13 @@ fn json_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     Ok(records)
 }
 
-fn replay_broadcast_bin(bin_path: &Path, plans: FeedPlans) -> Result<Vec<Frame>> {
+fn replay_broadcast_bin(bin_path: &Path) -> Result<Vec<Frame>> {
     let reader = BufReader::new(
         File::open(bin_path).with_context(|| format!("Opening {}", bin_path.display()))?,
     );
     let stream = BroadcastFile::start_reading(reader);
     let collected = Arc::new(Mutex::new(Vec::new()));
-    let visitor = MatchVisitor::new(FrameSink::Collect(Arc::clone(&collected)), plans);
+    let visitor = MatchVisitor::new(FrameSink::Collect(Arc::clone(&collected)));
     let mut parser = Parser::from_stream_with_visitor(stream, visitor)?;
     parser.run_to_end()?;
     drop(parser);
@@ -107,14 +106,9 @@ fn replay_broadcast_bin(bin_path: &Path, plans: FeedPlans) -> Result<Vec<Frame>>
     Ok(frames)
 }
 
-#[cfg(test)]
 pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
-    replay_with_particles(path, FeedPlans::default())
-}
-
-pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>> {
     if path.extension().is_some_and(|ext| ext == "bin") && path.is_file() {
-        return replay_broadcast_bin(path, plans);
+        return replay_broadcast_bin(path);
     }
     let broadcast_candidate = if path.is_dir() {
         path.join("broadcast.bin")
@@ -126,7 +120,7 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
     if (path.is_dir() || path.file_name().is_some_and(|n| n == "player-poses.ndjson"))
         && broadcast_candidate.is_file()
     {
-        return replay_broadcast_bin(&broadcast_candidate, plans);
+        return replay_broadcast_bin(&broadcast_candidate);
     }
     let path = if path.is_dir() {
         path.join("player-poses.ndjson")
@@ -303,7 +297,6 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
             objectives: Vec::new(),
             projectiles: Vec::new(),
             links: Vec::new(),
-            particles: Vec::new(),
             native_particles: Vec::new(),
             world_effects: Vec::new(),
             pickups: Vec::new(),
@@ -317,129 +310,6 @@ pub fn replay_with_particles(path: &Path, plans: FeedPlans) -> Result<Vec<Frame>
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn abrams_muzzle_keeps_authored_shot_layers_without_an_unmasked_noise_card() {
-        use crate::{
-            content::particle_programs::{Catalog, PACK},
-            match_state::particles::Placement,
-            source2_resource::resource_id,
-        };
-        use std::path::Path;
-
-        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        let replay = assets.join("demo/broadcast.bin");
-        if !replay.is_file() || !assets.join(PACK).join("catalog.json").is_file() {
-            return;
-        }
-        let catalog = Catalog::load(&assets).unwrap();
-        let muzzle = resource_id("particles/weapon_fx/bull/bull_muzzle_flash.vpcf");
-        let program = catalog.program(muzzle).unwrap();
-        let layers = &program.layers;
-        for texture in ["/sparks/", "/smoke1/", "/glows/"] {
-            assert!(layers.iter().any(|layer| {
-                layer
-                    .textures
-                    .iter()
-                    .flatten()
-                    .any(|path| path.contains(texture))
-            }));
-        }
-        assert!(layers.iter().all(|layer| {
-            layer
-                .textures
-                .iter()
-                .flatten()
-                .all(|path| !path.contains("noise_voronoi_tiled_trans"))
-        }));
-
-        let frames = super::replay_with_particles(&replay, catalog.plans()).unwrap();
-        let frame = frames.iter().find(|frame| frame.tick == 112344).unwrap();
-        assert!(frame.particles.iter().any(|cue| {
-            cue.resource == muzzle
-                && cue.start_tick == 112343
-                && matches!(cue.placement, Placement::Shot { .. })
-        }));
-    }
-
-    #[test]
-    fn imported_particles_match_recorded_warp_and_npc_shots() {
-        use crate::{
-            content::particle_programs::{FeedTrigger, Plan},
-            match_state::{Source, Timeline, particles::Placement},
-            source2_resource::resource_id,
-        };
-        use std::{collections::BTreeSet, path::Path};
-
-        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        let replay = assets.join("demo/broadcast.bin");
-        if !replay.is_file() {
-            return;
-        }
-        let warp = resource_id("particles/upgrades/warp_stone_travel_beam.vpcf");
-        let trooper = resource_id("particles/weapon_fx/trooper/trooper_muzzle_flash.vpcf");
-        let neutral =
-            resource_id("particles/npc/neutrals/generic_neutral/neutral_muzzle_flash_small.vpcf");
-        let plans = [
-            (
-                warp,
-                Plan {
-                    trigger: FeedTrigger::Rope([0, 1]),
-                    ticks: 64,
-                },
-            ),
-            (
-                trooper,
-                Plan {
-                    trigger: FeedTrigger::GunShot,
-                    ticks: 7,
-                },
-            ),
-            (
-                neutral,
-                Plan {
-                    trigger: FeedTrigger::GunShot,
-                    ticks: 7,
-                },
-            ),
-        ]
-        .into();
-        let frames = super::replay_with_particles(&replay, plans).unwrap();
-        let uses = |resource| {
-            frames
-                .iter()
-                .flat_map(|frame| &frame.particles)
-                .filter(move |cue| cue.resource == resource)
-        };
-        let distinct = |resource| {
-            uses(resource)
-                .map(|cue| (cue.start_tick, cue.index))
-                .collect::<BTreeSet<_>>()
-        };
-        assert_eq!(
-            distinct(warp),
-            BTreeSet::from([(111990, 82562), (112855, 83179)])
-        );
-        assert_eq!(distinct(trooper).len(), 201);
-        assert_eq!(distinct(neutral).len(), 70);
-        assert!(
-            uses(warp)
-                .all(|cue| matches!(cue.placement, Placement::Rope([from, to]) if from != to))
-        );
-        assert!(
-            uses(trooper)
-                .chain(uses(neutral))
-                .all(|cue| matches!(cue.placement, Placement::Shot { .. }))
-        );
-        let mut timeline = Timeline::new(frames);
-        timeline.reset(Source::Demo);
-        for _ in 0..55 {
-            timeline.advance(1. / 64., true);
-        }
-        assert!(timeline.particles.iter().any(|cue| cue.resource == warp));
-        timeline.reset(Source::Demo);
-        assert!(timeline.particles.is_empty());
-    }
-
     use super::*;
 
     #[test]

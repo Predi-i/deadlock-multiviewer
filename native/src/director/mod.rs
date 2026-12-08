@@ -24,7 +24,6 @@ use std::{
 pub(crate) struct Director {
     pub(crate) timeline: Timeline,
     pub(crate) assets: PathBuf,
-    pub(crate) particle_catalog: crate::content::particle_programs::Catalog,
     pub(crate) capture_tick: Option<i32>,
     labels: Labels,
     receiver: Option<Mutex<mpsc::Receiver<Message>>>,
@@ -35,36 +34,8 @@ pub(crate) struct Director {
     pub(crate) active_match: Option<u64>,
     pub(crate) active_relay: Option<ingest::Relay>,
     pub(crate) focus: bool,
-    pub(crate) visual_audit: bool,
     pub(crate) preview_distance: f32,
-    pub(crate) preview_atlas: bool,
-    pub(crate) view_rate: ViewRate,
     pub(crate) status: String,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ViewRate {
-    Balanced,
-    Full,
-    Economy,
-}
-
-impl ViewRate {
-    pub(crate) fn divisor(self) -> usize {
-        match self {
-            Self::Full => 1,
-            Self::Balanced => 2,
-            Self::Economy => 3,
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Full => "Full rate",
-            Self::Balanced => "Balanced",
-            Self::Economy => "Economy",
-        }
-    }
 }
 
 impl Director {
@@ -73,7 +44,6 @@ impl Director {
             timeline: Timeline::new(replay),
             labels: Labels::load(&assets),
             assets,
-            particle_catalog: Default::default(),
             capture_tick: None,
             receiver: None,
             stop: None,
@@ -83,10 +53,7 @@ impl Director {
             active_match: None,
             active_relay: None,
             focus: false,
-            visual_audit: false,
-            preview_distance: 58.,
-            preview_atlas: false,
-            view_rate: ViewRate::Balanced,
+            preview_distance: 120.,
             status: replay_error.map_or_else(String::new, |error| {
                 format!("Could not open replay: {error}")
             }),
@@ -131,10 +98,9 @@ impl Director {
         } else {
             format!("Looking up SourceTV for match {match_id}…")
         };
-        let plans = self.particle_catalog.plans();
         thread::spawn(move || {
             let status =
-                match ingest::run_live(match_id, relay, tx.clone(), Arc::clone(&stop), plans) {
+                match ingest::run_live(match_id, relay, tx.clone(), Arc::clone(&stop)) {
                     Err(error) => {
                         let message = error.to_string();
                         bevy::log::warn!("Match {match_id}: {error:#}");

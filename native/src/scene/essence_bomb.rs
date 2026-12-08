@@ -39,12 +39,7 @@ pub(super) fn spawn(
             Color::srgba_u8(42, 230, 183, 166),
         ),
     ] {
-        if kind == Kind::Explosion
-            && director
-                .particle_catalog
-                .program(recipe::EXPLOSION)
-                .is_some()
-        {
+        if kind == Kind::Explosion {
             continue;
         }
         if !director.assets.join(path).is_file() {

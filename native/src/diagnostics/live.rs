@@ -38,13 +38,7 @@ fn resolve(id: u64) -> Result<()> {
 fn trace(id: u64) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(256);
     let worker = thread::spawn(move || {
-        ingest::run_live(
-            id,
-            None,
-            tx,
-            Arc::new(AtomicBool::new(false)),
-            Default::default(),
-        )
+        ingest::run_live(id, None, tx, Arc::new(AtomicBool::new(false)))
     });
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
     let labels = Labels::load(&assets);

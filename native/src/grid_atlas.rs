@@ -2,7 +2,7 @@ use crate::{
     SLOT_COUNT,
     cameras::{
         ATLAS_COLS, ATLAS_ROWS, ATLAS_TILE_H, ATLAS_TILE_W, AtlasSlotActive, GridAtlasTarget,
-        GridExperiment, Preview,
+        Preview,
     },
     director::Director,
     grid_material::{GridActorMaterial, GridUnitMaterial, fog_range_for},
@@ -229,7 +229,6 @@ fn cull_to_u8(face: Option<Face>) -> u8 {
 type AtlasExtractMeta = (
     Option<Res<'static, GridAtlasTarget>>,
     Res<'static, Director>,
-    Res<'static, GridExperiment>,
     Res<'static, MidtownReady>,
     Option<Res<'static, crate::preview_clusters::PreviewClustersMain>>,
 );
@@ -325,7 +324,7 @@ fn extract_grid_atlas(
     mats: Extract<AtlasExtractMats>,
     queries: Extract<AtlasExtractQueries>,
 ) {
-    let (grid_atlas, director, experiment, map, clusters) = &*meta;
+    let (grid_atlas, director, map, clusters) = &*meta;
     let (actor_mats, unit_mats, std_mats, particle_mats, inv_bindposes) = &*mats;
     let (global_tfs, previews, actors_skinned, actors_static, units, solids, particles) = &*queries;
 
@@ -340,11 +339,7 @@ fn extract_grid_atlas(
         return;
     };
     state.atlas_image_id = atlas_target.image.id();
-    state.active = !director.focus
-        && director.preview_atlas
-        && !director.visual_audit
-        && map.ready()
-        && clusters.is_some();
+    state.active = !director.focus && map.ready() && clusters.is_some();
 
     if !state.active {
         return;
@@ -385,8 +380,7 @@ fn extract_grid_atlas(
     }
 
     state.hero_bones.push(Mat4::IDENTITY);
-    if !experiment.no_actors {
-        for (gt, mesh3d, mat_h, skin, layers, vis, aabb) in actors_skinned {
+    for (gt, mesh3d, mat_h, skin, layers, vis, aabb) in actors_skinned {
             if !vis.get() {
                 continue;
             }
@@ -426,7 +420,6 @@ fn extract_grid_atlas(
                 cull: cull_to_u8(mat.cull_mode),
             });
         }
-    }
 
     for (gt, mesh3d, mat_h, layers, vis, aabb) in actors_static {
         if !vis.get() {
@@ -457,8 +450,7 @@ fn extract_grid_atlas(
         });
     }
 
-    if !experiment.no_objectives {
-        for (gt, mesh3d, mat_h, layers, vis, aabb) in units {
+    for (gt, mesh3d, mat_h, layers, vis, aabb) in units {
             if !vis.get() {
                 continue;
             }
@@ -486,7 +478,6 @@ fn extract_grid_atlas(
                 cull: cull_to_u8(mat.cull_mode),
             });
         }
-    }
 
     for (gt, mesh3d, mat_h, layers, vis, aabb) in solids {
         if !vis.get() {
@@ -523,8 +514,7 @@ fn extract_grid_atlas(
         });
     }
 
-    if !experiment.no_effects {
-        for (gt, mesh3d, mat_h, layers, vis, aabb) in particles {
+    for (gt, mesh3d, mat_h, layers, vis, aabb) in particles {
             if !vis.get() {
                 continue;
             }
@@ -555,7 +545,6 @@ fn extract_grid_atlas(
                 cull: cull_to_u8(base_mat.cull_mode),
             });
         }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

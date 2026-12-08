@@ -8,29 +8,13 @@ pub(crate) fn setup(
     mut search: ResMut<input::Search>,
     assets: Res<AssetServer>,
     mut images: ResMut<Assets<Image>>,
-    experiment: Res<cameras::GridExperiment>,
 ) {
     commands.spawn((
         Camera2d,
         bevy::ui::IsDefaultUiCamera,
         bevy::camera::visibility::RenderLayers::layer(31),
     ));
-    let (tiles, focus) = cameras::spawn(
-        &mut commands,
-        &mut images,
-        director.preview_distance,
-        experiment.indirect,
-    );
-    let atlas_image = if !director.focus && director.preview_atlas && !director.visual_audit {
-        let id = images.iter().find_map(|(id, img)| {
-            (img.texture_descriptor.size.width == cameras::ATLAS_TILE_W * cameras::ATLAS_COLS
-                && img.texture_descriptor.size.height == cameras::ATLAS_TILE_H * cameras::ATLAS_ROWS)
-                .then_some(id)
-        });
-        id.and_then(|id| images.get_strong_handle(id))
-    } else {
-        None
-    };
+    let (atlas, focus) = cameras::spawn(&mut commands, &mut images, director.preview_distance);
     let regular = TextFont::default().with_font(assets.load("fonts/Barlow-Regular.ttf"));
     let semibold = TextFont::default().with_font(assets.load("fonts/Barlow-SemiBold.ttf"));
     if let Some(id) = director.active_match {
@@ -100,7 +84,7 @@ pub(crate) fn setup(
                 ..default()
             })
             .with_children(|banks| {
-                for (team, sources) in tiles.chunks(6).enumerate() {
+                for team in 0..2 {
                     banks
                         .spawn(Node {
                             flex_basis: px(0),
@@ -133,30 +117,23 @@ pub(crate) fn setup(
                                 },
                             ))
                             .with_children(|cells| {
-                                for (i, image) in sources.iter().enumerate() {
+                                for i in 0..6 {
                                     let slot = team * 6 + i;
-                                    let (tile_img, tile_rect) = if let Some(atlas) = &atlas_image {
-                                        let col = (slot as u32 % cameras::ATLAS_COLS) as f32
-                                            * cameras::ATLAS_TILE_W as f32;
-                                        let row = (slot as u32 / cameras::ATLAS_COLS) as f32
-                                            * cameras::ATLAS_TILE_H as f32;
-                                        (
-                                            atlas.clone(),
-                                            Some(Rect::from_corners(
-                                                Vec2::new(col, row),
-                                                Vec2::new(
-                                                    col + cameras::ATLAS_TILE_W as f32,
-                                                    row + cameras::ATLAS_TILE_H as f32,
-                                                ),
-                                            )),
-                                        )
-                                    } else {
-                                        (image.clone(), None)
-                                    };
+                                    let col = (slot as u32 % cameras::ATLAS_COLS) as f32
+                                        * cameras::ATLAS_TILE_W as f32;
+                                    let row = (slot as u32 / cameras::ATLAS_COLS) as f32
+                                        * cameras::ATLAS_TILE_H as f32;
+                                    let tile_rect = Some(Rect::from_corners(
+                                        Vec2::new(col, row),
+                                        Vec2::new(
+                                            col + cameras::ATLAS_TILE_W as f32,
+                                            row + cameras::ATLAS_TILE_H as f32,
+                                        ),
+                                    ));
                                     camera_tile(
                                         cells,
                                         slot,
-                                        tile_img,
+                                        atlas.clone(),
                                         tile_rect,
                                         &semibold,
                                         Node {

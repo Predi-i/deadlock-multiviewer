@@ -63,7 +63,6 @@ impl MidtownReady {
 pub(super) fn spawn(
     commands: &mut Commands,
     images: &mut Assets<Image>,
-    director: &Director,
     pending: Option<PendingMapPayload>,
 ) -> Vec<ZiplineRoute> {
     commands.insert_resource(GlobalAmbientLight {
@@ -82,29 +81,24 @@ pub(super) fn spawn(
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.84, -0.57, 0.)),
     ));
 
-    let mut map = MidtownReady {
-        ready: director.visual_audit,
-        ..default()
-    };
+    let mut map = MidtownReady::default();
     let mut ziplines = Vec::new();
 
     if let Some(payload) = pending {
         ziplines = payload.ziplines;
-        if !director.visual_audit {
-            let (lightmap_handle, page_handles) = crate::preview_clusters::load_clusters_from_vpk(
-                commands,
-                images,
-                payload.clusters,
-                payload.vis,
-                payload.albedo_pages,
-                payload.lightmap,
-            );
-            map.atlas = Some(lightmap_handle);
-            map.preview_textures = page_handles;
-            map.ready = true;
-            commands.spawn((Visibility::Inherited, MapScene));
-        }
-    } else if !director.visual_audit {
+        let (lightmap_handle, page_handles) = crate::preview_clusters::load_clusters_from_vpk(
+            commands,
+            images,
+            payload.clusters,
+            payload.vis,
+            payload.albedo_pages,
+            payload.lightmap,
+        );
+        map.atlas = Some(lightmap_handle);
+        map.preview_textures = page_handles;
+        map.ready = true;
+        commands.spawn((Visibility::Inherited, MapScene));
+    } else {
         map.failed = true;
     }
 

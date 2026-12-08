@@ -21,80 +21,6 @@ mod shoulder;
 #[cfg(test)]
 mod tests;
 
-#[derive(Resource, Default)]
-pub(crate) struct GridExperiment {
-    pub(crate) views: Option<usize>,
-    pub(crate) cull_distant_map: bool,
-    pub(crate) indirect: bool,
-    pub(crate) rigid_props: bool,
-    pub(crate) batched_tracers: bool,
-    pub(crate) no_map: bool,
-    pub(crate) no_objectives: bool,
-    pub(crate) no_actors: bool,
-    pub(crate) no_effects: bool,
-}
-
-impl GridExperiment {
-    pub(crate) fn includes_slot(&self, slot: usize) -> bool {
-        self.views
-            .is_none_or(|views| slot * views % SLOT_COUNT < views)
-    }
-}
-
-#[derive(Resource)]
-pub(crate) struct CameraBudget {
-    next: usize,
-    pub(crate) count: usize,
-    last_rate: usize,
-    elapsed: f32,
-    frames: u32,
-}
-
-impl Default for CameraBudget {
-    fn default() -> Self {
-        Self {
-            next: 0,
-            count: 1,
-            last_rate: 6,
-            elapsed: 0.,
-            frames: 0,
-        }
-    }
-}
-
-impl CameraBudget {
-    fn measure(&mut self, maximum: usize, delta: f32, adapt: bool) {
-        if self.last_rate != maximum {
-            self.count = self.count.min(maximum);
-            self.last_rate = maximum;
-            self.elapsed = 0.;
-            self.frames = 0;
-        }
-        if !adapt {
-            if maximum == SLOT_COUNT {
-                self.count = maximum;
-            }
-            return;
-        }
-        self.elapsed += delta;
-        self.frames += 1;
-        if self.elapsed < 0.9 {
-            return;
-        }
-        let frame_time = self.elapsed / self.frames as f32;
-        self.count = if frame_time > 0.033 {
-            let estimate = (self.count as f32 * 0.027 / frame_time).floor() as usize;
-            estimate.clamp(1, self.count)
-        } else if frame_time < 0.021 {
-            (self.count + 1).min(maximum)
-        } else {
-            self.count
-        };
-        self.elapsed = 0.;
-        self.frames = 0;
-    }
-}
-
 pub(crate) const ATLAS_TILE_W: u32 = 640;
 pub(crate) const ATLAS_TILE_H: u32 = 400;
 pub(crate) const ATLAS_COLS: u32 = 4;
@@ -155,9 +81,7 @@ pub(crate) fn spawn(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     preview_distance: f32,
-    indirect: bool,
-) -> ([Handle<Image>; SLOT_COUNT], Handle<Image>) {
-    commands.insert_resource(CameraBudget::default());
+) -> (Handle<Image>, Handle<Image>) {
     commands.insert_resource(CameraRigs::default());
     let atlas = images.add(Image::new_target_texture(
         ATLAS_TILE_W * ATLAS_COLS,
@@ -165,41 +89,56 @@ pub(crate) fn spawn(
         TextureFormat::Rgba8UnormSrgb,
         None,
     ));
-    commands.insert_resource(GridAtlasTarget { image: atlas });
-    let tiles = std::array::from_fn(|slot| {
-        create_preview(commands, images, Some(slot), preview_distance, indirect)
+    commands.insert_resource(GridAtlasTarget {
+        image: atlas.clone(),
     });
-    let focus = create_preview(commands, images, None, preview_distance, false);
-    (tiles, focus)
+    for slot in 0..SLOT_COUNT {
+        create_grid_slot(commands, slot, preview_distance);
+    }
+    let focus = create_focus_camera(commands, images);
+    (atlas, focus)
 }
 
-fn create_preview(
-    commands: &mut Commands,
-    images: &mut Assets<Image>,
-    slot: Option<usize>,
-    preview_distance: f32,
-    indirect: bool,
-) -> Handle<Image> {
-    let (width, height) = if slot.is_some() {
-        (ATLAS_TILE_W, ATLAS_TILE_H)
-    } else {
-        (1280, 720)
-    };
+fn create_grid_slot(commands: &mut Commands, slot: usize, preview_distance: f32) {
+    let fov_deg: f32 = 67.0;
+    let aspect_ratio = ATLAS_TILE_W as f32 / ATLAS_TILE_H as f32;
+    commands.spawn((
+        Preview { slot: Some(slot) },
+        AtlasSlotActive(false),
+        Camera3d::default(),
+        Camera {
+            order: -1,
+            is_active: false,
+            ..default()
+        },
+        preview_layers(Some(slot), false),
+        Projection::Perspective(PerspectiveProjection {
+            fov: fov_deg.to_radians(),
+            aspect_ratio,
+            near: 0.1,
+            far: preview_distance,
+            ..default()
+        }),
+        Msaa::Off,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        NoIndirectDrawing,
+    ));
+}
+
+fn create_focus_camera(commands: &mut Commands, images: &mut Assets<Image>) -> Handle<Image> {
+    let (width, height) = (1280, 720);
     let image = images.add(Image::new_target_texture(
         width,
         height,
         TextureFormat::Rgba8UnormSrgb,
         None,
     ));
-    let distance = if slot.is_some() {
-        preview_distance
-    } else {
-        68.
-    };
-    let fov_deg: f32 = if slot.is_some() { 67.0 } else { 63.0 };
+    let distance = 180.;
+    let fov_deg: f32 = 63.0;
     let aspect_ratio = width as f32 / height as f32;
-    let mut entity = commands.spawn((
-        Preview { slot },
+    commands.spawn((
+        Preview { slot: None },
         AtlasSlotActive(false),
         Camera3d::default(),
         Camera {
@@ -209,7 +148,7 @@ fn create_preview(
             ..default()
         },
         RenderTarget::Image(image.clone().into()),
-        preview_layers(slot, false),
+        preview_layers(None, false),
         Projection::Perspective(PerspectiveProjection {
             fov: fov_deg.to_radians(),
             aspect_ratio,
@@ -226,32 +165,24 @@ fn create_preview(
             },
             ..default()
         },
-    ));
-    if !indirect {
-        entity.insert(NoIndirectDrawing);
-    }
-    if slot.is_none() {
-        entity.insert((
-            Hdr,
-            Tonemapping::AcesFitted,
-            Bloom {
-                intensity: 0.14,
-                low_frequency_boost: 0.55,
-                low_frequency_boost_curvature: 0.85,
-                high_pass_frequency: 1.0,
-                prefilter: BloomPrefilter {
-                    threshold: 1.0,
-                    threshold_softness: 0.45,
-                },
-                composite_mode: BloomCompositeMode::Additive,
-                ..default()
+        NoIndirectDrawing,
+        Hdr,
+        Tonemapping::AcesFitted,
+        Bloom {
+            intensity: 0.14,
+            low_frequency_boost: 0.55,
+            low_frequency_boost_curvature: 0.85,
+            high_pass_frequency: 1.0,
+            prefilter: BloomPrefilter {
+                threshold: 1.0,
+                threshold_softness: 0.45,
             },
-            Fxaa::default(),
-        ));
-    } else {
-        entity.insert(Tonemapping::None);
-    }
-    entity.insert(DebandDither::Disabled);
+            composite_mode: BloomCompositeMode::Additive,
+            ..default()
+        },
+        Fxaa::default(),
+        DebandDither::Disabled,
+    ));
     image
 }
 
@@ -294,13 +225,11 @@ fn death_camera(position: Vec3, yaw: f32, clip: &crate::camera_clip::CameraClip)
 
 pub(crate) fn update_cameras(
     director: Res<Director>,
-    experiment: Option<Res<GridExperiment>>,
     grid_atlas: Option<Res<GridAtlasTarget>>,
     map: Res<MidtownReady>,
     time: Res<Time<Real>>,
     clip: Res<crate::camera_clip::CameraClip>,
     tracks: Res<crate::ziplines::Tracks>,
-    mut budget: ResMut<CameraBudget>,
     mut rigs: ResMut<CameraRigs>,
     mut previews: Query<(
         &mut Preview,
@@ -310,8 +239,7 @@ pub(crate) fn update_cameras(
         Option<&mut AtlasSlotActive>,
     )>,
 ) {
-    let use_atlas =
-        grid_atlas.is_some() && !director.focus && director.preview_atlas && !director.visual_audit;
+    let use_atlas = grid_atlas.is_some() && !director.focus;
     if !map.ready() {
         for (_, mut camera, _, _, atlas_slot) in &mut previews {
             camera.is_active = false;
@@ -322,15 +250,6 @@ pub(crate) fn update_cameras(
         return;
     }
     let dt = time.delta_secs().clamp(0.0001, 0.1);
-    let maximum = SLOT_COUNT / director.view_rate.divisor();
-    budget.measure(
-        maximum,
-        dt,
-        map.ready() && !director.focus && maximum < SLOT_COUNT,
-    );
-    let next = budget.next;
-    let count = budget.count;
-    budget.next = (next + count) % SLOT_COUNT;
     for (preview, mut camera, mut transform, mut layers, atlas_slot) in &mut previews {
         let set_active = |active: bool| {
             if use_atlas && preview.slot.is_some() {
@@ -346,25 +265,7 @@ pub(crate) fn update_cameras(
             }
         };
         let (slot, rig_idx, is_grid) = match preview.slot {
-            Some(pool_slot) if !director.focus => {
-                if let Some(experiment) = experiment
-                    .as_ref()
-                    .filter(|experiment| experiment.views.is_some())
-                {
-                    if !experiment.includes_slot(pool_slot) {
-                        set_active(false);
-                        continue;
-                    }
-                    (pool_slot, pool_slot, true)
-                } else {
-                    let offset = (pool_slot + SLOT_COUNT - next) % SLOT_COUNT;
-                    if offset >= count {
-                        set_active(false);
-                        continue;
-                    }
-                    (pool_slot, pool_slot, true)
-                }
-            }
+            Some(pool_slot) if !director.focus => (pool_slot, pool_slot, true),
             None if director.focus => (director.selected, SLOT_COUNT, false),
             _ => {
                 set_active(false);
@@ -376,7 +277,7 @@ pub(crate) fn update_cameras(
             continue;
         };
         let rig = &mut rigs.0[rig_idx];
-        if !own_player.alive() && !director.visual_audit {
+        if !own_player.alive() {
             rig.following = None;
             set_active(true);
             layers.set_if_neq(preview_layers(Some(slot), false));
@@ -426,14 +327,6 @@ pub(crate) fn update_cameras(
         let flat_forward = Vec3::new(forward.x, 0., forward.z).normalize_or(Vec3::Z);
         let right = flat_forward.cross(Vec3::Y);
         let eye = position + Vec3::Y * 0.72;
-        if director.visual_audit {
-            let orbit = if slot % 2 == 0 { 0.8 } else { -0.75 };
-            let location = eye + flat_forward * orbit + right * 1.65 + Vec3::Y * 0.38;
-            *transform =
-                Transform::from_translation(location).looking_at(eye - Vec3::Y * 0.18, Vec3::Y);
-            layers.set_if_neq(preview_layers(Some(slot), false));
-            continue;
-        }
         let (back_dist, up_offset, shoulder_offset, look_ahead) = if is_grid {
             // Elevate the smaller tiles to keep movement and nearby players visible.
             (1.90, 0.78, 0.19_f32, 3.65)

@@ -4,8 +4,6 @@ pub(super) mod entities;
 mod essence_bomb;
 pub(super) mod events;
 mod native_particles;
-mod particle_cues;
-mod particle_streams;
 mod particles;
 mod pickups;
 mod world_entities;
@@ -21,12 +19,9 @@ use self::{
     },
 };
 use super::{Message, SAMPLE_INTERVAL, send};
-use crate::{
-    content::particle_programs::{Catalog, FeedPlans},
-    match_state::{
-        Effect, Frame, Objective,
-        projectiles::{Projectile, ProjectileAppearance},
-    },
+use crate::match_state::{
+    Effect, Frame, Objective,
+    projectiles::{Projectile, ProjectileAppearance},
 };
 use anyhow::{Result, bail};
 use haste::{
@@ -86,17 +81,13 @@ pub(super) struct MatchVisitor {
     pose_recipes: animation::PoseRecipeCache,
     carried_souls: carried_souls::CarriedSouls,
     particle_links: ParticleLinks,
-    particle_cues: particle_cues::ParticleCues,
-    particle_streams: particle_streams::ParticleStreams,
     native_particles: native_particles::NativeParticleTracker,
-    particle_catalog: Option<Catalog>,
-    resolved_particles: HashSet<u64>,
     essence_bombs: essence_bomb::EssenceBombs,
     last_tick: Option<i32>,
 }
 
 impl MatchVisitor {
-    pub(in crate::ingest) fn new(sink: FrameSink, plans: FeedPlans) -> Self {
+    pub(in crate::ingest) fn new(sink: FrameSink) -> Self {
         Self {
             sink,
             controllers: BTreeSet::new(),
@@ -109,28 +100,9 @@ impl MatchVisitor {
             pose_recipes: animation::PoseRecipeCache::default(),
             carried_souls: carried_souls::CarriedSouls::default(),
             particle_links: ParticleLinks::default(),
-            particle_cues: particle_cues::ParticleCues::new(plans.cues, plans.catalog.is_some()),
-            particle_streams: particle_streams::ParticleStreams::new(plans.streams),
             native_particles: native_particles::NativeParticleTracker::default(),
-            particle_catalog: plans.catalog,
-            resolved_particles: HashSet::new(),
             essence_bombs: essence_bomb::EssenceBombs::default(),
             last_tick: None,
-        }
-    }
-
-    fn resolve_particle(&mut self, resource: u64) {
-        if let Some(catalog) = &self.particle_catalog
-            && self.resolved_particles.insert(resource)
-            && let Some(program) = catalog.program(resource)
-        {
-            if let Some(plan) = program.plan {
-                self.particle_cues.add_plan(resource, plan);
-            }
-            if !program.streams.is_empty() {
-                self.particle_streams
-                    .add_plan(resource, program.streams.clone());
-            }
         }
     }
 }
@@ -151,7 +123,6 @@ impl Visitor for MatchVisitor {
                     self.pose_recipes.remove_pawn(idx);
                 }
                 self.particle_links.entity_deleted(idx);
-                self.particle_streams.entity_deleted(idx);
                 self.native_particles.entity_deleted(ctx.tick(), idx);
             } else if delta == DeltaHeader::CREATE {
                 self.world_entities.enter(ctx.tick(), entity);
@@ -178,14 +149,7 @@ impl Visitor for MatchVisitor {
         let tick = ctx.tick();
         if kind == PARTICLE_MANAGER {
             if let Ok(packet) = particles::ParticleMessage::decode(data) {
-                if packet.kind == 0
-                    && let Some(create) = &packet.create
-                {
-                    self.resolve_particle(create.resource);
-                }
                 self.essence_bombs.apply(tick, &packet);
-                self.particle_cues.apply(tick, &packet);
-                self.particle_streams.apply(tick, &packet);
                 self.native_particles.apply(tick, &packet);
                 self.carried_souls.apply(tick, &packet);
                 self.particle_links.apply(tick, packet);
@@ -195,7 +159,6 @@ impl Visitor for MatchVisitor {
         let effect = match kind {
             FIRE_BULLETS => {
                 decode_shot(tick, data, &self.pawn_slots).and_then(|(shot, ability)| {
-                    self.particle_cues.shot(&shot);
                     show_shot(&shot, ability, &self.pawn_slots).then_some(shot)
                 })
             }
@@ -239,7 +202,6 @@ impl Visitor for MatchVisitor {
         if self.sink.stopped() {
             bail!("Live input stopped");
         }
-        self.particle_cues.finish_tick(tick);
 
         self.pawn_slots.clear();
         self.pawn_handles.clear();
@@ -338,22 +300,6 @@ impl Visitor for MatchVisitor {
             }
         }
         let world_effects = self.essence_bombs.sample(tick).collect::<Vec<_>>();
-        let mut particles = self.particle_cues.snapshot();
-        self.particle_streams.sample(
-            tick,
-            |handle| {
-                let index = entity_index(handle)?;
-                let entity = entities.get(&index)?;
-                if !self.world_entities.visible(index)
-                    || (entity.serializer_name_heq(PAWN)
-                        && !self.pawn_handles.contains_key(&handle))
-                {
-                    return None;
-                }
-                pawn_position(entity)
-            },
-            &mut particles,
-        );
         let native_particles = self.native_particles.snapshot(tick, |handle| {
             let index = entity_index(handle)?;
             let entity = entities.get(&index)?;
@@ -387,7 +333,6 @@ impl Visitor for MatchVisitor {
             && objectives.is_empty()
             && projectiles.is_empty()
             && world_effects.is_empty()
-            && particles.is_empty()
             && native_particles.is_empty()
             && links.is_empty()
             && pickups.is_empty()
@@ -406,7 +351,6 @@ impl Visitor for MatchVisitor {
             objectives,
             projectiles,
             links,
-            particles,
             native_particles,
             world_effects,
             pickups,

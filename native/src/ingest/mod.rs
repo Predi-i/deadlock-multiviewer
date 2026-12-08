@@ -6,9 +6,7 @@ mod steam;
 pub(crate) mod watch_log;
 
 pub(crate) use live::{Relay, resolve_relay, run_live};
-#[cfg(test)]
 pub(crate) use rehearsal::replay_frames;
-pub(crate) use rehearsal::replay_with_particles;
 #[cfg(windows)]
 pub(crate) use steam::{find_deadlock, run_lookup_worker};
 
