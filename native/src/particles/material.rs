@@ -26,6 +26,7 @@ pub(crate) fn register_material(app: &mut App) {
 #[derive(Clone, Copy, ShaderType)]
 pub(crate) struct ParticleUniforms {
     pub(crate) params: Vec4,
+    pub(crate) size_params: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]

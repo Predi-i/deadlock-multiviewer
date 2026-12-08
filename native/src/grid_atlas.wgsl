@@ -217,9 +217,27 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
 
 #ifdef ATLAS_S2_PARTICLE
     let mode = in.tangent.x;
-    let half_w = in.tangent.y;
-    let half_h = in.tangent.z;
+    var half_w = in.tangent.y;
+    var half_h = in.tangent.z;
     let extra = in.tangent.w;
+    var s2_size_fade = 1.0;
+    let s2_max_sz = inst.emissive.x;
+    let s2_fade_start = inst.emissive.y;
+    let s2_fade_end = inst.emissive.z;
+    if s2_max_sz > 0.0001 || (s2_fade_end > s2_fade_start && s2_fade_start > 0.0001) {
+        let clip_center = view.clip_from_world * vec4<f32>(in.position, 1.0);
+        let clip_w = max(clip_center.w, 0.05);
+        let screen_frac = max(half_w, half_h) / max(clip_w * view.sky_params.y, 0.001);
+        if s2_fade_end > s2_fade_start && s2_fade_start > 0.0001 {
+            s2_size_fade = 1.0 - clamp((screen_frac - s2_fade_start) / (s2_fade_end - s2_fade_start), 0.0, 1.0);
+        }
+        if s2_max_sz > 0.0001 && screen_frac > s2_max_sz {
+            let s = s2_max_sz / screen_frac;
+            half_w = half_w * s;
+            half_h = half_h * s;
+        }
+    }
+    vcolor = vec4<f32>(vcolor.rgb, vcolor.a * s2_size_fade);
     world_pos = in.position;
     if mode < 0.5 {
         let cx = local_n.x * half_w;
@@ -368,7 +386,12 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let m0 = inst.extra.x;
     var rgb = t0.rgb;
     var a = t0.a;
-    if m0 > 5.5 {
+    if m0 > 7.5 {
+        rgb = vec3<f32>(1.0);
+        a = max(t0.r, max(t0.g, t0.b));
+    } else if m0 > 6.5 {
+        a = t0.a * max(t0.r, max(t0.g, t0.b));
+    } else if m0 > 5.5 {
         rgb = vec3<f32>(1.0);
         a = t0.g;
     } else if m0 > 4.5 {
@@ -385,24 +408,59 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     } else if m0 > 0.5 {
         a = 1.0;
     }
-    let m1 = inst.extra.y;
+    let m1_raw = inst.extra.y;
+    let blend_op = floor((m1_raw + 0.5) / 16.0);
+    let m1 = m1_raw - blend_op * 16.0;
     if m1 > 0.5 {
         let t1 = textureSample(emissive_tex, emissive_samp, in.uv_1);
-        if m1 > 5.5 {
-            a = a * t1.g;
+        var m_rgb = vec3<f32>(1.0);
+        var m_a = t1.a;
+        var has_rgb = false;
+        if m1 > 7.5 {
+            m_a = max(t1.r, max(t1.g, t1.b));
+        } else if m1 > 6.5 {
+            m_rgb = t1.rgb;
+            m_a = t1.a * max(t1.r, max(t1.g, t1.b));
+            has_rgb = true;
+        } else if m1 > 5.5 {
+            m_a = t1.g;
         } else if m1 > 4.5 {
-            a = a * t1.b;
+            m_a = t1.b;
         } else if m1 > 3.5 {
-            let lum = max(t1.r, max(t1.g, t1.b));
-            rgb = rgb * t1.rgb;
-            a = a * lum;
+            m_rgb = t1.rgb;
+            m_a = max(t1.r, max(t1.g, t1.b));
+            has_rgb = true;
         } else if m1 > 2.5 {
-            a = a * t1.r;
+            m_a = t1.r;
         } else if m1 > 1.5 {
-            a = a * t1.a;
+            m_a = t1.a;
         } else {
-            rgb = rgb * t1.rgb;
-            a = a * t1.a;
+            m_rgb = t1.rgb;
+            m_a = t1.a;
+            has_rgb = true;
+        }
+        if blend_op > 3.5 {
+            if has_rgb {
+                rgb = m_rgb;
+            }
+            a = m_a;
+        } else if blend_op > 2.5 {
+            if has_rgb {
+                rgb = rgb * m_rgb * 2.0;
+            }
+            a = clamp(a * m_a * 2.0, 0.0, 1.0);
+        } else if blend_op > 1.5 {
+            if has_rgb {
+                rgb = rgb + m_rgb;
+            }
+            a = clamp(a + m_a, 0.0, 1.0);
+        } else if blend_op > 0.5 {
+            a = clamp(a - m_a, 0.0, 1.0);
+        } else {
+            if has_rgb {
+                rgb = rgb * m_rgb;
+            }
+            a = a * m_a;
         }
     }
     let final_rgb = rgb * in.color.rgb;

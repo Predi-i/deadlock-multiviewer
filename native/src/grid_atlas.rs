@@ -583,7 +583,7 @@ fn extract_grid_atlas(
             skin_margin: 0.0,
             layers_mask: layers_to_mask(layers),
             base_color: [1.0; 4],
-            emissive_cutoff: [0.0; 4],
+            emissive_cutoff: mat.uniforms.size_params.to_array(),
             extra: mat.uniforms.params.to_array(),
             base_tex: Some(mat.tex0.id()),
             emissive_tex: Some(mat.tex1.id()),

@@ -12,15 +12,21 @@ use source2_model::vtex::SpriteSheetSequence;
 
 use super::{
     archive::{
-        BlendMode, ChannelMix, OrientationType, RendererDef, TextureInput, VpkParticleArchive,
+        AnimationType, BlendMode, ChannelMix, GradientStop, OrientationType, RendererDef,
+        TextureBlendMode, TextureInput, VpkParticleArchive, select_active_textures,
     },
+    expr::{EvalCtx, FloatExpr, Rng},
     material::{ParticleUniforms, S2ParticleMaterial},
-    sim::ParticleSimWorld,
+    sim::{ParticleSimWorld, SimParticle, apply_hsv_shift},
 };
 use crate::{
     TICKS_PER_SECOND,
     director::{self, Director},
-    match_state::{particles::ControlPointSample, pickups::PickupVisualKind},
+    match_state::{
+        Frame, Timeline,
+        particles::ControlPointSample,
+        pickups::{PickupVisualKind, WorldPickup},
+    },
     source2_resource::resource_id,
     spatial::{SCALE, model_rotation, world},
 };
@@ -31,10 +37,23 @@ const DROPPED_SOUL_AMBER: u64 =
     resource_id("particles/environment/spirit_orb_dropped_ambient.vpcf");
 const DROPPED_SOUL_SAPPHIRE: u64 =
     resource_id("particles/environment/spirit_orb_dropped_ambient_enemy.vpcf");
+const HOLDING_GOLD_NEUTRAL: u64 = resource_id("particles/generic/holding_gold_neutral.vpcf");
+const GHOST_LIFE_DRAIN: u64 = resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
+
+fn is_custom_rendered_resource(resource: u64) -> bool {
+    matches!(
+        resource,
+        HOLDING_GOLD_NEUTRAL
+            | GHOST_LIFE_DRAIN
+            | crate::content::essence_bomb::WARNING
+            | crate::content::essence_bomb::EXPLOSION
+            | crate::content::essence_bomb::RESIDUE
+    )
+}
 
 const MAX_MODEL_ENTITIES: usize = 64;
-const MAX_NEW_TEXTURES_PER_FRAME: usize = 6;
-const MAX_NEW_MODELS_PER_FRAME: usize = 1;
+const MAX_NEW_TEXTURES_PER_FRAME: usize = 16;
+const MAX_NEW_MODELS_PER_FRAME: usize = 2;
 
 #[derive(Component)]
 pub(crate) struct NativeParticleBatch;
@@ -70,6 +89,9 @@ struct BatchKey {
     tex1_mode: u8,
     blend: BlendMode,
     add_self_q: u8,
+    max_size_q: u16,
+    start_fade_q: u16,
+    end_fade_q: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,30 +141,18 @@ impl BatchGeometry {
         half_w: f32,
         half_h: f32,
         roll: f32,
-        uv0_min: [f32; 2],
-        uv0_max: [f32; 2],
-        uv1_min: [f32; 2],
-        uv1_max: [f32; 2],
+        uv0_corners: [[f32; 2]; 4],
+        uv1_corners: [[f32; 2]; 4],
         color: [f32; 4],
-        flip_u: bool,
     ) {
         let base = self.positions.len() as u32;
-        let (u0, u1) = if flip_u {
-            (uv0_max[0], uv0_min[0])
-        } else {
-            (uv0_min[0], uv0_max[0])
-        };
-        let corners = [
-            (-1.0f32, -1.0f32, [u0, uv0_max[1]], [uv1_min[0], uv1_max[1]]),
-            (1.0, -1.0, [u1, uv0_max[1]], [uv1_max[0], uv1_max[1]]),
-            (1.0, 1.0, [u1, uv0_min[1]], [uv1_max[0], uv1_min[1]]),
-            (-1.0, 1.0, [u0, uv0_min[1]], [uv1_min[0], uv1_min[1]]),
-        ];
-        for (cx, cy, uv0, uv1) in corners {
+        let offsets = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        for i in 0..4 {
+            let (cx, cy) = offsets[i];
             self.positions.push(center.to_array());
             self.normals.push([cx, cy, roll]);
-            self.uv0s.push(uv0);
-            self.uv1s.push(uv1);
+            self.uv0s.push(uv0_corners[i]);
+            self.uv1s.push(uv1_corners[i]);
             self.tangents.push([mode, half_w, half_h, 0.0]);
             self.colors.push(color);
         }
@@ -158,12 +168,10 @@ impl BatchGeometry {
         p1: Vec3,
         w0: f32,
         w1: f32,
-        uv0_min: [f32; 2],
-        uv0_max: [f32; 2],
+        uv0_corners: [[f32; 2]; 4],
+        uv1_corners: [[f32; 2]; 4],
         c0: [f32; 4],
         c1: [f32; 4],
-        uv1_scale: [f32; 2],
-        uv1_off: [f32; 2],
     ) {
         let axis = p1 - p0;
         let len_sq = axis.length_squared();
@@ -173,17 +181,17 @@ impl BatchGeometry {
         let dir = axis / len_sq.sqrt();
         let base = self.positions.len() as u32;
         let verts = [
-            (p0, -1.0f32, w0, uv0_min[0], uv0_min[1], c0),
-            (p0, 1.0, w0, uv0_max[0], uv0_min[1], c0),
-            (p1, 1.0, w1, uv0_max[0], uv0_max[1], c1),
-            (p1, -1.0, w1, uv0_min[0], uv0_max[1], c1),
+            (p0, -1.0f32, w0, c0),
+            (p0, 1.0, w0, c0),
+            (p1, 1.0, w1, c1),
+            (p1, -1.0, w1, c1),
         ];
-        for (pos, side, w, u, v, col) in verts {
+        for i in 0..4 {
+            let (pos, side, w, col) = verts[i];
             self.positions.push(pos.to_array());
             self.normals.push(dir.to_array());
-            self.uv0s.push([u, v]);
-            self.uv1s
-                .push([u * uv1_scale[0] + uv1_off[0], v * uv1_scale[1] + uv1_off[1]]);
+            self.uv0s.push(uv0_corners[i]);
+            self.uv1s.push(uv1_corners[i]);
             self.tangents.push([2.0, w, w, side]);
             self.colors.push(col);
         }
@@ -270,7 +278,7 @@ impl NativeParticleEngine {
             DROPPED_SOUL_SAPPHIRE,
         ]);
 
-        let mut tex_queue: Vec<(String, bool)> = Vec::new();
+        let mut tex_queue: Vec<(String, Option<Vec<GradientStop>>, bool)> = Vec::new();
         let mut model_queue: Vec<String> = Vec::new();
         let mut override_queue: Vec<String> = Vec::new();
 
@@ -284,14 +292,21 @@ impl NativeParticleEngine {
                     for rend in &sys.renderers {
                         match rend {
                             RendererDef::Sprites { textures, .. } => {
-                                for t in textures.iter().filter(|t| !t.is_uv_distortion).take(2) {
-                                    tex_queue.push((t.path.clone(), false));
+                                let (t0, t1) = select_active_textures(textures);
+                                for t in [t0, t1].into_iter().flatten() {
+                                    tex_queue.push((
+                                        t.path.clone(),
+                                        t.gradient_stops.clone(),
+                                        false,
+                                    ));
                                 }
                             }
                             RendererDef::Ropes { textures, .. }
                             | RendererDef::Trails { textures, .. } => {
-                                for t in textures.iter().filter(|t| !t.is_uv_distortion).take(2) {
-                                    tex_queue.push((t.path.clone(), true));
+                                let (t0, t1) = select_active_textures(textures);
+                                for t in [t0, t1].into_iter().flatten() {
+                                    let rep = t.gradient_stops.is_none();
+                                    tex_queue.push((t.path.clone(), t.gradient_stops.clone(), rep));
                                 }
                             }
                             RendererDef::Models {
@@ -316,8 +331,14 @@ impl NativeParticleEngine {
         }
 
         let mut unlimited = usize::MAX;
-        for (path, repeat) in tex_queue {
-            let _ = self.ensure_texture(&path, repeat, images, &mut unlimited);
+        for (path, stops, repeat) in tex_queue {
+            let _ = self.ensure_texture_or_gradient(
+                &path,
+                stops.as_deref(),
+                repeat,
+                images,
+                &mut unlimited,
+            );
         }
         for path in model_queue {
             let _ = self.ensure_model_meshes(&path, meshes, images, &mut unlimited);
@@ -354,19 +375,27 @@ impl NativeParticleEngine {
     }
 
     fn lookup_tex_id(&self, path: &str, repeat_v: bool) -> Option<u32> {
-        // Fast path lookup without allocating if we check existing entries
         self.tex_index.get(&(path.to_owned(), repeat_v)).copied()
     }
 
-    fn ensure_texture(
+    fn ensure_texture_or_gradient(
         &mut self,
         path: &str,
+        stops: Option<&[GradientStop]>,
         repeat_v: bool,
         images: &mut Assets<Image>,
         budget: &mut usize,
     ) -> Option<u32> {
-        let key = (path.to_owned(), repeat_v);
+        let eff_repeat = repeat_v && stops.is_none();
+        let key = (path.to_owned(), eff_repeat);
         if let Some(&id) = self.tex_index.get(&key) {
+            return Some(id);
+        }
+        if let Some(stops) = stops {
+            let loaded = Some(build_gradient_texture(stops, images));
+            let id = self.tex_slots.len() as u32;
+            self.tex_slots.push(loaded);
+            self.tex_index.insert(key, id);
             return Some(id);
         }
         if *budget == 0 {
@@ -387,12 +416,12 @@ impl NativeParticleEngine {
                 RenderAssetUsages::default(),
             );
             img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: if repeat_v {
+                address_mode_u: if eff_repeat {
                     ImageAddressMode::Repeat
                 } else {
                     ImageAddressMode::ClampToEdge
                 },
-                address_mode_v: if repeat_v {
+                address_mode_v: if eff_repeat {
                     ImageAddressMode::Repeat
                 } else {
                     ImageAddressMode::ClampToEdge
@@ -530,7 +559,9 @@ impl NativeParticleEngine {
                 .unwrap_or((None, None, false));
             let tex = tex_path
                 .as_deref()
-                .and_then(|p| self.ensure_texture(p, true, images, tex_budget))
+                .and_then(|p| {
+                    self.ensure_texture_or_gradient(p, None, true, images, tex_budget)
+                })
                 .and_then(|id| self.tex_slots.get(id as usize).and_then(|o| o.as_ref()))
                 .map(|c| c.handle.clone());
             self.override_mats.insert(
@@ -544,6 +575,65 @@ impl NativeParticleEngine {
         }
         &self.override_mats[vmat_path]
     }
+}
+
+fn build_gradient_texture(stops: &[GradientStop], images: &mut Assets<Image>) -> CachedTexture {
+    const W: u32 = 64;
+    let mut rgba = Vec::with_capacity((W * 4) as usize);
+    for x in 0..W {
+        let t = x as f32 / (W - 1) as f32;
+        let px = sample_gradient(stops, t);
+        rgba.extend_from_slice(&px);
+    }
+    let mut img = Image::new(
+        Extent3d {
+            width: W,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        ..ImageSamplerDescriptor::linear()
+    });
+    let handle = images.add(img);
+    CachedTexture {
+        handle,
+        sequences: Vec::new(),
+        opaque_alpha: false,
+    }
+}
+
+pub(crate) fn sample_gradient(stops: &[GradientStop], t: f32) -> [u8; 4] {
+    if stops.is_empty() {
+        return [255, 255, 255, 255];
+    }
+    if t <= stops[0].pos || stops.len() == 1 {
+        return stops[0].color;
+    }
+    let last = stops[stops.len() - 1];
+    if t >= last.pos {
+        return last.color;
+    }
+    for w in stops.windows(2) {
+        if t >= w[0].pos && t <= w[1].pos {
+            let span = (w[1].pos - w[0].pos).max(1e-5);
+            let frac = ((t - w[0].pos) / span).clamp(0.0, 1.0);
+            let mut out = [0u8; 4];
+            for i in 0..4 {
+                let a = f32::from(w[0].color[i]);
+                let b = f32::from(w[1].color[i]);
+                out[i] = (a + (b - a) * frac).round().clamp(0.0, 255.0) as u8;
+            }
+            return out;
+        }
+    }
+    last.color
 }
 
 pub(crate) fn register_renderer(app: &mut App) {
@@ -586,7 +676,10 @@ fn update_native_particles(
     }
 
     let focus = director.focus;
-    let clock_sec = director.timeline.clock / TICKS_PER_SECOND;
+    let timeline = &director.timeline;
+    let next_frame = timeline.next_frame();
+    let blend = timeline.blend();
+    let clock_sec = timeline.clock / TICKS_PER_SECOND;
     let dt = engine.sim.begin_frame(clock_sec);
     let mut pending_models: Vec<PendingModelDraw> = Vec::new();
 
@@ -598,9 +691,12 @@ fn update_native_particles(
         let sim = &mut engine_ref.sim;
 
         // 1. Networked CUserMsg_ParticleManager instances
-        for inst in &director.timeline.native_particles {
+        for inst in &timeline.native_particles {
+            if is_custom_rendered_resource(inst.resource) {
+                continue;
+            }
             let age_sec =
-                ((director.timeline.clock - f64::from(inst.start_tick)) / TICKS_PER_SECOND) as f32;
+                ((timeline.clock - f64::from(inst.start_tick)) / TICKS_PER_SECOND) as f32;
             sim.sync_instance(
                 inst.id,
                 inst.resource,
@@ -616,14 +712,15 @@ fn update_native_particles(
         }
 
         // 2. Soul Orbs (CItemXP and AssignedSoulOrb) -> real Deadlock spirit_orb_ambient*.vpcf
-        for pickup in &director.timeline.pickups {
-            let (resource, scale_override) = match pickup.kind {
+        for pickup in &timeline.pickups {
+            let (resource, is_floating_orb, radius_scale) = match pickup.kind {
                 PickupVisualKind::SoulOrb { radius_scale } => (
                     if pickup.team == 3 {
                         SOUL_ORB_SAPPHIRE
                     } else {
                         SOUL_ORB_AMBER
                     },
+                    true,
                     radius_scale,
                 ),
                 PickupVisualKind::AssignedSoulOrb => (
@@ -632,34 +729,77 @@ fn update_native_particles(
                     } else {
                         DROPPED_SOUL_AMBER
                     },
+                    false,
                     1.0,
                 ),
                 _ => continue,
             };
+            let next_pickup = next_frame
+                .and_then(|frame| {
+                    let idx = frame
+                        .pickups
+                        .binary_search_by_key(&pickup.entity_index, |p| p.entity_index)
+                        .ok()?;
+                    frame.pickups.get(idx)
+                })
+                .filter(|next| next.serial == pickup.serial);
+            let (src_pos, shrink_progress) =
+                interpolate_orb_source_pos(pickup, next_pickup, timeline, next_frame, blend);
+            let shrink_scale = (1.0 - shrink_progress * 0.45).max(0.2);
+
             let id = 0x8000_0000_0000_0000u64
                 | ((pickup.entity_index as u32 as u64) << 32)
                 | u64::from(pickup.serial);
-            let cp0 = [ControlPointSample {
-                index: 0,
-                position: pickup.position,
-                orientation: [0.0, 0.0, 0.0, 1.0],
-            }];
-            sim.sync_instance(
-                id,
-                resource,
-                0.25,
-                false,
-                true,
-                None,
-                scale_override,
-                &cp0,
-                archive,
-                focus,
-            );
+
+            if is_floating_orb {
+                // spirit_orb_ambient*.vpcf reads CP1.x = lifetime, CP1.y = radius, CP1.z = alpha.
+                let cps = [
+                    ControlPointSample {
+                        index: 0,
+                        position: src_pos,
+                        orientation: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    ControlPointSample {
+                        index: 1,
+                        position: [4.0, (2.2 * radius_scale).clamp(0.6, 5.0), 1.0],
+                        orientation: [0.0, 0.0, 0.0, 1.0],
+                    },
+                ];
+                sim.sync_instance(
+                    id,
+                    resource,
+                    0.25,
+                    false,
+                    true,
+                    None,
+                    shrink_scale,
+                    &cps,
+                    archive,
+                    focus,
+                );
+            } else {
+                let cp0 = [ControlPointSample {
+                    index: 0,
+                    position: src_pos,
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                }];
+                sim.sync_instance(
+                    id,
+                    resource,
+                    0.25,
+                    false,
+                    true,
+                    None,
+                    shrink_scale,
+                    &cp0,
+                    archive,
+                    focus,
+                );
+            }
         }
 
         // 3. Projectiles (CCitadelProjectile — including Dynamo's Kinetic Pulse wave!)
-        for (sample, bevy_pos, bevy_rot) in director.timeline.projectile_poses() {
+        for (sample, bevy_pos, bevy_rot) in timeline.projectile_poses() {
             if let Some(particle_id) = sample.appearance.particle {
                 let id = 0x4000_0000_0000_0000u64
                     | ((sample.entity_index as u32 as u64) << 32)
@@ -686,7 +826,7 @@ fn update_native_particles(
                     position: src_pos,
                     orientation: src_quat,
                 }];
-                let age_sec = ((director.timeline.clock - f64::from(sample.visible_since))
+                let age_sec = ((timeline.clock - f64::from(sample.visible_since))
                     / TICKS_PER_SECOND) as f32;
                 sim.sync_instance(
                     id,
@@ -707,7 +847,6 @@ fn update_native_particles(
                     model_path: model_path.to_owned(),
                     override_mat: None,
                     tint: [255, 255, 255, 255],
-                    // RenderModel vertices from source2-model are in Source 2 inches, so scale by SCALE directly.
                     transform: Transform::from_translation(bevy_pos)
                         .with_rotation(bevy_rot)
                         .with_scale(Vec3::splat(SCALE * sample.scale.unwrap_or(1.0))),
@@ -723,9 +862,9 @@ fn update_native_particles(
         slot.geo.reset();
     }
 
-    // Ensure textures with a strict per-frame decode budget (prevents stutters on live matches)
+    // Ensure textures (and procedural gradients) with per-frame decode budget
     let mut tex_budget = MAX_NEW_TEXTURES_PER_FRAME;
-    let mut missing_textures: Vec<(String, bool)> = Vec::new();
+    let mut missing_textures: Vec<(String, Option<Vec<GradientStop>>, bool)> = Vec::new();
     for inst in engine.sim.instances.values() {
         if !inst.visible {
             continue;
@@ -742,19 +881,31 @@ fn update_native_particles(
                     }
                     RendererDef::Models { .. } => continue,
                 };
-                for t in textures.iter().filter(|t| !t.is_uv_distortion).take(2) {
-                    if engine.lookup_tex_id(&t.path, repeat).is_none() {
-                        missing_textures.push((t.path.clone(), repeat));
+                let (t0, t1) = select_active_textures(textures);
+                for t in [t0, t1].into_iter().flatten() {
+                    let eff_rep = repeat && t.gradient_stops.is_none();
+                    if engine.lookup_tex_id(&t.path, eff_rep).is_none() {
+                        missing_textures.push((
+                            t.path.clone(),
+                            t.gradient_stops.clone(),
+                            eff_rep,
+                        ));
                     }
                 }
             }
         }
     }
-    for (path, repeat) in missing_textures {
-        if tex_budget == 0 {
-            break;
+    for (path, stops, repeat) in missing_textures {
+        if stops.is_none() && tex_budget == 0 {
+            continue;
         }
-        let _ = engine.ensure_texture(&path, repeat, &mut images, &mut tex_budget);
+        let _ = engine.ensure_texture_or_gradient(
+            &path,
+            stops.as_deref(),
+            repeat,
+            &mut images,
+            &mut tex_budget,
+        );
     }
 
     let white_tex = engine.white_texture(&mut images);
@@ -771,6 +922,7 @@ fn update_native_particles(
             if sub.particles.is_empty() {
                 continue;
             }
+            let local_age = (sub.age - sub.delay).max(0.0);
             for rend in &sub.def.renderers {
                 match rend {
                     RendererDef::Sprites {
@@ -780,87 +932,124 @@ fn update_native_particles(
                         add_self,
                         orientation,
                         animation_rate,
+                        animation_type,
                         animate_in_fps,
                         radius_scale,
                         alpha_scale,
+                        alpha2_field,
+                        hsv_shift_cp,
                         color_blend,
                         max_size,
+                        start_fade_size,
+                        end_fade_size,
                     } => {
-                        let active: Vec<&TextureInput> = textures
-                            .iter()
-                            .filter(|t| !t.is_uv_distortion)
-                            .take(2)
-                            .collect();
-                        let Some(t0) = active.first() else { continue };
+                        let (Some(t0), t1) = select_active_textures(textures) else {
+                            continue;
+                        };
                         let Some(id0) = engine.lookup_tex_id(&t0.path, false) else {
                             continue;
                         };
                         let Some(cached0) = engine.tex_slots[id0 as usize].as_ref() else {
                             continue;
                         };
-                        let t1 = active.get(1).copied();
-                        let id1 = t1.and_then(|t| engine.lookup_tex_id(&t.path, false));
-                        let cached1 = id1.and_then(|i| engine.tex_slots[i as usize].as_ref());
-                        let tex0_mode =
-                            resolve_tex0_mode(t0.channels, cached0.opaque_alpha, *blend_mode);
+                        let (id1, cached1) = if let Some(ti1) = t1 {
+                            let Some(idx1) = engine.lookup_tex_id(&ti1.path, false) else {
+                                // Wait for t1 mask to finish decoding instead of drawing an unmasked square.
+                                continue;
+                            };
+                            (Some(idx1), engine.tex_slots[idx1 as usize].as_ref())
+                        } else {
+                            (None, None)
+                        };
+                        let has_t1 = cached1.is_some();
+                        let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
                         let tex1_mode = match (t1, cached1) {
-                            (Some(ti), Some(c1)) => resolve_tex1_mode(ti.channels, c1.opaque_alpha),
+                            (Some(ti), Some(c1)) => {
+                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha)
+                            }
                             _ => 0,
                         };
+                        let add_self_val = add_self.eval_literal(0.0).clamp(0.0, 2.0);
+                        let (max_size_q, start_fade_q, end_fade_q) =
+                            quantize_size_params(*max_size, *start_fade_size, *end_fade_size);
                         let key = BatchKey {
                             tex0: id0,
                             tex1: cached1.and(id1),
                             tex0_mode,
                             tex1_mode,
                             blend: *blend_mode,
-                            add_self_q: (*add_self * 10.0).round().clamp(0.0, 10.0) as u8,
+                            add_self_q: (add_self_val * 10.0).round().clamp(0.0, 10.0) as u8,
+                            max_size_q,
+                            start_fade_q,
+                            end_fade_q,
                         };
                         let mode_f = match orientation {
                             OrientationType::CameraFacing | OrientationType::ParticleNormal => 0.0,
                             OrientationType::WorldZAligned => 1.0,
                             OrientationType::ScreenZAligned => 3.0,
                         };
-                        let uv1_scale = t1.map_or([1.0, 1.0], |t| t.uv_scale);
-                        let uv1_off = t1.map_or([0.0, 0.0], |t| t.uv_offset);
+                        let hsv_shift = hsv_shift_cp
+                            .map(|cp| inst.cp_positions[cp.min(63) as usize])
+                            .unwrap_or(Vec3::ZERO);
 
                         for p in &sub.particles {
-                            let alpha = (p.alpha * p.alpha2 * *alpha_scale).clamp(0.0, 1.0);
+                            let ctx = p.eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
+                            let mut rng = Rng::new(p.seq_index ^ 0x4a1d_932b);
+                            let a_scale = alpha_scale.eval(&ctx, &mut rng).clamp(0.0, 4.0);
+                            let alpha2 = p.get_scalar(*alpha2_field).clamp(0.0, 2.0);
+                            let alpha = (p.alpha * alpha2 * a_scale).clamp(0.0, 1.0);
                             if alpha < 0.005 {
                                 continue;
                             }
-                            let rad = (p.radius * *radius_scale * inst_scale).min(200.0) * SCALE;
+                            let r_scale = radius_scale.eval(&ctx, &mut rng).max(0.0);
+                            let rad = (p.radius * r_scale * inst_scale).min(200.0) * SCALE;
                             if rad < 0.002 {
                                 continue;
                             }
-                            let _ = max_size;
                             let (uv0_min, uv0_max) = sample_sheet_uv(
                                 &cached0.sequences,
                                 p.sequence,
                                 p.age,
                                 p.age_norm(),
                                 *animation_rate,
+                                *animation_type,
                                 *animate_in_fps,
+                                p.get_scalar(38),
                             );
-                            let (uv1_min, uv1_max) = if let Some(c1) = cached1
-                                && !c1.sequences.is_empty()
-                            {
-                                sample_sheet_uv(
-                                    &c1.sequences,
-                                    p.sequence,
-                                    p.age,
-                                    p.age_norm(),
-                                    *animation_rate,
-                                    *animate_in_fps,
-                                )
+                            let uv0_corners = build_quad_uvs(
+                                uv0_min,
+                                uv0_max,
+                                p.yaw_flip,
+                                t0,
+                                &ctx,
+                                &mut rng,
+                            );
+                            let uv1_corners = if let Some(ti1) = t1 {
+                                let (m1_min, m1_max) = if let Some(c1) = cached1
+                                    && !c1.sequences.is_empty()
+                                {
+                                    sample_sheet_uv(
+                                        &c1.sequences,
+                                        p.sequence,
+                                        p.age,
+                                        p.age_norm(),
+                                        *animation_rate,
+                                        *animation_type,
+                                        *animate_in_fps,
+                                        p.get_scalar(38),
+                                    )
+                                } else {
+                                    ([0.0, 0.0], [1.0, 1.0])
+                                };
+                                build_quad_uvs(m1_min, m1_max, false, ti1, &ctx, &mut rng)
                             } else {
-                                (
-                                    uv1_off,
-                                    [uv1_off[0] + uv1_scale[0], uv1_off[1] + uv1_scale[1]],
-                                )
+                                [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
                             };
-                            let col = p.color * *color_blend * inst_tint;
-                            let lin = Color::srgb(col.x, col.y, col.z).to_linear();
-                            let ob = overbright.clamp(0.5, 1.65);
+
+                            let ob = overbright.eval(&ctx, &mut rng).clamp(0.1, 1.65);
+                            let base_col = p.color * *color_blend * inst_tint;
+                            let shifted = apply_hsv_shift(base_col, hsv_shift);
+                            let lin = Color::srgb(shifted.x, shifted.y, shifted.z).to_linear();
                             sprite_draws.push((
                                 key,
                                 SpriteDraw {
@@ -868,18 +1057,15 @@ fn update_native_particles(
                                     mode: mode_f,
                                     half_w: rad,
                                     half_h: rad,
-                                    roll: p.rotation,
-                                    uv0_min,
-                                    uv0_max,
-                                    uv1_min,
-                                    uv1_max,
+                                    roll: p.rotation_deg.to_radians(),
+                                    uv0_corners,
+                                    uv1_corners,
                                     color: [
                                         lin.red * ob,
                                         lin.green * ob,
                                         lin.blue * ob,
                                         alpha,
                                     ],
-                                    flip_u: p.yaw_flip,
                                 },
                             ));
                         }
@@ -891,6 +1077,8 @@ fn update_native_particles(
                         add_self,
                         radius_scale,
                         alpha_scale,
+                        alpha2_field,
+                        hsv_shift_cp,
                         color_blend,
                         texture_v_world_size,
                         texture_v_scroll_rate,
@@ -899,41 +1087,54 @@ fn update_native_particles(
                         if sub.particles.len() < 2 {
                             continue;
                         }
-                        let active: Vec<&TextureInput> = textures
-                            .iter()
-                            .filter(|t| !t.is_uv_distortion)
-                            .take(2)
-                            .collect();
-                        let Some(t0) = active.first() else { continue };
-                        let Some(id0) = engine.lookup_tex_id(&t0.path, true) else {
+                        let (Some(t0), t1) = select_active_textures(textures) else {
+                            continue;
+                        };
+                        let rep0 = t0.gradient_stops.is_none();
+                        let Some(id0) = engine.lookup_tex_id(&t0.path, rep0) else {
                             continue;
                         };
                         let Some(cached0) = engine.tex_slots[id0 as usize].as_ref() else {
                             continue;
                         };
-                        let t1 = active.get(1).copied();
-                        let id1 = t1.and_then(|t| engine.lookup_tex_id(&t.path, true));
-                        let cached1 = id1.and_then(|i| engine.tex_slots[i as usize].as_ref());
-                        let tex0_mode =
-                            resolve_tex0_mode(t0.channels, cached0.opaque_alpha, *blend_mode);
+                        let (id1, cached1) = if let Some(ti1) = t1 {
+                            let rep1 = ti1.gradient_stops.is_none();
+                            let Some(idx1) = engine.lookup_tex_id(&ti1.path, rep1) else {
+                                continue;
+                            };
+                            (Some(idx1), engine.tex_slots[idx1 as usize].as_ref())
+                        } else {
+                            (None, None)
+                        };
+                        let has_t1 = cached1.is_some();
+                        let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
                         let tex1_mode = match (t1, cached1) {
-                            (Some(ti), Some(c1)) => resolve_tex1_mode(ti.channels, c1.opaque_alpha),
+                            (Some(ti), Some(c1)) => {
+                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha)
+                            }
                             _ => 0,
                         };
+                        let add_self_val = add_self.eval_literal(0.0).clamp(0.0, 2.0);
                         let key = BatchKey {
                             tex0: id0,
                             tex1: cached1.and(id1),
                             tex0_mode,
                             tex1_mode,
                             blend: *blend_mode,
-                            add_self_q: (*add_self * 10.0).round().clamp(0.0, 10.0) as u8,
+                            add_self_q: (add_self_val * 10.0).round().clamp(0.0, 10.0) as u8,
+                            max_size_q: 0,
+                            start_fade_q: 0,
+                            end_fade_q: 0,
                         };
-                        let uv1_scale = t1.map_or([1.0, 1.0], |t| t.uv_scale);
-                        let uv1_off = t1.map_or([0.0, 0.0], |t| t.uv_offset);
                         let world_v = (*texture_v_world_size * SCALE).max(0.05);
-                        let scroll = sub.age * *texture_v_scroll_rate;
+                        let scroll = local_age * *texture_v_scroll_rate;
+                        let hsv_shift = hsv_shift_cp
+                            .map(|cp| inst.cp_positions[cp.min(63) as usize])
+                            .unwrap_or(Vec3::ZERO);
+
                         let mut dist_acc = 0.0f32;
-                        for w in sub.particles.windows(2) {
+                        let total_segs = sub.particles.len().saturating_sub(1).max(1) as f32;
+                        for (seg_idx, w) in sub.particles.windows(2).enumerate() {
                             let p0 = world(w[0].pos.to_array());
                             let p1 = world(w[1].pos.to_array());
                             let seg_len = p0.distance(p1);
@@ -943,33 +1144,63 @@ fn update_native_particles(
                             let v0 = dist_acc / world_v + scroll;
                             dist_acc += seg_len;
                             let v1 = dist_acc / world_v + scroll;
-                            let c0 = particle_linear_rgba(
+                            let v0_norm = seg_idx as f32 / total_segs;
+                            let v1_norm = (seg_idx + 1) as f32 / total_segs;
+
+                            let ctx0 = w[0].eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
+                            let ctx1 = w[1].eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
+                            let mut rng0 = Rng::new(w[0].seq_index ^ 0x3b71_2e15);
+                            let mut rng1 = Rng::new(w[1].seq_index ^ 0x3b71_2e15);
+
+                            let c0 = eval_particle_rgba(
                                 &w[0],
+                                &ctx0,
+                                &mut rng0,
                                 *color_blend,
                                 inst_tint,
-                                *overbright,
-                                *alpha_scale,
+                                hsv_shift,
+                                overbright,
+                                alpha_scale,
+                                *alpha2_field,
                             );
-                            let c1 = particle_linear_rgba(
+                            let c1 = eval_particle_rgba(
                                 &w[1],
+                                &ctx1,
+                                &mut rng1,
                                 *color_blend,
                                 inst_tint,
-                                *overbright,
-                                *alpha_scale,
+                                hsv_shift,
+                                overbright,
+                                alpha_scale,
+                                *alpha2_field,
                             );
+                            let r0 = radius_scale.eval(&ctx0, &mut rng0).max(0.0);
+                            let r1 = radius_scale.eval(&ctx1, &mut rng1).max(0.0);
+
+                            let uv0_corners =
+                                build_ribbon_uvs([0.0, v0], [1.0, v1], t0, &ctx0, &mut rng0);
+                            let uv1_corners = if let Some(ti1) = t1 {
+                                let (rv0, rv1) = if ti1.gradient_stops.is_some() {
+                                    (v0_norm, v1_norm)
+                                } else {
+                                    (v0, v1)
+                                };
+                                build_ribbon_uvs([0.0, rv0], [1.0, rv1], ti1, &ctx0, &mut rng0)
+                            } else {
+                                [[0.0, v0], [1.0, v0], [1.0, v1], [0.0, v1]]
+                            };
+
                             ribbon_draws.push((
                                 key,
                                 RibbonDraw {
                                     p0,
                                     p1,
-                                    w0: (w[0].radius * *radius_scale * inst_scale).min(90.0) * SCALE,
-                                    w1: (w[1].radius * *radius_scale * inst_scale).min(90.0) * SCALE,
-                                    uv0_min: [0.0, v0],
-                                    uv0_max: [1.0, v1],
+                                    w0: (w[0].radius * r0 * inst_scale).min(90.0) * SCALE,
+                                    w1: (w[1].radius * r1 * inst_scale).min(90.0) * SCALE,
+                                    uv0_corners,
+                                    uv1_corners,
                                     c0,
                                     c1,
-                                    uv1_scale,
-                                    uv1_off,
                                 },
                             ));
                         }
@@ -980,61 +1211,108 @@ fn update_native_particles(
                         overbright,
                         add_self,
                         animation_rate,
+                        animation_type,
                         animate_in_fps,
                         radius_scale,
                         alpha_scale,
+                        alpha2_field,
+                        hsv_shift_cp,
                         color_blend,
                         max_length,
                         min_length,
                         length_fade_in,
+                        length_scale,
+                        ignore_dt,
+                        constrain_radius_ratio,
+                        radius_head_taper,
+                        radius_taper,
+                        head_alpha_scale,
+                        tail_alpha_scale,
+                        forward_shift,
+                        max_size,
+                        start_fade_size,
+                        end_fade_size,
                     } => {
-                        let active: Vec<&TextureInput> = textures
-                            .iter()
-                            .filter(|t| !t.is_uv_distortion)
-                            .take(2)
-                            .collect();
-                        let Some(t0) = active.first() else { continue };
-                        let Some(id0) = engine.lookup_tex_id(&t0.path, true) else {
+                        let (Some(t0), t1) = select_active_textures(textures) else {
+                            continue;
+                        };
+                        let rep0 = t0.gradient_stops.is_none();
+                        let Some(id0) = engine.lookup_tex_id(&t0.path, rep0) else {
                             continue;
                         };
                         let Some(cached0) = engine.tex_slots[id0 as usize].as_ref() else {
                             continue;
                         };
-                        let t1 = active.get(1).copied();
-                        let id1 = t1.and_then(|t| engine.lookup_tex_id(&t.path, true));
-                        let cached1 = id1.and_then(|i| engine.tex_slots[i as usize].as_ref());
-                        let tex0_mode =
-                            resolve_tex0_mode(t0.channels, cached0.opaque_alpha, *blend_mode);
+                        let (id1, cached1) = if let Some(ti1) = t1 {
+                            let rep1 = ti1.gradient_stops.is_none();
+                            let Some(idx1) = engine.lookup_tex_id(&ti1.path, rep1) else {
+                                continue;
+                            };
+                            (Some(idx1), engine.tex_slots[idx1 as usize].as_ref())
+                        } else {
+                            (None, None)
+                        };
+                        let has_t1 = cached1.is_some();
+                        let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
                         let tex1_mode = match (t1, cached1) {
-                            (Some(ti), Some(c1)) => resolve_tex1_mode(ti.channels, c1.opaque_alpha),
+                            (Some(ti), Some(c1)) => {
+                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha)
+                            }
                             _ => 0,
                         };
+                        let add_self_val = add_self.eval_literal(0.0).clamp(0.0, 2.0);
+                        let (max_size_q, start_fade_q, end_fade_q) =
+                            quantize_size_params(*max_size, *start_fade_size, *end_fade_size);
                         let key = BatchKey {
                             tex0: id0,
                             tex1: cached1.and(id1),
                             tex0_mode,
                             tex1_mode,
                             blend: *blend_mode,
-                            add_self_q: (*add_self * 10.0).round().clamp(0.0, 10.0) as u8,
+                            add_self_q: (add_self_val * 10.0).round().clamp(0.0, 10.0) as u8,
+                            max_size_q,
+                            start_fade_q,
+                            end_fade_q,
                         };
-                        let uv1_scale = t1.map_or([1.0, 1.0], |t| t.uv_scale);
-                        let uv1_off = t1.map_or([0.0, 0.0], |t| t.uv_offset);
+                        let hsv_shift = hsv_shift_cp
+                            .map(|cp| inst.cp_positions[cp.min(63) as usize])
+                            .unwrap_or(Vec3::ZERO);
+
                         for p in &sub.particles {
-                            let alpha = (p.alpha * p.alpha2 * *alpha_scale).clamp(0.0, 1.0);
+                            let ctx = p.eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
+                            let mut rng = Rng::new(p.seq_index ^ 0x6c21_a41f);
+                            let a_scale = alpha_scale.eval(&ctx, &mut rng).clamp(0.0, 4.0);
+                            let alpha2 = p.get_scalar(*alpha2_field).clamp(0.0, 2.0);
+                            let alpha = (p.alpha * alpha2 * a_scale).clamp(0.0, 1.0);
                             if alpha < 0.005 {
                                 continue;
                             }
-                            let vel_len = p.vel.length();
-                            let dir = if vel_len > 1e-3 {
-                                p.vel / vel_len
-                            } else {
+                            let (dir, speed_or_dist) = if p.has_explicit_prev_pos {
                                 let delta = p.pos - p.prev_pos;
-                                if delta.length_squared() > 1e-4 {
-                                    delta.normalize()
-                                } else {
-                                    // Stationary trail particle with no velocity: skip instead of
-                                    // drawing an artificial vertical rectangle along +Z.
+                                let dlen = delta.length();
+                                if dlen < 1e-3 {
                                     continue;
+                                }
+                                (delta / dlen, dlen)
+                            } else {
+                                let vel_len = p.vel.length();
+                                if vel_len > 1e-3 {
+                                    let eff_speed = if *ignore_dt {
+                                        // With m_bIgnoreDT=true, Source 2 multiplies per-frame step
+                                        // rather than full velocity/sec (60x shorter than vel*trail_len).
+                                        vel_len * (1.0 / 60.0)
+                                    } else {
+                                        vel_len
+                                    };
+                                    (p.vel / vel_len, eff_speed)
+                                } else {
+                                    let delta = p.pos - p.prev_pos;
+                                    let dlen = delta.length();
+                                    if dlen > 1e-3 {
+                                        (delta / dlen, dlen)
+                                    } else {
+                                        continue;
+                                    }
                                 }
                             };
                             let fade = if *length_fade_in > 1e-4 {
@@ -1042,48 +1320,89 @@ fn update_native_particles(
                             } else {
                                 1.0
                             };
-                            let clamped_max = max_length.min(350.0);
+                            let clamped_max = max_length.min(450.0);
                             let clamped_min = min_length.min(clamped_max);
-                            let trail_len =
-                                (vel_len * p.trail_length * fade).clamp(clamped_min, clamped_max);
+                            let raw_len = if p.has_explicit_prev_pos {
+                                speed_or_dist * *length_scale * fade
+                            } else {
+                                speed_or_dist * p.trail_length * *length_scale * fade
+                            };
+                            let trail_len = raw_len.clamp(clamped_min, clamped_max);
                             if trail_len < 0.5 {
                                 continue;
                             }
-                            let head = world(p.pos.to_array());
-                            let tail = world((p.pos - dir * trail_len).to_array());
-                            let w = (p.radius * *radius_scale * inst_scale).min(90.0) * SCALE;
-                            if w < 0.002 {
+                            let head_src = p.pos + dir * (trail_len * *forward_shift);
+                            let tail_src = head_src - dir * trail_len;
+                            let head = world(head_src.to_array());
+                            let tail = world(tail_src.to_array());
+
+                            let r_scale = radius_scale.eval(&ctx, &mut rng).max(0.0);
+                            let mut base_w = (p.radius * r_scale * inst_scale).min(90.0) * SCALE;
+                            if *constrain_radius_ratio > 0.0 {
+                                base_w = base_w.min(trail_len * SCALE * *constrain_radius_ratio);
+                            }
+                            if base_w < 0.002 {
                                 continue;
                             }
+                            let w0 = (base_w * radius_head_taper.eval(&ctx, &mut rng).max(0.0))
+                                .max(0.001);
+                            let w1 =
+                                (base_w * radius_taper.eval(&ctx, &mut rng).max(0.0)).max(0.0005);
+
                             let (uv0_min, uv0_max) = sample_sheet_uv(
                                 &cached0.sequences,
                                 p.sequence,
                                 p.age,
                                 p.age_norm(),
                                 *animation_rate,
+                                *animation_type,
                                 *animate_in_fps,
+                                p.get_scalar(38),
                             );
-                            let c_head = particle_linear_rgba(
+                            let uv0_corners =
+                                build_ribbon_uvs(uv0_min, uv0_max, t0, &ctx, &mut rng);
+                            let uv1_corners = if let Some(ti1) = t1 {
+                                build_ribbon_uvs([0.0, 0.0], [1.0, 1.0], ti1, &ctx, &mut rng)
+                            } else {
+                                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                            };
+
+                            let base_rgba = eval_particle_rgba(
                                 p,
+                                &ctx,
+                                &mut rng,
                                 *color_blend,
                                 inst_tint,
-                                *overbright,
-                                *alpha_scale,
+                                hsv_shift,
+                                overbright,
+                                alpha_scale,
+                                *alpha2_field,
                             );
-                            let c_tail = [c_head[0], c_head[1], c_head[2], 0.0];
+                            let head_a = head_alpha_scale.eval(&ctx, &mut rng).clamp(0.0, 2.0);
+                            let tail_a = tail_alpha_scale.eval(&ctx, &mut rng).clamp(0.0, 2.0);
+                            let c_head = [
+                                base_rgba[0],
+                                base_rgba[1],
+                                base_rgba[2],
+                                (base_rgba[3] * head_a).clamp(0.0, 1.0),
+                            ];
+                            let c_tail = [
+                                base_rgba[0],
+                                base_rgba[1],
+                                base_rgba[2],
+                                (base_rgba[3] * tail_a).clamp(0.0, 1.0),
+                            ];
                             ribbon_draws.push((
                                 key,
                                 RibbonDraw {
                                     p0: head,
                                     p1: tail,
-                                    w0: w,
-                                    w1: w * 0.5,
-                                    uv0_min,
-                                    uv0_max,
+                                    w0,
+                                    w1,
+                                    uv0_corners,
+                                    uv1_corners,
                                     c0: c_head,
                                     c1: c_tail,
-                                    uv1_scale,
-                                    uv1_off,
                                 },
                             ));
                         }
@@ -1095,27 +1414,33 @@ fn update_native_particles(
                         alpha_scale,
                         override_material,
                     } => {
-                        let Some(model_path) = models.first() else { continue };
+                        let Some(model_path) = models.first() else {
+                            continue;
+                        };
                         for p in &sub.particles {
                             if pending_models.len() >= MAX_MODEL_ENTITIES {
                                 break;
                             }
-                            let alpha = (p.alpha * p.alpha2 * *alpha_scale).clamp(0.0, 1.0);
+                            let ctx = p.eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
+                            let mut rng = Rng::new(p.seq_index ^ 0x19d4_82b3);
+                            let a_scale = alpha_scale.eval(&ctx, &mut rng).clamp(0.0, 4.0);
+                            let alpha = (p.alpha * p.alpha2 * a_scale).clamp(0.0, 1.0);
                             if alpha < 0.04 {
                                 continue;
                             }
-                            let c = (p.color * *color_blend * inst_tint).clamp(Vec3::ZERO, Vec3::ONE);
+                            let c = (p.color * *color_blend * inst_tint)
+                                .clamp(Vec3::ZERO, Vec3::ONE);
                             // Skip purely black untextured FX shells (usually depth/shadow/refract proxies).
                             if c.x + c.y + c.z < 0.04 {
                                 continue;
                             }
+                            let sm = scale_multiplier.eval(&ctx, &mut rng).max(0.01);
                             // RenderModel vertices are in Source 2 inches; multiply by SCALE (0.01) directly.
-                            let s = (p.radius * *scale_multiplier * inst_scale * SCALE)
-                                .clamp(0.002, 0.6);
+                            let s = (p.radius * sm * inst_scale * SCALE).clamp(0.002, 0.6);
                             let rot = if p.rotation_3d.length_squared() > 1e-4 {
                                 model_rotation(p.rotation_3d.to_array())
                             } else {
-                                Quat::from_rotation_y(p.rotation)
+                                Quat::from_rotation_y(p.rotation_deg.to_radians())
                             };
                             let tint = [
                                 (c.x * 255.0).round() as u8,
@@ -1170,6 +1495,12 @@ fn update_native_particles(
                                 blend_f,
                                 f32::from(key.add_self_q) / 10.0,
                             ),
+                            size_params: Vec4::new(
+                                f32::from(key.max_size_q) / 1000.0,
+                                f32::from(key.start_fade_q) / 1000.0,
+                                f32::from(key.end_fade_q) / 1000.0,
+                                0.0,
+                            ),
                         },
                         tex0: h0,
                         tex1: h1,
@@ -1211,12 +1542,9 @@ fn update_native_particles(
                 draw.half_w,
                 draw.half_h,
                 draw.roll,
-                draw.uv0_min,
-                draw.uv0_max,
-                draw.uv1_min,
-                draw.uv1_max,
+                draw.uv0_corners,
+                draw.uv1_corners,
                 draw.color,
-                draw.flip_u,
             );
         }
     }
@@ -1229,12 +1557,10 @@ fn update_native_particles(
                 draw.p1,
                 draw.w0,
                 draw.w1,
-                draw.uv0_min,
-                draw.uv0_max,
+                draw.uv0_corners,
+                draw.uv1_corners,
                 draw.c0,
                 draw.c1,
-                draw.uv1_scale,
-                draw.uv1_off,
             );
         }
     }
@@ -1261,7 +1587,8 @@ fn update_native_particles(
         if used_models >= MAX_MODEL_ENTITIES {
             break;
         }
-        if !engine.ensure_model_meshes(&draw.model_path, &mut meshes, &mut images, &mut model_budget) {
+        if !engine.ensure_model_meshes(&draw.model_path, &mut meshes, &mut images, &mut model_budget)
+        {
             continue;
         }
         let ov_info = draw.override_mat.as_deref().map(|m| {
@@ -1300,7 +1627,11 @@ fn update_native_particles(
                     let a_mul = if *ov_add { 0.85 } else { 0.55 };
                     (
                         ov_tex.clone().or(base_tex),
-                        [c.x * tint_lin.red, c.y * tint_lin.green, c.z * tint_lin.blue],
+                        [
+                            c.x * tint_lin.red,
+                            c.y * tint_lin.green,
+                            c.z * tint_lin.blue,
+                        ],
                         (tint_a * a_mul).clamp(0.05, 1.0),
                         bk,
                     )
@@ -1312,7 +1643,11 @@ fn update_native_particles(
                     } else {
                         (bcf[3] * tint_a * 0.45).clamp(0.05, 0.45)
                     };
-                    let bk = if !has_tex || is_blend || a < 0.98 { 1 } else { 0 };
+                    let bk = if !has_tex || is_blend || a < 0.98 {
+                        1
+                    } else {
+                        0
+                    };
                     (
                         base_tex,
                         [
@@ -1345,7 +1680,12 @@ fn update_native_particles(
                         _ => is_mask.map_or(AlphaMode::Opaque, AlphaMode::Mask),
                     };
                     std_mats.add(StandardMaterial {
-                        base_color: Color::linear_rgba(color_rgb[0], color_rgb[1], color_rgb[2], alpha),
+                        base_color: Color::linear_rgba(
+                            color_rgb[0],
+                            color_rgb[1],
+                            color_rgb[2],
+                            alpha,
+                        ),
                         base_color_texture: tex,
                         alpha_mode,
                         unlit: true,
@@ -1384,18 +1724,60 @@ fn update_native_particles(
     }
 }
 
+/// Interpolate a soul orb's Source 2 world position across frames and vacuum pull
+/// (matching `scene/pickups.rs::interpolate_pickup_pos`).
+fn interpolate_orb_source_pos(
+    pickup: &WorldPickup,
+    next_pickup: Option<&WorldPickup>,
+    timeline: &Timeline,
+    next: Option<&Frame>,
+    blend: f32,
+) -> ([f32; 3], f32) {
+    let base = Vec3::from_array(pickup.position);
+    let base_pos = next_pickup.map_or(base, |n| base.lerp(Vec3::from_array(n.position), blend));
+
+    let Some(vac) = pickup.vacuum else {
+        return (base_pos.to_array(), 0.0);
+    };
+    let next_elapsed = next_pickup
+        .and_then(|n| n.vacuum)
+        .filter(|n| n.target_slot == vac.target_slot && n.elapsed >= vac.elapsed)
+        .map_or(vac.elapsed, |n| n.elapsed);
+    let elapsed = vac.elapsed + (next_elapsed - vac.elapsed) * blend;
+    let t = (elapsed / 0.50).clamp(0.0, 1.0);
+    let pull = t * t * (3.0 - 2.0 * t);
+
+    let mut target = Vec3::from_array(vac.target_position);
+    if let Some(slot) = vac.target_slot
+        && let Some(cur_p) = timeline
+            .shown
+            .get(usize::from(slot.saturating_sub(1)))
+            .and_then(|p| p.as_ref())
+    {
+        let np = next.and_then(|f| f.players.iter().find(|p| p.slot == slot));
+        target = if let Some(np) = np {
+            Vec3::from_array(cur_p.position).lerp(Vec3::from_array(np.position), blend)
+        } else {
+            Vec3::from_array(cur_p.position)
+        };
+    }
+    target.z += 48.0;
+    let lift_z = (t * std::f32::consts::PI).sin().max(0.0) * 42.0;
+    let mut pos = base_pos.lerp(target, pull);
+    pos.z += lift_z;
+    let shrink_progress = (elapsed / 0.55).clamp(0.0, 1.0);
+    (pos.to_array(), shrink_progress)
+}
+
 struct SpriteDraw {
     center: Vec3,
     mode: f32,
     half_w: f32,
     half_h: f32,
     roll: f32,
-    uv0_min: [f32; 2],
-    uv0_max: [f32; 2],
-    uv1_min: [f32; 2],
-    uv1_max: [f32; 2],
+    uv0_corners: [[f32; 2]; 4],
+    uv1_corners: [[f32; 2]; 4],
     color: [f32; 4],
-    flip_u: bool,
 }
 
 struct RibbonDraw {
@@ -1403,50 +1785,177 @@ struct RibbonDraw {
     p1: Vec3,
     w0: f32,
     w1: f32,
-    uv0_min: [f32; 2],
-    uv0_max: [f32; 2],
+    uv0_corners: [[f32; 2]; 4],
+    uv1_corners: [[f32; 2]; 4],
     c0: [f32; 4],
     c1: [f32; 4],
-    uv1_scale: [f32; 2],
-    uv1_off: [f32; 2],
 }
 
-fn resolve_tex0_mode(ch: ChannelMix, opaque_alpha: bool, _blend: BlendMode) -> u8 {
+fn quantize_size_params(max_size: f32, start_fade: f32, end_fade: f32) -> (u16, u16, u16) {
+    let max_q = if max_size > 0.0 && max_size < 1.0 {
+        (max_size * 1000.0).round().clamp(1.0, 999.0) as u16
+    } else {
+        0
+    };
+    let (sf_q, ef_q) = if start_fade > 0.0 && end_fade > start_fade && start_fade < 10.0 {
+        (
+            (start_fade * 1000.0).round().clamp(1.0, 65534.0) as u16,
+            (end_fade * 1000.0).round().clamp(2.0, 65535.0) as u16,
+        )
+    } else {
+        (0, 0)
+    };
+    (max_q, sf_q, ef_q)
+}
+
+fn transform_uv(
+    u: f32,
+    v: f32,
+    scale: [f32; 2],
+    off: [f32; 2],
+    rot_deg: f32,
+) -> [f32; 2] {
+    let (ru, rv) = if rot_deg.abs() > 0.5 {
+        let rad = rot_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let du = u - 0.5;
+        let dv = v - 0.5;
+        (du * c - dv * s + 0.5, du * s + dv * c + 0.5)
+    } else {
+        (u, v)
+    };
+    [ru * scale[0] + off[0], rv * scale[1] + off[1]]
+}
+
+fn build_quad_uvs(
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    flip_u: bool,
+    ti: &TextureInput,
+    ctx: &EvalCtx<'_>,
+    rng: &mut Rng,
+) -> [[f32; 2]; 4] {
+    let (u0, u1) = if flip_u {
+        (uv_max[0], uv_min[0])
+    } else {
+        (uv_min[0], uv_max[0])
+    };
+    let off = [
+        ti.uv_offset[0].eval(ctx, rng),
+        ti.uv_offset[1].eval(ctx, rng),
+    ];
+    let raw = [
+        [u0, uv_max[1]],
+        [u1, uv_max[1]],
+        [u1, uv_min[1]],
+        [u0, uv_min[1]],
+    ];
+    let mut out = [[0.0f32; 2]; 4];
+    for i in 0..4 {
+        out[i] = transform_uv(raw[i][0], raw[i][1], ti.uv_scale, off, ti.uv_rotation_deg);
+    }
+    out
+}
+
+fn build_ribbon_uvs(
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    ti: &TextureInput,
+    ctx: &EvalCtx<'_>,
+    rng: &mut Rng,
+) -> [[f32; 2]; 4] {
+    let off = [
+        ti.uv_offset[0].eval(ctx, rng),
+        ti.uv_offset[1].eval(ctx, rng),
+    ];
+    let raw = [
+        [uv_min[0], uv_min[1]],
+        [uv_max[0], uv_min[1]],
+        [uv_max[0], uv_max[1]],
+        [uv_min[0], uv_max[1]],
+    ];
+    let mut out = [[0.0f32; 2]; 4];
+    for i in 0..4 {
+        out[i] = transform_uv(raw[i][0], raw[i][1], ti.uv_scale, off, ti.uv_rotation_deg);
+    }
+    out
+}
+
+pub(crate) fn resolve_tex0_mode(ch: ChannelMix, opaque_alpha: bool, has_t1: bool) -> u8 {
     match ch {
-        ChannelMix::Rgb => 4,
-        ChannelMix::Alpha => 2,
+        ChannelMix::Rgb => {
+            if has_t1 {
+                1
+            } else if opaque_alpha {
+                4
+            } else {
+                1
+            }
+        }
+        ChannelMix::Alpha | ChannelMix::AlphaOrLum => {
+            if opaque_alpha {
+                8
+            } else {
+                2
+            }
+        }
         ChannelMix::RedAsAlpha => 3,
         ChannelMix::BlueAsAlpha => 5,
         ChannelMix::GreenAsAlpha => 6,
-        ChannelMix::RgbAlpha => 4,
+        ChannelMix::RgbAlpha => {
+            // Preserve texture alpha channel when present so white-RGB radial-alpha sprites
+            // (particle_ring_blur, smoke_wispy, etc.) never render as opaque squares.
+            if opaque_alpha { 4 } else { 7 }
+        }
         ChannelMix::Rgba => {
-            // Luminance-key any constant-alpha particle sprite (all-255 or all-0 alpha)
-            // so black/dim corners never render as visible squares or vanish.
             if opaque_alpha { 4 } else { 0 }
         }
     }
 }
 
-fn resolve_tex1_mode(ch: ChannelMix, opaque_alpha: bool) -> u8 {
-    match ch {
-        ChannelMix::Alpha => 2,
+pub(crate) fn resolve_tex1_mode(
+    ch: ChannelMix,
+    blend_mode: TextureBlendMode,
+    opaque_alpha: bool,
+) -> u8 {
+    let base = match ch {
+        ChannelMix::Alpha | ChannelMix::AlphaOrLum => {
+            if opaque_alpha {
+                8
+            } else {
+                2
+            }
+        }
         ChannelMix::RedAsAlpha => 3,
         ChannelMix::BlueAsAlpha => 5,
         ChannelMix::GreenAsAlpha => 6,
-        ChannelMix::RgbAlpha => 4,
+        ChannelMix::RgbAlpha => {
+            if opaque_alpha { 4 } else { 7 }
+        }
         ChannelMix::Rgba | ChannelMix::Rgb => {
             if opaque_alpha { 4 } else { 1 }
         }
-    }
+    };
+    let op_offset = match blend_mode {
+        TextureBlendMode::Multiply => 0,
+        TextureBlendMode::Subtract => 16,
+        TextureBlendMode::Add => 32,
+        TextureBlendMode::Mod2x => 48,
+        TextureBlendMode::Replace => 64,
+    };
+    base + op_offset
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_sheet_uv(
     sequences: &[SpriteSheetSequence],
     sequence: u32,
     age: f32,
     age_norm: f32,
     animation_rate: f32,
+    animation_type: AnimationType,
     animate_in_fps: bool,
+    manual_frame: f32,
 ) -> ([f32; 2], [f32; 2]) {
     if sequences.is_empty() {
         return ([0.0, 0.0], [1.0, 1.0]);
@@ -1455,32 +1964,52 @@ fn sample_sheet_uv(
     if seq.frames.is_empty() {
         return ([0.0, 0.0], [1.0, 1.0]);
     }
-    let frame_idx = if seq.frames.len() == 1 {
+    let n = seq.frames.len();
+    let frame_idx = if n == 1 {
         0
-    } else if animate_in_fps {
-        ((age * animation_rate.max(0.0)) as usize) % seq.frames.len()
     } else {
-        let t = (age_norm * animation_rate.max(0.01)).fract();
-        ((t * seq.frames.len() as f32) as usize).min(seq.frames.len() - 1)
+        match animation_type {
+            AnimationType::ManualFrames => (manual_frame.max(0.0).floor() as usize) % n,
+            AnimationType::FitLifetime => {
+                let t = (age_norm * animation_rate.max(0.01)).clamp(0.0, 0.9999);
+                ((t * n as f32) as usize).min(n - 1)
+            }
+            AnimationType::FixedRate => {
+                if animate_in_fps {
+                    ((age * animation_rate.max(0.0)) as usize) % n
+                } else {
+                    let t = (age * animation_rate.max(0.0)).fract();
+                    ((t * n as f32) as usize).min(n - 1)
+                }
+            }
+        }
     };
     let f = &seq.frames[frame_idx];
     (f.cropped_min, f.cropped_max)
 }
 
-fn particle_linear_rgba(
-    p: &super::sim::SimParticle,
+#[allow(clippy::too_many_arguments)]
+fn eval_particle_rgba(
+    p: &SimParticle,
+    ctx: &EvalCtx<'_>,
+    rng: &mut Rng,
     color_blend: Vec3,
     inst_tint: Vec3,
-    overbright: f32,
-    alpha_scale: f32,
+    hsv_shift: Vec3,
+    overbright: &FloatExpr,
+    alpha_scale: &FloatExpr,
+    alpha2_field: u32,
 ) -> [f32; 4] {
-    let c = p.color * color_blend * inst_tint;
-    let lin = Color::srgb(c.x, c.y, c.z).to_linear();
-    let ob = overbright.clamp(0.5, 1.65);
+    let base_c = p.color * color_blend * inst_tint;
+    let shifted = apply_hsv_shift(base_c, hsv_shift);
+    let lin = Color::srgb(shifted.x, shifted.y, shifted.z).to_linear();
+    let ob = overbright.eval(ctx, rng).clamp(0.1, 1.65);
+    let a_scale = alpha_scale.eval(ctx, rng).clamp(0.0, 4.0);
+    let alpha2 = p.get_scalar(alpha2_field).clamp(0.0, 2.0);
     [
         lin.red * ob,
         lin.green * ob,
         lin.blue * ob,
-        (p.alpha * p.alpha2 * alpha_scale).clamp(0.0, 1.0),
+        (p.alpha * alpha2 * a_scale).clamp(0.0, 1.0),
     ]
 }

@@ -4,11 +4,20 @@
 }
 
 struct ParticleUniforms {
-    // x: tex0_mode (0=RGBA, 1=RGB, 2=Alpha, 3=RedAsAlpha, 4=RgbAlpha)
-    // y: tex1_mode (0=None, 1=RGBA, 2=AlphaMask, 3=RedAsAlphaMask, 4=RgbAlphaMask)
+    // x: tex0_mode (0=RGBA, 1=RGB, 2=Alpha, 3=RedAsAlpha, 4=RgbAlpha(lum), 5=BlueAsAlpha,
+    //               6=GreenAsAlpha, 7=RgbAlpha(a*lum), 8=AlphaLum(rgb=1,a=lum))
+    // y: tex1_mode = base_mode + blend_op * 16
+    //    base_mode: 0=None, 1=RGBA, 2=Alpha, 3=RedAsAlpha, 4=RgbAlpha(lum), 5=BlueAsAlpha,
+    //               6=GreenAsAlpha, 7=RgbAlpha(a*lum), 8=AlphaLum(rgb=1,a=lum)
+    //    blend_op:  0=Multiply, 1=Subtract, 2=Add, 3=Mod2x, 4=Replace
     // z: blend_mode (0=Alpha, 1=Add, 2=HalfBlendAdd)
     // w: add_self_amount
     params: vec4<f32>,
+    // x: max_size (viewport fraction < 1.0, or 0.0 if disabled)
+    // y: start_fade_size (viewport fraction, or 0.0 if disabled)
+    // z: end_fade_size (viewport fraction, or 0.0 if disabled)
+    // w: reserved
+    size_params: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> uniforms: ParticleUniforms;
@@ -37,9 +46,29 @@ struct VertexOut {
 fn vertex(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     let mode = in.tangent.x;
-    let half_w = in.tangent.y;
-    let half_h = in.tangent.z;
+    var half_w = in.tangent.y;
+    var half_h = in.tangent.z;
     let extra = in.tangent.w;
+
+    // Source 2 screen-space max_size clamping and start_fade_size / end_fade_size fading.
+    var size_fade = 1.0;
+    let max_sz = uniforms.size_params.x;
+    let fade_start = uniforms.size_params.y;
+    let fade_end = uniforms.size_params.z;
+    if max_sz > 0.0001 || (fade_end > fade_start && fade_start > 0.0001) {
+        let clip_center = position_world_to_clip(in.position);
+        let clip_w = max(clip_center.w, 0.05);
+        let proj_y = max(abs(view.clip_from_view[1][1]), 0.1);
+        let screen_frac = max(half_w, half_h) * proj_y / clip_w;
+        if fade_end > fade_start && fade_start > 0.0001 {
+            size_fade = 1.0 - clamp((screen_frac - fade_start) / (fade_end - fade_start), 0.0, 1.0);
+        }
+        if max_sz > 0.0001 && screen_frac > max_sz {
+            let s = max_sz / screen_frac;
+            half_w = half_w * s;
+            half_h = half_h * s;
+        }
+    }
 
     var world_pos = in.position;
 
@@ -99,7 +128,7 @@ fn vertex(in: VertexIn) -> VertexOut {
     out.clip_position = position_world_to_clip(world_pos);
     out.uv_0 = in.uv_0;
     out.uv_1 = in.uv_1;
-    out.color = in.color;
+    out.color = vec4<f32>(in.color.rgb, in.color.a * size_fade);
     return out;
 }
 
@@ -110,54 +139,104 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     var rgb = t0.rgb;
     var a = t0.a;
 
-    if m0 > 5.5 {
-        // GreenAsAlpha
+    if m0 > 7.5 {
+        // 8: AlphaLum (opaque texture using luminance as alpha mask, white RGB)
+        rgb = vec3<f32>(1.0);
+        a = max(t0.r, max(t0.g, t0.b));
+    } else if m0 > 6.5 {
+        // 7: RgbAlpha on texture with real alpha channel
+        a = t0.a * max(t0.r, max(t0.g, t0.b));
+    } else if m0 > 5.5 {
+        // 6: GreenAsAlpha
         rgb = vec3<f32>(1.0);
         a = t0.g;
     } else if m0 > 4.5 {
-        // BlueAsAlpha
+        // 5: BlueAsAlpha
         rgb = vec3<f32>(1.0);
         a = t0.b;
     } else if m0 > 3.5 {
-        // RgbAlpha (luminance-keyed glow / smoke)
+        // 4: RgbAlpha (luminance-keyed glow / smoke with opaque alpha)
         a = max(t0.r, max(t0.g, t0.b));
     } else if m0 > 2.5 {
-        // RedAsAlpha
+        // 3: RedAsAlpha
         rgb = vec3<f32>(1.0);
         a = t0.r;
     } else if m0 > 1.5 {
-        // Alpha only
+        // 2: Alpha only
         rgb = vec3<f32>(1.0);
         a = t0.a;
     } else if m0 > 0.5 {
-        // RGB only
+        // 1: RGB only (paired with tex1 alpha mask)
         a = 1.0;
     }
 
-    let m1 = uniforms.params.y;
+    let m1_raw = uniforms.params.y;
+    let blend_op = floor((m1_raw + 0.5) / 16.0);
+    let m1 = m1_raw - blend_op * 16.0;
     if m1 > 0.5 {
         let t1 = textureSample(tex1, samp1, in.uv_1);
-        if m1 > 5.5 {
-            // GreenAsAlpha mask
-            a = a * t1.g;
+        var m_rgb = vec3<f32>(1.0);
+        var m_a = t1.a;
+        var has_rgb = false;
+        if m1 > 7.5 {
+            // 8: AlphaLum mask
+            m_a = max(t1.r, max(t1.g, t1.b));
+        } else if m1 > 6.5 {
+            // 7: RgbAlpha mask with real alpha
+            m_rgb = t1.rgb;
+            m_a = t1.a * max(t1.r, max(t1.g, t1.b));
+            has_rgb = true;
+        } else if m1 > 5.5 {
+            // 6: GreenAsAlpha mask
+            m_a = t1.g;
         } else if m1 > 4.5 {
-            // BlueAsAlpha mask
-            a = a * t1.b;
+            // 5: BlueAsAlpha mask
+            m_a = t1.b;
         } else if m1 > 3.5 {
-            // RgbAlpha mask
-            let lum = max(t1.r, max(t1.g, t1.b));
-            rgb = rgb * t1.rgb;
-            a = a * lum;
+            // 4: RgbAlpha mask (luminance-keyed)
+            m_rgb = t1.rgb;
+            m_a = max(t1.r, max(t1.g, t1.b));
+            has_rgb = true;
         } else if m1 > 2.5 {
-            // RedAsAlpha mask
-            a = a * t1.r;
+            // 3: RedAsAlpha mask
+            m_a = t1.r;
         } else if m1 > 1.5 {
-            // Alpha mask
-            a = a * t1.a;
+            // 2: Alpha mask
+            m_a = t1.a;
         } else {
-            // RGBA multiply
-            rgb = rgb * t1.rgb;
-            a = a * t1.a;
+            // 1: RGBA
+            m_rgb = t1.rgb;
+            m_a = t1.a;
+            has_rgb = true;
+        }
+
+        if blend_op > 3.5 {
+            // 4: Replace
+            if has_rgb {
+                rgb = m_rgb;
+            }
+            a = m_a;
+        } else if blend_op > 2.5 {
+            // 3: Mod2x
+            if has_rgb {
+                rgb = rgb * m_rgb * 2.0;
+            }
+            a = clamp(a * m_a * 2.0, 0.0, 1.0);
+        } else if blend_op > 1.5 {
+            // 2: Add
+            if has_rgb {
+                rgb = rgb + m_rgb;
+            }
+            a = clamp(a + m_a, 0.0, 1.0);
+        } else if blend_op > 0.5 {
+            // 1: Subtract (dissolve alpha by mask)
+            a = clamp(a - m_a, 0.0, 1.0);
+        } else {
+            // 0: Multiply
+            if has_rgb {
+                rgb = rgb * m_rgb;
+            }
+            a = a * m_a;
         }
     }
 
