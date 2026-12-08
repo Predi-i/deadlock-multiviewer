@@ -157,7 +157,7 @@ struct RawGraphInfo {
 }
 
 pub(crate) struct Ag2Archive {
-    vpk: VpkArchive,
+    vpk: Arc<VpkArchive>,
     by_id: HashMap<u64, String>,
     raw_graphs: HashMap<String, RawGraphInfo>,
     graphs: HashMap<GraphKey, Option<Arc<Ag2Graph>>>,
@@ -167,19 +167,11 @@ pub(crate) struct Ag2Archive {
 
 impl Ag2Archive {
     pub(crate) fn open_default() -> Option<Self> {
-        let path = resolve_vpk_path()?;
-        match Self::open(&path) {
-            Ok(archive) => Some(archive),
-            Err(error) => {
-                eprintln!("AG2 archive unavailable at {}: {error:#}", path.display());
-                None
-            }
-        }
+        let vpk = crate::vpk::shared_pak01()?;
+        Some(Self::from_vpk(vpk))
     }
 
-    pub(crate) fn open(vpk_path: &Path) -> Result<Self> {
-        let vpk = VpkArchive::open(vpk_path)
-            .with_context(|| format!("Opening Deadlock VPK at {}", vpk_path.display()))?;
+    pub(crate) fn from_vpk(vpk: Arc<VpkArchive>) -> Self {
         let mut by_id = HashMap::new();
         for entry in vpk.list_entries() {
             let lower = entry.replace('\\', "/").to_ascii_lowercase();
@@ -190,14 +182,14 @@ impl Ag2Archive {
                 by_id.insert(resource_id(canonical), canonical.to_owned());
             }
         }
-        Ok(Self {
+        Self {
             vpk,
             by_id,
             raw_graphs: HashMap::new(),
             graphs: HashMap::new(),
             skeletons: HashMap::new(),
             clips: HashMap::new(),
-        })
+        }
     }
 
     pub(crate) fn graph(
@@ -492,48 +484,12 @@ impl Ag2Archive {
     }
 
     fn parse_kv3_data(&self, canonical_path: &str) -> Result<KvValue> {
-        let compiled = compiled_path(canonical_path);
-        let bytes = self
-            .vpk
-            .extract_entry(&compiled)
-            .with_context(|| format!("Extracting {compiled} from VPK"))?;
-        let res = S2Resource::parse(bytes)
-            .with_context(|| format!("Parsing Source 2 resource {compiled}"))?;
-        let data = res
-            .block_bytes("DATA")
-            .ok_or_else(|| anyhow!("Resource {compiled} missing DATA block"))?;
-        decode_kv3(data).with_context(|| format!("Decoding KV3 DATA in {compiled}"))
+        crate::vpk::read_kv3(&self.vpk, canonical_path)
     }
-}
-
-fn resolve_vpk_path() -> Option<PathBuf> {
-    if let Some(env_path) = std::env::var_os("DEADLOCK_VPK") {
-        let path = PathBuf::from(env_path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(game) = crate::ingest::find_deadlock() {
-        let pak = game.join("game/citadel/pak01_dir.vpk");
-        if pak.is_file() {
-            return Some(pak);
-        }
-    }
-    None
 }
 
 fn normalize_canonical_path(path: &str) -> String {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    lower.strip_suffix("_c").unwrap_or(&lower).to_owned()
-}
-
-fn compiled_path(canonical: &str) -> String {
-    if canonical.ends_with("_c") {
-        canonical.to_owned()
-    } else {
-        format!("{canonical}_c")
-    }
+    crate::vpk::normalize_canonical(path)
 }
 
 fn kv_f32(value: &KvValue) -> Option<f32> {

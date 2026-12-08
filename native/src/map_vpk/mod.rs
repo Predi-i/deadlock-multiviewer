@@ -42,45 +42,8 @@ pub(crate) struct LoadedMapCache {
     pub(crate) ziplines: Vec<ZiplineRoute>,
 }
 
-/// Locate the Deadlock installation root directory (containing `game/citadel/...`).
-pub(crate) fn find_deadlock_root() -> Result<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("DEADLOCK_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.join("game/citadel/maps/dl_midtown.vpk").is_file() {
-            return Ok(p);
-        }
-    }
-    if let Some(env_vpk) = std::env::var_os("DEADLOCK_VPK") {
-        let p = PathBuf::from(env_vpk);
-        if let Some(root) = p.parent().and_then(Path::parent).and_then(Path::parent)
-            && root.join("game/citadel/maps/dl_midtown.vpk").is_file()
-        {
-            return Ok(root.to_path_buf());
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(root) = crate::ingest::find_deadlock()
-        && root.join("game/citadel/maps/dl_midtown.vpk").is_file()
-    {
-        return Ok(root);
-    }
-    let fallback = PathBuf::from(r"E:\Program Files (x86)\Steam\steamapps\common\Deadlock");
-    if fallback.join("game/citadel/maps/dl_midtown.vpk").is_file() {
-        return Ok(fallback);
-    }
-    anyhow::bail!(
-        "Could not locate Deadlock installation (game/citadel/maps/dl_midtown.vpk). \
-         Install Deadlock via Steam or set DEADLOCK_DIR."
-    )
-}
-
 pub(crate) fn midtown_vpk_paths() -> Result<(PathBuf, PathBuf)> {
-    let root = find_deadlock_root()?;
-    let map_vpk = root.join("game/citadel/maps/dl_midtown.vpk");
-    let pak_vpk = root.join("game/citadel/pak01_dir.vpk");
-    anyhow::ensure!(map_vpk.is_file(), "Missing {}", map_vpk.display());
-    anyhow::ensure!(pak_vpk.is_file(), "Missing {}", pak_vpk.display());
-    Ok((map_vpk, pak_vpk))
+    crate::vpk::midtown_vpk_paths()
 }
 
 fn file_stamp(path: &Path) -> Result<(u64, u128)> {

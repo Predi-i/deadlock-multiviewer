@@ -28,6 +28,7 @@ mod source2_pickups;
 #[path = "../../shared/source2_projectiles.rs"]
 mod source2_projectiles;
 mod spatial;
+mod vpk;
 mod ziplines;
 
 use bevy::app::AppExit;

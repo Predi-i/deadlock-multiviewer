@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -326,7 +326,7 @@ pub(crate) struct DecodedParticleTexture {
 
 pub(crate) struct VpkParticleArchive {
     vpk_path: PathBuf,
-    vpk: VpkArchive,
+    vpk: Arc<VpkArchive>,
     by_id: HashMap<u64, String>,
     models_by_id: HashMap<u64, String>,
     systems: HashMap<String, Option<Arc<CompiledSystem>>>,
@@ -334,22 +334,12 @@ pub(crate) struct VpkParticleArchive {
 
 impl VpkParticleArchive {
     pub(crate) fn open_default() -> Option<Self> {
-        let path = resolve_vpk_path()?;
-        match Self::open(&path) {
-            Ok(archive) => Some(archive),
-            Err(err) => {
-                eprintln!(
-                    "VPK particle archive unavailable at {}: {err:#}",
-                    path.display()
-                );
-                None
-            }
-        }
+        let vpk_path = crate::vpk::pak01_path()?;
+        let vpk = crate::vpk::shared_pak01()?;
+        Some(Self::from_vpk(vpk_path, vpk))
     }
 
-    pub(crate) fn open(vpk_path: &Path) -> Result<Self> {
-        let vpk = VpkArchive::open(vpk_path)
-            .with_context(|| format!("Opening Deadlock VPK at {}", vpk_path.display()))?;
+    pub(crate) fn from_vpk(vpk_path: PathBuf, vpk: Arc<VpkArchive>) -> Self {
         let mut by_id = HashMap::new();
         let mut models_by_id = HashMap::new();
         for entry in vpk.list_entries() {
@@ -362,13 +352,13 @@ impl VpkParticleArchive {
                 }
             }
         }
-        Ok(Self {
-            vpk_path: vpk_path.to_path_buf(),
+        Self {
+            vpk_path,
             vpk,
             by_id,
             models_by_id,
             systems: HashMap::new(),
-        })
+        }
     }
 
     pub(crate) fn path_for_id(&self, id: u64) -> Option<&str> {
@@ -1323,32 +1313,10 @@ fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {
     out
 }
 
-fn resolve_vpk_path() -> Option<PathBuf> {
-    if let Some(env_path) = std::env::var_os("DEADLOCK_VPK") {
-        let path = PathBuf::from(env_path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(game) = crate::ingest::find_deadlock() {
-        let pak = game.join("game/citadel/pak01_dir.vpk");
-        if pak.is_file() {
-            return Some(pak);
-        }
-    }
-    None
-}
-
 pub(crate) fn normalize_canonical(path: &str) -> String {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    lower.strip_suffix("_c").unwrap_or(&lower).to_owned()
+    crate::vpk::normalize_canonical(path)
 }
 
 fn compiled_path(canonical: &str) -> String {
-    if canonical.ends_with("_c") {
-        canonical.to_owned()
-    } else {
-        format!("{canonical}_c")
-    }
+    crate::vpk::compiled_path(canonical)
 }
