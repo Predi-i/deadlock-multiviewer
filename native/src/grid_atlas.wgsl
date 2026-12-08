@@ -174,6 +174,10 @@ struct MeshVertex {
     @location(4) joint_indices: vec4<u32>,
     @location(5) joint_weights: vec4<f32>,
 #endif
+#ifdef ATLAS_S2_PARTICLE
+    @location(6) uv_1: vec2<f32>,
+    @location(7) tangent: vec4<f32>,
+#endif
 }
 
 struct MeshRaster {
@@ -183,6 +187,9 @@ struct MeshRaster {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) instance_idx: u32,
+#ifdef ATLAS_S2_PARTICLE
+    @location(5) uv_1: vec2<f32>,
+#endif
 }
 
 @vertex
@@ -208,6 +215,59 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
     var world_pos = vec3<f32>(0.0);
     var world_n = vec3<f32>(0.0, 1.0, 0.0);
 
+#ifdef ATLAS_S2_PARTICLE
+    let mode = in.tangent.x;
+    let half_w = in.tangent.y;
+    let half_h = in.tangent.z;
+    let extra = in.tangent.w;
+    world_pos = in.position;
+    if mode < 0.5 {
+        let cx = local_n.x * half_w;
+        let cy = local_n.y * half_h;
+        let roll = local_n.z;
+        let c = cos(roll);
+        let s = sin(roll);
+        let rx = cx * c - cy * s;
+        let ry = cx * s + cy * c;
+        let right = view.world_from_view[0].xyz;
+        let up = view.world_from_view[1].xyz;
+        world_pos = in.position + right * rx + up * ry;
+    } else if mode < 1.5 {
+        let cx = local_n.x * half_w;
+        let cy = local_n.y * half_h;
+        let roll = local_n.z;
+        let c = cos(roll);
+        let s = sin(roll);
+        let rx = cx * c - cy * s;
+        let ry = cx * s + cy * c;
+        world_pos = in.position + vec3<f32>(rx, 0.0, -ry);
+    } else if mode < 2.5 {
+        let axis_len = length(local_n);
+        let axis = select(vec3<f32>(0.0, 1.0, 0.0), local_n / axis_len, axis_len > 0.0001);
+        let to_cam = view.world_position.xyz - in.position;
+        var side = cross(axis, to_cam);
+        if dot(side, side) < 0.00001 {
+            side = cross(axis, view.world_from_view[1].xyz);
+        }
+        if dot(side, side) < 0.00001 {
+            side = cross(axis, view.world_from_view[0].xyz);
+        }
+        side = normalize(side);
+        world_pos = in.position + side * (extra * half_w);
+    } else {
+        let cx = local_n.x * half_w;
+        let cy = local_n.y * half_h;
+        let up = vec3<f32>(0.0, 1.0, 0.0);
+        var right = cross(up, view.world_from_view[2].xyz);
+        if dot(right, right) < 0.00001 {
+            right = vec3<f32>(1.0, 0.0, 0.0);
+        } else {
+            right = normalize(right);
+        }
+        world_pos = in.position + right * cx + up * cy;
+    }
+    out.uv_1 = in.uv_1;
+#else
 #ifdef ATLAS_PARTICLE
     let card = inst.extra;
     let tf = inst.world_from_local;
@@ -289,6 +349,7 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
         world_from_local[2].xyz,
     ) * local_n;
 #endif
+#endif
 
     out.world_position = world_pos;
     out.clip_position = view.clip_from_world * vec4<f32>(world_pos, 1.0);
@@ -302,6 +363,60 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
 @fragment
 fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let inst = instances[in.instance_idx];
+#ifdef ATLAS_S2_PARTICLE
+    let t0 = textureSample(base_tex, base_samp, in.uv);
+    let m0 = inst.extra.x;
+    var rgb = t0.rgb;
+    var a = t0.a;
+    if m0 > 3.5 {
+        a = max(t0.r, max(t0.g, t0.b));
+    } else if m0 > 2.5 {
+        rgb = vec3<f32>(1.0);
+        a = t0.r;
+    } else if m0 > 1.5 {
+        rgb = vec3<f32>(1.0);
+        a = t0.a;
+    } else if m0 > 0.5 {
+        a = 1.0;
+    }
+    let m1 = inst.extra.y;
+    if m1 > 0.5 {
+        let t1 = textureSample(emissive_tex, emissive_samp, in.uv_1);
+        if m1 > 3.5 {
+            let lum = max(t1.r, max(t1.g, t1.b));
+            rgb = rgb * t1.rgb;
+            a = a * lum;
+        } else if m1 > 2.5 {
+            a = a * t1.r;
+        } else if m1 > 1.5 {
+            a = a * t1.a;
+        } else {
+            rgb = rgb * t1.rgb;
+            a = a * t1.a;
+        }
+    }
+    let final_rgb = rgb * in.color.rgb;
+    let final_a = clamp(a * in.color.a, 0.0, 1.0);
+    let blend = inst.extra.z;
+    if blend > 1.5 {
+        if final_a < 0.003 {
+            discard;
+        }
+        let add_self = clamp(inst.extra.w, 0.0, 1.0);
+        return vec4<f32>(final_rgb * final_a, final_a * (1.0 - add_self));
+    } else if blend > 0.5 {
+        let premul = final_rgb * final_a;
+        if max(premul.r, max(premul.g, premul.b)) < 0.002 {
+            discard;
+        }
+        return vec4<f32>(final_rgb, final_a);
+    } else {
+        if final_a < 0.004 {
+            discard;
+        }
+        return vec4<f32>(final_rgb, final_a);
+    }
+#else
     var albedo = textureSample(base_tex, base_samp, in.uv) * inst.base_color * in.color;
 #ifdef ATLAS_MASK
     if albedo.a < inst.emissive.w {
@@ -351,6 +466,7 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     return vec4<f32>(lit, 1.0);
 #else
     return vec4<f32>(lit, albedo.a * (1.0 - fog));
+#endif
 #endif
 #endif
 }

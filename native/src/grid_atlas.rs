@@ -6,6 +6,7 @@ use crate::{
     },
     director::Director,
     grid_material::{GridActorMaterial, GridUnitMaterial, fog_range_for},
+    particles::{archive::BlendMode, material::S2ParticleMaterial},
     preview_clusters::{ClusterExtractState, ClusterGpuState, compute_pvs_words, cull_material_clusters},
     scene::{map::MidtownReady, particle_material::ParticleMaterial},
 };
@@ -69,6 +70,7 @@ const MODE_SKINNED_LIT: u8 = 1;
 const MODE_BAKED_UNIT_LIT: u8 = 2;
 const MODE_UNLIT: u8 = 3;
 const MODE_PARTICLE: u8 = 4;
+const MODE_S2_PARTICLE: u8 = 5;
 
 const ALPHA_OPAQUE: u8 = 0;
 const ALPHA_MASK: u8 = 1;
@@ -238,6 +240,7 @@ type AtlasExtractMats = (
     Res<'static, Assets<GridUnitMaterial>>,
     Res<'static, Assets<StandardMaterial>>,
     Res<'static, Assets<ParticleMaterial>>,
+    Res<'static, Assets<S2ParticleMaterial>>,
     Res<'static, Assets<SkinnedMeshInverseBindposes>>,
 );
 
@@ -316,6 +319,18 @@ type AtlasExtractQueries = (
             Option<&'static Aabb>,
         ),
     >,
+    Query<
+        'static,
+        'static,
+        (
+            &'static GlobalTransform,
+            &'static Mesh3d,
+            &'static MeshMaterial3d<S2ParticleMaterial>,
+            Option<&'static RenderLayers>,
+            &'static InheritedVisibility,
+            Option<&'static Aabb>,
+        ),
+    >,
 );
 
 fn extract_grid_atlas(
@@ -325,8 +340,9 @@ fn extract_grid_atlas(
     queries: Extract<AtlasExtractQueries>,
 ) {
     let (grid_atlas, director, map, clusters) = &*meta;
-    let (actor_mats, unit_mats, std_mats, particle_mats, inv_bindposes) = &*mats;
-    let (global_tfs, previews, actors_skinned, actors_static, units, solids, particles) = &*queries;
+    let (actor_mats, unit_mats, std_mats, particle_mats, s2_particle_mats, inv_bindposes) = &*mats;
+    let (global_tfs, previews, actors_skinned, actors_static, units, solids, particles, s2_particles) =
+        &*queries;
 
     state.items.clear();
     state.hero_bones.clear();
@@ -545,6 +561,39 @@ fn extract_grid_atlas(
                 cull: cull_to_u8(base_mat.cull_mode),
             });
         }
+
+    for (gt, mesh3d, mat_h, layers, vis, aabb) in s2_particles {
+        if !vis.get() {
+            continue;
+        }
+        let Some(mat) = s2_particle_mats.get(&mat_h.0) else {
+            continue;
+        };
+        let alpha = match mat.blend {
+            BlendMode::Alpha => ALPHA_BLEND,
+            BlendMode::Add => ALPHA_ADD,
+            BlendMode::HalfBlendAdd => ALPHA_PREMULT,
+        };
+        state.items.push(ExtractMeshItem {
+            mesh_id: mesh3d.0.id(),
+            world_from_local: gt.to_matrix(),
+            world_affine: gt.affine(),
+            world_pos: gt.translation(),
+            aabb: aabb.copied(),
+            skin_margin: 0.0,
+            layers_mask: layers_to_mask(layers),
+            base_color: [1.0; 4],
+            emissive_cutoff: [0.0; 4],
+            extra: mat.uniforms.params.to_array(),
+            base_tex: Some(mat.tex0.id()),
+            emissive_tex: Some(mat.tex1.id()),
+            bone_buf: None,
+            use_hero_bones: false,
+            mode: MODE_S2_PARTICLE,
+            alpha,
+            cull: 0,
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -753,6 +802,15 @@ impl SpecializedRenderPipeline for AtlasMeshPipeline {
         }
         if key.mode == MODE_PARTICLE {
             shader_defs.push("ATLAS_PARTICLE".into());
+        }
+        if key.mode == MODE_S2_PARTICLE {
+            shader_defs.push("ATLAS_S2_PARTICLE".into());
+            if key.layout.0.contains(Mesh::ATTRIBUTE_UV_1) {
+                attrs.push(Mesh::ATTRIBUTE_UV_1.at_shader_location(6));
+            }
+            if key.layout.0.contains(Mesh::ATTRIBUTE_TANGENT) {
+                attrs.push(Mesh::ATTRIBUTE_TANGENT.at_shader_location(7));
+            }
         }
         if key.alpha <= ALPHA_MASK {
             shader_defs.push("ATLAS_OPAQUE".into());
