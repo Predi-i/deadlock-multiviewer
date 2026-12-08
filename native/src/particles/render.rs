@@ -1263,10 +1263,11 @@ fn update_native_particles(
                 Some((ov_tex, ov_col, ov_add)) => {
                     let c = ov_col.unwrap_or(Vec3::ONE);
                     let bk = if *ov_add { 2 } else { 1 };
+                    let a_mul = if *ov_add { 0.85 } else { 0.55 };
                     (
                         ov_tex.clone().or(base_tex),
                         [c.x * tint_lin.red, c.y * tint_lin.green, c.z * tint_lin.blue],
-                        (tint_a * 0.8).clamp(0.05, 1.0),
+                        (tint_a * a_mul).clamp(0.05, 1.0),
                         bk,
                     )
                 }
@@ -1378,7 +1379,7 @@ struct RibbonDraw {
 
 fn resolve_tex0_mode(ch: ChannelMix, opaque_alpha: bool, _blend: BlendMode) -> u8 {
     match ch {
-        ChannelMix::Rgb => 1,
+        ChannelMix::Rgb => 4,
         ChannelMix::Alpha => 2,
         ChannelMix::RedAsAlpha => 3,
         ChannelMix::RgbAlpha => 4,

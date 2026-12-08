@@ -271,6 +271,10 @@ impl SubSystemState {
 
         // 2. Step operators and decay
         let has_decay = self.def.operators.iter().any(|op| matches!(op, OpDef::Decay));
+        let alpha_decay_min = self.def.operators.iter().find_map(|op| match op {
+            OpDef::AlphaDecay { min_alpha } => Some(*min_alpha),
+            _ => None,
+        });
         let endcap_decay_time = self.def.operators.iter().find_map(|op| match op {
             OpDef::EndCapTimedDecay { decay_time } => Some(*decay_time),
             _ => None,
@@ -285,6 +289,12 @@ impl SubSystemState {
 
             let mut kill = false;
             if has_decay && p.age >= p.lifetime {
+                kill = true;
+            }
+            if let Some(min_a) = alpha_decay_min
+                && p.age > dt
+                && p.alpha <= min_a + 1e-4
+            {
                 kill = true;
             }
             if stopped {
@@ -367,8 +377,49 @@ impl SubSystemState {
                         let start = (1.0 - *fade_out_time).clamp(0.0, 1.0);
                         if *fade_out_time > 1e-4 && age_norm > start {
                             let frac = ((age_norm - start) / *fade_out_time).clamp(0.0, 1.0);
-                            p.alpha = p.initial_alpha * (1.0 - frac);
+                            p.alpha = p.alpha.min(p.initial_alpha * (1.0 - frac));
                         }
+                    }
+                    OpDef::FadeIn {
+                        fade_in_time,
+                        proportional,
+                    } => {
+                        let t = if *proportional {
+                            age_norm
+                        } else {
+                            p.age
+                        };
+                        if *fade_in_time > 1e-4 && t < *fade_in_time {
+                            p.alpha = p.initial_alpha * (t / *fade_in_time).clamp(0.0, 1.0);
+                        }
+                    }
+                    OpDef::FadeOut {
+                        fade_out_time,
+                        proportional,
+                    } => {
+                        let (t, total) = if *proportional {
+                            (age_norm, 1.0)
+                        } else {
+                            (p.age, p.lifetime)
+                        };
+                        let start = (total - *fade_out_time).max(0.0);
+                        if *fade_out_time > 1e-4 && t > start {
+                            let frac = ((t - start) / *fade_out_time).clamp(0.0, 1.0);
+                            p.alpha = p.alpha.min(p.initial_alpha * (1.0 - frac));
+                        }
+                    }
+                    OpDef::AlphaDecay { .. } => {}
+                    OpDef::LerpScalar {
+                        field,
+                        output,
+                        start_time,
+                        end_time,
+                    } => {
+                        let span = (*end_time - *start_time).max(1e-5);
+                        let t = ((age_norm - *start_time) / span).clamp(0.0, 1.0);
+                        let init = p.get_initial_scalar(*field);
+                        let v = init + (*output - init) * t;
+                        p.set_scalar(*field, v, SetMethod::Set, false);
                     }
                     OpDef::FadeAndKill {
                         start_fade_in,
@@ -534,7 +585,7 @@ impl SubSystemState {
             normal: Vec3::Z,
             rotation_3d: Vec3::ZERO,
             age: 0.0,
-            lifetime: 1.0,
+            lifetime: self.def.constant_lifespan,
             radius: self.def.constant_radius,
             initial_radius: self.def.constant_radius,
             alpha: self.def.constant_alpha,
@@ -702,6 +753,29 @@ impl SubSystemState {
                     let t = self.rng.next_f32();
                     p.color = color_min.lerp(*color_max, t);
                     p.initial_color = p.color;
+                }
+                InitDef::RandomAlpha {
+                    alpha_min,
+                    alpha_max,
+                } => {
+                    p.alpha = self.rng.range(*alpha_min, *alpha_max).clamp(0.0, 1.0);
+                    p.initial_alpha = p.alpha;
+                }
+                InitDef::RandomRadius {
+                    radius_min,
+                    radius_max,
+                } => {
+                    p.radius = self.rng.range(*radius_min, *radius_max).max(0.0);
+                    p.initial_radius = p.radius;
+                }
+                InitDef::RandomLifeTime { life_min, life_max } => {
+                    p.lifetime = self.rng.range(*life_min, *life_max).clamp(0.02, 30.0);
+                }
+                InitDef::RandomRotation { deg_min, deg_max } => {
+                    p.rotation = self.rng.range(*deg_min, *deg_max).to_radians();
+                }
+                InitDef::RandomRotationSpeed { deg_min, deg_max } => {
+                    p.rot_speed = self.rng.range(*deg_min, *deg_max).to_radians();
                 }
                 InitDef::RandomSequence { min, max } => {
                     let span = max.saturating_sub(*min) + 1;

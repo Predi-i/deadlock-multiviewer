@@ -116,6 +116,26 @@ pub(crate) enum InitDef {
         color_min: Vec3,
         color_max: Vec3,
     },
+    RandomAlpha {
+        alpha_min: f32,
+        alpha_max: f32,
+    },
+    RandomRadius {
+        radius_min: f32,
+        radius_max: f32,
+    },
+    RandomLifeTime {
+        life_min: f32,
+        life_max: f32,
+    },
+    RandomRotation {
+        deg_min: f32,
+        deg_max: f32,
+    },
+    RandomRotationSpeed {
+        deg_min: f32,
+        deg_max: f32,
+    },
     RandomSequence {
         min: u32,
         max: u32,
@@ -183,6 +203,23 @@ pub(crate) enum OpDef {
     },
     FadeOutSimple {
         fade_out_time: f32,
+    },
+    FadeIn {
+        fade_in_time: f32,
+        proportional: bool,
+    },
+    FadeOut {
+        fade_out_time: f32,
+        proportional: bool,
+    },
+    AlphaDecay {
+        min_alpha: f32,
+    },
+    LerpScalar {
+        field: u32,
+        output: f32,
+        start_time: f32,
+        end_time: f32,
     },
     FadeAndKill {
         start_fade_in: f32,
@@ -301,6 +338,7 @@ pub(crate) struct CompiledSystem {
     pub(crate) constant_color: Vec3,
     pub(crate) constant_radius: f32,
     pub(crate) constant_alpha: f32,
+    pub(crate) constant_lifespan: f32,
     pub(crate) screen_space: bool,
     pub(crate) emitters: Vec<EmitterDef>,
     pub(crate) initializers: Vec<InitDef>,
@@ -438,10 +476,12 @@ impl VpkParticleArchive {
         let header = VtexHeader::parse(&res)?;
         let sequences = header.sprite_sheet_sequences(&res.data).unwrap_or_default();
         let decoded = header.decode_preview(&res.data, 512)?;
+        // BC7 quantization can dip solid-255 alpha down to ~250; use 245 threshold so
+        // luminance-keyed additive glow textures never fall back to opaque squares.
         let opaque_alpha = decoded
             .rgba
             .chunks_exact(4)
-            .all(|px| px[3] >= 254);
+            .all(|px| px[3] >= 245);
         Ok(DecodedParticleTexture {
             width: decoded.width,
             height: decoded.height,
@@ -517,10 +557,18 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         .unwrap_or(5.0)
         .max(0.01);
     let constant_alpha = kv
+        .get("m_ConstantColor")
+        .and_then(KvValue::as_array)
+        .and_then(|arr| arr.get(3))
+        .and_then(kv_f32)
+        .map(|a| if a > 1.0 { a / 255.0 } else { a })
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let constant_lifespan = kv
         .get("m_flConstantLifespan")
         .and_then(kv_f32)
-        .map(|_| 1.0)
-        .unwrap_or(1.0);
+        .unwrap_or(1.0)
+        .clamp(0.05, 30.0);
     let screen_space = kv
         .get("m_bScreenSpaceEffect")
         .and_then(KvValue::as_bool)
@@ -655,6 +703,51 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 initializers.push(InitDef::RandomColor {
                     color_min,
                     color_max,
+                });
+            }
+            "C_INIT_RandomAlpha" => {
+                let raw_min = item.get("m_nAlphaMin").and_then(kv_f32).unwrap_or(255.0);
+                let raw_max = item.get("m_nAlphaMax").and_then(kv_f32).unwrap_or(raw_min);
+                let scale = if raw_min > 1.0 || raw_max > 1.0 {
+                    1.0 / 255.0
+                } else {
+                    1.0
+                };
+                initializers.push(InitDef::RandomAlpha {
+                    alpha_min: (raw_min * scale).clamp(0.0, 1.0),
+                    alpha_max: (raw_max * scale).clamp(0.0, 1.0),
+                });
+            }
+            "C_INIT_RandomRadius" => {
+                let r_min = item.get("m_flRadiusMin").and_then(kv_f32).unwrap_or(1.0);
+                let r_max = item.get("m_flRadiusMax").and_then(kv_f32).unwrap_or(r_min);
+                initializers.push(InitDef::RandomRadius {
+                    radius_min: r_min.max(0.0),
+                    radius_max: r_max.max(0.0),
+                });
+            }
+            "C_INIT_RandomLifeTime" => {
+                let l_min = item.get("m_fLifetimeMin").and_then(kv_f32).unwrap_or(1.0);
+                let l_max = item.get("m_fLifetimeMax").and_then(kv_f32).unwrap_or(l_min);
+                initializers.push(InitDef::RandomLifeTime {
+                    life_min: l_min.clamp(0.02, 30.0),
+                    life_max: l_max.clamp(0.02, 30.0),
+                });
+            }
+            "C_INIT_RandomRotation" => {
+                let d_min = item.get("m_flDegreesMin").and_then(kv_f32).unwrap_or(0.0);
+                let d_max = item.get("m_flDegreesMax").and_then(kv_f32).unwrap_or(360.0);
+                initializers.push(InitDef::RandomRotation {
+                    deg_min: d_min,
+                    deg_max: d_max,
+                });
+            }
+            "C_INIT_RandomRotationSpeed" => {
+                let d_min = item.get("m_flDegreesMin").and_then(kv_f32).unwrap_or(0.0);
+                let d_max = item.get("m_flDegreesMax").and_then(kv_f32).unwrap_or(d_min);
+                initializers.push(InitDef::RandomRotationSpeed {
+                    deg_min: d_min,
+                    deg_max: d_max,
                 });
             }
             "C_INIT_RandomSequence" => {
@@ -813,6 +906,43 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
             "C_OP_FadeOutSimple" => {
                 operators.push(OpDef::FadeOutSimple {
                     fade_out_time: item.get("m_flFadeOutTime").and_then(kv_f32).unwrap_or(0.25),
+                });
+            }
+            "C_OP_FadeIn" => {
+                let lo = item.get("m_flFadeInTimeMin").and_then(kv_f32).unwrap_or(0.25);
+                let hi = item.get("m_flFadeInTimeMax").and_then(kv_f32).unwrap_or(lo);
+                let proportional = item
+                    .get("m_bProportional")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(true);
+                operators.push(OpDef::FadeIn {
+                    fade_in_time: 0.5 * (lo + hi),
+                    proportional,
+                });
+            }
+            "C_OP_FadeOut" => {
+                let lo = item.get("m_flFadeOutTimeMin").and_then(kv_f32).unwrap_or(0.25);
+                let hi = item.get("m_flFadeOutTimeMax").and_then(kv_f32).unwrap_or(lo);
+                let proportional = item
+                    .get("m_bProportional")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(true);
+                operators.push(OpDef::FadeOut {
+                    fade_out_time: 0.5 * (lo + hi),
+                    proportional,
+                });
+            }
+            "C_OP_AlphaDecay" => {
+                operators.push(OpDef::AlphaDecay {
+                    min_alpha: item.get("m_flMinAlpha").and_then(kv_f32).unwrap_or(0.0),
+                });
+            }
+            "C_OP_LerpScalar" => {
+                operators.push(OpDef::LerpScalar {
+                    field: parse_field_output(item.get("m_nFieldOutput"), 3),
+                    output: item.get("m_flOutput").and_then(kv_f32).unwrap_or(1.0),
+                    start_time: item.get("m_flStartTime").and_then(kv_f32).unwrap_or(0.0),
+                    end_time: item.get("m_flEndTime").and_then(kv_f32).unwrap_or(1.0),
                 });
             }
             "C_OP_FadeAndKill" => {
@@ -1126,6 +1256,7 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         constant_color,
         constant_radius,
         constant_alpha,
+        constant_lifespan,
         screen_space,
         emitters,
         initializers,
@@ -1187,14 +1318,33 @@ fn parse_blend_mode(item: &KvValue) -> BlendMode {
     if item.get("m_bAdditive").and_then(KvValue::as_bool) == Some(true) {
         return BlendMode::Add;
     }
-    match item
-        .get("m_nOutputBlendMode")
-        .and_then(KvValue::as_string)
-        .unwrap_or("")
-    {
-        "PARTICLE_OUTPUT_BLEND_MODE_ADD" | "PARTICLE_OUTPUT_BLEND_MODE_LIGHTEN" => BlendMode::Add,
-        "PARTICLE_OUTPUT_BLEND_MODE_HALF_BLEND_ADD" => BlendMode::HalfBlendAdd,
-        _ => BlendMode::Alpha,
+    let explicit = match item.get("m_nOutputBlendMode") {
+        Some(KvValue::String(s)) => match s.as_str() {
+            "PARTICLE_OUTPUT_BLEND_MODE_ADD" | "PARTICLE_OUTPUT_BLEND_MODE_LIGHTEN" => {
+                Some(BlendMode::Add)
+            }
+            "PARTICLE_OUTPUT_BLEND_MODE_HALF_BLEND_ADD" => Some(BlendMode::HalfBlendAdd),
+            "PARTICLE_OUTPUT_BLEND_MODE_ALPHA" => Some(BlendMode::Alpha),
+            _ => None,
+        },
+        Some(KvValue::Int(1)) | Some(KvValue::UInt(1)) => Some(BlendMode::Add),
+        Some(KvValue::Int(2)) | Some(KvValue::UInt(2)) => Some(BlendMode::HalfBlendAdd),
+        _ => None,
+    };
+    if let Some(mode) = explicit {
+        if mode == BlendMode::Alpha {
+            let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0).eval_literal(0.0);
+            if add_self > 0.01 {
+                return BlendMode::HalfBlendAdd;
+            }
+        }
+        return mode;
+    }
+    let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0).eval_literal(0.0);
+    if add_self > 0.01 {
+        BlendMode::HalfBlendAdd
+    } else {
+        BlendMode::Alpha
     }
 }
 
