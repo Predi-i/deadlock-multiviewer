@@ -32,8 +32,9 @@ pub(crate) enum ChannelMix {
     Rgb,
     Alpha,
     RedAsAlpha,
+    GreenAsAlpha,
+    BlueAsAlpha,
     RgbAlpha,
-    ColorLookup1D,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,6 +140,14 @@ pub(crate) enum InitDef {
     RandomSequence {
         min: u32,
         max: u32,
+    },
+    RemapParticleCountToScalar {
+        field: u32,
+        input_min: f32,
+        input_max: f32,
+        output_min: f32,
+        output_max: f32,
+        set_method: SetMethod,
     },
     RandomYawFlip,
     InitialVelocityNoise {
@@ -308,6 +317,8 @@ pub(crate) enum RendererDef {
         blend_mode: BlendMode,
         overbright: f32,
         add_self: f32,
+        animation_rate: f32,
+        animate_in_fps: bool,
         radius_scale: f32,
         alpha_scale: f32,
         color_blend: Vec3,
@@ -476,12 +487,17 @@ impl VpkParticleArchive {
         let header = VtexHeader::parse(&res)?;
         let sequences = header.sprite_sheet_sequences(&res.data).unwrap_or_default();
         let decoded = header.decode_preview(&res.data, 512)?;
-        // BC7 quantization can dip solid-255 alpha down to ~250; use 245 threshold so
-        // luminance-keyed additive glow textures never fall back to opaque squares.
-        let opaque_alpha = decoded
-            .rgba
-            .chunks_exact(4)
-            .all(|px| px[3] >= 245);
+        // BC7 quantization can dip solid-255 alpha down to ~250, and some grayscale/glow
+        // textures decode with constant 0 alpha (luminance stored in RGB). Treat both
+        // constant-255 and constant-0 alpha as luminance-keyed so glows never disappear
+        // or render as opaque squares.
+        let mut min_a = 255u8;
+        let mut max_a = 0u8;
+        for px in decoded.rgba.chunks_exact(4) {
+            min_a = min_a.min(px[3]);
+            max_a = max_a.max(px[3]);
+        }
+        let opaque_alpha = min_a >= 245 || max_a <= 5;
         Ok(DecodedParticleTexture {
             width: decoded.width,
             height: decoded.height,
@@ -762,6 +778,25 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .unwrap_or(min as i64)
                     .max(min as i64) as u32;
                 initializers.push(InitDef::RandomSequence { min, max });
+            }
+            "C_INIT_RemapParticleCountToScalar" => {
+                let field = parse_field_output(item.get("m_nFieldOutput"), 3);
+                let input_min = FloatExpr::parse(item.get("m_nInputMin"), 0.0).eval_literal(0.0);
+                let input_max = FloatExpr::parse(item.get("m_nInputMax"), 10.0).eval_literal(10.0);
+                let output_min = FloatExpr::parse(item.get("m_flOutputMin"), 0.0).eval_literal(0.0);
+                let output_max = FloatExpr::parse(item.get("m_flOutputMax"), 1.0).eval_literal(1.0);
+                let set_method = item
+                    .get("m_nSetMethod")
+                    .map(SetMethod::parse)
+                    .unwrap_or(SetMethod::Set);
+                initializers.push(InitDef::RemapParticleCountToScalar {
+                    field,
+                    input_min,
+                    input_max,
+                    output_min,
+                    output_max,
+                    set_method,
+                });
             }
             "C_INIT_RandomYawFlip" => {
                 initializers.push(InitDef::RandomYawFlip);
@@ -1197,11 +1232,21 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(kv_f32)
                     .unwrap_or(0.0)
                     .max(0.0);
+                let animation_rate = item
+                    .get("m_flAnimationRate")
+                    .and_then(kv_f32)
+                    .unwrap_or(0.1);
+                let animate_in_fps = item
+                    .get("m_bAnimateInFPS")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false);
                 renderers.push(RendererDef::Trails {
                     textures,
                     blend_mode,
                     overbright,
                     add_self,
+                    animation_rate,
+                    animate_in_fps,
                     radius_scale,
                     alpha_scale,
                     color_blend,
@@ -1372,7 +1417,7 @@ fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {
                 .get("m_nTextureType")
                 .and_then(KvValue::as_string)
                 .unwrap_or("");
-            let is_uv_distortion = ty.contains("UVDISTORTION");
+            let is_uv_distortion = ty.contains("UVDISTORTION") || ty.contains("ZOOM");
             if ty == "SPRITECARD_TEXTURE_1D_COLOR_LOOKUP" {
                 continue;
             }
@@ -1396,10 +1441,17 @@ fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {
                 .unwrap_or("")
             {
                 "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB" => ChannelMix::Rgb,
-                "SPRITECARD_TEXTURE_CHANNEL_MIX_A" => ChannelMix::Alpha,
-                "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA" => ChannelMix::RedAsAlpha,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_A"
+                | "SPRITECARD_TEXTURE_CHANNEL_MIX_A_RGBALPHA" => ChannelMix::Alpha,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA"
+                | "SPRITECARD_TEXTURE_CHANNEL_MIX_R" => ChannelMix::RedAsAlpha,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_GALPHA"
+                | "SPRITECARD_TEXTURE_CHANNEL_MIX_G" => ChannelMix::GreenAsAlpha,
+                "SPRITECARD_TEXTURE_CHANNEL_MIX_BALPHA"
+                | "SPRITECARD_TEXTURE_CHANNEL_MIX_B" => ChannelMix::BlueAsAlpha,
                 "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA_RGBALPHA"
-                | "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A" => ChannelMix::RgbAlpha,
+                | "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A"
+                | "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A_RGBALPHA" => ChannelMix::RgbAlpha,
                 _ => ChannelMix::Rgba,
             };
             let blend = FloatExpr::parse(entry.get("m_flTextureBlend"), 1.0)

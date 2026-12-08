@@ -208,7 +208,9 @@ impl SubSystemState {
                 particle_age: 0.0,
                 particle_age_norm: 0.0,
                 particle_lifetime: 1.0,
+                particle_number: self.emitted_total,
                 particle_number_norm: 0.0,
+                particle_speed: 0.0,
                 particle_pos: cp_positions[0],
                 particle_color: self.def.constant_color,
                 particle_radius: self.def.constant_radius,
@@ -486,7 +488,9 @@ impl SubSystemState {
                             particle_age: p.age,
                             particle_age_norm: age_norm,
                             particle_lifetime: p.lifetime,
+                            particle_number: p.seq_index,
                             particle_number_norm: p_num_norm,
+                            particle_speed: p.vel.length(),
                             particle_pos: p.pos,
                             particle_color: p.color,
                             particle_radius: p.radius,
@@ -509,7 +513,9 @@ impl SubSystemState {
                             particle_age: p.age,
                             particle_age_norm: age_norm,
                             particle_lifetime: p.lifetime,
+                            particle_number: p.seq_index,
                             particle_number_norm: p_num_norm,
+                            particle_speed: p.vel.length(),
                             particle_pos: p.pos,
                             particle_color: p.color,
                             particle_radius: p.radius,
@@ -616,7 +622,9 @@ impl SubSystemState {
                 particle_age: 0.0,
                 particle_age_norm: 0.0,
                 particle_lifetime: p.lifetime,
+                particle_number: seq_index,
                 particle_number_norm: p_num_norm,
+                particle_speed: p.vel.length(),
                 particle_pos: p.pos,
                 particle_color: p.color,
                 particle_radius: p.radius,
@@ -780,6 +788,19 @@ impl SubSystemState {
                 InitDef::RandomSequence { min, max } => {
                     let span = max.saturating_sub(*min) + 1;
                     p.sequence = min + (self.rng.next_u32() % span);
+                }
+                InitDef::RemapParticleCountToScalar {
+                    field,
+                    input_min,
+                    input_max,
+                    output_min,
+                    output_max,
+                    set_method,
+                } => {
+                    let denom = (*input_max - *input_min).abs().max(1e-4);
+                    let t = ((seq_index as f32 - *input_min) / denom).clamp(0.0, 1.0);
+                    let v = output_min + (output_max - output_min) * t;
+                    p.set_scalar(*field, v, *set_method, true);
                 }
                 InitDef::RandomYawFlip => {
                     p.yaw_flip = (self.rng.next_u32() & 1) != 0;

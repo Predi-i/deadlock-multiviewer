@@ -110,7 +110,15 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     var rgb = t0.rgb;
     var a = t0.a;
 
-    if m0 > 3.5 {
+    if m0 > 5.5 {
+        // GreenAsAlpha
+        rgb = vec3<f32>(1.0);
+        a = t0.g;
+    } else if m0 > 4.5 {
+        // BlueAsAlpha
+        rgb = vec3<f32>(1.0);
+        a = t0.b;
+    } else if m0 > 3.5 {
         // RgbAlpha (luminance-keyed glow / smoke)
         a = max(t0.r, max(t0.g, t0.b));
     } else if m0 > 2.5 {
@@ -129,7 +137,13 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let m1 = uniforms.params.y;
     if m1 > 0.5 {
         let t1 = textureSample(tex1, samp1, in.uv_1);
-        if m1 > 3.5 {
+        if m1 > 5.5 {
+            // GreenAsAlpha mask
+            a = a * t1.g;
+        } else if m1 > 4.5 {
+            // BlueAsAlpha mask
+            a = a * t1.b;
+        } else if m1 > 3.5 {
             // RgbAlpha mask
             let lum = max(t1.r, max(t1.g, t1.b));
             rgb = rgb * t1.rgb;

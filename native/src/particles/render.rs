@@ -158,8 +158,8 @@ impl BatchGeometry {
         p1: Vec3,
         w0: f32,
         w1: f32,
-        v0: f32,
-        v1: f32,
+        uv0_min: [f32; 2],
+        uv0_max: [f32; 2],
         c0: [f32; 4],
         c1: [f32; 4],
         uv1_scale: [f32; 2],
@@ -173,10 +173,10 @@ impl BatchGeometry {
         let dir = axis / len_sq.sqrt();
         let base = self.positions.len() as u32;
         let verts = [
-            (p0, -1.0f32, w0, 0.0f32, v0, c0),
-            (p0, 1.0, w0, 1.0, v0, c0),
-            (p1, 1.0, w1, 1.0, v1, c1),
-            (p1, -1.0, w1, 0.0, v1, c1),
+            (p0, -1.0f32, w0, uv0_min[0], uv0_min[1], c0),
+            (p0, 1.0, w0, uv0_max[0], uv0_min[1], c0),
+            (p1, 1.0, w1, uv0_max[0], uv0_max[1], c1),
+            (p1, -1.0, w1, uv0_min[0], uv0_max[1], c1),
         ];
         for (pos, side, w, u, v, col) in verts {
             self.positions.push(pos.to_array());
@@ -841,9 +841,26 @@ fn update_native_particles(
                                 *animation_rate,
                                 *animate_in_fps,
                             );
+                            let (uv1_min, uv1_max) = if let Some(c1) = cached1
+                                && !c1.sequences.is_empty()
+                            {
+                                sample_sheet_uv(
+                                    &c1.sequences,
+                                    p.sequence,
+                                    p.age,
+                                    p.age_norm(),
+                                    *animation_rate,
+                                    *animate_in_fps,
+                                )
+                            } else {
+                                (
+                                    uv1_off,
+                                    [uv1_off[0] + uv1_scale[0], uv1_off[1] + uv1_scale[1]],
+                                )
+                            };
                             let col = p.color * *color_blend * inst_tint;
                             let lin = Color::srgb(col.x, col.y, col.z).to_linear();
-                            let ob = overbright.clamp(0.5, 2.5);
+                            let ob = overbright.clamp(0.5, 1.65);
                             sprite_draws.push((
                                 key,
                                 SpriteDraw {
@@ -854,11 +871,8 @@ fn update_native_particles(
                                     roll: p.rotation,
                                     uv0_min,
                                     uv0_max,
-                                    uv1_min: uv1_off,
-                                    uv1_max: [
-                                        uv1_off[0] + uv1_scale[0],
-                                        uv1_off[1] + uv1_scale[1],
-                                    ],
+                                    uv1_min,
+                                    uv1_max,
                                     color: [
                                         lin.red * ob,
                                         lin.green * ob,
@@ -948,10 +962,10 @@ fn update_native_particles(
                                 RibbonDraw {
                                     p0,
                                     p1,
-                                    w0: w[0].radius * *radius_scale * inst_scale * SCALE,
-                                    w1: w[1].radius * *radius_scale * inst_scale * SCALE,
-                                    v0,
-                                    v1,
+                                    w0: (w[0].radius * *radius_scale * inst_scale).min(90.0) * SCALE,
+                                    w1: (w[1].radius * *radius_scale * inst_scale).min(90.0) * SCALE,
+                                    uv0_min: [0.0, v0],
+                                    uv0_max: [1.0, v1],
                                     c0,
                                     c1,
                                     uv1_scale,
@@ -965,6 +979,8 @@ fn update_native_particles(
                         blend_mode,
                         overbright,
                         add_self,
+                        animation_rate,
+                        animate_in_fps,
                         radius_scale,
                         alpha_scale,
                         color_blend,
@@ -1009,13 +1025,6 @@ fn update_native_particles(
                                 continue;
                             }
                             let vel_len = p.vel.length();
-                            let fade = if *length_fade_in > 1e-4 {
-                                (p.age / *length_fade_in).clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            };
-                            let trail_len =
-                                (vel_len * p.trail_length * fade).clamp(*min_length, *max_length);
                             let dir = if vel_len > 1e-3 {
                                 p.vel / vel_len
                             } else {
@@ -1023,12 +1032,37 @@ fn update_native_particles(
                                 if delta.length_squared() > 1e-4 {
                                     delta.normalize()
                                 } else {
-                                    Vec3::Z
+                                    // Stationary trail particle with no velocity: skip instead of
+                                    // drawing an artificial vertical rectangle along +Z.
+                                    continue;
                                 }
                             };
+                            let fade = if *length_fade_in > 1e-4 {
+                                (p.age / *length_fade_in).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let clamped_max = max_length.min(350.0);
+                            let clamped_min = min_length.min(clamped_max);
+                            let trail_len =
+                                (vel_len * p.trail_length * fade).clamp(clamped_min, clamped_max);
+                            if trail_len < 0.5 {
+                                continue;
+                            }
                             let head = world(p.pos.to_array());
                             let tail = world((p.pos - dir * trail_len).to_array());
-                            let w = p.radius * *radius_scale * inst_scale * SCALE;
+                            let w = (p.radius * *radius_scale * inst_scale).min(90.0) * SCALE;
+                            if w < 0.002 {
+                                continue;
+                            }
+                            let (uv0_min, uv0_max) = sample_sheet_uv(
+                                &cached0.sequences,
+                                p.sequence,
+                                p.age,
+                                p.age_norm(),
+                                *animation_rate,
+                                *animate_in_fps,
+                            );
                             let c_head = particle_linear_rgba(
                                 p,
                                 *color_blend,
@@ -1044,8 +1078,8 @@ fn update_native_particles(
                                     p1: tail,
                                     w0: w,
                                     w1: w * 0.5,
-                                    v0: 0.0,
-                                    v1: 1.0,
+                                    uv0_min,
+                                    uv0_max,
                                     c0: c_head,
                                     c1: c_tail,
                                     uv1_scale,
@@ -1195,8 +1229,8 @@ fn update_native_particles(
                 draw.p1,
                 draw.w0,
                 draw.w1,
-                draw.v0,
-                draw.v1,
+                draw.uv0_min,
+                draw.uv0_max,
                 draw.c0,
                 draw.c1,
                 draw.uv1_scale,
@@ -1369,8 +1403,8 @@ struct RibbonDraw {
     p1: Vec3,
     w0: f32,
     w1: f32,
-    v0: f32,
-    v1: f32,
+    uv0_min: [f32; 2],
+    uv0_max: [f32; 2],
     c0: [f32; 4],
     c1: [f32; 4],
     uv1_scale: [f32; 2],
@@ -1382,10 +1416,12 @@ fn resolve_tex0_mode(ch: ChannelMix, opaque_alpha: bool, _blend: BlendMode) -> u
         ChannelMix::Rgb => 4,
         ChannelMix::Alpha => 2,
         ChannelMix::RedAsAlpha => 3,
+        ChannelMix::BlueAsAlpha => 5,
+        ChannelMix::GreenAsAlpha => 6,
         ChannelMix::RgbAlpha => 4,
-        ChannelMix::Rgba | ChannelMix::ColorLookup1D => {
-            // Luminance-key any opaque-alpha particle sprite (including additive glows)
-            // so black/dim corners never render as visible squares.
+        ChannelMix::Rgba => {
+            // Luminance-key any constant-alpha particle sprite (all-255 or all-0 alpha)
+            // so black/dim corners never render as visible squares or vanish.
             if opaque_alpha { 4 } else { 0 }
         }
     }
@@ -1395,8 +1431,10 @@ fn resolve_tex1_mode(ch: ChannelMix, opaque_alpha: bool) -> u8 {
     match ch {
         ChannelMix::Alpha => 2,
         ChannelMix::RedAsAlpha => 3,
+        ChannelMix::BlueAsAlpha => 5,
+        ChannelMix::GreenAsAlpha => 6,
         ChannelMix::RgbAlpha => 4,
-        ChannelMix::Rgba | ChannelMix::Rgb | ChannelMix::ColorLookup1D => {
+        ChannelMix::Rgba | ChannelMix::Rgb => {
             if opaque_alpha { 4 } else { 1 }
         }
     }
@@ -1438,7 +1476,7 @@ fn particle_linear_rgba(
 ) -> [f32; 4] {
     let c = p.color * color_blend * inst_tint;
     let lin = Color::srgb(c.x, c.y, c.z).to_linear();
-    let ob = overbright.clamp(0.5, 2.5);
+    let ob = overbright.clamp(0.5, 1.65);
     [
         lin.red * ob,
         lin.green * ob,

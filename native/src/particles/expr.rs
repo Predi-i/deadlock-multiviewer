@@ -57,7 +57,10 @@ pub(crate) enum FloatSource {
     ParticleAge,
     ParticleAgeNormalized,
     ParticleLifetime,
+    ParticleNumber,
     ParticleNumberNormalized,
+    ParticleSpeed,
+    ParticleNoise { min: f32, max: f32, scale: f32 },
     ParticleFloat(u32),
     ControlPointComponent { cp: u8, component: u8 },
     CollectionAge,
@@ -125,7 +128,14 @@ impl FloatExpr {
             "PF_TYPE_PARTICLE_AGE" => FloatSource::ParticleAge,
             "PF_TYPE_PARTICLE_AGE_NORMALIZED" => FloatSource::ParticleAgeNormalized,
             "PF_TYPE_PARTICLE_LIFETIME" => FloatSource::ParticleLifetime,
+            "PF_TYPE_PARTICLE_NUMBER" => FloatSource::ParticleNumber,
             "PF_TYPE_PARTICLE_NUMBER_NORMALIZED" => FloatSource::ParticleNumberNormalized,
+            "PF_TYPE_PARTICLE_SPEED" => FloatSource::ParticleSpeed,
+            "PF_TYPE_PARTICLE_NOISE" => FloatSource::ParticleNoise {
+                min: v.get("m_flNoiseOutputMin").and_then(kv_f32).unwrap_or(0.0),
+                max: v.get("m_flNoiseOutputMax").and_then(kv_f32).unwrap_or(1.0),
+                scale: v.get("m_flNoiseScale").and_then(kv_f32).unwrap_or(0.1),
+            },
             "PF_TYPE_PARTICLE_FLOAT" => {
                 let attr = v
                     .get("m_nScalarAttribute")
@@ -232,7 +242,14 @@ impl FloatExpr {
             FloatSource::ParticleAge => ctx.particle_age,
             FloatSource::ParticleAgeNormalized => ctx.particle_age_norm,
             FloatSource::ParticleLifetime => ctx.particle_lifetime,
+            FloatSource::ParticleNumber => ctx.particle_number as f32,
             FloatSource::ParticleNumberNormalized => ctx.particle_number_norm,
+            FloatSource::ParticleSpeed => ctx.particle_speed,
+            FloatSource::ParticleNoise { min, max, scale } => {
+                let p = ctx.particle_pos * scale;
+                let s = (p.x * 1.17 + p.y * 2.31 + p.z * 0.73 + ctx.collection_age * 1.3).sin() * 0.5 + 0.5;
+                min + (max - min) * s
+            }
             FloatSource::ParticleFloat(attr) => ctx.particle_attr(attr),
             FloatSource::ControlPointComponent { cp, component } => {
                 let pos = ctx.cp_pos(cp);
@@ -290,7 +307,7 @@ pub(crate) enum VecExpr {
     ControlPointPos(u8),
     ControlPointForward(u8),
     ParticleColor,
-    ColorCurve(Vec<(f32, Vec3)>),
+    ColorCurve(Vec<(f32, Vec3)>, Option<Box<FloatExpr>>),
 }
 
 impl VecExpr {
@@ -348,6 +365,30 @@ impl VecExpr {
                 let hi = v.get("m_vRandomMax").and_then(kv_vec3).unwrap_or(default);
                 Self::RandomUniform(lo, hi)
             }
+            "PVEC_TYPE_FLOAT_INTERP_GRADIENT" => {
+                let mut stops = Vec::new();
+                if let Some(arr) = v
+                    .get("m_Gradient")
+                    .and_then(|g| g.get("m_Stops"))
+                    .and_then(KvValue::as_array)
+                {
+                    for s in arr {
+                        let pos = s.get("m_flPosition").and_then(kv_f32).unwrap_or(0.0);
+                        if let Some(col) = s.get("m_Color").and_then(kv_color_rgb) {
+                            stops.push((pos, col));
+                        }
+                    }
+                    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
+                if stops.is_empty() {
+                    Self::Literal(default)
+                } else {
+                    let input = v
+                        .get("m_FloatInput")
+                        .map(|f| FloatExpr::parse(Some(f), 0.0));
+                    Self::ColorCurve(stops, input.map(Box::new))
+                }
+            }
             _ => {
                 if let Some(c) = v.get("m_LiteralColor").and_then(kv_color_rgb) {
                     Self::Color(c)
@@ -371,7 +412,12 @@ impl VecExpr {
             Self::ControlPointPos(cp) => ctx.cp_pos(*cp),
             Self::ControlPointForward(cp) => ctx.cp_forward(*cp),
             Self::ParticleColor => ctx.particle_color,
-            Self::ColorCurve(stops) => sample_color_curve(stops, ctx.particle_age_norm),
+            Self::ColorCurve(stops, input) => {
+                let t = input
+                    .as_ref()
+                    .map_or(ctx.particle_age_norm, |expr| expr.eval(ctx, rng));
+                sample_color_curve(stops, t)
+            }
         }
     }
 }
@@ -381,7 +427,9 @@ pub(crate) struct EvalCtx<'a> {
     pub(crate) particle_age: f32,
     pub(crate) particle_age_norm: f32,
     pub(crate) particle_lifetime: f32,
+    pub(crate) particle_number: u32,
     pub(crate) particle_number_norm: f32,
+    pub(crate) particle_speed: f32,
     pub(crate) particle_pos: Vec3,
     pub(crate) particle_color: Vec3,
     pub(crate) particle_radius: f32,

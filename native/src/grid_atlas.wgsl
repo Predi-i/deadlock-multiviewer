@@ -368,7 +368,13 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let m0 = inst.extra.x;
     var rgb = t0.rgb;
     var a = t0.a;
-    if m0 > 3.5 {
+    if m0 > 5.5 {
+        rgb = vec3<f32>(1.0);
+        a = t0.g;
+    } else if m0 > 4.5 {
+        rgb = vec3<f32>(1.0);
+        a = t0.b;
+    } else if m0 > 3.5 {
         a = max(t0.r, max(t0.g, t0.b));
     } else if m0 > 2.5 {
         rgb = vec3<f32>(1.0);
@@ -382,7 +388,11 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let m1 = inst.extra.y;
     if m1 > 0.5 {
         let t1 = textureSample(emissive_tex, emissive_samp, in.uv_1);
-        if m1 > 3.5 {
+        if m1 > 5.5 {
+            a = a * t1.g;
+        } else if m1 > 4.5 {
+            a = a * t1.b;
+        } else if m1 > 3.5 {
             let lum = max(t1.r, max(t1.g, t1.b));
             rgb = rgb * t1.rgb;
             a = a * lum;
