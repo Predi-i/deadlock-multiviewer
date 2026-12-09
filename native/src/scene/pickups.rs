@@ -90,7 +90,6 @@ pub(super) fn spawn(
     let ring_tex = catalog.texture("particle_ring_wave.png");
     let beam_tex = catalog.texture("beam_generic_2.png");
     let glow_tex = catalog.texture("glow07.png");
-    let crystal_tex = catalog.texture("rejuv_pyramid_crystal.png");
 
     let mut buff_crystals = HashMap::new();
     let mut buff_icons = HashMap::new();
@@ -106,9 +105,11 @@ pub(super) fn spawn(
         BridgeBuffKind::Souls,
     ] {
         let rgb = kind.color_srgb();
+        // Extracted rejuv_pyramid_crystal.png is a 1x1 alpha=0 flat swatch; omit it so
+        // AlphaMode::Blend renders the tinted crystal mesh instead of discarding alpha=0.
         buff_crystals.insert(
             kind,
-            make_glow_model_material(std_mats, crystal_tex.clone(), rgb, 0.92, 2.2, false),
+            make_glow_model_material(std_mats, None, rgb, 0.92, 2.2, false),
         );
         buff_icons.insert(
             kind,
@@ -144,7 +145,7 @@ pub(super) fn spawn(
         ),
         rejuv_outer: make_glow_model_material(
             std_mats,
-            crystal_tex,
+            None,
             [13, 182, 114],
             0.78,
             2.1,
@@ -154,7 +155,7 @@ pub(super) fn spawn(
         rejuv_ring: make_card_material(card_mats, ring_tex, [81, 200, 95], 0.9, 2.4, 3.0, true),
         soul_orb_amber: make_glow_model_material(
             std_mats,
-            catalog.texture("generic_soul_orb.png"),
+            None,
             [245, 185, 72],
             0.95,
             2.5,
@@ -162,7 +163,7 @@ pub(super) fn spawn(
         ),
         soul_orb_sapphire: make_glow_model_material(
             std_mats,
-            catalog.texture("generic_soul_orb_enemy.png"),
+            None,
             [82, 188, 255],
             0.95,
             2.5,

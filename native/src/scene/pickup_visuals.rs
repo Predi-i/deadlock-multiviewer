@@ -91,11 +91,22 @@ pub(crate) fn make_card_material(
     card_mode: f32,
     additive: bool,
 ) -> Handle<ParticleMaterial> {
+    // Fold emissive boost into HDR base_color instead of setting StandardMaterial::emissive
+    // without an emissive_texture. Luminance-keyed textures like glow07.png have alpha=255
+    // everywhere with black corners, so an unmasked emissive turns every glow card into a
+    // solid glowing square in grid_atlas.wgsl (ATLAS_UNLIT).
+    let lin = srgb_color(rgb, alpha).to_linear();
+    let boost = 1.0 + emissive_boost.max(0.0);
     materials.add(ParticleMaterial {
         base: StandardMaterial {
-            base_color: srgb_color(rgb, alpha),
+            base_color: Color::linear_rgba(
+                lin.red * boost,
+                lin.green * boost,
+                lin.blue * boost,
+                alpha,
+            ),
             base_color_texture: texture,
-            emissive: linear_emissive(rgb, emissive_boost),
+            emissive: LinearRgba::BLACK,
             alpha_mode: if additive {
                 AlphaMode::Add
             } else {
@@ -135,4 +146,20 @@ pub(crate) fn make_glow_model_material(
         cull_mode: None,
         ..default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_card_material_folds_boost_into_base_color_without_unmasked_emissive() {
+        let mut mats = Assets::<ParticleMaterial>::default();
+        let h = make_card_material(&mut mats, None, [90, 240, 130], 0.75, 1.8, 1.0, true);
+        let mat = mats.get(&h).expect("card material created");
+        assert_eq!(mat.base.emissive, LinearRgba::BLACK);
+        let lin = mat.base.base_color.to_linear();
+        assert!(lin.green > 1.0, "HDR boost should be folded into base_color");
+        assert!((lin.alpha - 0.75).abs() < 1e-4);
+    }
 }
