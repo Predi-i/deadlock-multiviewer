@@ -462,6 +462,13 @@ pub(crate) enum OpDef {
         offset: Vec3,
         offset_local: bool,
     },
+    RemapTransformOrientationToRotations {
+        cp: u8,
+        rotation_offset: Vec3,
+    },
+    NormalLock {
+        cp: u8,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -529,9 +536,11 @@ pub(crate) enum RendererDef {
     Models {
         models: Vec<String>,
         scale_multiplier: FloatExpr,
+        ignore_radius: bool,
         color_blend: Vec3,
         alpha_scale: FloatExpr,
         override_material: Option<String>,
+        alpha_test_field: Option<u32>,
     },
 }
 
@@ -581,6 +590,16 @@ pub(crate) struct DecodedParticleTexture {
     /// True when left/right U border columns have visible pixels (> 25% alpha/luminance),
     /// indicating a tiled noise or unmasked ribbon texture that needs a cross-width edge fade.
     pub(crate) hard_u_edges: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OverrideMatMeta {
+    pub(crate) tex_path: Option<String>,
+    pub(crate) color: Option<Vec3>,
+    pub(crate) additive: bool,
+    pub(crate) translucent: bool,
+    pub(crate) alpha_test: Option<f32>,
+    pub(crate) double_sided: bool,
 }
 
 pub(crate) struct VpkParticleArchive {
@@ -749,42 +768,89 @@ impl VpkParticleArchive {
             .with_context(|| format!("Decoding particle model {compiled}"))
     }
 
-    pub(crate) fn material_color_and_additive(
-        &self,
-        vmat_path: &str,
-    ) -> (Option<String>, Option<Vec3>, bool) {
+    pub(crate) fn override_material_meta(&self, vmat_path: &str) -> OverrideMatMeta {
         let canonical = normalize_canonical(vmat_path);
         let compiled = compiled_path(&canonical);
-        let tex = source2_model::material_color_texture(&self.vpk, &compiled).or_else(|| {
+        let tex_path = source2_model::material_color_texture(&self.vpk, &compiled).or_else(|| {
             self.core_vpk
                 .as_ref()
                 .and_then(|c| source2_model::material_color_texture(c, &compiled))
         });
         let Ok(kv) = self.parse_kv3_data(&canonical) else {
-            return (tex, None, false);
+            return OverrideMatMeta {
+                tex_path,
+                ..Default::default()
+            };
         };
-        let mut color = None;
+        let mut color_tint = None;
+        let mut self_illum_tint = None;
+        let mut self_illum = false;
         let mut additive = false;
+        let mut translucent = false;
+        let mut alpha_test_flag = false;
+        let mut alpha_test_ref = None;
+        let mut double_sided = false;
         if let Some(params) = kv.get("m_intParams").and_then(KvValue::as_array) {
             for p in params {
                 let name = p.get("m_name").and_then(KvValue::as_string).unwrap_or("");
                 let val = p.get("m_nValue").and_then(KvValue::as_i64).unwrap_or(0);
-                if (name == "F_ADDITIVE_BLEND" || name == "F_BLEND_MODE") && val != 0 {
-                    additive = true;
+                if val == 0 {
+                    continue;
+                }
+                match name {
+                    "F_ADDITIVE_BLEND" | "F_BLEND_MODE" => additive = true,
+                    "F_TRANSLUCENT" => translucent = true,
+                    "F_ALPHA_TEST" => alpha_test_flag = true,
+                    "F_SELF_ILLUM" => self_illum = true,
+                    "F_RENDER_BACKFACES" => double_sided = true,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(params) = kv.get("m_floatParams").and_then(KvValue::as_array) {
+            for p in params {
+                let name = p.get("m_name").and_then(KvValue::as_string).unwrap_or("");
+                if name == "g_flAlphaTestReference" || name == "g_flAlphaTestReference1" {
+                    if let Some(v) = p.get("m_flValue").and_then(kv_f32) {
+                        alpha_test_ref = Some(v.clamp(0.01, 0.99));
+                    }
                 }
             }
         }
         if let Some(params) = kv.get("m_vectorParams").and_then(KvValue::as_array) {
             for p in params {
                 let name = p.get("m_name").and_then(KvValue::as_string).unwrap_or("");
-                if name == "g_vColorTint" || name == "g_vSelfIllumTint" {
-                    if let Some(v) = p.get("m_value").and_then(kv_color_rgb) {
-                        color = Some(v);
+                match name {
+                    "g_vColorTint" | "g_vColorTint1" => {
+                        if let Some(v) = p.get("m_value").and_then(kv_color_rgb) {
+                            color_tint = Some(v);
+                        }
                     }
+                    "g_vSelfIllumTint" | "g_vSelfIllumTint1" => {
+                        if let Some(v) = p.get("m_value").and_then(kv_color_rgb) {
+                            self_illum_tint = Some(v);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        (tex, color, additive)
+        let color = match (color_tint, self_illum_tint) {
+            (Some(c), _) if (c - Vec3::ONE).length_squared() > 1e-4 => Some(c),
+            (_, Some(s)) if self_illum && (s - Vec3::ONE).length_squared() > 1e-4 => Some(s),
+            (Some(c), _) => Some(c),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+        let alpha_test = alpha_test_flag.then(|| alpha_test_ref.unwrap_or(0.5));
+        OverrideMatMeta {
+            tex_path,
+            color,
+            additive,
+            translucent,
+            alpha_test,
+            double_sided,
+        }
     }
 
     fn parse_kv3_data(&self, canonical: &str) -> Result<KvValue> {
@@ -1556,6 +1622,18 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(KvValue::as_bool)
                     .unwrap_or(false),
             }),
+            "C_OP_RemapTransformOrientationToRotations" => {
+                Some(OpDef::RemapTransformOrientationToRotations {
+                    cp: parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber"),
+                    rotation_offset: item
+                        .get("m_vecRotation")
+                        .and_then(kv_vec3)
+                        .unwrap_or(Vec3::ZERO),
+                })
+            }
+            "C_OP_NormalLock" => Some(OpDef::NormalLock {
+                cp: parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber"),
+            }),
             _ => None,
         };
         if let Some(op) = op {
@@ -1635,8 +1713,11 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
                 let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
                 let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
-                let color_blend =
+                let mut color_blend =
                     VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
+                if let Some(lut_tint) = parse_color_lookup_tint(item) {
+                    color_blend *= lut_tint;
+                }
                 let max_size =
                     FloatExpr::parse(item.get("m_flMaxSize"), 5000.0).eval_literal(5000.0);
                 let start_fade_size = FloatExpr::parse(item.get("m_flStartFadeSize"), 1e8)
@@ -1678,8 +1759,11 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
                 let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
                 let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
-                let color_blend =
+                let mut color_blend =
                     VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
+                if let Some(lut_tint) = parse_color_lookup_tint(item) {
+                    color_blend *= lut_tint;
+                }
                 let texture_v_world_size =
                     FloatExpr::parse(item.get("m_flTextureVWorldSize"), 100.0)
                         .eval_literal(100.0)
@@ -1716,8 +1800,11 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
                 let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
                 let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
-                let color_blend =
+                let mut color_blend =
                     VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
+                if let Some(lut_tint) = parse_color_lookup_tint(item) {
+                    color_blend *= lut_tint;
+                }
                 let max_length = item
                     .get("m_flMaxLength")
                     .and_then(kv_f32)
@@ -1813,6 +1900,10 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     continue;
                 }
                 let scale_multiplier = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0);
+                let ignore_radius = item
+                    .get("m_bIgnoreRadius")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false);
                 let alpha_scale = FloatExpr::parse(item.get("m_flAlphaScale"), 1.0);
                 let color_blend =
                     VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
@@ -1821,12 +1912,25 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(KvValue::as_string)
                     .filter(|s| !s.is_empty())
                     .map(normalize_canonical);
+                let alpha_test_field = item
+                    .get("m_MaterialVars")
+                    .and_then(KvValue::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find_map(|v| {
+                            let var = v.get("m_strVariable").and_then(KvValue::as_string)?;
+                            (var == "$ALPHATEST").then(|| {
+                                parse_field_output(v.get("m_nVariableField"), 26)
+                            })
+                        })
+                    });
                 renderers.push(RendererDef::Models {
                     models,
                     scale_multiplier,
+                    ignore_radius,
                     color_blend,
                     alpha_scale,
                     override_material,
+                    alpha_test_field,
                 });
             }
             _ => {}
@@ -2088,6 +2192,48 @@ fn gradient_cache_key(stops: &[GradientStop]) -> String {
         s.color.hash(&mut h);
     }
     format!("__gradient__:{:016x}", h.finish())
+}
+
+/// Extract a representative chromatic tint from an enabled
+/// `SPRITECARD_TEXTURE_1D_COLOR_LOOKUP` gradient (e.g. `spirit_xp_earned_soul.vpcf`,
+/// which leaves `m_ConstantColor` white and tints through a 1D LUT).
+/// Grayscale alpha/value LUTs (chroma <= 0.15) are ignored.
+fn parse_color_lookup_tint(item: &KvValue) -> Option<Vec3> {
+    let arr = item.get("m_vecTexturesInput")?.as_array()?;
+    for entry in arr {
+        if entry.get("m_bEnabled").and_then(KvValue::as_bool) == Some(false) {
+            continue;
+        }
+        let ty = entry
+            .get("m_nTextureType")
+            .and_then(KvValue::as_string)
+            .unwrap_or("");
+        if ty != "SPRITECARD_TEXTURE_1D_COLOR_LOOKUP" {
+            continue;
+        }
+        if entry
+            .get("m_bReplaceTextureWithGradient")
+            .and_then(KvValue::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let stops = parse_gradient_stops(entry);
+        let mut best: Option<(f32, Vec3)> = None;
+        for s in stops {
+            let r = f32::from(s.color[0]) / 255.0;
+            let g = f32::from(s.color[1]) / 255.0;
+            let b = f32::from(s.color[2]) / 255.0;
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            if chroma > 0.15 && best.is_none_or(|(bc, _)| chroma > bc) {
+                best = Some((chroma, Vec3::new(r, g, b)));
+            }
+        }
+        if let Some((_, c)) = best {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn parse_texture_inputs(item: &KvValue) -> Vec<TextureInput> {

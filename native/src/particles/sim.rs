@@ -681,6 +681,47 @@ impl SubSystemState {
             OpDef::EndCapTimedDecay { decay_time } => Some(decay_time),
             _ => None,
         });
+        let (endcap_fade_alpha, endcap_fade_alpha2) = if stopped {
+            let mut f7 = false;
+            let mut f16 = false;
+            for e in &self.def.operators {
+                match e.op {
+                    OpDef::RampScalarLinearSimple { field, rate, .. }
+                        if e.endcap == EndCapState::EndCapOn && rate < 0.0 =>
+                    {
+                        if field == 7 {
+                            f7 = true;
+                        } else if field == 16 {
+                            f16 = true;
+                        }
+                    }
+                    OpDef::RampScalarLinear {
+                        field,
+                        rate_min,
+                        rate_max,
+                        ..
+                    } if e.endcap == EndCapState::EndCapOn && rate_min < 0.0 && rate_max <= 0.0 => {
+                        if field == 7 {
+                            f7 = true;
+                        } else if field == 16 {
+                            f16 = true;
+                        }
+                    }
+                    OpDef::LerpEndCapScalar { field, output, .. } if output <= 0.02 => {
+                        if field == 7 {
+                            f7 = true;
+                        } else if field == 16 {
+                            f16 = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (f7, f16)
+        } else {
+            (false, false)
+        };
+        let has_endcap_fade = endcap_fade_alpha || endcap_fade_alpha2;
 
         let mut i = 0;
         while i < self.particles.len() {
@@ -714,8 +755,23 @@ impl SubSystemState {
                     if self.endcap_age >= d {
                         kill = true;
                     }
-                } else if !has_decay && self.endcap_age >= 0.5 {
-                    kill = true;
+                } else if has_endcap_fade {
+                    if self.endcap_age >= 0.05 && (p.alpha * p.alpha2) <= 0.005 {
+                        kill = true;
+                    } else if self.endcap_age >= 1.25 {
+                        kill = true;
+                    }
+                } else if !has_decay {
+                    if self.endcap_age >= 0.5 {
+                        kill = true;
+                    }
+                } else if p.lifetime > 1.5 {
+                    // Long-lived ambient particles stopped without an EndCapTimedDecay
+                    // should fade out promptly instead of lingering for their full lifetime.
+                    let max_linger = if self.def.has_ropes { 0.85 } else { 0.45 };
+                    if self.endcap_age >= max_linger {
+                        kill = true;
+                    }
                 }
             }
             if kill {
@@ -1055,6 +1111,14 @@ impl SubSystemState {
                         expr,
                         set_method,
                     } => {
+                        // Do not let an Always SetFloat clobber an active EndCapOn alpha fade.
+                        if stopped
+                            && entry.endcap == EndCapState::Always
+                            && ((*field == 7 && endcap_fade_alpha)
+                                || (*field == 16 && endcap_fade_alpha2))
+                        {
+                            continue;
+                        }
                         let ctx = p.eval_ctx(local_age, cp_positions, cp_speeds);
                         let val = expr.eval(&ctx, &mut self.rng);
                         p.set_scalar(*field, val, *set_method, false, dt * st);
@@ -1195,7 +1259,40 @@ impl SubSystemState {
                         let target = cp_positions[cp_idx] + off;
                         p.pos = p.pos.lerp(target, st);
                     }
+                    OpDef::RemapTransformOrientationToRotations {
+                        cp,
+                        rotation_offset,
+                    } => {
+                        let cp_idx = (*cp).min(63) as usize;
+                        let (y, pi, r) = cp_rotations[cp_idx].to_euler(bevy::math::EulerRot::ZYX);
+                        let target = Vec3::new(
+                            pi.to_degrees() + rotation_offset.x,
+                            y.to_degrees() + rotation_offset.y,
+                            r.to_degrees() + rotation_offset.z,
+                        );
+                        p.rotation_3d = p.rotation_3d.lerp(target, st);
+                    }
+                    OpDef::NormalLock { cp } => {
+                        let cp_idx = (*cp).min(63) as usize;
+                        let fwd = cp_forwards[cp_idx];
+                        if fwd.length_squared() > 1e-6 {
+                            p.normal = p.normal.lerp(fwd, st).normalize_or_zero();
+                            if p.normal.length_squared() < 1e-6 {
+                                p.normal = fwd;
+                            }
+                        }
+                    }
                 }
+            }
+            if stopped
+                && endcap_decay_time.is_none()
+                && !has_endcap_fade
+                && has_decay
+                && p.lifetime > 1.5
+            {
+                let max_linger = if self.def.has_ropes { 0.85 } else { 0.45 };
+                let fade = (1.0 - self.endcap_age / max_linger).clamp(0.0, 1.0);
+                p.alpha = p.alpha.min(p.initial_alpha * fade);
             }
             i += 1;
         }
@@ -1558,6 +1655,7 @@ pub(crate) struct EffectInstance {
     cp_initialized: [bool; 64],
     pub(crate) visible: bool,
     pub(crate) stopped: bool,
+    pub(crate) destroy_on_missing: bool,
     pub(crate) tint: Vec3,
     pub(crate) scale_override: f32,
     pub(crate) subsystems: Vec<SubSystemState>,
@@ -1586,6 +1684,7 @@ impl EffectInstance {
             cp_initialized: [false; 64],
             visible: true,
             stopped: false,
+            destroy_on_missing: false,
             tint: Vec3::ONE,
             scale_override: 1.0,
             subsystems,
@@ -1779,6 +1878,12 @@ impl ParticleSimWorld {
         self.instances.insert(id, inst);
     }
 
+    pub(crate) fn set_destroy_on_missing(&mut self, id: u64, immediate: bool) {
+        if let Some(inst) = self.instances.get_mut(&id) {
+            inst.destroy_on_missing = immediate;
+        }
+    }
+
     pub(crate) fn step_all(&mut self, dt: f32, focus: bool) {
         let frame = self.frame_counter;
         let max_particles = if focus {
@@ -1797,6 +1902,12 @@ impl ParticleSimWorld {
         if dt > 0.0 {
             for inst in self.instances.values_mut() {
                 if inst.last_seen_frame != frame {
+                    if inst.destroy_on_missing {
+                        for sub in &mut inst.subsystems {
+                            sub.particles.clear();
+                        }
+                        continue;
+                    }
                     inst.stopped = true;
                 }
                 inst.step_instance(dt, &mut budget);

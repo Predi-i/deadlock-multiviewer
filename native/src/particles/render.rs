@@ -6,7 +6,7 @@ use bevy::{
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::render_resource::{Extent3d, Face, TextureDimension, TextureFormat},
 };
 use source2_model::vtex::SpriteSheetSequence;
 
@@ -80,6 +80,9 @@ struct CachedOverrideMat {
     tex: Option<Handle<Image>>,
     color: Option<Vec3>,
     additive: bool,
+    translucent: bool,
+    alpha_test: Option<f32>,
+    double_sided: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,7 +102,9 @@ struct BatchKey {
 struct ModelMatKey {
     tex_id: Option<AssetId<Image>>,
     color_q: [u8; 4],
-    blend_kind: u8, // 0=Opaque, 1=Blend, 2=Add
+    blend_kind: u8,    // 0=Opaque, 1=Blend, 2=Add, 3=Mask
+    mask_cutoff_q: u8, // quantized 0..255 when blend_kind == 3
+    double_sided: bool,
 }
 
 #[derive(Default)]
@@ -540,18 +545,18 @@ impl NativeParticleEngine {
         images: &mut Assets<Image>,
     ) -> Option<Vec<CachedModelMeshPart>> {
         let archive = self.archive.as_ref()?;
-        let render_model = archive.decode_model(path).ok().or_else(|| {
+        let (render_model, pos_scale) = if let Ok(rm) = archive.decode_model(path) {
+            (rm, 1.0f32)
+        } else if path.to_ascii_lowercase().ends_with("/sphere.vmdl") {
             // models/particle/sphere.vmdl fails bone-remap u16 decode in source2-model;
-            // fall back to Deadlock's aligned_sphere_fx_model.vmdl (same radius 10 in).
-            path.to_ascii_lowercase()
-                .ends_with("/sphere.vmdl")
-                .then(|| {
-                    archive
-                        .decode_model("models/particle/aligned_sphere_fx_model.vmdl")
-                        .ok()
-                })
-                .flatten()
-        })?;
+            // fall back to aligned_sphere_fx_model.vmdl (10 in) scaled to sphere.vmdl's ~7.9 in radius.
+            let rm = archive
+                .decode_model("models/particle/aligned_sphere_fx_model.vmdl")
+                .ok()?;
+            (rm, 0.79f32)
+        } else {
+            return None;
+        };
         let mut parts = Vec::new();
         for prim in &render_model.primitives {
             if prim.positions.len() < 9 || prim.indices.len() < 3 {
@@ -568,7 +573,7 @@ impl NativeParticleEngine {
             let positions: Vec<[f32; 3]> = prim
                 .positions
                 .chunks_exact(3)
-                .map(|c| [c[0], c[1], c[2]])
+                .map(|c| [c[0] * pos_scale, c[1] * pos_scale, c[2] * pos_scale])
                 .collect();
             let normals: Vec<[f32; 3]> = match &prim.normals {
                 Some(n) if n.len() == prim.positions.len() => {
@@ -645,12 +650,13 @@ impl NativeParticleEngine {
         tex_budget: &mut usize,
     ) -> &CachedOverrideMat {
         if !self.override_mats.contains_key(vmat_path) {
-            let (tex_path, color, additive) = self
+            let meta = self
                 .archive
                 .as_ref()
-                .map(|a| a.material_color_and_additive(vmat_path))
-                .unwrap_or((None, None, false));
-            let tex = tex_path
+                .map(|a| a.override_material_meta(vmat_path))
+                .unwrap_or_default();
+            let tex = meta
+                .tex_path
                 .as_deref()
                 .and_then(|p| {
                     self.ensure_texture_or_gradient(p, None, true, images, tex_budget)
@@ -661,8 +667,11 @@ impl NativeParticleEngine {
                 vmat_path.to_owned(),
                 CachedOverrideMat {
                     tex,
-                    color,
-                    additive,
+                    color: meta.color,
+                    additive: meta.additive,
+                    translucent: meta.translucent,
+                    alpha_test: meta.alpha_test,
+                    double_sided: meta.double_sided,
                 },
             );
         }
@@ -741,6 +750,7 @@ struct PendingModelDraw {
     model_path: String,
     override_mat: Option<String>,
     tint: [u8; 4],
+    alpha_test_cutoff: Option<f32>,
     transform: Transform,
 }
 
@@ -805,6 +815,10 @@ fn update_native_particles(
                 archive,
                 focus,
             );
+            // Active non-released instances that abruptly vanish from snapshots were
+            // removed by DESTROY(destroy_immediately=true); soft-stopped & released
+            // instances stay in snapshots for their TTL and fade out via EndCap ops.
+            sim.set_destroy_on_missing(inst.id, inst.stop_tick.is_none() && !inst.released);
         }
 
         // 2. Soul Orbs (CItemXP and AssignedSoulOrb) -> real Deadlock spirit_orb_ambient*.vpcf
@@ -848,7 +862,7 @@ fn update_native_particles(
                 | u64::from(pickup.serial);
 
             if is_floating_orb {
-                // spirit_orb_ambient*.vpcf reads CP1.x = lifetime, CP1.y = radius, CP1.z = alpha.
+                // spirit_orb_ambient*.vpcf reads CP1.x = lifetime, CP1.y = m_flRadius (1.0..2.0), CP1.z = alpha.
                 let cps = [
                     ControlPointSample {
                         index: 0,
@@ -857,7 +871,7 @@ fn update_native_particles(
                     },
                     ControlPointSample {
                         index: 1,
-                        position: [4.0, (2.2 * radius_scale).clamp(0.6, 5.0), 1.0],
+                        position: [3.0, radius_scale.clamp(0.6, 2.5), 1.0],
                         orientation: [0.0, 0.0, 0.0, 1.0],
                     },
                 ];
@@ -873,6 +887,9 @@ fn update_native_particles(
                     archive,
                     focus,
                 );
+                // CItemXP destroys its ambient glow particle immediately on claim/deny/expire
+                // (separate spirit_xp_earned / spirit_xp_denied effects play the burst).
+                sim.set_destroy_on_missing(id, true);
             } else {
                 let cp0 = [ControlPointSample {
                     index: 0,
@@ -943,6 +960,7 @@ fn update_native_particles(
                     model_path: model_path.to_owned(),
                     override_mat: None,
                     tint: [255, 255, 255, 255],
+                    alpha_test_cutoff: None,
                     transform: Transform::from_translation(bevy_pos)
                         .with_rotation(bevy_rot)
                         .with_scale(Vec3::splat(SCALE * sample.scale.unwrap_or(1.0))),
@@ -1144,7 +1162,10 @@ fn update_native_particles(
                                 [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
                             };
 
-                            let ob = overbright.eval(&ctx, &mut rng).clamp(0.1, 1.65);
+                            let ob = calibrate_overbright(
+                                overbright.eval(&ctx, &mut rng),
+                                *blend_mode,
+                            );
                             let base_col = p.color * *color_blend * inst_tint;
                             let shifted = apply_hsv_shift(base_col, hsv_shift);
                             let lin = Color::srgb(shifted.x, shifted.y, shifted.z).to_linear();
@@ -1267,6 +1288,7 @@ fn update_native_particles(
                                 inst_tint,
                                 hsv_shift,
                                 overbright,
+                                *blend_mode,
                                 alpha_scale,
                                 *alpha2_field,
                             );
@@ -1278,6 +1300,7 @@ fn update_native_particles(
                                 inst_tint,
                                 hsv_shift,
                                 overbright,
+                                *blend_mode,
                                 alpha_scale,
                                 *alpha2_field,
                             );
@@ -1492,6 +1515,7 @@ fn update_native_particles(
                                 inst_tint,
                                 hsv_shift,
                                 overbright,
+                                *blend_mode,
                                 alpha_scale,
                                 *alpha2_field,
                             );
@@ -1527,9 +1551,11 @@ fn update_native_particles(
                     RendererDef::Models {
                         models,
                         scale_multiplier,
+                        ignore_radius,
                         color_blend,
                         alpha_scale,
                         override_material,
+                        alpha_test_field,
                     } => {
                         let Some(model_path) = models.first() else {
                             continue;
@@ -1551,9 +1577,15 @@ fn update_native_particles(
                             if c.x + c.y + c.z < 0.04 {
                                 continue;
                             }
-                            let sm = scale_multiplier.eval(&ctx, &mut rng).max(0.01);
-                            // RenderModel vertices are in Source 2 inches; multiply by SCALE (0.01) directly.
-                            let s = (p.radius * sm * inst_scale * SCALE).clamp(0.002, 0.6);
+                            // Source 2 C_OP_RenderModels: m_bIgnoreRadius bypasses particle radius scaling
+                            // and renders the model at 1.0x (only instance shrink scale applies).
+                            let s = if *ignore_radius {
+                                (inst_scale * SCALE).clamp(0.002, 0.6)
+                            } else {
+                                let sm = scale_multiplier.eval(&ctx, &mut rng).max(0.01);
+                                // RenderModel vertices are in Source 2 inches; multiply by SCALE (0.01) directly.
+                                (p.radius * sm * inst_scale * SCALE).clamp(0.002, 0.6)
+                            };
                             let rot = if p.rotation_3d.length_squared() > 1e-4 {
                                 model_rotation(p.rotation_3d.to_array())
                             } else {
@@ -1565,10 +1597,13 @@ fn update_native_particles(
                                 (c.z * 255.0).round() as u8,
                                 (alpha * 255.0).round() as u8,
                             ];
+                            let alpha_test_cutoff = alpha_test_field
+                                .map(|f| p.get_scalar(f).clamp(0.05, 0.95));
                             pending_models.push(PendingModelDraw {
                                 model_path: model_path.clone(),
                                 override_mat: override_material.clone(),
                                 tint,
+                                alpha_test_cutoff,
                                 transform: Transform::from_translation(world(p.pos.to_array()))
                                     .with_rotation(rot)
                                     .with_scale(Vec3::splat(s)),
@@ -1711,7 +1746,14 @@ fn update_native_particles(
         }
         let ov_info = draw.override_mat.as_deref().map(|m| {
             let ov = engine.get_override_mat(m, &mut images, &mut tex_budget);
-            (ov.tex.clone(), ov.color, ov.additive)
+            (
+                ov.tex.clone(),
+                ov.color,
+                ov.additive,
+                ov.translucent,
+                ov.alpha_test,
+                ov.double_sided,
+            )
         });
         let Some(parts_len) = engine
             .model_meshes
@@ -1738,21 +1780,43 @@ fn update_native_particles(
                     p.is_mask,
                 )
             };
-            let (tex, color_rgb, alpha, blend_kind) = match &ov_info {
-                Some((ov_tex, ov_col, ov_add)) => {
+            let (tex, color_rgb, alpha, blend_kind, mask_cutoff, double_sided) = match &ov_info {
+                Some((ov_tex, ov_col, ov_add, ov_trans, ov_alpha_test, ov_double_sided)) => {
                     let c = ov_col.unwrap_or(Vec3::ONE);
-                    let bk = if *ov_add { 2 } else { 1 };
-                    let a_mul = if *ov_add { 0.85 } else { 0.55 };
-                    (
-                        ov_tex.clone().or(base_tex),
-                        [
-                            c.x * tint_lin.red,
-                            c.y * tint_lin.green,
-                            c.z * tint_lin.blue,
-                        ],
-                        (tint_a * a_mul).clamp(0.05, 1.0),
-                        bk,
-                    )
+                    let rgb = [
+                        c.x * tint_lin.red,
+                        c.y * tint_lin.green,
+                        c.z * tint_lin.blue,
+                    ];
+                    let resolved_tex = ov_tex.clone().or(base_tex);
+                    if *ov_add {
+                        (
+                            resolved_tex,
+                            rgb,
+                            (tint_a * 0.85).clamp(0.05, 1.0),
+                            2u8,
+                            0.0f32,
+                            true,
+                        )
+                    } else if let Some(ref_cutoff) = *ov_alpha_test {
+                        let cutoff = draw.alpha_test_cutoff.unwrap_or(ref_cutoff).clamp(0.05, 0.95);
+                        (resolved_tex, rgb, 1.0, 3u8, cutoff, *ov_double_sided)
+                    } else if *ov_trans {
+                        (
+                            resolved_tex,
+                            rgb,
+                            (tint_a * 0.55).clamp(0.05, 1.0),
+                            1u8,
+                            0.0f32,
+                            true,
+                        )
+                    } else if tint_a >= 0.92 {
+                        // Opaque pbr.vfx particle model (e.g. generic_soul_orb.vmat):
+                        // render opaque with depth write so outer shells/glows never Z-flicker.
+                        (resolved_tex, rgb, 1.0, 0u8, 0.0f32, *ov_double_sided)
+                    } else {
+                        (resolved_tex, rgb, tint_a, 1u8, 0.0f32, *ov_double_sided)
+                    }
                 }
                 None => {
                     let has_tex = base_tex.is_some();
@@ -1761,10 +1825,12 @@ fn update_native_particles(
                     } else {
                         (bcf[3] * tint_a * 0.45).clamp(0.05, 0.45)
                     };
-                    let bk = if !has_tex || is_blend || a < 0.98 {
-                        1
+                    let (bk, cutoff) = if let Some(c) = is_mask {
+                        (3u8, c)
+                    } else if !has_tex || is_blend || a < 0.98 {
+                        (1u8, 0.0f32)
                     } else {
-                        0
+                        (0u8, 0.0f32)
                     };
                     (
                         base_tex,
@@ -1775,8 +1841,15 @@ fn update_native_particles(
                         ],
                         a,
                         bk,
+                        cutoff,
+                        bk == 1,
                     )
                 }
+            };
+            let mask_cutoff_q = if blend_kind == 3 {
+                (mask_cutoff.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                0
             };
             let mat_key = ModelMatKey {
                 tex_id: tex.as_ref().map(Handle::id),
@@ -1787,15 +1860,18 @@ fn update_native_particles(
                     (alpha * 15.0).round() as u8,
                 ],
                 blend_kind,
+                mask_cutoff_q,
+                double_sided,
             };
             let mat_h = engine
                 .model_mats
                 .entry(mat_key)
                 .or_insert_with(|| {
                     let alpha_mode = match blend_kind {
+                        3 => AlphaMode::Mask(f32::from(mask_cutoff_q) / 255.0),
                         2 => AlphaMode::Add,
                         1 => AlphaMode::Blend,
-                        _ => is_mask.map_or(AlphaMode::Opaque, AlphaMode::Mask),
+                        _ => AlphaMode::Opaque,
                     };
                     std_mats.add(StandardMaterial {
                         base_color: Color::linear_rgba(
@@ -1807,7 +1883,11 @@ fn update_native_particles(
                         base_color_texture: tex,
                         alpha_mode,
                         unlit: true,
-                        cull_mode: None,
+                        cull_mode: if double_sided {
+                            None
+                        } else {
+                            Some(Face::Back)
+                        },
                         ..default()
                     })
                 })
@@ -2107,6 +2187,23 @@ fn sample_sheet_uv(
     (f.cropped_min, f.cropped_max)
 }
 
+/// Map Source 2 `m_flOverbrightFactor` (authored for Deadlock's auto-exposed HDR pipeline,
+/// commonly 2..10+) into our fixed-exposure linear HDR space so single flashes glow cleanly
+/// and stacked additive pickups (e.g. 3..5x `spirit_xp_earned`) do not clip into giant blobs.
+pub(crate) fn calibrate_overbright(raw: f32, blend_mode: BlendMode) -> f32 {
+    let r = raw.max(0.1);
+    let compressed = if r <= 1.0 {
+        r
+    } else {
+        1.0 + (r - 1.0).ln_1p() * 0.18
+    };
+    match blend_mode {
+        BlendMode::Add => (compressed * 0.62).min(0.95),
+        BlendMode::HalfBlendAdd => (compressed * 0.85).min(1.25),
+        BlendMode::Alpha => compressed.min(1.30),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_particle_rgba(
     p: &SimParticle,
@@ -2116,13 +2213,14 @@ fn eval_particle_rgba(
     inst_tint: Vec3,
     hsv_shift: Vec3,
     overbright: &FloatExpr,
+    blend_mode: BlendMode,
     alpha_scale: &FloatExpr,
     alpha2_field: u32,
 ) -> [f32; 4] {
     let base_c = p.color * color_blend * inst_tint;
     let shifted = apply_hsv_shift(base_c, hsv_shift);
     let lin = Color::srgb(shifted.x, shifted.y, shifted.z).to_linear();
-    let ob = overbright.eval(ctx, rng).clamp(0.1, 1.65);
+    let ob = calibrate_overbright(overbright.eval(ctx, rng), blend_mode);
     let a_scale = alpha_scale.eval(ctx, rng).clamp(0.0, 4.0);
     let alpha2 = p.get_scalar(alpha2_field).clamp(0.0, 2.0);
     [

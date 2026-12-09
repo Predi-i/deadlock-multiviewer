@@ -693,7 +693,7 @@ mod tests {
             "materials/models/particle/generic_soul_orb.vmat",
             "materials/models/particle/generic_soul_orb_enemy.vmat",
         ] {
-            let (tex, _, _) = archive.material_color_and_additive(vmat);
+            let tex = archive.override_material_meta(vmat).tex_path;
             let tex_path = tex.expect("soul orb vmat color texture");
             let decoded = archive
                 .decode_texture(&tex_path)
@@ -773,5 +773,201 @@ mod tests {
             .decode_texture("materials/particle/glows/glow07.vtex")
             .expect("decode glow07");
         assert!(!glow.hard_u_edges, "radial glow already fades to black at edges");
+    }
+
+    #[test]
+    fn soul_orb_models_parse_ignore_radius_and_vmat_modes() {
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let sys = archive
+            .system_by_path("particles/generic/spirit_orb_ambient_model.vpcf")
+            .expect("load spirit_orb_ambient_model");
+        let shell = sys
+            .renderers
+            .iter()
+            .find_map(|r| match r {
+                super::archive::RendererDef::Models {
+                    ignore_radius,
+                    override_material,
+                    alpha_test_field,
+                    ..
+                } if override_material
+                    .as_deref()
+                    .is_some_and(|m| m.contains("generic_soul_orb_shell")) =>
+                {
+                    Some((*ignore_radius, *alpha_test_field))
+                }
+                _ => None,
+            })
+            .expect("shell model renderer");
+        assert!(shell.0, "generic_soul_orb_shell must set m_bIgnoreRadius=true");
+        assert_eq!(shell.1, Some(26), "generic_soul_orb_shell drives $ALPHATEST from field 26");
+
+        let core_meta =
+            archive.override_material_meta("materials/models/particle/generic_soul_orb.vmat");
+        assert!(
+            !core_meta.additive && !core_meta.translucent && core_meta.alpha_test.is_none(),
+            "generic_soul_orb.vmat is opaque pbr.vfx, got {core_meta:?}"
+        );
+
+        let enemy_meta =
+            archive.override_material_meta("materials/models/particle/generic_soul_orb_enemy.vmat");
+        assert!(
+            !enemy_meta.additive && !enemy_meta.translucent && enemy_meta.alpha_test.is_none(),
+            "generic_soul_orb_enemy.vmat is opaque pbr.vfx"
+        );
+        let enemy_col = enemy_meta.color.expect("enemy orb g_vColorTint1");
+        assert!(
+            enemy_col.x > 0.9 && enemy_col.y < 0.7 && enemy_col.z < 0.35,
+            "enemy orb should parse orange g_vColorTint1, got {enemy_col:?}"
+        );
+
+        let shell_meta =
+            archive.override_material_meta("materials/models/particle/generic_soul_orb_shell.vmat");
+        assert!(
+            shell_meta.alpha_test.is_some() && shell_meta.double_sided,
+            "generic_soul_orb_shell.vmat must be alpha-tested and double-sided, got {shell_meta:?}"
+        );
+
+        let shield_meta =
+            archive.override_material_meta("materials/particle/npc/tier1boss_shield.vmat");
+        assert!(shield_meta.additive, "tier1boss_shield.vmat must be additive");
+    }
+
+    #[test]
+    fn soul_orb_size_immediate_despawn_and_no_stop_linger() {
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let rid = crate::source2_resource::resource_id("particles/generic/spirit_orb_ambient.vpcf");
+        let mut sim = super::sim::ParticleSimWorld::default();
+        let cps = [
+            ControlPointSample {
+                index: 0,
+                position: [0.0, 0.0, 100.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+            ControlPointSample {
+                index: 1,
+                position: [3.0, 1.0, 1.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        for step in 0..10 {
+            let dt = sim.begin_frame(step as f64 / 60.0);
+            sim.sync_instance(1, rid, 0.25, false, true, None, 1.0, &cps, &mut archive, true);
+            sim.set_destroy_on_missing(1, true);
+            sim.step_all(dt, true);
+        }
+        let model_sub = sim
+            .instances
+            .get(&1)
+            .and_then(|i| i.subsystems.iter().find(|s| s.def.path.contains("ambient_model")))
+            .expect("ambient_model subsystem");
+        assert_eq!(model_sub.particles.len(), 1);
+        let r = model_sub.particles[0].radius;
+        assert!(
+            (0.45..=0.75).contains(&r),
+            "standard soul orb model radius scale should be ~0.6 (6 in world), got {r}"
+        );
+
+        // Once the orb disappears from timeline.pickups, destroy_on_missing clears it immediately.
+        let dt = sim.begin_frame(10.0 / 60.0);
+        sim.step_all(dt, true);
+        assert!(
+            !sim.instances.contains_key(&1),
+            "floating soul orb must disappear immediately once removed from timeline.pickups"
+        );
+
+        // Even under soft-stop (stopped=true), none of the previously lingering effects
+        // may remain alive past 1.5s after stopping.
+        let previously_lingering = [
+            "particles/generic/spirit_orb_ambient.vpcf",
+            "particles/generic/spirit_orb_ambient_enemy.vpcf",
+            "particles/environment/spirit_orb_dropped_ambient.vpcf",
+            "particles/environment/spirit_orb_dropped_ambient_enemy.vpcf",
+            "particles/abilities/frank/frank_painaura_aura.vpcf",
+            "particles/npc/tier2boss/tier2boss_electric_beam_charge.vpcf",
+            "particles/generic/air_dash.vpcf",
+            "particles/generic/air_jump.vpcf",
+            "particles/generic/down_dash.vpcf",
+            "particles/generic/roll_jump.vpcf",
+            "particles/generic/hero_shopping_status.vpcf",
+            "particles/generic/powerup_spawner_gained.vpcf",
+            "particles/upgrades/bullet_shield_impact_break.vpcf",
+        ];
+        for path in previously_lingering {
+            let Some(_) = archive.system_by_path(path) else {
+                continue;
+            };
+            let id = crate::source2_resource::resource_id(path);
+            let mut s = super::sim::ParticleSimWorld::default();
+            for step in 0..45 {
+                let dt = s.begin_frame(step as f64 / 60.0);
+                s.sync_instance(id, id, 0.0, false, true, None, 1.0, &cps, &mut archive, true);
+                s.step_all(dt, true);
+            }
+            for step in 45..135 {
+                let dt = s.begin_frame(step as f64 / 60.0);
+                s.step_all(dt, true);
+            }
+            let alive: Vec<_> = s
+                .instances
+                .get(&id)
+                .map(|inst| {
+                    inst.subsystems
+                        .iter()
+                        .filter(|sub| !sub.particles.is_empty())
+                        .map(|sub| format!("{} (n={})", sub.def.path, sub.particles.len()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(
+                alive.is_empty(),
+                "effect {path} still lingered >1.5s after stop: {alive:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spirit_xp_earned_soul_lut_tint_and_overbright_calibration() {
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let soul = archive
+            .system_by_path("particles/generic/spirit_xp_earned_soul.vpcf")
+            .expect("load spirit_xp_earned_soul");
+        let tinted = soul.renderers.iter().any(|r| match r {
+            super::archive::RendererDef::Sprites { color_blend, .. } => {
+                color_blend.x < 0.5 && color_blend.y > 0.8 && color_blend.z > 0.65
+            }
+            _ => false,
+        });
+        assert!(
+            tinted,
+            "spirit_xp_earned_soul must pick up cyan tint from SPRITECARD_TEXTURE_1D_COLOR_LOOKUP"
+        );
+
+        let dark_trail = archive
+            .system_by_path("particles/generic/spirit_orb_ambient_trail_dark.vpcf")
+            .expect("load spirit_orb_ambient_trail_dark");
+        for r in &dark_trail.renderers {
+            if let super::archive::RendererDef::Ropes { color_blend, .. } = r {
+                // spirit_orb_ambient_trail_dark has m_vecColorScale=[173,255,47] plus a grayscale
+                // 1D LUT ([255]->[0]); verify the grayscale LUT does not darken/override color_blend.
+                assert!(
+                    (color_blend.y - 1.0).abs() < 1e-3 && color_blend.x > 0.6,
+                    "grayscale 1D LUT must not darken color_blend, got {color_blend:?}"
+                );
+            }
+        }
+
+        // Additive overbright calibration stays bounded below white-clipping even at ob=10.0.
+        let add_high = super::render::calibrate_overbright(10.0, super::archive::BlendMode::Add);
+        assert!(add_high <= 0.95 && add_high >= 0.70, "got {add_high}");
+        let alpha_unit =
+            super::render::calibrate_overbright(1.0, super::archive::BlendMode::Alpha);
+        assert!((alpha_unit - 1.0).abs() < 1e-4, "got {alpha_unit}");
     }
 }
