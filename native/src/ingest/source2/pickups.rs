@@ -58,6 +58,10 @@ const TARGET_PLAYER: u64 = fkey_from_path(&["m_hTargetPlayer"]);
 const VACUUM_TARGET: u64 = fkey_from_path(&["m_hVacuumTarget"]);
 const VACUUM_FINISHED: u64 = fkey_from_path(&["m_bVacuumFinished"]);
 const KOTH_ENABLE_STATE: u64 = fkey_from_path(&["m_nEnableState"]);
+const XP_TIME_LAUNCH: u64 = fkey_from_path(&["m_timeLaunch"]);
+const XP_ATTACKABLE_TIME: u64 = fkey_from_path(&["m_flAttackableTime"]);
+const XP_END_ATTACKABLE_TIME: u64 = fkey_from_path(&["m_flEndAttackableTime"]);
+const XP_LAUNCH_NUM: u64 = fkey_from_path(&["m_nLaunchNum"]);
 
 const GR_KOTH_SCORING_TEAM: u64 = fkey_from_path(&["m_pGameRules", "m_nKothScoringTeam"]);
 const GR_KOTH_LOC: u64 = fkey_from_path(&["m_pGameRules", "m_vKothCashInCurrentLocation"]);
@@ -588,6 +592,19 @@ fn classify_pickup(
         }
         ITEM_XP => Some(PickupVisualKind::SoulOrb {
             radius_scale: soul_orb_radius_scale(subclass),
+            launch_time: entity
+                .get_value::<f32>(&XP_TIME_LAUNCH)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            attackable_time: entity
+                .get_value::<f32>(&XP_ATTACKABLE_TIME)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            end_attackable_time: entity
+                .get_value::<f32>(&XP_END_ATTACKABLE_TIME)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            launch_num: unsigned(entity, XP_LAUNCH_NUM).unwrap_or(0),
         }),
         PICKUP_HEALTH | PICKUP_NECRO_DEATH => boolean(entity, PICKUP_ACTIVE)
             .unwrap_or(true)

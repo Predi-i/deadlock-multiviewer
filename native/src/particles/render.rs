@@ -822,16 +822,28 @@ fn update_native_particles(
         }
 
         // 2. Soul Orbs (CItemXP and AssignedSoulOrb) -> real Deadlock spirit_orb_ambient*.vpcf
+        let now_sec = clock_sec as f32;
         for pickup in &timeline.pickups {
-            let (resource, is_floating_orb, radius_scale) = match pickup.kind {
-                PickupVisualKind::SoulOrb { radius_scale } => (
+            let (resource, floating) = match pickup.kind {
+                PickupVisualKind::SoulOrb {
+                    radius_scale,
+                    launch_time,
+                    attackable_time,
+                    end_attackable_time,
+                    launch_num,
+                } => (
                     if pickup.team == 3 {
                         SOUL_ORB_SAPPHIRE
                     } else {
                         SOUL_ORB_AMBER
                     },
-                    true,
-                    radius_scale,
+                    Some((
+                        radius_scale,
+                        launch_time,
+                        attackable_time,
+                        end_attackable_time,
+                        launch_num,
+                    )),
                 ),
                 PickupVisualKind::AssignedSoulOrb => (
                     if pickup.team == 3 {
@@ -839,8 +851,7 @@ fn update_native_particles(
                     } else {
                         DROPPED_SOUL_AMBER
                     },
-                    false,
-                    1.0,
+                    None,
                 ),
                 _ => continue,
             };
@@ -857,12 +868,35 @@ fn update_native_particles(
                 interpolate_orb_source_pos(pickup, next_pickup, timeline, next_frame, blend);
             let shrink_scale = (1.0 - shrink_progress * 0.45).max(0.2);
 
+            let launch_mix = floating.map_or(0u64, |(_, _, _, _, n)| u64::from(n) << 18);
             let id = 0x8000_0000_0000_0000u64
                 | ((pickup.entity_index as u32 as u64) << 32)
-                | u64::from(pickup.serial);
+                | (u64::from(pickup.serial) ^ launch_mix);
 
-            if is_floating_orb {
-                // spirit_orb_ambient*.vpcf reads CP1.x = lifetime, CP1.y = m_flRadius (1.0..2.0), CP1.z = alpha.
+            if let Some((
+                radius_scale,
+                launch_time,
+                attackable_time,
+                end_attackable_time,
+                _,
+            )) = floating
+            {
+                let (cp1_z, pop_scale, orb_tint) =
+                    soul_orb_attackable_state(now_sec, attackable_time);
+                let lifetime = if end_attackable_time > launch_time && launch_time > 0.0 {
+                    (end_attackable_time - launch_time).clamp(0.5, 25.0)
+                } else {
+                    3.0
+                };
+                let age_sec = if launch_time > 0.0 {
+                    (now_sec - launch_time).clamp(0.0, lifetime)
+                } else {
+                    0.25
+                };
+                // spirit_orb_ambient*.vpcf reads:
+                //   CP1.x = lifetime,
+                //   CP1.y = m_flRadius (1.0..2.0),
+                //   CP1.z = attackable/shell-dissolve progress (0 = black invul shell, 1 = popped open).
                 let cps = [
                     ControlPointSample {
                         index: 0,
@@ -871,18 +905,18 @@ fn update_native_particles(
                     },
                     ControlPointSample {
                         index: 1,
-                        position: [3.0, radius_scale.clamp(0.6, 2.5), 1.0],
+                        position: [lifetime, radius_scale.clamp(0.6, 2.5), cp1_z],
                         orientation: [0.0, 0.0, 0.0, 1.0],
                     },
                 ];
                 sim.sync_instance(
                     id,
                     resource,
-                    0.25,
+                    age_sec,
                     false,
                     true,
-                    None,
-                    shrink_scale,
+                    Some(orb_tint),
+                    shrink_scale * pop_scale,
                     &cps,
                     archive,
                     focus,
@@ -1598,7 +1632,7 @@ fn update_native_particles(
                                 (alpha * 255.0).round() as u8,
                             ];
                             let alpha_test_cutoff = alpha_test_field
-                                .map(|f| p.get_scalar(f).clamp(0.05, 0.95));
+                                .map(|f| p.get_scalar(f).clamp(0.0, 0.95));
                             pending_models.push(PendingModelDraw {
                                 model_path: model_path.clone(),
                                 override_mat: override_material.clone(),
@@ -1799,7 +1833,7 @@ fn update_native_particles(
                             true,
                         )
                     } else if let Some(ref_cutoff) = *ov_alpha_test {
-                        let cutoff = draw.alpha_test_cutoff.unwrap_or(ref_cutoff).clamp(0.05, 0.95);
+                        let cutoff = draw.alpha_test_cutoff.unwrap_or(ref_cutoff).clamp(0.0, 0.95);
                         (resolved_tex, rgb, 1.0, 3u8, cutoff, *ov_double_sided)
                     } else if *ov_trans {
                         (
@@ -1920,6 +1954,40 @@ fn update_native_particles(
             vis.set_if_neq(Visibility::Hidden);
         }
     }
+}
+
+/// Compute `(cp1_z, pop_scale, tint_srgb)` for a flying `CItemXP` soul orb
+/// from its replicated `m_flAttackableTime`:
+/// - Before `attackable_time`: invulnerable black state (`cp1_z = 0.0` keeps the Voronoi
+///   shell `$ALPHATEST = 0.0` solid black and hides the flash; dark tint mutes the inner
+///   glow; compact `0.80x` scale).
+/// - At `attackable_time`: pops open (`cp1_z: 0 -> 1`, scale overshoots `0.80 -> 1.15 -> 1.0`,
+///   tint opens to `[255, 255, 255]` revealing the orange/teal core and pop flash).
+pub(crate) fn soul_orb_attackable_state(now: f32, attackable_time: f32) -> (f32, f32, [u8; 3]) {
+    if attackable_time <= 0.0 {
+        return (1.0, 1.0, [255, 255, 255]);
+    }
+    if now < attackable_time {
+        return (0.0, 0.80, [42, 42, 46]);
+    }
+    let elapsed = (now - attackable_time).max(0.0);
+    let t = (elapsed / 0.10).clamp(0.0, 1.0);
+    let pop_scale = if elapsed < 0.08 {
+        let u = elapsed / 0.08;
+        0.80 + (1.15 - 0.80) * (1.0 - (1.0 - u) * (1.0 - u))
+    } else if elapsed < 0.20 {
+        let u = (elapsed - 0.08) / 0.12;
+        1.15 + (1.0 - 1.15) * (u * u * (3.0 - 2.0 * u))
+    } else {
+        1.0
+    };
+    let lerp_u8 = |a: u8, b: u8| -> u8 {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    let tint = [lerp_u8(42, 255), lerp_u8(42, 255), lerp_u8(46, 255)];
+    (t, pop_scale, tint)
 }
 
 /// Interpolate a soul orb's Source 2 world position across frames and vacuum pull

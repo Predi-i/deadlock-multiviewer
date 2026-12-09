@@ -1829,7 +1829,9 @@ impl ParticleSimWorld {
         archive: &mut VpkParticleArchive,
         focus: bool,
     ) {
-        if let Some(inst) = self.instances.get_mut(&id) {
+        if let Some(inst) = self.instances.get_mut(&id)
+            && inst.resource == resource
+        {
             inst.apply_cps(cps);
             inst.visible = visible;
             inst.stopped = stopped;

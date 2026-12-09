@@ -8,7 +8,13 @@ pub(crate) enum PickupVisualKind {
     GoldIdol { big: bool },
     SoulBag,
     Rejuvenator { drop_number: u8, falling: bool },
-    SoulOrb { radius_scale: f32 },
+    SoulOrb {
+        radius_scale: f32,
+        launch_time: f32,
+        attackable_time: f32,
+        end_attackable_time: f32,
+        launch_num: u32,
+    },
     HealthOrb,
     AssignedSoulOrb,
 }

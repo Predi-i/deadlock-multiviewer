@@ -561,7 +561,7 @@ fn spawn_pickup(
             });
             entity.id()
         }
-        PickupVisualKind::SoulOrb { radius_scale } => {
+        PickupVisualKind::SoulOrb { radius_scale, .. } => {
             let is_sapphire = pickup.team == 3;
             let (mat, glow) = if is_sapphire {
                 (mats.soul_orb_sapphire.clone(), mats.soul_glow_sapphire.clone())

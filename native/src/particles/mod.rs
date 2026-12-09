@@ -970,4 +970,134 @@ mod tests {
             super::render::calibrate_overbright(1.0, super::archive::BlendMode::Alpha);
         assert!((alpha_unit - 1.0).abs() < 1e-4, "got {alpha_unit}");
     }
+
+    #[test]
+    fn soul_orb_attackable_transition_drives_black_shell_and_pop_flash() {
+        // 1. Verify state curve: dark & compact before attackable_time, pop overshoot at transition, settled after.
+        let (z_pre, s_pre, tint_pre) = super::render::soul_orb_attackable_state(10.0, 10.65);
+        assert_eq!(z_pre, 0.0);
+        assert!(s_pre < 0.9);
+        assert!(tint_pre[0] < 60 && tint_pre[1] < 60 && tint_pre[2] < 60);
+
+        let (z_pop, s_pop, _) = super::render::soul_orb_attackable_state(10.72, 10.65);
+        assert!(z_pop > 0.5 && s_pop > 1.05, "expected pop overshoot, got z={z_pop} s={s_pop}");
+
+        let (z_post, s_post, tint_post) = super::render::soul_orb_attackable_state(11.0, 10.65);
+        assert_eq!(z_post, 1.0);
+        assert!((s_post - 1.0).abs() < 1e-4);
+        assert_eq!(tint_post, [255, 255, 255]);
+
+        // 2. Verify spirit_orb_ambient*.vpcf reacts to CP1.z = 0 (solid black shell, flash off) -> 1 (shell dissolves to 0.6, flash on).
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let rid = crate::source2_resource::resource_id("particles/generic/spirit_orb_ambient.vpcf");
+        let mut sim = super::sim::ParticleSimWorld::default();
+        for step in 0..10 {
+            let now = 10.0 + step as f32 / 60.0;
+            let (cp1_z, pop, tint) = super::render::soul_orb_attackable_state(now, 10.65);
+            let cps = [
+                ControlPointSample {
+                    index: 0,
+                    position: [0.0, 0.0, 100.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ControlPointSample {
+                    index: 1,
+                    position: [1.35, 1.2, cp1_z],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+            ];
+            let dt = sim.begin_frame(f64::from(now));
+            sim.sync_instance(1, rid, 0.0, false, true, Some(tint), pop, &cps, &mut archive, true);
+            sim.step_all(dt, true);
+        }
+        let inst = sim.instances.get(&1).expect("orb instance");
+        let model_sub = inst
+            .subsystems
+            .iter()
+            .find(|s| s.def.path.contains("ambient_model"))
+            .expect("ambient_model");
+        assert!(
+            model_sub.particles[0].get_scalar(26) <= 1e-4,
+            "invulnerable orb must have $ALPHATEST field 26 == 0.0 (solid black shell)"
+        );
+        let flash_sub = inst
+            .subsystems
+            .iter()
+            .find(|s| s.def.path.contains("ambient_flash"))
+            .expect("ambient_flash");
+        assert!(
+            flash_sub.particles.iter().all(|p| p.alpha <= 1e-4),
+            "invulnerable orb must keep pop flash hidden before m_flAttackableTime"
+        );
+
+        // Advance past m_flAttackableTime (10.65s -> 10.85s)
+        for step in 10..55 {
+            let now = 10.0 + step as f32 / 60.0;
+            let (cp1_z, pop, tint) = super::render::soul_orb_attackable_state(now, 10.65);
+            let cps = [
+                ControlPointSample {
+                    index: 0,
+                    position: [0.0, 0.0, 100.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ControlPointSample {
+                    index: 1,
+                    position: [1.35, 1.2, cp1_z],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+            ];
+            let dt = sim.begin_frame(f64::from(now));
+            sim.sync_instance(1, rid, 0.0, false, true, Some(tint), pop, &cps, &mut archive, true);
+            sim.step_all(dt, true);
+        }
+        let inst = sim.instances.get(&1).expect("orb instance after attackable");
+        let model_sub = inst
+            .subsystems
+            .iter()
+            .find(|s| s.def.path.contains("ambient_model"))
+            .expect("ambient_model");
+        assert!(
+            (model_sub.particles[0].get_scalar(26) - 0.6).abs() < 0.02,
+            "attackable orb must dissolve black shell to $ALPHATEST ~0.60"
+        );
+        let flash_sub = inst
+            .subsystems
+            .iter()
+            .find(|s| s.def.path.contains("ambient_flash"))
+            .expect("ambient_flash");
+        assert!(
+            flash_sub.particles.iter().any(|p| p.alpha > 0.5),
+            "attackable orb must pop flash ON after m_flAttackableTime"
+        );
+
+        // 3. Verify broadcast.bin replicates real m_timeLaunch / m_flAttackableTime / m_flEndAttackableTime.
+        let recording =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        if recording.is_file() {
+            let frames = crate::ingest::replay_frames(&recording).expect("parse broadcast.bin");
+            let mut timed_orbs = 0usize;
+            for f in &frames {
+                for p in &f.pickups {
+                    if let crate::match_state::pickups::PickupVisualKind::SoulOrb {
+                        launch_time,
+                        attackable_time,
+                        end_attackable_time,
+                        ..
+                    } = p.kind
+                        && launch_time > 0.0
+                        && attackable_time > launch_time
+                        && end_attackable_time > attackable_time
+                    {
+                        timed_orbs += 1;
+                    }
+                }
+            }
+            assert!(
+                timed_orbs > 0,
+                "expected CItemXP pickups in broadcast.bin with real m_timeLaunch < m_flAttackableTime < m_flEndAttackableTime"
+            );
+        }
+    }
 }
