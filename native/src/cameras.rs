@@ -169,15 +169,15 @@ fn create_focus_camera(commands: &mut Commands, images: &mut Assets<Image>) -> H
         Hdr,
         Tonemapping::AcesFitted,
         Bloom {
-            intensity: 0.14,
-            low_frequency_boost: 0.55,
-            low_frequency_boost_curvature: 0.85,
+            intensity: 0.12,
+            low_frequency_boost: 0.28,
+            low_frequency_boost_curvature: 0.75,
             high_pass_frequency: 1.0,
             prefilter: BloomPrefilter {
-                threshold: 1.0,
-                threshold_softness: 0.45,
+                threshold: 1.25,
+                threshold_softness: 0.40,
             },
-            composite_mode: BloomCompositeMode::Additive,
+            composite_mode: BloomCompositeMode::EnergyConserving,
             ..default()
         },
         Fxaa::default(),

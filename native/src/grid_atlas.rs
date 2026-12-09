@@ -1064,6 +1064,25 @@ struct AtlasDrawCmd {
     mesh_id: AssetId<Mesh>,
     instance_idx: u32,
     dist_sq: f32,
+    sort_group: u8, // 0 = world-positioned transparent meshes, 1 = origin-batched S2 particles
+    alpha: u8,
+}
+
+fn cmp_transparent_cmd(a: &AtlasDrawCmd, b: &AtlasDrawCmd) -> std::cmp::Ordering {
+    a.sort_group
+        .cmp(&b.sort_group)
+        .then_with(|| {
+            if a.sort_group == 0 {
+                b.dist_sq.total_cmp(&a.dist_sq)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| a.alpha.cmp(&b.alpha))
+        .then_with(|| a.pipeline.cmp(&b.pipeline))
+        .then_with(|| a.bg_idx.cmp(&b.bg_idx))
+        .then_with(|| a.mesh_id.cmp(&b.mesh_id))
+        .then_with(|| a.instance_idx.cmp(&b.instance_idx))
 }
 
 #[derive(Clone)]
@@ -1296,7 +1315,7 @@ fn prepare_grid_atlas(
         let b_comp = make_param_buf(
             &render_device,
             "atlas_post_comp_params",
-            [1.0 / w2 as f32, 1.0 / h2 as f32, 0.14, 0.0],
+            [1.0 / w2 as f32, 1.0 / h2 as f32, 0.10, 0.0],
         );
         let b_fxaa = make_param_buf(
             &render_device,
@@ -1724,6 +1743,8 @@ fn prepare_grid_atlas(
                 mesh_id: item.mesh_id,
                 instance_idx: this_inst_idx,
                 dist_sq,
+                sort_group: u8::from(item.mode == MODE_S2_PARTICLE),
+                alpha: item.alpha,
             };
             if item.alpha <= ALPHA_MASK {
                 gpu.slot_opaque[s].push(cmd);
@@ -1741,7 +1762,7 @@ fn prepare_grid_atlas(
                 .then(a.bg_idx.cmp(&b.bg_idx))
                 .then(a.mesh_id.cmp(&b.mesh_id))
         });
-        gpu.slot_transparent[s].sort_unstable_by(|a, b| b.dist_sq.total_cmp(&a.dist_sq));
+        gpu.slot_transparent[s].sort_by(cmp_transparent_cmd);
     }
 
     let needed_inst = inst_bytes.len().max(112);
@@ -2114,5 +2135,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transparent_sort_is_deterministic_for_colocated_meshes_and_particle_batches() {
+        let mk = |dist_sq: f32, sort_group: u8, alpha: u8, inst: u32| AtlasDrawCmd {
+            pipeline: CachedRenderPipelineId::INVALID,
+            bg_idx: 0,
+            mesh_id: AssetId::default(),
+            instance_idx: inst,
+            dist_sq,
+            sort_group,
+            alpha,
+        };
+        let mut cmds = vec![
+            mk(0.0, 1, ALPHA_ADD, 2),
+            mk(10.0, 0, ALPHA_ADD, 5),
+            mk(10.0, 0, ALPHA_BLEND, 4),
+            mk(0.0, 1, ALPHA_BLEND, 1),
+            mk(25.0, 0, ALPHA_BLEND, 3),
+            mk(0.0, 1, ALPHA_PREMULT, 6),
+        ];
+        cmds.sort_by(cmp_transparent_cmd);
+        let order: Vec<u32> = cmds.iter().map(|c| c.instance_idx).collect();
+        // World meshes back-to-front (dist 25, then dist 10 with Blend before Add),
+        // followed by origin-batched S2 particles in Blend -> Premult -> Add order.
+        assert_eq!(order, vec![3, 4, 5, 1, 6, 2]);
     }
 }

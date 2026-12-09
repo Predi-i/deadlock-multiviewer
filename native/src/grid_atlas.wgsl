@@ -621,6 +621,12 @@ fn deadlock_filmic_tonemap(hdr: vec3<f32>) -> vec3<f32> {
     return clamp(hable_partial(scaled) * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn clamp_bloom_tap(t: vec3<f32>) -> vec3<f32> {
+    let lum = max(t.r, max(t.g, t.b));
+    let cap = 1.6;
+    return t * (cap / (cap + lum));
+}
+
 @fragment
 fn bloom_prefilter_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     let texel = post_params.xy;
@@ -629,10 +635,10 @@ fn bloom_prefilter_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     let c1 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( texel.x, -texel.y), bounds), 0.0).rgb;
     let c2 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(-texel.x,  texel.y), bounds), 0.0).rgb;
     let c3 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( texel.x,  texel.y), bounds), 0.0).rgb;
-    let t0 = soft_threshold(c0, 1.18, 0.42);
-    let t1 = soft_threshold(c1, 1.18, 0.42);
-    let t2 = soft_threshold(c2, 1.18, 0.42);
-    let t3 = soft_threshold(c3, 1.18, 0.42);
+    let t0 = clamp_bloom_tap(soft_threshold(c0, 1.25, 0.38));
+    let t1 = clamp_bloom_tap(soft_threshold(c1, 1.25, 0.38));
+    let t2 = clamp_bloom_tap(soft_threshold(c2, 1.25, 0.38));
+    let t3 = clamp_bloom_tap(soft_threshold(c3, 1.25, 0.38));
     let w0 = karis_weight(t0);
     let w1 = karis_weight(t1);
     let w2 = karis_weight(t2);
