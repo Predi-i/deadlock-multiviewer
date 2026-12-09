@@ -55,12 +55,12 @@ fn vertex(in: VertexIn) -> VertexOut {
     let max_sz = uniforms.size_params.x;
     let fade_start = uniforms.size_params.y;
     let fade_end = uniforms.size_params.z;
-    if max_sz > 0.0001 || (fade_end > fade_start && fade_start > 0.0001) {
+    if max_sz > 0.0001 || (fade_end > fade_start && fade_end > 0.0001) {
         let clip_center = position_world_to_clip(in.position);
         let clip_w = max(clip_center.w, 0.05);
         let proj_y = max(abs(view.clip_from_view[1][1]), 0.1);
         let screen_frac = max(half_w, half_h) * proj_y / clip_w;
-        if fade_end > fade_start && fade_start > 0.0001 {
+        if fade_end > fade_start && fade_end > 0.0001 {
             size_fade = 1.0 - clamp((screen_frac - fade_start) / (fade_end - fade_start), 0.0, 1.0);
         }
         if max_sz > 0.0001 && screen_frac > max_sz {
@@ -111,7 +111,7 @@ fn vertex(in: VertexIn) -> VertexOut {
         }
         side = normalize(side);
         world_pos = in.position + side * (extra * half_w);
-    } else {
+    } else if mode < 3.5 {
         // Mode 3: Screen Z-aligned (vertical upright billboard)
         let cx = in.normal.x * half_w;
         let cy = in.normal.y * half_h;
@@ -123,6 +123,9 @@ fn vertex(in: VertexIn) -> VertexOut {
             right = normalize(right);
         }
         world_pos = in.position + right * cx + up * cy;
+    } else {
+        // Mode 4: ParticleNormal (world-oriented quad; in.normal stores pre-rotated unit offset)
+        world_pos = in.position + in.normal * half_w;
     }
 
     out.clip_position = position_world_to_clip(world_pos);

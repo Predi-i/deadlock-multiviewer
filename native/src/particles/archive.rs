@@ -452,6 +452,11 @@ pub(crate) enum OpDef {
         set_method: SetMethod,
         ignore_delta: bool,
     },
+    RemapVelocityToVector {
+        field: u32,
+        scale: f32,
+        normalize: bool,
+    },
     SetToCp {
         cp: u8,
         offset: Vec3,
@@ -573,6 +578,9 @@ pub(crate) struct DecodedParticleTexture {
     pub(crate) sequences: Vec<SpriteSheetSequence>,
     /// True when every pixel in the texture has constant alpha (all ~255 or all ~0).
     pub(crate) opaque_alpha: bool,
+    /// True when left/right U border columns have visible pixels (> 25% alpha/luminance),
+    /// indicating a tiled noise or unmasked ribbon texture that needs a cross-width edge fade.
+    pub(crate) hard_u_edges: bool,
 }
 
 pub(crate) struct VpkParticleArchive {
@@ -702,11 +710,11 @@ impl VpkParticleArchive {
         let res = S2Resource::parse(bytes)?;
         let header = source2_model::vtex::VtexHeader::parse(&res)?;
         let sequences = header.sprite_sheet_sequences(&res.data).unwrap_or_default();
-        let decoded = header.decode_preview(&res.data, 512)?;
+        let mut decoded = header.decode_preview(&res.data, 512)?;
         // BC7 quantization can dip solid-255 alpha down to ~250, and some grayscale/glow
-        // textures decode with constant 0 alpha (luminance stored in RGB). Treat both
-        // constant-255 and constant-0 alpha as luminance-keyed so glows never disappear
-        // or render as opaque squares.
+        // or model tint textures (e.g. generic_soul_orb.vmat) decode with constant 0 alpha.
+        // Treat both as opaque_alpha (so sprites luminance-key them), and promote all-zero
+        // alpha to 255 so StandardMaterial 3D model renderers don't become invisible.
         let mut min_a = 255u8;
         let mut max_a = 0u8;
         for px in decoded.rgba.chunks_exact(4) {
@@ -714,12 +722,24 @@ impl VpkParticleArchive {
             max_a = max_a.max(px[3]);
         }
         let opaque_alpha = min_a >= 245 || max_a <= 5;
+        if max_a <= 5 {
+            for px in decoded.rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        let hard_u_edges = detect_hard_u_edges(
+            &decoded.rgba,
+            decoded.width,
+            decoded.height,
+            opaque_alpha,
+        );
         Ok(DecodedParticleTexture {
             width: decoded.width,
             height: decoded.height,
             rgba: decoded.rgba,
             sequences,
             opaque_alpha,
+            hard_u_edges,
         })
     }
 
@@ -1513,6 +1533,14 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     .and_then(KvValue::as_bool)
                     .unwrap_or(false),
             }),
+            "C_OP_RemapVelocityToVector" => Some(OpDef::RemapVelocityToVector {
+                field: parse_field_output(item.get("m_nFieldOutput"), 21),
+                scale: item.get("m_flScale").and_then(kv_f32).unwrap_or(1.0),
+                normalize: item
+                    .get("m_bNormalize")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false),
+            }),
             "C_OP_SetToCP" => Some(OpDef::SetToCp {
                 cp: item
                     .get("m_nControlPointNumber")
@@ -1635,6 +1663,9 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 });
             }
             "C_OP_RenderRopes" => {
+                if item.get("m_bRefract").and_then(KvValue::as_bool) == Some(true) {
+                    continue;
+                }
                 let textures = parse_texture_inputs(item);
                 if textures.is_empty() {
                     continue;
@@ -1671,6 +1702,9 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 });
             }
             "C_OP_RenderTrails" => {
+                if item.get("m_bRefract").and_then(KvValue::as_bool) == Some(true) {
+                    continue;
+                }
                 let textures = parse_texture_inputs(item);
                 if textures.is_empty() {
                     continue;
@@ -2197,6 +2231,31 @@ pub(crate) fn select_active_textures(textures: &[TextureInput]) -> (Option<&Text
         })
         .copied();
     (Some(t0), mask_pick.or_else(|| active.get(1).copied()))
+}
+
+fn detect_hard_u_edges(rgba: &[u8], width: u32, height: u32, opaque_alpha: bool) -> bool {
+    if width < 2 || height == 0 {
+        return false;
+    }
+    let steps = height.min(16);
+    for s in 0..steps {
+        let y = ((s * (height - 1)) / steps.saturating_sub(1).max(1)).min(height - 1);
+        for x in [0u32, width - 1] {
+            let i = ((y * width + x) * 4) as usize;
+            if i + 3 >= rgba.len() {
+                continue;
+            }
+            let vis = if opaque_alpha {
+                rgba[i].max(rgba[i + 1]).max(rgba[i + 2])
+            } else {
+                rgba[i + 3]
+            };
+            if vis > 64 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn normalize_canonical(path: &str) -> String {

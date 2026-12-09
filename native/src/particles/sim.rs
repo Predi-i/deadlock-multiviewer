@@ -685,6 +685,7 @@ impl SubSystemState {
         let mut i = 0;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
+            let prev_step_delta = p.pos - p.prev_pos;
             if !p.has_explicit_prev_pos {
                 p.prev_pos = p.pos;
             }
@@ -1154,6 +1155,31 @@ impl SubSystemState {
                         let t = ((spd - *in_min) / span).clamp(0.0, 1.0);
                         let v = *out_min + (*out_max - *out_min) * t;
                         p.set_scalar(*field, v, *set_method, false, dt * st);
+                    }
+                    OpDef::RemapVelocityToVector {
+                        field,
+                        scale,
+                        normalize,
+                    } => {
+                        let cur_delta = p.pos - p.prev_pos;
+                        let raw = if cur_delta.length_squared() > 1e-6 {
+                            cur_delta / dt.max(1e-4)
+                        } else if p.vel.length_squared() > 1e-4 {
+                            p.vel
+                        } else if prev_step_delta.length_squared() > 1e-6 {
+                            prev_step_delta / dt.max(1e-4)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        if raw.length_squared() > 1e-6 {
+                            let mut v = raw * *scale;
+                            if *normalize {
+                                v = v.normalize_or_zero();
+                            }
+                            if v.length_squared() > 1e-6 {
+                                p.set_vec(*field, v, SetMethod::Set, false, dt);
+                            }
+                        }
                     }
                     OpDef::SetToCp {
                         cp,

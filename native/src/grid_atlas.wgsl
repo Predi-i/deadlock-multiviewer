@@ -224,11 +224,11 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
     let s2_max_sz = inst.emissive.x;
     let s2_fade_start = inst.emissive.y;
     let s2_fade_end = inst.emissive.z;
-    if s2_max_sz > 0.0001 || (s2_fade_end > s2_fade_start && s2_fade_start > 0.0001) {
+    if s2_max_sz > 0.0001 || (s2_fade_end > s2_fade_start && s2_fade_end > 0.0001) {
         let clip_center = view.clip_from_world * vec4<f32>(in.position, 1.0);
         let clip_w = max(clip_center.w, 0.05);
         let screen_frac = max(half_w, half_h) / max(clip_w * view.sky_params.y, 0.001);
-        if s2_fade_end > s2_fade_start && s2_fade_start > 0.0001 {
+        if s2_fade_end > s2_fade_start && s2_fade_end > 0.0001 {
             s2_size_fade = 1.0 - clamp((screen_frac - s2_fade_start) / (s2_fade_end - s2_fade_start), 0.0, 1.0);
         }
         if s2_max_sz > 0.0001 && screen_frac > s2_max_sz {
@@ -272,7 +272,7 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
         }
         side = normalize(side);
         world_pos = in.position + side * (extra * half_w);
-    } else {
+    } else if mode < 3.5 {
         let cx = local_n.x * half_w;
         let cy = local_n.y * half_h;
         let up = vec3<f32>(0.0, 1.0, 0.0);
@@ -283,6 +283,8 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
             right = normalize(right);
         }
         world_pos = in.position + right * cx + up * cy;
+    } else {
+        world_pos = in.position + local_n * half_w;
     }
     out.uv_1 = in.uv_1;
 #else
@@ -493,7 +495,12 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
 #endif
 #ifdef ATLAS_UNLIT
     let emissive_sample = textureSample(emissive_tex, emissive_samp, in.uv).rgb;
+#ifdef ATLAS_PARTICLE
+    let card_luma = max(albedo.r, max(albedo.g, albedo.b));
+    let linear = albedo.rgb + inst.emissive.rgb * emissive_sample * card_luma;
+#else
     let linear = albedo.rgb + inst.emissive.rgb * emissive_sample;
+#endif
 #ifdef ATLAS_OPAQUE
     return vec4<f32>(linear, 1.0);
 #else

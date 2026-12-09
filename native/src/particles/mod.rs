@@ -666,4 +666,112 @@ mod tests {
             tex_paths.len()
         );
     }
+
+    #[test]
+    fn refract_ropes_are_filtered_out() {
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        for path in [
+            "particles/abilities/melee_quick_wave_refract.vpcf",
+            "particles/abilities/melee_swing_wave_refract.vpcf",
+        ] {
+            let sys = archive.system_by_path(path).expect("refract rope system");
+            assert!(
+                sys.renderers.is_empty(),
+                "{path} has m_bRefract=true and must not emit normal-map ribbons"
+            );
+        }
+    }
+
+    #[test]
+    fn soul_orb_override_textures_promote_zero_alpha_to_visible() {
+        let Some(archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        for vmat in [
+            "materials/models/particle/generic_soul_orb.vmat",
+            "materials/models/particle/generic_soul_orb_enemy.vmat",
+        ] {
+            let (tex, _, _) = archive.material_color_and_additive(vmat);
+            let tex_path = tex.expect("soul orb vmat color texture");
+            let decoded = archive
+                .decode_texture(&tex_path)
+                .expect("decode soul orb texture");
+            assert!(decoded.opaque_alpha);
+            assert!(
+                decoded.rgba.chunks_exact(4).all(|px| px[3] == 255),
+                "{vmat} texture {tex_path} must promote constant-0 alpha to 255 for StandardMaterial"
+            );
+        }
+    }
+
+    #[test]
+    fn zipline_symbol_rings_orient_by_velocity_and_fade_when_start_fade_is_zero() {
+        use super::{
+            archive::{OrientationType, RendererDef},
+            render::quantize_size_params,
+            sim::ParticleSimWorld,
+        };
+        use crate::match_state::particles::ControlPointSample;
+
+        assert_eq!(quantize_size_params(5000.0, 0.0, 0.15), (0, 0, 150));
+
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let path = "particles/generic/zipline_bullet_safe_buff_symbol.vpcf";
+        let sys = archive.system_by_path(path).expect("zipline symbol vpcf");
+        let Some(RendererDef::Sprites {
+            orientation,
+            start_fade_size,
+            end_fade_size,
+            ..
+        }) = sys.renderers.first()
+        else {
+            panic!("expected sprite renderer on {path}");
+        };
+        assert_eq!(*orientation, OrientationType::ParticleNormal);
+        assert!(*start_fade_size <= 0.001 && *end_fade_size > 0.05);
+
+        let id = crate::source2_resource::resource_id(path);
+        let cp = [ControlPointSample {
+            index: 0,
+            position: [0.0, 0.0, 100.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        }];
+        let mut sim = ParticleSimWorld::default();
+        for step in 0..5 {
+            let t = 1.0 + step as f64 * (1.0 / 30.0);
+            let dt = sim.begin_frame(t);
+            sim.sync_instance(1, id, (t - 1.0) as f32, false, true, None, 1.0, &cp, &mut archive, true);
+            sim.step_all(dt, true);
+        }
+        let inst = sim.instances.get(&1).expect("zipline symbol instance");
+        let sub = inst.subsystems.first().expect("root subsystem");
+        assert_eq!(sub.particles.len(), 3, "expected 3 orbiting rings");
+        for p in &sub.particles {
+            assert!(
+                p.normal.z.abs() < 0.2 && p.normal.length() > 0.9,
+                "expected horizontal orbital tangent normal from RemapVelocityToVector, got {:?}",
+                p.normal
+            );
+        }
+    }
+
+    #[test]
+    fn hard_u_edges_detected_for_unmasked_noise_ribbons() {
+        let Some(archive) = VpkParticleArchive::open_default() else {
+            return;
+        };
+        let noise = archive
+            .decode_texture("materials/particle/noise/noise_voronoi_tiled/noise_voronoi_alpha.vtex")
+            .expect("decode noise_voronoi_alpha");
+        assert!(noise.hard_u_edges, "tiled noise ribbon needs auto U-edge fade");
+
+        let glow = archive
+            .decode_texture("materials/particle/glows/glow07.vtex")
+            .expect("decode glow07");
+        assert!(!glow.hard_u_edges, "radial glow already fades to black at edges");
+    }
 }

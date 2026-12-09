@@ -65,6 +65,7 @@ struct CachedTexture {
     handle: Handle<Image>,
     sequences: Vec<SpriteSheetSequence>,
     opaque_alpha: bool,
+    hard_u_edges: bool,
 }
 
 struct CachedModelMeshPart {
@@ -138,6 +139,7 @@ impl BatchGeometry {
         &mut self,
         center: Vec3,
         mode: f32,
+        normal: Vec3,
         half_w: f32,
         half_h: f32,
         roll: f32,
@@ -147,14 +149,41 @@ impl BatchGeometry {
     ) {
         let base = self.positions.len() as u32;
         let offsets = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-        for i in 0..4 {
-            let (cx, cy) = offsets[i];
-            self.positions.push(center.to_array());
-            self.normals.push([cx, cy, roll]);
-            self.uv0s.push(uv0_corners[i]);
-            self.uv1s.push(uv1_corners[i]);
-            self.tangents.push([mode, half_w, half_h, 0.0]);
-            self.colors.push(color);
+        if mode >= 3.5 {
+            // Mode 4 (ParticleNormal): precompute orthonormal basis perpendicular to particle normal.
+            let n = if normal.length_squared() > 1e-6 {
+                normal.normalize()
+            } else {
+                Vec3::Y
+            };
+            let ref_up = if n.y.abs() < 0.95 { Vec3::Y } else { Vec3::X };
+            let right = ref_up.cross(n).normalize_or_zero();
+            let up = n.cross(right).normalize_or_zero();
+            let (s, c) = roll.sin_cos();
+            let aspect = if half_w > 1e-5 { half_h / half_w } else { 1.0 };
+            for i in 0..4 {
+                let (cx, cy) = offsets[i];
+                let cy_s = cy * aspect;
+                let rx = cx * c - cy_s * s;
+                let ry = cx * s + cy_s * c;
+                let unit_offset = right * rx + up * ry;
+                self.positions.push(center.to_array());
+                self.normals.push(unit_offset.to_array());
+                self.uv0s.push(uv0_corners[i]);
+                self.uv1s.push(uv1_corners[i]);
+                self.tangents.push([mode, half_w, half_h, 0.0]);
+                self.colors.push(color);
+            }
+        } else {
+            for i in 0..4 {
+                let (cx, cy) = offsets[i];
+                self.positions.push(center.to_array());
+                self.normals.push([cx, cy, roll]);
+                self.uv0s.push(uv0_corners[i]);
+                self.uv1s.push(uv1_corners[i]);
+                self.tangents.push([mode, half_w, half_h, 0.0]);
+                self.colors.push(color);
+            }
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -223,6 +252,7 @@ pub(crate) struct NativeParticleEngine {
     archive: Option<VpkParticleArchive>,
     sim: ParticleSimWorld,
     white_tex: Option<Handle<Image>>,
+    edge_fade_tex_id: Option<u32>,
     tex_index: HashMap<(String, bool), u32>,
     tex_slots: Vec<Option<CachedTexture>>,
     materials: HashMap<BatchKey, Handle<S2ParticleMaterial>>,
@@ -240,6 +270,7 @@ impl Default for NativeParticleEngine {
             archive: VpkParticleArchive::open_default(),
             sim: ParticleSimWorld::default(),
             white_tex: None,
+            edge_fade_tex_id: None,
             tex_index: HashMap::new(),
             tex_slots: Vec::new(),
             materials: HashMap::new(),
@@ -374,6 +405,46 @@ impl NativeParticleEngine {
         h
     }
 
+    fn edge_fade_texture_id(&mut self, images: &mut Assets<Image>) -> u32 {
+        if let Some(id) = self.edge_fade_tex_id {
+            return id;
+        }
+        const W: u32 = 64;
+        let mut rgba = Vec::with_capacity((W * 4) as usize);
+        for x in 0..W {
+            let u = x as f32 / (W - 1) as f32;
+            let a = (u * std::f32::consts::PI).sin().max(0.0).powf(0.85);
+            let a8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[255, 255, 255, a8]);
+        }
+        let mut img = Image::new(
+            Extent3d {
+                width: W,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::ClampToEdge,
+            address_mode_v: ImageAddressMode::ClampToEdge,
+            ..ImageSamplerDescriptor::linear()
+        });
+        let handle = images.add(img);
+        let id = self.tex_slots.len() as u32;
+        self.tex_slots.push(Some(CachedTexture {
+            handle,
+            sequences: Vec::new(),
+            opaque_alpha: false,
+            hard_u_edges: false,
+        }));
+        self.edge_fade_tex_id = Some(id);
+        id
+    }
+
     fn lookup_tex_id(&self, path: &str, repeat_v: bool) -> Option<u32> {
         self.tex_index.get(&(path.to_owned(), repeat_v)).copied()
     }
@@ -433,6 +504,7 @@ impl NativeParticleEngine {
                 handle,
                 sequences: decoded.sequences,
                 opaque_alpha: decoded.opaque_alpha,
+                hard_u_edges: decoded.hard_u_edges,
             })
         });
         let id = self.tex_slots.len() as u32;
@@ -467,7 +539,19 @@ impl NativeParticleEngine {
         meshes: &mut Assets<Mesh>,
         images: &mut Assets<Image>,
     ) -> Option<Vec<CachedModelMeshPart>> {
-        let render_model = self.archive.as_ref()?.decode_model(path).ok()?;
+        let archive = self.archive.as_ref()?;
+        let render_model = archive.decode_model(path).ok().or_else(|| {
+            // models/particle/sphere.vmdl fails bone-remap u16 decode in source2-model;
+            // fall back to Deadlock's aligned_sphere_fx_model.vmdl (same radius 10 in).
+            path.to_ascii_lowercase()
+                .ends_with("/sphere.vmdl")
+                .then(|| {
+                    archive
+                        .decode_model("models/particle/aligned_sphere_fx_model.vmdl")
+                        .ok()
+                })
+                .flatten()
+        })?;
         let mut parts = Vec::new();
         for prim in &render_model.primitives {
             if prim.positions.len() < 9 || prim.indices.len() < 3 {
@@ -510,7 +594,7 @@ impl NativeParticleEngine {
             let base_tex = mat_info
                 .and_then(|m| m.base_color_png.as_deref())
                 .and_then(|png| {
-                    Image::from_buffer(
+                    let mut img = Image::from_buffer(
                         png,
                         bevy::image::ImageType::Extension("png"),
                         bevy::image::CompressedImageFormats::NONE,
@@ -518,7 +602,16 @@ impl NativeParticleEngine {
                         ImageSampler::default(),
                         RenderAssetUsages::default(),
                     )
-                    .ok()
+                    .ok()?;
+                    if let Some(data) = img.data.as_mut()
+                        && data.len() >= 4
+                        && data.chunks_exact(4).all(|px| px[3] <= 5)
+                    {
+                        for px in data.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
+                    }
+                    Some(img)
                 })
                 .map(|img| images.add(img));
 
@@ -602,10 +695,13 @@ fn build_gradient_texture(stops: &[GradientStop], images: &mut Assets<Image>) ->
         ..ImageSamplerDescriptor::linear()
     });
     let handle = images.add(img);
+    let left_a = sample_gradient(stops, 0.0)[3];
+    let right_a = sample_gradient(stops, 1.0)[3];
     CachedTexture {
         handle,
         sequences: Vec::new(),
         opaque_alpha: false,
+        hard_u_edges: left_a > 64 || right_a > 64,
     }
 }
 
@@ -909,6 +1005,7 @@ fn update_native_particles(
     }
 
     let white_tex = engine.white_texture(&mut images);
+    let edge_fade_id = engine.edge_fade_texture_id(&mut images);
     let mut sprite_draws: Vec<(BatchKey, SpriteDraw)> = Vec::new();
     let mut ribbon_draws: Vec<(BatchKey, RibbonDraw)> = Vec::new();
 
@@ -984,9 +1081,10 @@ fn update_native_particles(
                             end_fade_q,
                         };
                         let mode_f = match orientation {
-                            OrientationType::CameraFacing | OrientationType::ParticleNormal => 0.0,
+                            OrientationType::CameraFacing => 0.0,
                             OrientationType::WorldZAligned => 1.0,
                             OrientationType::ScreenZAligned => 3.0,
+                            OrientationType::ParticleNormal => 4.0,
                         };
                         let hsv_shift = hsv_shift_cp
                             .map(|cp| inst.cp_positions[cp.min(63) as usize])
@@ -1055,6 +1153,7 @@ fn update_native_particles(
                                 SpriteDraw {
                                     center: world(p.pos.to_array()),
                                     mode: mode_f,
+                                    normal: world(p.normal.to_array()),
                                     half_w: rad,
                                     half_h: rad,
                                     roll: p.rotation_deg.to_radians(),
@@ -1106,18 +1205,21 @@ fn update_native_particles(
                         } else {
                             (None, None)
                         };
+                        let auto_edge_fade = t1.is_none() && cached0.hard_u_edges;
                         let has_t1 = cached1.is_some();
                         let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
-                        let tex1_mode = match (t1, cached1) {
-                            (Some(ti), Some(c1)) => {
-                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha)
-                            }
-                            _ => 0,
+                        let (eff_tex1, tex1_mode) = match (t1, cached1) {
+                            (Some(ti), Some(c1)) => (
+                                id1,
+                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha),
+                            ),
+                            _ if auto_edge_fade => (Some(edge_fade_id), 2),
+                            _ => (None, 0),
                         };
                         let add_self_val = add_self.eval_literal(0.0).clamp(0.0, 2.0);
                         let key = BatchKey {
                             tex0: id0,
-                            tex1: cached1.and(id1),
+                            tex1: eff_tex1,
                             tex0_mode,
                             tex1_mode,
                             blend: *blend_mode,
@@ -1133,7 +1235,12 @@ fn update_native_particles(
                             .unwrap_or(Vec3::ZERO);
 
                         let mut dist_acc = 0.0f32;
-                        let total_segs = sub.particles.len().saturating_sub(1).max(1) as f32;
+                        let seg_count = sub.particles.len().saturating_sub(1);
+                        let total_segs = seg_count.max(1) as f32;
+                        let first_age = sub.particles[0].age;
+                        let last_age = sub.particles[sub.particles.len() - 1].age;
+                        let has_age_trail = seg_count >= 2 && (first_age - last_age).abs() > 0.02;
+                        let oldest_first = first_age > last_age;
                         for (seg_idx, w) in sub.particles.windows(2).enumerate() {
                             let p0 = world(w[0].pos.to_array());
                             let p1 = world(w[1].pos.to_array());
@@ -1152,7 +1259,7 @@ fn update_native_particles(
                             let mut rng0 = Rng::new(w[0].seq_index ^ 0x3b71_2e15);
                             let mut rng1 = Rng::new(w[1].seq_index ^ 0x3b71_2e15);
 
-                            let c0 = eval_particle_rgba(
+                            let mut c0 = eval_particle_rgba(
                                 &w[0],
                                 &ctx0,
                                 &mut rng0,
@@ -1163,7 +1270,7 @@ fn update_native_particles(
                                 alpha_scale,
                                 *alpha2_field,
                             );
-                            let c1 = eval_particle_rgba(
+                            let mut c1 = eval_particle_rgba(
                                 &w[1],
                                 &ctx1,
                                 &mut rng1,
@@ -1174,6 +1281,13 @@ fn update_native_particles(
                                 alpha_scale,
                                 *alpha2_field,
                             );
+                            if has_age_trail {
+                                if oldest_first && seg_idx == 0 {
+                                    c0[3] = 0.0;
+                                } else if !oldest_first && seg_idx + 1 == seg_count {
+                                    c1[3] = 0.0;
+                                }
+                            }
                             let r0 = radius_scale.eval(&ctx0, &mut rng0).max(0.0);
                             let r1 = radius_scale.eval(&ctx1, &mut rng1).max(0.0);
 
@@ -1187,7 +1301,7 @@ fn update_native_particles(
                                 };
                                 build_ribbon_uvs([0.0, rv0], [1.0, rv1], ti1, &ctx0, &mut rng0)
                             } else {
-                                [[0.0, v0], [1.0, v0], [1.0, v1], [0.0, v1]]
+                                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
                             };
 
                             ribbon_draws.push((
@@ -1252,20 +1366,23 @@ fn update_native_particles(
                         } else {
                             (None, None)
                         };
+                        let auto_edge_fade = t1.is_none() && cached0.hard_u_edges;
                         let has_t1 = cached1.is_some();
                         let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
-                        let tex1_mode = match (t1, cached1) {
-                            (Some(ti), Some(c1)) => {
-                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha)
-                            }
-                            _ => 0,
+                        let (eff_tex1, tex1_mode) = match (t1, cached1) {
+                            (Some(ti), Some(c1)) => (
+                                id1,
+                                resolve_tex1_mode(ti.channels, ti.blend_mode, c1.opaque_alpha),
+                            ),
+                            _ if auto_edge_fade => (Some(edge_fade_id), 2),
+                            _ => (None, 0),
                         };
                         let add_self_val = add_self.eval_literal(0.0).clamp(0.0, 2.0);
                         let (max_size_q, start_fade_q, end_fade_q) =
                             quantize_size_params(*max_size, *start_fade_size, *end_fade_size);
                         let key = BatchKey {
                             tex0: id0,
-                            tex1: cached1.and(id1),
+                            tex1: eff_tex1,
                             tex0_mode,
                             tex1_mode,
                             blend: *blend_mode,
@@ -1539,6 +1656,7 @@ fn update_native_particles(
             slot.geo.push_quad(
                 draw.center,
                 draw.mode,
+                draw.normal,
                 draw.half_w,
                 draw.half_h,
                 draw.roll,
@@ -1772,6 +1890,7 @@ fn interpolate_orb_source_pos(
 struct SpriteDraw {
     center: Vec3,
     mode: f32,
+    normal: Vec3,
     half_w: f32,
     half_h: f32,
     roll: f32,
@@ -1791,17 +1910,17 @@ struct RibbonDraw {
     c1: [f32; 4],
 }
 
-fn quantize_size_params(max_size: f32, start_fade: f32, end_fade: f32) -> (u16, u16, u16) {
+pub(crate) fn quantize_size_params(max_size: f32, start_fade: f32, end_fade: f32) -> (u16, u16, u16) {
     let max_q = if max_size > 0.0 && max_size < 1.0 {
         (max_size * 1000.0).round().clamp(1.0, 999.0) as u16
     } else {
         0
     };
-    let (sf_q, ef_q) = if start_fade > 0.0 && end_fade > start_fade && start_fade < 10.0 {
-        (
-            (start_fade * 1000.0).round().clamp(1.0, 65534.0) as u16,
-            (end_fade * 1000.0).round().clamp(2.0, 65535.0) as u16,
-        )
+    // Source 2 allows start_fade == 0.0 (e.g. zipline_bullet_safe_buff_symbol: 0.0 -> 0.15).
+    let (sf_q, ef_q) = if start_fade >= 0.0 && end_fade > start_fade && end_fade < 10.0 {
+        let sf = (start_fade * 1000.0).round().clamp(0.0, 65534.0) as u16;
+        let ef = (end_fade * 1000.0).round().clamp(f32::from(sf) + 1.0, 65535.0) as u16;
+        (sf, ef)
     } else {
         (0, 0)
     };
