@@ -53,6 +53,25 @@ Relative tracking alone does not establish absolute placement. At 2195 the origi
 
 In the 6912 archive, a sole primary may carry `m_customModel` independently of a trail. Grey Talon's trap and the airborne McGinnis canister now resolve their authored models via this fallback. The latter is not proof of the flight in the deployment-only observation above. Particle-only, null-model, conflicting wire-trail and ambiguous primary tests guard against borrowing unrelated geometry.
 
+### NPC fire: recorded muzzle identity only
+
+From the repository root, with the extractor on PATH and two unused local output names:
+
+```powershell
+deadlock-multiviewer-extractor audit-particles native/assets/demo/broadcast.bin "$env:TEMP/npc-audit.json" --trace "$env:TEMP/npc-pm.ndjson"
+python -B tools/check-npc-fire.py native/assets/demo/shots.ndjson "$env:TEMP/npc-pm.ndjson"
+```
+
+The [fixture check](../tools/check-npc-fire.py) compares 428 historical shots (ticks 111943-114246) with 10,005 ParticleManager messages. The archived reference trace adds 14,092 sampled origins, not additional wire messages. It uses the 6913 `npc_units.m_mapWeaponInfos` muzzle and travel IDs as a lookup, not as evidence of the recording's build. All 273 NPC shots have a unique Create at the same tick and shooter (owner's low 14 bits). Each index has one Create, CP0 binding and Release in that order on that tick. Create and CP0 agree on the **full handle** and attach type 5. Neither the 155 other shots nor the one-tick shifts in either direction match these muzzle IDs.
+
+| Subclass | CP0 attachment | Primary | Boss muzzle tick |
+|---|---:|---:|---:|
+| `trooper_normal` | 16 | 126 | 111963 |
+| `trooper_medic` | 19 | 75 | 111956 |
+| `neutral_drain_creature_normal` / `strong` / `weak` | 11 | 56 / 10 / 4 | none |
+
+Subclass alone cannot select the trooper variant. None of the three referenced travel roots appears as a direct ParticleManager Create. That does not exclude nested or client-generated effects or prove flight, impact, missing pixels or submission in either camera.
+
 ### What the controls do not establish
 
 - `benchmark_window_retains_both_recorded_kelvin_casts` checks all 493 ticks of 115804130 in [3740, 4232]. The same eight slots appear throughout. A cue audit may use those slots; it cannot represent a 12-view benchmark. A positive readiness flag does not certify a single effect was submitted.
