@@ -89,7 +89,31 @@ fn decode_quant_f32(encoded: u16, range: QuantRange) -> f32 {
     (f32::from(encoded) / f32::from(u16::MAX)).mul_add(range.length, range.start)
 }
 
-fn sample_clip_frame(clip: &Ag2Clip, frame_index: usize, bone_count: usize, out: &mut Vec<SourceTransform>) -> bool {
+fn frame_buffer(bone_count: usize) -> Vec<SourceTransform> {
+    let frame = Vec::with_capacity(bone_count);
+    #[cfg(test)]
+    tests::FRAME_BYTES.with(|bytes| {
+        bytes.set(bytes.get() + frame.capacity() * size_of::<SourceTransform>());
+    });
+    frame
+}
+
+fn sample_clip_frame(
+    clip: &Ag2Clip,
+    frame_index: usize,
+    bone_count: usize,
+    out: &mut Vec<SourceTransform>,
+) -> bool {
+    out.clear();
+    decode_clip_frame(clip, frame_index, bone_count, |_, bone| out.push(bone))
+}
+
+fn decode_clip_frame(
+    clip: &Ag2Clip,
+    frame_index: usize,
+    bone_count: usize,
+    mut emit: impl FnMut(usize, SourceTransform),
+) -> bool {
     if clip.frame_count == 0 {
         return false;
     }
@@ -99,9 +123,7 @@ fn sample_clip_frame(clip: &Ag2Clip, frame_index: usize, bone_count: usize, out:
     };
     let mut pos = offset.saturating_mul(2);
     let track_count = bone_count.min(clip.track_settings.len());
-    out.clear();
-    out.reserve(bone_count);
-    for setting in clip.track_settings.iter().take(track_count) {
+    for (i, setting) in clip.track_settings.iter().take(track_count).enumerate() {
         let rot = if setting.rotation_static {
             setting.constant_rotation
         } else {
@@ -146,19 +168,22 @@ fn sample_clip_frame(clip: &Ag2Clip, frame_index: usize, bone_count: usize, out:
             };
             decode_quant_f32(s, setting.scale)
         };
-        out.push(SourceTransform {
-            pos: translation,
-            scale,
-            rot,
-        });
+        emit(
+            i,
+            SourceTransform {
+                pos: translation,
+                scale,
+                rot,
+            },
+        );
     }
     let fill = if clip.additive {
         SourceTransform::ZERO_ADDITIVE
     } else {
         SourceTransform::default()
     };
-    while out.len() < bone_count {
-        out.push(fill);
+    for i in track_count..bone_count {
+        emit(i, fill);
     }
     true
 }
@@ -178,7 +203,7 @@ fn sample_clip(clip: &Ag2Clip, normalized_time: f32, skeleton: &Ag2Skeleton) -> 
     let f1 = (f0 + 1).min(clip.frame_count - 1);
     let alpha = frame_f - f0 as f32;
 
-    let mut left = Vec::with_capacity(bone_count);
+    let mut left = frame_buffer(bone_count);
     if !sample_clip_frame(clip, f0, bone_count, &mut left) {
         return if clip.additive {
             Ag2Pose::zero_additive(bone_count)
@@ -187,11 +212,14 @@ fn sample_clip(clip: &Ag2Clip, normalized_time: f32, skeleton: &Ag2Skeleton) -> 
         };
     }
     if alpha > 1e-4 && f0 != f1 {
-        let mut right = Vec::with_capacity(bone_count);
-        if sample_clip_frame(clip, f1, bone_count, &mut right) {
-            for i in 0..bone_count {
-                left[i] = blend_transform(left[i], right[i], alpha);
-            }
+        let complete = decode_clip_frame(clip, f1, bone_count, |i, right| {
+            left[i] = blend_transform(left[i], right, alpha);
+        });
+        if !complete {
+            // A truncated right frame may have blended a prefix. Restore the known-good
+            // left frame in the same buffer, just as if no right frame had been available.
+            let restored = sample_clip_frame(clip, f0, bone_count, &mut left);
+            debug_assert!(restored);
         }
     }
     Ag2Pose {
@@ -690,4 +718,175 @@ pub(crate) fn evaluate_tasks(
     }
 
     results.pop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::archive::TrackSetting;
+    use super::*;
+    use std::cell::Cell;
+
+    // Sum capacities of materialized frame vectors, not allocator overhead or all pose storage.
+    thread_local! {
+        pub(super) static FRAME_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn fixture() -> (Ag2Clip, Ag2Skeleton) {
+        let skeleton = Ag2Skeleton {
+            path: String::new(),
+            bone_names: vec![String::new(); 128],
+            parent_indices: vec![-1; 128],
+            reference_pose: vec![SourceTransform {
+                pos: Vec3::X,
+                ..Default::default()
+            }; 128],
+            masks: vec![],
+            bone_by_lower: Default::default(),
+        };
+        let dynamic = TrackSetting {
+            translation: [QuantRange { start: -5.0, length: 10.0 }; 3],
+            scale: QuantRange { start: 0.875, length: 0.25 },
+            constant_rotation: Quat::from_rotation_x(0.3),
+            rotation_static: false,
+            translation_static: false,
+            scale_static: false,
+        };
+        let mut clip = Ag2Clip {
+            path: String::new(),
+            duration: 1.0,
+            frame_count: 3,
+            additive: false,
+            compressed_pose_data: vec![],
+            compressed_pose_offsets: vec![],
+            track_settings: vec![dynamic; 124],
+        };
+        clip.track_settings.push(TrackSetting {
+            rotation_static: true,
+            translation_static: true,
+            scale_static: true,
+            ..dynamic
+        });
+        for f in 0..3u16 {
+            clip.compressed_pose_offsets.push(clip.compressed_pose_data.len() / 2);
+            for i in 0..124u16 {
+                for word in [
+                    0xc000 + i, 0xc000 + f, 0x4000 + i + f,
+                    i * 512, f * 12000, i * 311 + f, 20000 + i,
+                ] {
+                    clip.compressed_pose_data.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        (clip, skeleton)
+    }
+
+    // Original two-buffer strategy: no blending unless the entire right frame decoded.
+    fn buffered(clip: &Ag2Clip, time: f32, skeleton: &Ag2Skeleton) -> Ag2Pose {
+        let n = skeleton.bone_names.len();
+        let fallback = || {
+            if clip.additive {
+                Ag2Pose::zero_additive(n)
+            } else {
+                Ag2Pose::from_reference(skeleton)
+            }
+        };
+        if clip.frame_count == 0 {
+            return fallback();
+        }
+        let last = clip.frame_count - 1;
+        let frame = time.clamp(0.0, 1.0) * last as f32;
+        let f0 = frame.floor() as usize;
+        let alpha = frame - f0 as f32;
+        let mut left = frame_buffer(n);
+        if !sample_clip_frame(clip, f0, n, &mut left) {
+            return fallback();
+        }
+        if alpha > 1e-4 && f0 < last {
+            let mut right = frame_buffer(n);
+            if sample_clip_frame(clip, f0 + 1, n, &mut right) {
+                for i in 0..n {
+                    left[i] = blend_transform(left[i], right[i], alpha);
+                }
+            }
+        }
+        Ag2Pose {
+            transforms: left,
+            additive: clip.additive,
+        }
+    }
+
+    fn compare(clip: &Ag2Clip, skeleton: &Ag2Skeleton, time: f32) -> (usize, usize) {
+        FRAME_BYTES.set(0);
+        let expected = buffered(clip, time, skeleton);
+        let before = FRAME_BYTES.replace(0);
+        let actual = sample_clip(clip, time, skeleton);
+        let after = FRAME_BYTES.replace(0);
+        assert_eq!(actual.additive, expected.additive);
+        assert_eq!(actual.transforms.len(), expected.transforms.len());
+        let bits = |t: &SourceTransform| {
+            (
+                t.pos.to_array().map(f32::to_bits),
+                t.rot.to_array().map(f32::to_bits),
+                t.scale.to_bits(),
+            )
+        };
+        for (i, (a, b)) in actual.transforms.iter().zip(&expected.transforms).enumerate() {
+            assert_eq!(bits(a), bits(b), "bone {i}, time {time}, additive {}", clip.additive);
+        }
+        (before, after)
+    }
+
+    #[test]
+    fn clip_sampling_matches_buffered_frames() {
+        let (mut clip, skeleton) = fixture();
+        for additive in [false, true] {
+            clip.additive = additive;
+            for time in [
+                -1.0, 0.0, 0.00004, 0.00006, 0.25, 0.5, 0.75,
+                65453.0 / 65535.0, 1842.0 / 65535.0, 1.0, 2.0,
+            ] {
+                compare(&clip, &skeleton, time);
+            }
+            let pose = sample_clip(&clip, 0.25, &skeleton);
+            assert_eq!(pose.transforms[124].pos, Vec3::splat(-5.0));
+            assert_eq!(pose.transforms[127].scale, if additive { 0.0 } else { 1.0 });
+        }
+        // The extra dynamic track would run past the end of the last frame if decoded.
+        let static_track = clip.track_settings[124];
+        let dynamic = clip.track_settings[0];
+        clip.track_settings.resize(128, static_track);
+        let last_blend = sample_clip(&clip, 0.75, &skeleton);
+        clip.track_settings.push(dynamic);
+        compare(&clip, &skeleton, 0.75);
+        let overlong = sample_clip(&clip, 0.75, &skeleton);
+        assert_eq!(overlong.transforms[0].pos, last_blend.transforms[0].pos);
+    }
+
+    #[test]
+    fn failed_clip_decode_keeps_the_whole_left_frame_or_falls_back() {
+        for additive in [false, true] {
+            let (mut clip, skeleton) = fixture();
+            clip.additive = additive;
+            // Right frame fails partway through decoding rotation on track 58.
+            clip.compressed_pose_data
+                .truncate(clip.compressed_pose_offsets[1] * 2 + 57 * 14 + 1);
+            compare(&clip, &skeleton, 0.25);
+            compare(&clip, &skeleton, 0.75);
+            clip.compressed_pose_offsets.truncate(1);
+            compare(&clip, &skeleton, 0.25);
+            compare(&clip, &skeleton, 0.75);
+            clip.frame_count = 0;
+            compare(&clip, &skeleton, 0.25);
+        }
+    }
+
+    #[test]
+    fn fractional_clip_sample_materializes_one_frame_buffer() {
+        let (clip, skeleton) = fixture();
+        let (before, after) = compare(&clip, &skeleton, 0.25);
+        let frame_bytes = skeleton.bone_names.len() * size_of::<SourceTransform>();
+        eprintln!("AG2 128-bone frame vector capacity (bytes): buffered={before}, streamed={after}");
+        assert_eq!((before, after), (2 * frame_bytes, frame_bytes));
+        assert_eq!(compare(&clip, &skeleton, 0.5), (frame_bytes, frame_bytes));
+    }
 }
