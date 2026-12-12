@@ -7,6 +7,8 @@ use haste::{
 
 pub(in crate::ingest) const CONTROLLER: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
 pub(in crate::ingest) const PAWN: u64 = fxhash::hash_bytes(b"CCitadelPlayerPawn");
+const WORLD: u64 = fxhash::hash_bytes(b"CWorld");
+const CELL_WIDTH: f32 = 512.0;
 const NPC_GUARDIAN: u64 = fxhash::hash_bytes(b"CNPC_TrooperBoss");
 const NPC_BARRACK_BOSS: u64 = fxhash::hash_bytes(b"CNPC_BarrackBoss");
 const NPC_BASE_SENTRY: u64 = fxhash::hash_bytes(b"CNPC_BaseDefenseSentry");
@@ -159,18 +161,49 @@ pub(in crate::ingest) fn entity_index(handle: u32) -> Option<i32> {
     (handle != 0x00ff_ffff && handle != u32::MAX).then_some((handle & 0x3fff) as i32)
 }
 
-pub(in crate::ingest) fn pawn_position(pawn: &Entity) -> Option<[f32; 3]> {
-    let mut position = [0.0; 3];
-    for (axis, coordinate) in position.iter_mut().enumerate() {
-        let cell = pawn.get_value::<u16>(&CELLS[axis])?;
-        let offset = pawn.get_value::<f32>(&OFFSETS[axis])?;
-        // Confirmed by comparing pawn origins with FireBullets origins in match 147950421.
-        *coordinate = f32::from(cell) * 512.0 + offset - 32768.0;
+/// Source 2's world zero in cell-space units, local to this stream.
+#[derive(Clone, Copy)]
+pub(in crate::ingest) struct WorldOrigin(f32);
+
+impl Default for WorldOrigin {
+    fn default() -> Self {
+        // Keep the modern decode for streams without a usable CWorld.
+        Self(32768.0)
     }
-    position
-        .iter()
-        .all(|value| value.is_finite())
-        .then_some(position)
+}
+
+impl WorldOrigin {
+    pub(super) fn from_world(entity: &Entity) -> Option<Self> {
+        if entity.index() != 0 || !entity.serializer_name_heq(WORLD) {
+            return None;
+        }
+        // CWorld is at (0, 0, 0). Its cell changes between map extents,
+        // while the per-cell width and the absolute packet vectors do not.
+        Self::from_cells(
+            CELLS.map(|key| entity.get_value::<u16>(&key)),
+            OFFSETS.map(|key| entity.get_value::<f32>(&key)),
+        )
+    }
+
+    fn from_cells(cells: [Option<u16>; 3], offsets: [Option<f32>; 3]) -> Option<Self> {
+        let cell = cells[0]?;
+        (cell != 0 && cells == [Some(cell); 3] && offsets == [Some(0.0); 3])
+            .then_some(Self(f32::from(cell) * CELL_WIDTH))
+    }
+
+    pub(super) fn position(self, entity: &Entity) -> Option<[f32; 3]> {
+        let mut position = [0.0; 3];
+        for (axis, coordinate) in position.iter_mut().enumerate() {
+            let cell = entity.get_value::<u16>(&CELLS[axis])?;
+            let offset = entity.get_value::<f32>(&OFFSETS[axis])?;
+            // Preserve rounding of the previous modern decode.
+            *coordinate = f32::from(cell) * CELL_WIDTH + offset - self.0;
+        }
+        position
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(position)
+    }
 }
 
 pub(in crate::ingest) fn pawn_angles(pawn: &Entity, first: u64, fallback: u64) -> [f32; 2] {
@@ -243,6 +276,7 @@ pub(in crate::ingest) fn player_state(
     controller: &Entity,
     pawn: &Entity,
     tick: i32,
+    world: WorldOrigin,
 ) -> Option<Player> {
     let team = u8::try_from(unsigned(controller, TEAM)?).ok()?;
     let hero = unsigned(controller, HERO)?;
@@ -250,7 +284,7 @@ pub(in crate::ingest) fn player_state(
         return None;
     }
     let slot = lobby_slot(controller).filter(|slot| (1..=12).contains(slot))? as u8;
-    let position = pawn_position(pawn)?;
+    let position = world.position(pawn)?;
     let velocity = pawn_velocity(pawn);
     let [pitch, yaw] = pawn_angles(pawn, CAMERA_ANGLES, EYE_ANGLES);
     let eye_angles = pawn_angles(pawn, EYE_ANGLES, CAMERA_ANGLES);
@@ -342,4 +376,28 @@ pub(in crate::ingest) fn player_state(
             ult_active,
         },
     })
+}
+
+#[test]
+fn world_cell_requires_a_complete_symmetric_zero_anchor() {
+    let cells = [Some(32); 3];
+    let offsets = [Some(0.0); 3];
+    assert_eq!(WorldOrigin::default().0, 32768.0);
+    for cell in [32, 48, 64] {
+        let world = WorldOrigin::from_cells([Some(cell); 3], offsets).unwrap();
+        assert_eq!(world.0, f32::from(cell) * 512.0);
+    }
+    assert!(WorldOrigin::from_cells([Some(0); 3], offsets).is_none());
+    for axis in 0..3 {
+        let mut bad_cells = cells;
+        bad_cells[axis] = None;
+        assert!(WorldOrigin::from_cells(bad_cells, offsets).is_none());
+        bad_cells[axis] = Some(64);
+        assert!(WorldOrigin::from_cells(bad_cells, offsets).is_none());
+        for value in [None, Some(0.01), Some(f32::NAN)] {
+            let mut bad_offsets = offsets;
+            bad_offsets[axis] = value;
+            assert!(WorldOrigin::from_cells(cells, bad_offsets).is_none());
+        }
+    }
 }

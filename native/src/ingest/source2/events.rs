@@ -1,4 +1,4 @@
-use super::entities::{CAMERA_ANGLES, EYE_ANGLES, entity_index, pawn_angles, pawn_position};
+use super::entities::{CAMERA_ANGLES, EYE_ANGLES, WorldOrigin, entity_index, pawn_angles};
 use crate::{
     ingest::is_ultimate_name,
     match_state::{Effect, EffectKind, ShotDetails},
@@ -125,6 +125,7 @@ pub(in crate::ingest) fn ability_effect(
     tick: i32,
     data: &[u8],
     pawn_slots: &HashMap<i32, (u8, u8)>,
+    world: WorldOrigin,
 ) -> Option<Effect> {
     let ability = ImportantAbilityUsed::decode(data).ok()?;
     let entities = ctx.entities()?;
@@ -135,7 +136,7 @@ pub(in crate::ingest) fn ability_effect(
     for handle in [ability.caster, ability.player].into_iter().flatten() {
         if let Some(idx) = entity_index(handle)
             && let Some(pawn) = entities.get(&idx)
-            && let Some(position) = pawn_position(pawn)
+            && let Some(position) = world.position(pawn)
         {
             let (slot, team) = pawn_slots
                 .get(&idx)
@@ -207,6 +208,7 @@ pub(in crate::ingest) fn kill_effect(
     tick: i32,
     data: &[u8],
     pawn_slots: &HashMap<i32, (u8, u8)>,
+    world: WorldOrigin,
 ) -> Option<Effect> {
     let killed = CCitadelUserMsgHeroKilled::decode(data).ok()?;
     let victim_idx = killed
@@ -217,7 +219,7 @@ pub(in crate::ingest) fn kill_effect(
         .and_then(|a| entity_index(a as u32));
     let entities = ctx.entities()?;
     let pawn = entities.get(&victim_idx)?;
-    let position = pawn_position(pawn)?;
+    let position = world.position(pawn)?;
     let target_slot = pawn_slots.get(&victim_idx).map(|&(s, _)| s);
     let (slot, team) = attacker_idx
         .and_then(|idx| pawn_slots.get(&idx).copied())
@@ -241,12 +243,13 @@ pub(in crate::ingest) fn melee_effect(
     tick: i32,
     data: &[u8],
     pawn_slots: &HashMap<i32, (u8, u8)>,
+    world: WorldOrigin,
 ) -> Option<Effect> {
     let hit = MeleeHitMsg::decode(data).ok()?;
     let victim_idx = hit.hit_entindex.and_then(|v| entity_index(v as u32))?;
     let entities = ctx.entities()?;
     let pawn = entities.get(&victim_idx)?;
-    let position = pawn_position(pawn)?;
+    let position = world.position(pawn)?;
     let (target_slot, team) = pawn_slots
         .get(&victim_idx)
         .copied()

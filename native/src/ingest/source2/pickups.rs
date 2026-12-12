@@ -1,5 +1,5 @@
 use super::entities::{
-    entity_index, pawn_position, scene_model, scene_rotation, scene_scale, signed, unsigned,
+    WorldOrigin, entity_index, scene_model, scene_rotation, scene_scale, signed, unsigned,
     world_object_drawn,
 };
 use crate::{
@@ -113,7 +113,7 @@ pub(super) struct WorldPickups {
 }
 
 impl WorldPickups {
-    pub(super) fn enter(&mut self, tick: i32, entity: &Entity) {
+    pub(super) fn enter(&mut self, tick: i32, entity: &Entity, world: WorldOrigin) {
         let hash = entity.serializer().serializer_name.hash;
         let idx = entity.index();
         let serial = entity.serial();
@@ -122,13 +122,13 @@ impl WorldPickups {
             return;
         }
         if hash == IDOL_RETURN_TRIGGER {
-            if let Some(pos) = pawn_position(entity) {
+            if let Some(pos) = world.position(entity) {
                 self.urn_triggers.insert(idx, pos);
             }
             return;
         }
         if hash == PICKUP_IDOL {
-            let pos = pawn_position(entity);
+            let pos = world.position(entity);
             if let Some(p) = pos
                 && p[2] >= PARACHUTE_SPAWN_MIN_Z
             {
@@ -173,7 +173,7 @@ impl WorldPickups {
             return;
         }
         if is_pickup_class(hash) {
-            let pos = pawn_position(entity);
+            let pos = world.position(entity);
             let prev = self.pickups.get(&idx).copied();
             self.pickups.insert(
                 idx,
@@ -246,6 +246,7 @@ impl WorldPickups {
     pub(super) fn snapshot<'a>(
         &mut self,
         tick: i32,
+        world: WorldOrigin,
         entity_at: impl Fn(i32) -> Option<&'a Entity>,
         pawns: &HashMap<i32, CarrierPose>,
     ) -> (
@@ -265,7 +266,7 @@ impl WorldPickups {
             if entity.serial() != tracked.serial {
                 continue;
             }
-            let Some(position) = pawn_position(entity) else {
+            let Some(position) = world.position(entity) else {
                 continue;
             };
             let vacuum = resolve_pickup_vacuum(
@@ -306,7 +307,7 @@ impl WorldPickups {
             if entity.serial() != tracked.serial || !world_object_drawn(entity) {
                 continue;
             }
-            let Some(position) = pawn_position(entity) else {
+            let Some(position) = world.position(entity) else {
                 continue;
             };
             let from_sky = tracked.first_z.is_some_and(|z| z >= PARACHUTE_SPAWN_MIN_Z);
@@ -396,7 +397,7 @@ impl WorldPickups {
             if entity.serial() != serial || signed(entity, KOTH_ENABLE_STATE) != Some(2) {
                 continue;
             }
-            let Some(pos) = koth.location.or_else(|| pawn_position(entity)) else {
+            let Some(pos) = koth.location.or_else(|| world.position(entity)) else {
                 continue;
             };
             has_active_koth = true;
@@ -424,7 +425,7 @@ impl WorldPickups {
                 if entity.serial() != tracked.serial || !world_object_drawn(entity) {
                     continue;
                 }
-                let Some(position) = pawn_position(entity) else {
+                let Some(position) = world.position(entity) else {
                     continue;
                 };
                 let elapsed =

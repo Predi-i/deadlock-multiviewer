@@ -7,7 +7,7 @@ use haste::{
 #[cfg(test)]
 use prost::Message as _;
 
-use super::entities::{PAWN, entity_index, pawn_position};
+use super::entities::{PAWN, WorldOrigin, entity_index};
 use crate::match_state::links::{EffectLink, LinkEndpoint, LinkKind};
 
 pub(super) const PARTICLE_MANAGER: u32 = 145;
@@ -313,6 +313,7 @@ impl ParticleLinks {
     pub(super) fn sample(
         &mut self,
         entities: &EntityContainer,
+        world: WorldOrigin,
         pawn_slots: &HashMap<u32, u8>,
         visible: impl Fn(i32) -> bool,
     ) -> Vec<EffectLink> {
@@ -330,7 +331,7 @@ impl ParticleLinks {
                 LinkEndpoint {
                     handle,
                     slot,
-                    position: pawn_position(entity)?,
+                    position: world.position(entity)?,
                     attachment_sample: false,
                 },
                 entity.serial(),

@@ -10,7 +10,7 @@ mod world_entities;
 
 use self::{
     entities::{
-        CONTROLLER, HANDLE, HP, MAX_HP, PAWN, TEAM, entity_index, pawn_position, player_state,
+        CONTROLLER, HANDLE, HP, MAX_HP, PAWN, TEAM, WorldOrigin, entity_index, player_state,
         scene_model, scene_rotation, scene_scale, signed, unsigned, world_object_drawn,
     },
     events::{
@@ -71,6 +71,7 @@ impl FrameSink {
 
 pub(super) struct MatchVisitor {
     sink: FrameSink,
+    world_origin: WorldOrigin,
     controllers: BTreeSet<i32>,
     world_entities: world_entities::WorldEntities,
     pickups: pickups::WorldPickups,
@@ -90,6 +91,7 @@ impl MatchVisitor {
     pub(in crate::ingest) fn new(sink: FrameSink) -> Self {
         Self {
             sink,
+            world_origin: WorldOrigin::default(),
             controllers: BTreeSet::new(),
             world_entities: world_entities::WorldEntities::default(),
             pickups: pickups::WorldPickups::default(),
@@ -125,8 +127,11 @@ impl Visitor for MatchVisitor {
                 self.particle_links.entity_deleted(idx);
                 self.native_particles.entity_deleted(ctx.tick(), idx);
             } else if delta == DeltaHeader::CREATE {
+                if let Some(origin) = WorldOrigin::from_world(entity) {
+                    self.world_origin = origin;
+                }
                 self.world_entities.enter(ctx.tick(), entity);
-                self.pickups.enter(ctx.tick(), entity);
+                self.pickups.enter(ctx.tick(), entity, self.world_origin);
             }
             if entity.serializer_name_heq(CONTROLLER) {
                 if delta == DeltaHeader::DELETE {
@@ -162,7 +167,9 @@ impl Visitor for MatchVisitor {
                     show_shot(&shot, ability, &self.pawn_slots).then_some(shot)
                 })
             }
-            IMPORTANT_ABILITY_USED => ability_effect(ctx, tick, data, &self.pawn_slots),
+            IMPORTANT_ABILITY_USED => {
+                ability_effect(ctx, tick, data, &self.pawn_slots, self.world_origin)
+            }
             DAMAGE_MSG => CCitadelUserMessageDamage::decode(data).ok().and_then(|damage| {
                 if damage.damage() > 0
                     && let Some(victim) = damage.entindex_victim.and_then(|id| entity_index(id as u32))
@@ -173,8 +180,8 @@ impl Visitor for MatchVisitor {
                 }
                 damage_effect(tick, &damage, &self.pawn_slots)
             }),
-            HERO_KILLED_MSG => kill_effect(ctx, tick, data, &self.pawn_slots),
-            MELEE_HIT_MSG => melee_effect(ctx, tick, data, &self.pawn_slots),
+            HERO_KILLED_MSG => kill_effect(ctx, tick, data, &self.pawn_slots, self.world_origin),
+            MELEE_HIT_MSG => melee_effect(ctx, tick, data, &self.pawn_slots, self.world_origin),
             pickups::RETURN_IDOL_MSG => {
                 self.pickups.on_user_message(kind, data);
                 None
@@ -225,7 +232,7 @@ impl Visitor for MatchVisitor {
             else {
                 continue;
             };
-            if let Some(mut player) = player_state(controller, pawn, tick) {
+            if let Some(mut player) = player_state(controller, pawn, tick, self.world_origin) {
                 player.animation = animation::pawn_animation(entities, pawn, &self.ability_contacts);
                 player.pose_recipe = self.pose_recipes.read(pawn);
                 player.soul_bag = self.carried_souls.sample(handle);
@@ -260,7 +267,7 @@ impl Visitor for MatchVisitor {
             let Some(entity) = entities.get(&index) else {
                 continue;
             };
-            let Some(position) = pawn_position(entity) else {
+            let Some(position) = self.world_origin.position(entity) else {
                 continue;
             };
             match instance.kind {
@@ -309,7 +316,7 @@ impl Visitor for MatchVisitor {
             {
                 return None;
             }
-            let pos = pawn_position(entity)?;
+            let pos = self.world_origin.position(entity)?;
             let rot = scene_rotation(entity).map(|angles| {
                 let (p, y, r) = (
                     angles[0].to_radians(),
@@ -326,14 +333,18 @@ impl Visitor for MatchVisitor {
             &resolve_entity_handle,
             |index| entities.get(&index).map(|entity| entity.serial()),
         );
-        let links = self
-            .particle_links
-            .sample(entities, &self.pawn_handles, |index| {
-                self.world_entities.visible(index)
-            });
-        let (pickups, urns, urn_return, rifts) =
-            self.pickups
-                .snapshot(tick, |index| entities.get(&index), &carrier_poses);
+        let links = self.particle_links.sample(
+            entities,
+            self.world_origin,
+            &self.pawn_handles,
+            |index| self.world_entities.visible(index),
+        );
+        let (pickups, urns, urn_return, rifts) = self.pickups.snapshot(
+            tick,
+            self.world_origin,
+            |index| entities.get(&index),
+            &carrier_poses,
+        );
         if self.last_tick.is_none()
             && players.is_empty()
             && objectives.is_empty()
