@@ -695,14 +695,7 @@ impl MaterialAtlasBuilder {
         let alpha_test = int_param("F_ALPHA_TEST") != 0;
         let translucent = int_param("F_TRANSLUCENT") != 0;
         let mask = alpha_test || translucent;
-        let cutoff = if alpha_test {
-            float_param("g_flAlphaTestReference").unwrap_or(0.5)
-        } else if translucent {
-            0.25
-        } else {
-            0.0
-        };
-        let alpha_cutoff_u8 = (cutoff.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let alpha_cutoff_u8 = vmat_alpha_cutoff(&shader, alpha_test, translucent, float_param);
         let double_sided = int_param("F_RENDER_BACKFACES") != 0
             || int_param("F_TWO_SIDED") != 0
             || shader.contains("foliage")
@@ -785,6 +778,27 @@ impl MaterialAtlasBuilder {
         }
         pages
     }
+}
+
+fn vmat_alpha_cutoff(
+    shader: &str,
+    alpha_test: bool,
+    translucent: bool,
+    float_param: impl Fn(&str) -> Option<f32>,
+) -> u8 {
+    let cutoff = if alpha_test {
+        // Midtown PBR cutouts store their base layer's reference with a 1 suffix.
+        match (shader, float_param("g_flAlphaTestReference")) {
+            ("pbr.vfx", None) => float_param("g_flAlphaTestReference1"),
+            (_, reference) => reference,
+        }
+        .unwrap_or(0.5)
+    } else if translucent {
+        0.25
+    } else {
+        0.0
+    };
+    (cutoff.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn apply_vmat_rgb_tint(tint: &mut [f32; 4], values: &[KvValue]) {
@@ -963,4 +977,28 @@ fn midtown_resolves_core_black_materials() {
     assert_eq!((cheap.page_idx, cheap.layer), (0, 0));
     assert_eq!(cheap.tint, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(atlas.tex_to_slot.len(), 1, "no extra texture for black.vfx");
+}
+
+#[cfg(test)]
+#[test]
+fn alpha_test_reference_respects_shader_and_mask_mode() {
+    let layered = |name: &str| match name {
+        "g_flAlphaTestReference1" => Some(0.7),
+        "g_flAlphaTestReference2" => Some(0.1),
+        _ => None,
+    };
+    let both = |name: &str| match name {
+        "g_flAlphaTestReference" => Some(0.4),
+        _ => layered(name),
+    };
+    let second_only = |name: &str| (name == "g_flAlphaTestReference2").then_some(0.1);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, false, layered), 179);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, true, both), 102);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, false, second_only), 128);
+    assert_eq!(vmat_alpha_cutoff("generic.vfx", true, false, layered), 128);
+    assert_eq!(vmat_alpha_cutoff("generic.vfx", true, false, both), 102);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", false, true, layered), 64);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", false, false, layered), 0);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, false, |_| Some(-1.0)), 0);
+    assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, false, |_| Some(1.5)), 255);
 }
