@@ -14,6 +14,7 @@ use source2_model::{
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    sync::Arc,
 };
 
 const BC7_PAGE_SIZE: u32 = 512;
@@ -409,6 +410,7 @@ pub(crate) struct ResolvedMaterial {
 }
 
 pub(crate) struct MaterialAtlasBuilder {
+    core_vpk: Option<Arc<VpkArchive>>,
     bc7_pages: Vec<Vec<Vec<u8>>>,
     rgba_pages: Vec<Vec<Vec<u8>>>,
     tex_to_slot: HashMap<String, (bool, usize, u8)>, // (is_bc7, kind_page_idx, layer)
@@ -419,6 +421,7 @@ impl MaterialAtlasBuilder {
     pub(crate) fn new() -> Self {
         // Reserve RGBA page 0, layer 0 as solid white fallback.
         Self {
+            core_vpk: crate::vpk::shared_core_pak01(),
             bc7_pages: Vec::new(),
             rgba_pages: vec![vec![solid_white_rgba_chain()]],
             tex_to_slot: HashMap::new(),
@@ -454,6 +457,23 @@ impl MaterialAtlasBuilder {
         (false, page_idx, layer)
     }
 
+    fn extract_material_asset(
+        &self,
+        path: &str,
+        pak_vpk: &VpkArchive,
+        map_vpk: &VpkArchive,
+    ) -> source2_model::Result<Vec<u8>> {
+        pak_vpk
+            .extract_entry(path)
+            .or_else(|_| map_vpk.extract_entry(path))
+            // Some materials used by Midtown (including the black solids) are
+            // authored in game/core instead of the game-specific archives.
+            .or_else(|err| match &self.core_vpk {
+                Some(core) => core.extract_entry(path),
+                None => Err(err),
+            })
+    }
+
     fn resolve_texture(
         &mut self,
         tex_path: &str,
@@ -468,10 +488,7 @@ impl MaterialAtlasBuilder {
             return slot;
         }
         let slot = (|| -> Option<(bool, usize, u8)> {
-            let bytes = pak_vpk
-                .extract_entry(&norm)
-                .or_else(|_| map_vpk.extract_entry(&norm))
-                .ok()?;
+            let bytes = self.extract_material_asset(&norm, pak_vpk, map_vpk).ok()?;
             let res = Resource::parse(bytes).ok()?;
             let hdr = VtexHeader::parse(&res).ok()?;
             if let Some(chain) = try_extract_bc7_512_chain(&hdr, &res.data) {
@@ -544,10 +561,7 @@ impl MaterialAtlasBuilder {
             };
         }
 
-        let Ok(bytes) = pak_vpk
-            .extract_entry(norm)
-            .or_else(|_| map_vpk.extract_entry(norm))
-        else {
+        let Ok(bytes) = self.extract_material_asset(norm, pak_vpk, map_vpk) else {
             return fallback;
         };
         let Ok(res) = Resource::parse(bytes) else {
@@ -565,6 +579,14 @@ impl MaterialAtlasBuilder {
             .and_then(KvValue::as_string)
             .unwrap_or("")
             .to_ascii_lowercase();
+        // The cheap black shader has no albedo texture by design. Reuse the
+        // white atlas slot with a black tint, rather than painting it white.
+        if shader == "black.vfx" {
+            return ResolvedMaterial {
+                tint: [0.0, 0.0, 0.0, 1.0],
+                ..fallback
+            };
+        }
         if shader == "tools_solid.vfx"
             || shader == "tools_generic.vfx"
             || shader == "sky.vfx"
@@ -614,15 +636,7 @@ impl MaterialAtlasBuilder {
                     || name.eq_ignore_ascii_case("g_vColorTint1")
                 {
                     if let Some(arr) = p.get("m_value").and_then(KvValue::as_array) {
-                        for (i, v) in arr.iter().take(4).enumerate() {
-                            if let Some(f) = match v {
-                                KvValue::Float(f) => Some(*f as f32),
-                                KvValue::Int(n) => Some(*n as f32),
-                                _ => None,
-                            } {
-                                tint[i] = f;
-                            }
-                        }
+                        apply_vmat_rgb_tint(&mut tint, arr);
                     }
                     if name.eq_ignore_ascii_case("g_vColorTint") {
                         break;
@@ -778,4 +792,79 @@ impl MaterialAtlasBuilder {
         }
         pages
     }
+}
+
+fn apply_vmat_rgb_tint(tint: &mut [f32; 4], values: &[KvValue]) {
+    // VMAT color tint W is shader data, not opacity. Object and vertex alpha are separate.
+    for (dst, src) in tint[..3].iter_mut().zip(values) {
+        match src {
+            KvValue::Float(f) => *dst = *f as f32,
+            KvValue::Int(n) => *dst = *n as f32,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vmat_rgb_tint_w_is_not_opacity() {
+    for w in [0.0, 0.25, 1.0] {
+        let mut tint = [1.0; 4];
+        apply_vmat_rgb_tint(
+            &mut tint,
+            &[
+                KvValue::Float(0.5),
+                KvValue::Int(0),
+                KvValue::Float(0.75),
+                KvValue::Float(w),
+            ],
+        );
+        assert_eq!(tint, [0.5, 0.0, 0.75, 1.0]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn midtown_resolves_core_black_materials() {
+    let Ok((map_path, pak_path)) = crate::map_vpk::midtown_vpk_paths() else {
+        return;
+    };
+    let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+    let pak = VpkArchive::open(&pak_path).expect("open Citadel VPK");
+    let mut atlas = MaterialAtlasBuilder::new();
+
+    const MAT: &str = "materials/models/solids/black.vmat_c";
+    const TEX: &str = "materials/models/solids/black_color_tga_3c3d2e3d.vtex_c";
+    const CHEAP: &str = "materials/dev/black_cheap.vmat_c";
+
+    let core = atlas.core_vpk.as_ref().expect("open installed core VPK");
+    assert!(core.extract_entry(MAT).is_ok());
+    assert!(core.extract_entry(TEX).is_ok());
+    assert!(core.extract_entry(CHEAP).is_ok());
+
+    // Current Midtown references these from core. Should a future game build
+    // also ship them in Citadel, the material must still resolve normally.
+    let material = atlas.resolve_material(MAT, &pak, &map);
+    assert!(!material.skip);
+    assert_ne!(
+        (material.page_idx, material.layer),
+        (0, 0),
+        "reserved white fallback"
+    );
+    let &(is_bc7, page, layer) = atlas
+        .tex_to_slot
+        .get(TEX)
+        .expect("resolve black color texture");
+    let chain = if is_bc7 {
+        &atlas.bc7_pages[page][usize::from(layer)]
+    } else {
+        &atlas.rgba_pages[page][usize::from(layer)]
+    };
+    assert_ne!(chain, &solid_white_rgba_chain());
+
+    let cheap = atlas.resolve_material(CHEAP, &pak, &map);
+    assert!(!cheap.skip && !cheap.mask);
+    assert_eq!((cheap.page_idx, cheap.layer), (0, 0));
+    assert_eq!(cheap.tint, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(atlas.tex_to_slot.len(), 1, "no extra texture for black.vfx");
 }
