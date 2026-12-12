@@ -43,3 +43,9 @@ The Midtown world data also contains 127 fog volumes, 174 combined probe volumes
 2. Keep localization, default settings, cache/wire formats and the user's existing changes out of unrelated fixes. Use focused local commits and run `cargo test --bins` after Rust edits.
 3. For geometry/UV issues use programmatic mesh invariants and cache probes, not screenshot inspection. For performance run matched programs on the intended hardware; use per-tile refresh, not UI FPS, as the preview rate. Do not treat a recipe decode, archive scan or simulator test as proof of rendered parity.
 4. Work through confirmed gaps first. Capture-dependent or unavailable signals require evidence before being promoted to implementation claims. A new game build reopens the corresponding fixtures, not the entire project.
+
+## Verification checkpoint: 6912, cache v14
+
+- A release build ran Grid and Focus on the same bundled replay with isolated v14 assets and a 30 FPS cap. Both exited 0, with 12 animated rigs loaded; the Grid recorded updates to all 12 tiles and Focus recorded one. No shader validation error was logged. This is a startup and draw-path check, not an FPS comparison or a same-build visual reference.
+- Deterministic cache scan: both archives contain 1,013,990 masked LOD0 triangles. The old cache had 237,792 with zero packed tint alpha on every vertex and a nonzero cutoff. The rebuilt archive had zero of that case. Its decal records include authored render orders 0, 1, 2, 5 and 8, and keep the flagged occlusion class distinct. The normal cache was not written during the check.
+- The corresponding Rust run passed 132 tests, with one ignored and one separately filtered large-demo case after an out-of-memory failure. The round-trip, real VPK material/order fixtures, mask tests and CPU overlay reference passed. No screenshot was taken. Per-pixel decal parity and matched uncapped CPU/GPU/memory comparisons are still open.
