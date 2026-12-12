@@ -289,12 +289,7 @@ fn update_pickups(
         };
         entry.seen = true;
 
-        let next_pickup = next
-            .and_then(|frame| {
-                let index = frame.pickups.binary_search_by_key(&pickup.entity_index, |p| p.entity_index).ok()?;
-                frame.pickups.get(index)
-            })
-            .filter(|next| next.serial == pickup.serial);
+        let next_pickup = next.and_then(|frame| pickup.next_interpolation_sample(&frame.pickups));
         let soul_bag = matches!(pickup.kind, PickupVisualKind::SoulBag);
         let socket = if soul_bag {
             pickup.vacuum.and_then(|vacuum| vacuum.target_slot)

@@ -856,14 +856,7 @@ fn update_native_particles(
                 _ => continue,
             };
             let next_pickup = next_frame
-                .and_then(|frame| {
-                    let idx = frame
-                        .pickups
-                        .binary_search_by_key(&pickup.entity_index, |p| p.entity_index)
-                        .ok()?;
-                    frame.pickups.get(idx)
-                })
-                .filter(|next| next.serial == pickup.serial);
+                .and_then(|frame| pickup.next_interpolation_sample(&frame.pickups));
             let (src_pos, shrink_progress) =
                 interpolate_orb_source_pos(pickup, next_pickup, timeline, next_frame, blend);
             let shrink_scale = (1.0 - shrink_progress * 0.45).max(0.2);
