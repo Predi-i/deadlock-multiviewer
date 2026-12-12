@@ -1,4 +1,4 @@
-use super::archive::{Ag2Graph, bit_length};
+use super::archive::{Ag2Graph, IkWireLayout, bit_length};
 use anyhow::{Result, bail};
 use bevy::prelude::{Quat, Vec3};
 
@@ -95,6 +95,7 @@ impl PoseTask {
     }
 }
 
+#[derive(Clone)]
 struct BitReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -129,6 +130,31 @@ impl<'a> BitReader<'a> {
 
     fn read_bit(&mut self) -> Result<bool> {
         Ok(self.read(1)? != 0)
+    }
+
+    fn read_ik_effector(&mut self, layout: IkWireLayout, width: u32) -> Result<(usize, u32)> {
+        if layout == IkWireLayout::AllowLegacy7 && self.end - self.pos >= 17 {
+            // In 115804130, these three exact bone-target records otherwise
+            // look like transforms on 147/155/158, none authored by this graph.
+            // Probe without consuming flags or bits belonging to the next task.
+            let mut probe = self.clone();
+            let effector = probe.read(7)?;
+            let bone_target = probe.read_bit()?;
+            let target = probe.read(7)?;
+            let blend = probe.read_bit()?;
+            let stretch = probe.read_bit()?;
+            let mapped = match (effector, bone_target, target, blend, stretch) {
+                (19, true, 6, false, false) => Some(19),
+                (27, true, 2, false, false) => Some(39),
+                (30, true, 4, false, false) => Some(42),
+                _ => None,
+            };
+            if let Some(bone) = mapped {
+                self.pos += 7;
+                return Ok((bone, 7));
+            }
+        }
+        Ok((self.read(width)? as usize, width))
     }
 
     fn read_blend_weight(&mut self) -> Result<f32> {
@@ -283,12 +309,13 @@ pub(crate) fn decode_v3_recipe(
             },
             3 => PoseTaskKind::ReferencePose,
             4 => {
-                let effector_bone = dyn_bits.read(bone_bits)? as usize;
+                let (effector_bone, target_bits) =
+                    dyn_bits.read_ik_effector(graph.ik_wire, bone_bits)?;
                 if effector_bone >= bone_count {
                     bail!("AG2 TwoBoneIK effector {effector_bone} >= {bone_count}");
                 }
                 let target = if dyn_bits.read_bit()? {
-                    let target_bone = dyn_bits.read(bone_bits)? as usize;
+                    let target_bone = dyn_bits.read(target_bits)? as usize;
                     if target_bone >= bone_count {
                         bail!("AG2 TwoBoneIK target bone {target_bone} >= {bone_count}");
                     }
@@ -412,4 +439,183 @@ pub(crate) fn decode_v3_recipe(
     }
 
     Ok(tasks)
+}
+
+#[cfg(test)]
+mod ik_wire_tests {
+    use super::*;
+    use crate::animation::ag2::archive::{Ag2Skeleton, BoneMaskDef};
+    use std::sync::Arc;
+
+    fn graph() -> Ag2Graph {
+        Ag2Graph {
+            ik_wire: IkWireLayout::AllowLegacy7,
+            path: "animgraphs/animgraph2/hero/hero.vnmgraph+kelvin.vnmgraph".into(),
+            resources: vec![String::new(); 207],
+            skeleton: Arc::new(Ag2Skeleton {
+                path: "models/heroes_staging/kelvin_v2/maya/kelvin.vnmskel".into(),
+                bone_names: vec![String::new(); 170],
+                parent_indices: vec![],
+                reference_pose: vec![],
+                masks: vec![
+                    BoneMaskDef {
+                        id: String::new(),
+                        weights: vec![],
+                    };
+                    31
+                ],
+                bone_by_lower: Default::default(),
+            }),
+        }
+    }
+
+    fn assert_default_ik(task: &PoseTask, effector: usize, bone: usize) {
+        let PoseTaskKind::TwoBoneIk {
+            effector_bone,
+            target: IkTarget::Bone(target),
+            blend_mode: IkBlendMode::Effector,
+            blend_weight: 1.0,
+            allowed_stretch: 0.0,
+        } = task.kind
+        else {
+            panic!("expected default bone IK, got {:?}", task.kind);
+        };
+        assert_eq!((effector_bone, target), (effector, bone));
+    }
+
+    // 115804130.dem (6774). With 6912's 8-bit width, 4090 errors and 4118
+    // silently decodes three transforms followed by sample 0 instead of 21.
+    fn check_recording(topo: &[u8], data: &[u8], time: u16) {
+        let tasks = decode_v3_recipe(&graph(), topo, data).unwrap();
+        let tail = &tasks[tasks.len() - 5..];
+        assert_default_ik(&tail[0], 39, 2);
+        assert_default_ik(&tail[1], 42, 4);
+        assert_default_ik(&tail[2], 19, 6);
+        assert!(matches!(tail[3].kind, PoseTaskKind::Sample { resource_idx: 21, normalized_time }
+            if normalized_time == f32::from(time) / 65535.0));
+        assert!(matches!(&tail[4].kind, PoseTaskKind::OverlayBlend { weight: 1.0, mask: Some(ops) }
+            if matches!(ops.as_slice(), [BoneMaskOp::Definition(19)])));
+    }
+
+    #[test]
+    fn recorded_4090_decodes_all_ik_tasks() {
+        check_recording(
+            &[5, 35, 12, 132, 72, 49, 226, 72, 137, 176, 131, 206, 36, 82, 180, 136, 5, 54, 7],
+            &[
+                84, 27, 0, 0, 169, 239, 167, 45, 239, 167, 88, 42, 156, 90, 255, 7, 152, 44, 128,
+                185, 127, 39, 160, 124, 163, 160, 124, 21, 254, 109, 10, 240, 36, 48, 105, 160, 194,
+                169, 245, 127, 192, 4, 192, 4, 63, 96, 2, 243, 127, 192, 4, 60, 51, 254, 15, 152,
+                80, 209, 15, 244, 63, 96, 2, 3, 21, 170, 21, 255, 71, 0, 48, 69, 239, 147, 192, 164,
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            ],
+            44366,
+        );
+    }
+
+    #[test]
+    fn recorded_4118_preserves_post_ik_sample_and_mask() {
+        check_recording(
+            &[
+                37, 35, 12, 132, 48, 49, 34, 73, 137, 176, 131, 206, 164, 56, 181, 136, 81, 35, 23,
+                248, 32,
+            ],
+            &[
+                112, 27, 0, 0, 167, 254, 95, 76, 254, 95, 165, 48, 252, 191, 160, 85, 136, 98, 255,
+                15, 48, 39, 254, 126, 163, 254, 126, 18, 254, 125, 0, 192, 252, 219, 20, 224, 73,
+                96, 210, 64, 133, 40, 246, 255, 128, 9, 235, 255, 1, 19, 4, 60, 51, 254, 15, 152,
+                80, 209, 15, 244, 63, 96, 2, 3, 21, 170, 21, 255, 71, 0, 48, 69, 239, 147, 192, 164,
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            ],
+            55458,
+        );
+    }
+
+    // ReferencePose, TwoBoneIK(0), Sample. Read a nonzero sentinel at the
+    // first bit after IK, including unaligned optional blend/stretch fields.
+    const TOPO: &[u8] = &[242, 16, 1];
+
+    fn check_sample(graph: &Ag2Graph, data: &[u8]) -> PoseTask {
+        let tasks = decode_v3_recipe(graph, TOPO, data).unwrap();
+        assert!(matches!(
+            tasks[2].kind,
+            PoseTaskKind::Sample {
+                resource_idx: 21,
+                normalized_time: 1.0
+            }
+        ));
+        tasks[1].clone()
+    }
+
+    #[test]
+    fn native_bone_targets_keep_eight_bits_and_optional_fields() {
+        for (e, t) in [(19u64, 6u64), (23, 8), (39, 2), (42, 4), (147, 6), (169, 169)] {
+            let pair = e | (1 << 8) | (t << 9);
+            let mut data = vec![0; 4];
+            data.extend((pair | (0xffff15 << 19)).to_le_bytes());
+            assert_default_ik(&check_sample(&graph(), &data), e as usize, t as usize);
+        }
+        let mut data = vec![0; 4];
+        let flags = 1u64 | (51 << 2) | (1 << 10) | (102 << 11);
+        data.extend((19 | (1 << 8) | (6 << 9) | (flags << 17) | (0xffff15 << 36)).to_le_bytes());
+        assert!(matches!(check_sample(&graph(), &data).kind, PoseTaskKind::TwoBoneIk {
+            effector_bone: 19, target: IkTarget::Bone(6), blend_mode: IkBlendMode::Pose,
+            blend_weight, allowed_stretch,
+        } if blend_weight == 51.0 / 255.0 && allowed_stretch == 102.0 / 255.0));
+    }
+
+    fn check_native_transform(graph: &Ag2Graph, prefix: u32) {
+        let mut data = vec![0; 21];
+        data[4..8].copy_from_slice(&prefix.to_le_bytes());
+        data[17..].copy_from_slice(&(0xffff15u32 << 5).to_le_bytes());
+        assert!(matches!(check_sample(graph, &data).kind, PoseTaskKind::TwoBoneIk {
+            effector_bone, target: IkTarget::Transform { .. }, ..
+        } if effector_bone == (prefix & 255) as usize));
+    }
+
+    #[test]
+    fn near_misses_remain_native_transforms() {
+        // A non-default flag, unexpected pair, or unobserved right hand
+        // is not evidence that the shorter encoding was used.
+        for prefix in [0x8693, 0x10693, 0x049b, 0x0897, 0x0613] {
+            check_native_transform(&graph(), prefix);
+        }
+    }
+
+    #[test]
+    fn extended_graphs_keep_native_transform_even_on_exact_prefix() {
+        use crate::animation::ag2::archive::Ag2Archive;
+        let Some(mut archive) = Ag2Archive::open_default() else {
+            return;
+        };
+        let id = 0xfb5a_3d4f_8f2a_2566;
+        let ext = [id];
+        for (graphs, clips) in [(Some(&ext[..]), None), (None, Some(&ext[..]))] {
+            let g = archive.graph(id, graphs, clips).unwrap();
+            if g.skeleton.bone_index_bits() == 8 && g.resource_index_bits() == 8 {
+                for prefix in [0x0693, 0x029b, 0x049e] {
+                    check_native_transform(&g, prefix);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_and_out_of_range_fields_still_fail() {
+        let g = graph();
+        let ik_only = &[226, 16];
+        for prefix in [0x0693u32, 0x029b, 0x049e] {
+            let mut data = vec![0; 4];
+            data.extend((prefix | (21 << 17)).to_le_bytes());
+            for len in 0..7 {
+                assert!(decode_v3_recipe(&g, ik_only, &data[..len]).is_err());
+            }
+            assert!(decode_v3_recipe(&g, TOPO, &data).is_err());
+        }
+        for word in [170u32, 19 | (1 << 8) | (170 << 9)] {
+            let mut data = vec![0; 4];
+            data.extend(word.to_le_bytes());
+            let err = decode_v3_recipe(&g, ik_only, &data).unwrap_err();
+            assert!(err.to_string().contains("170 >= 170"));
+        }
+    }
 }

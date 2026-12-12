@@ -129,8 +129,82 @@ pub(crate) struct Ag2Clip {
     pub(crate) track_settings: Vec<TrackSetting>,
 }
 
+// A 6774 recording can use seven-bit TwoBoneIK indices with this 6912
+// graph. A resource ID alone identifies a path, not its contents.
+const IK_GRAPH: u64 = 0xfb5a_3d4f_8f2a_2566;
+const IK_PAIRS: [(usize, &str, usize, &str); 4] = [
+    (23, "hand_R", 8, "weaponHand_R"),
+    (19, "hand_L", 6, "weaponHand_L"),
+    (42, "ankle_R", 4, "leg_R_IKTARGET"),
+    (39, "ankle_L", 2, "leg_L_IKTARGET"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IkWireLayout {
+    Native,
+    AllowLegacy7,
+}
+
+#[derive(Clone)]
+struct CachedSkeleton {
+    rig: Arc<Ag2Skeleton>,
+    dependency_hash: Option<i64>,
+}
+
+impl IkWireLayout {
+    fn for_graph(key: &GraphKey, matches_nodes: bool, skel: &CachedSkeleton) -> Self {
+        let rig = &skel.rig;
+        if key.graph_id == IK_GRAPH
+            && key.external_graphs.is_empty()
+            && key.external_clips.is_empty()
+            && matches_nodes
+            && skel.dependency_hash == Some(2_462_997_097)
+            && rig.path == "models/heroes_staging/kelvin_v2/maya/kelvin.vnmskel"
+            && rig.bone_names.len() == 170
+            && IK_PAIRS.iter().all(|&(e, effector, t, target)| {
+                rig.bone_names[e] == effector && rig.bone_names[t] == target
+            })
+        {
+            Self::AllowLegacy7
+        } else {
+            Self::Native
+        }
+    }
+}
+
+// Verify the complete ordered set, not just presence of a known hand.
+// An additional, indirect or malformed effector makes the shorter prefix ambiguous.
+fn matches_ik_nodes(root: &KvValue) -> bool {
+    let Some(nodes) = root.get("m_nodes").and_then(KvValue::as_array) else {
+        return false;
+    };
+    nodes.iter()
+        .filter(|node| {
+            node.get("_class").and_then(KvValue::as_string) == Some("CNmTwoBoneIKNode::CDefinition")
+        })
+        .map(|node| {
+            let idx = node.get("m_nEffectorTargetNodeIdx")?.as_u32()?;
+            let target = nodes.get(idx as usize)?;
+            let value = target.get("m_value")?;
+            if target.get("_class")?.as_string()? != "CNmConstTargetNode::CDefinition"
+                || node.get("m_bIsTargetInWorldSpace")?.as_bool()?
+                || !value.get("m_bIsSet")?.as_bool()?
+                || !value.get("m_bIsBoneTarget")?.as_bool()?
+                || value.get("m_bHasOffsets")?.as_bool()?
+            {
+                return None;
+            }
+            Some((
+                node.get("m_effectorBoneID")?.as_string()?,
+                value.get("m_boneID")?.as_string()?,
+            ))
+        })
+        .eq(IK_PAIRS.map(|(_, effector, _, target)| Some((effector, target))))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Ag2Graph {
+    pub(super) ik_wire: IkWireLayout,
     #[allow(dead_code)]
     pub(crate) path: String,
     pub(crate) skeleton: Arc<Ag2Skeleton>,
@@ -152,6 +226,7 @@ pub(crate) struct GraphKey {
 }
 
 struct RawGraphInfo {
+    matches_ik_nodes: bool,
     skeleton: Option<String>,
     resources: Vec<String>,
 }
@@ -161,7 +236,7 @@ pub(crate) struct Ag2Archive {
     by_id: HashMap<u64, String>,
     raw_graphs: HashMap<String, RawGraphInfo>,
     graphs: HashMap<GraphKey, Option<Arc<Ag2Graph>>>,
-    skeletons: HashMap<String, Option<Arc<Ag2Skeleton>>>,
+    skeletons: HashMap<String, Option<CachedSkeleton>>,
     clips: HashMap<String, Option<Arc<Ag2Clip>>>,
 }
 
@@ -276,9 +351,15 @@ impl Ag2Archive {
             .skeleton(&skel_path)
             .ok_or_else(|| anyhow!("Failed to load AG2 skeleton {skel_path}"))?;
 
+        let ik_wire = IkWireLayout::for_graph(
+            key,
+            self.raw_graphs[&primary_path].matches_ik_nodes,
+            &skeleton,
+        );
         Ok(Ag2Graph {
+            ik_wire,
             path: primary_path,
-            skeleton,
+            skeleton: skeleton.rig,
             resources: table,
         })
     }
@@ -324,22 +405,23 @@ impl Ag2Archive {
             })
             .unwrap_or_default();
         Ok(RawGraphInfo {
+            matches_ik_nodes: resource_id(canonical_path) == IK_GRAPH && matches_ik_nodes(&root),
             skeleton,
             resources,
         })
     }
 
-    fn skeleton(&mut self, canonical_path: &str) -> Option<Arc<Ag2Skeleton>> {
+    fn skeleton(&mut self, canonical_path: &str) -> Option<CachedSkeleton> {
         if let Some(cached) = self.skeletons.get(canonical_path) {
             return cached.clone();
         }
-        let loaded = self.load_skeleton(canonical_path).ok().map(Arc::new);
+        let loaded = self.load_skeleton(canonical_path).ok();
         self.skeletons
             .insert(canonical_path.to_owned(), loaded.clone());
         loaded
     }
 
-    fn load_skeleton(&self, canonical_path: &str) -> Result<Ag2Skeleton> {
+    fn load_skeleton(&self, canonical_path: &str) -> Result<CachedSkeleton> {
         let root = self.parse_kv3_data(canonical_path)?;
         let bone_names: Vec<String> = root
             .get("m_boneIDs")
@@ -421,13 +503,17 @@ impl Ag2Archive {
             }
         }
 
-        Ok(Ag2Skeleton {
+        let rig = Ag2Skeleton {
             path: canonical_path.to_owned(),
             bone_names,
             parent_indices,
             reference_pose,
             masks,
             bone_by_lower,
+        };
+        Ok(CachedSkeleton {
+            rig: Arc::new(rig),
+            dependency_hash: root.get("m_nSpecialDependencyHash").and_then(KvValue::as_i64),
         })
     }
 
@@ -708,4 +794,57 @@ fn build_native_resource_table(order: &[String]) -> Vec<String> {
         .flatten()
         .map(|idx| order[idx].clone())
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn ik_wire_tests_verify_mounted_graph_and_reject_ambiguous_evidence() {
+    let Some(mut archive) = Ag2Archive::open_default() else {
+        return;
+    };
+    let graph = archive.graph(IK_GRAPH, None, None).unwrap();
+    let mut skel = archive.skeleton(&graph.skeleton.path).unwrap();
+    if skel.dependency_hash != Some(2_462_997_097) {
+        assert_eq!(graph.ik_wire, IkWireLayout::Native);
+        return;
+    }
+    assert_eq!(graph.ik_wire, IkWireLayout::AllowLegacy7);
+    let mut key = GraphKey {
+        graph_id: IK_GRAPH,
+        external_graphs: vec![],
+        external_clips: vec![],
+    };
+    let native = IkWireLayout::Native;
+    assert_eq!(IkWireLayout::for_graph(&key, false, &skel), native);
+    key.graph_id ^= 1;
+    assert_eq!(IkWireLayout::for_graph(&key, true, &skel), native);
+    key.graph_id = IK_GRAPH;
+    skel.dependency_hash = None;
+    assert_eq!(IkWireLayout::for_graph(&key, true, &skel), native);
+    skel.dependency_hash = Some(2_462_997_097);
+    let mut other = skel.clone();
+    Arc::make_mut(&mut other.rig).path.push_str(".other");
+    assert_eq!(IkWireLayout::for_graph(&key, true, &other), native);
+    let mut shorter = skel.clone();
+    Arc::make_mut(&mut shorter.rig).bone_names.pop();
+    assert_eq!(IkWireLayout::for_graph(&key, true, &shorter), native);
+    Arc::make_mut(&mut skel.rig).bone_names.swap(39, 42);
+    assert_eq!(IkWireLayout::for_graph(&key, true, &skel), native);
+
+    // An extra authored effector invalidates the proof, even with all
+    // four expected pairs present. No ambiguous node may be skipped.
+    let mut root = archive.parse_kv3_data(&graph.path).unwrap();
+    let KvValue::Object(fields) = &mut root else {
+        panic!("missing graph fields");
+    };
+    let Some(KvValue::Array(nodes)) = fields.get_mut("m_nodes") else {
+        panic!("missing graph nodes");
+    };
+    let mut extra = nodes[54].clone();
+    let KvValue::Object(node) = &mut extra else {
+        panic!("missing IK fields");
+    };
+    node.insert("m_effectorBoneID".into(), KvValue::String(skel.rig.bone_names[147].clone()));
+    nodes.push(extra);
+    assert!(!matches_ik_nodes(&root));
 }
