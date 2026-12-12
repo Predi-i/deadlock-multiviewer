@@ -229,7 +229,7 @@ fn extract_vtex_mip_raw(
             .get(cursor..cursor + stored)
             .context("vtex mip data out of bounds")?;
         if level == target_level {
-            let bytes = if stored != unc {
+            let mut bytes = if stored != unc {
                 lz4_flex::block::decompress(slice, unc)
                     .map_err(|e| anyhow::anyhow!("vtex lz4 decompress: {e}"))?
             } else {
@@ -241,14 +241,15 @@ fn extract_vtex_mip_raw(
                 bytes.len(),
                 expected_uncompressed
             );
-            return Ok(bytes[..expected_uncompressed].to_vec());
+            bytes.truncate(expected_uncompressed);
+            return Ok(bytes);
         }
         cursor += stored;
     }
     anyhow::bail!("Requested mip {target_level} not found")
 }
 
-/// Extract a full 512x512 BC7 mip chain (10 mips: 512..=1) directly from a square BC7 `.vtex_c`.
+/// Extract one atlas layer directly from a square BC7 `.vtex_c`.
 fn try_extract_bc7_512_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
     if hdr.format != VtexFormat::Bc7 {
         return None;
@@ -282,57 +283,49 @@ fn try_extract_bc7_512_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
     }
 
     let compressed_sizes = vtex_compressed_mip_sizes(hdr, data);
-    let mut on_disk = Vec::with_capacity(mips as usize);
-    for level in 0..mips {
-        let mw = (w >> level).max(1);
-        let mh = (h >> level).max(1);
-        let unc = bc7_mip_size(mw, mh);
+    // VTEX stores the smallest level first. Borrow the selected payloads in
+    // atlas order, but still bounds-check every mip, including discarded ones.
+    let mut levels = [None; BC7_MIPS as usize];
+    let mut cursor = hdr.data_offset;
+    for level in (0..mips).rev() {
+        let dim = w.checked_shr(level)?.max(1);
         let stored = compressed_sizes
             .as_ref()
             .and_then(|s| s.get(level as usize).copied())
-            .unwrap_or(unc);
-        on_disk.push((unc, stored));
-    }
-
-    // Walk stored order (smallest -> largest) and collect raw slices for levels >= start_level.
-    let mut level_bytes: Vec<Option<Vec<u8>>> = vec![None; BC7_MIPS as usize];
-    let mut cursor = hdr.data_offset;
-    for level in (0..mips).rev() {
-        let (unc, stored) = on_disk[level as usize];
-        let slice = data.get(cursor..cursor + stored)?;
-        cursor += stored;
-        if level >= start_level {
-            let out_mip = (level - start_level) as usize;
-            if out_mip < BC7_MIPS as usize {
-                let bytes = if stored != unc {
-                    lz4_flex::block::decompress(slice, unc).ok()?
-                } else {
-                    slice.to_vec()
-                };
-                if bytes.len() >= unc {
-                    level_bytes[out_mip] = Some(bytes[..unc].to_vec());
-                }
-            }
+            .unwrap_or_else(|| bc7_mip_size(dim, dim));
+        let end = cursor.checked_add(stored)?;
+        let slice = data.get(cursor..end)?;
+        cursor = end;
+        if (start_level..start_level + BC7_MIPS).contains(&level) {
+            levels[(level - start_level) as usize] = Some(slice);
         }
     }
 
     let mut out = Vec::with_capacity(total_bytes);
-    let mut last_block: Option<[u8; 16]> = None;
-    for mip in 0..BC7_MIPS as usize {
+    let mut last_mip = None;
+    for (mip, payload) in levels.into_iter().enumerate() {
         let dim = (BC7_PAGE_SIZE >> mip).max(1);
         let expected = bc7_mip_size(dim, dim);
-        if let Some(bytes) = &level_bytes[mip] {
-            if bytes.len() >= 16 {
-                last_block = Some(bytes[..16].try_into().unwrap());
+        if let Some(slice) = payload {
+            let start = out.len();
+            if slice.len() == expected {
+                out.extend_from_slice(slice);
+                last_mip = Some(start);
+                continue;
             }
-            out.extend_from_slice(&bytes[..expected]);
-        } else if let Some(block) = last_block {
-            // Pad missing tail mips (e.g. 2x2 and 1x1) with the 4x4 block.
-            for _ in 0..(expected / 16) {
-                out.extend_from_slice(&block);
+            out.resize(start + expected, 0);
+            let written = lz4_flex::block::decompress_into(slice, &mut out[start..]).ok()?;
+            if written == expected {
+                last_mip = Some(start);
+                continue;
             }
-        } else {
-            return None;
+            // A valid but short decode is a missing level, not a partial mip.
+            out.truncate(start);
+        }
+        // Fill missing levels from the previous complete mip's first BC7 block.
+        let previous = last_mip?;
+        for _ in 0..(expected / 16) {
+            out.extend_from_within(previous..previous + 16);
         }
     }
     Some(out)
@@ -802,6 +795,109 @@ fn apply_vmat_rgb_tint(tint: &mut [f32; 4], values: &[KvValue]) {
             KvValue::Int(n) => *dst = *n as f32,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod bc7_tests {
+    use super::*;
+    use source2_model::vtex::ExtraData;
+
+    // Stored lengths are indexed largest first, payloads laid out smallest first.
+    fn fixture(width: u32, levels: &[&[u8]]) -> (VtexHeader, Vec<u8>) {
+        let mut data = 1u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+        for level in levels {
+            data.extend_from_slice(&(level.len() as u32).to_le_bytes());
+        }
+        let hdr = VtexHeader {
+            version: 1,
+            flags: 0,
+            width: width as u16,
+            height: width as u16,
+            depth: 1,
+            format: VtexFormat::Bc7,
+            num_mip_levels: levels.len() as u8,
+            extra: vec![ExtraData {
+                kind: EXTRA_COMPRESSED_MIP_SIZE,
+                offset: 0,
+                size: data.len(),
+            }],
+            data_offset: data.len(),
+            block_offset: 0,
+        };
+        for level in levels.iter().rev() {
+            data.extend_from_slice(level);
+        }
+        (hdr, data)
+    }
+
+    fn layer_size() -> usize {
+        (0..BC7_MIPS)
+            .map(|m| (BC7_PAGE_SIZE as usize >> m).max(4).pow(2))
+            .sum()
+    }
+
+    #[test]
+    fn mixed_mips_match_source_bytes_and_validate_discarded_levels() {
+        let size = BC7_PAGE_SIZE as usize;
+        let discarded = vec![0xab; 4 * size * size];
+        let raw = vec![0x12; size * size];
+        let second: Vec<u8> = (0..size * size / 4).map(|i| i as u8).collect();
+        let compressed = lz4_flex::block::compress(&second);
+        let short = lz4_flex::block::compress(&[0x67; 32]);
+        let (hdr, mut data) = fixture(BC7_PAGE_SIZE * 2, &[&discarded, &raw, &compressed, &short]);
+        let mut expected = raw;
+        expected.extend_from_slice(&second);
+        // A short decode and the absent tail both reuse the last complete first block.
+        expected.extend(second[..16].repeat((layer_size() - expected.len()) / 16));
+        assert_eq!(try_extract_bc7_512_chain(&hdr, &data), Some(expected));
+
+        data.pop();
+        assert!(try_extract_bc7_512_chain(&hdr, &data).is_none());
+    }
+
+    #[test]
+    fn malformed_or_short_first_mip_cannot_seed_a_layer() {
+        let short = lz4_flex::block::compress(&[0x45; 32]);
+        for payload in [&[0xff][..], &short] {
+            let (hdr, data) = fixture(BC7_PAGE_SIZE, &[payload]);
+            assert!(try_extract_bc7_512_chain(&hdr, &data).is_none());
+            assert!(extract_vtex_mip_raw(&hdr, &data, 0, 64).is_err());
+        }
+    }
+
+    #[test]
+    fn solid_block_tiles_exactly_and_single_mip_extraction_honors_length() {
+        let block = [0x93; 16];
+        let (hdr, data) = fixture(4, &[&block]);
+        let expected = block.repeat(layer_size() / 16);
+        assert_eq!(try_extract_bc7_512_chain(&hdr, &data), Some(expected));
+        assert_eq!(extract_vtex_mip_raw(&hdr, &data, 0, 8).unwrap(), block[..8]);
+        assert!(extract_vtex_mip_raw(&hdr, &data, 0, 17).is_err());
+    }
+
+    #[test]
+    fn midtown_sigil_matches_individually_extracted_source_mips() {
+        let Ok((map_path, pak_path)) = crate::map_vpk::midtown_vpk_paths() else {
+            return;
+        };
+        let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+        let pak = VpkArchive::open(&pak_path).expect("open Citadel VPK");
+        let mut atlas = MaterialAtlasBuilder::new();
+        atlas.resolve_material("materials/overlays/sigil_markings_01.vmat", &pak, &map);
+        let (path, &(bc7, page, layer)) = atlas.tex_to_slot.iter().next().expect("sigil texture");
+        assert!(bc7);
+        let res = Resource::parse(pak.extract_entry(path).unwrap()).unwrap();
+        let hdr = VtexHeader::parse(&res).unwrap();
+        let first = (u32::from(hdr.width) / BC7_PAGE_SIZE).ilog2();
+        let mut expected = Vec::new();
+        for mip in 0..BC7_MIPS {
+            let level = (first + mip).min(u32::from(hdr.num_mip_levels) - 1);
+            let len = (BC7_PAGE_SIZE as usize >> mip).max(4).pow(2);
+            expected.extend(extract_vtex_mip_raw(&hdr, &res.data, level, len).unwrap());
+        }
+        assert_eq!(atlas.bc7_pages[page][usize::from(layer)], expected);
     }
 }
 
