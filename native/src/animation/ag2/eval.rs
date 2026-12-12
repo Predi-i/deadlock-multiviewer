@@ -737,7 +737,16 @@ pub(crate) fn evaluate_tasks(
         results.push(pose);
     }
 
-    results.pop()
+    // Approximate FE sockets only on terminal absolute poses. Both samples
+    // entering interpolation now share the reference position; task caches,
+    // deltas, rotations, scales and descendant locals remain authored.
+    let mut pose = results.pop()?;
+    if !pose.additive {
+        for &i in archive.socket_pins(graph) {
+            pose.transforms[i].pos = skeleton.reference_pose[i].pos;
+        }
+    }
+    Some(pose)
 }
 
 #[cfg(test)]
@@ -1016,5 +1025,133 @@ mod tests {
         eprintln!("AG2 128-bone frame vector capacity (bytes): buffered={before}, streamed={after}");
         assert_eq!((before, after), (2 * frame_bytes, frame_bytes));
         assert_eq!(compare(&clip, &skeleton, 0.5), (frame_bytes, frame_bytes));
+    }
+}
+
+#[cfg(test)]
+mod socket_pose_tests {
+    use super::*;
+    use crate::source2_resource::resource_id;
+
+    const GRAPH: &str = "animgraphs/animgraph2/hero/hero.vnmgraph+shiv.vnmgraph";
+
+    #[test]
+    #[ignore = "requires the 6913 Deadlock VPK"]
+    fn socket_pose_only_resets_final_absolute_position() {
+        let mut archive = Ag2Archive::open_default().unwrap();
+        let graph = archive.graph(resource_id(GRAPH), None, None).unwrap();
+        let rig = &graph.skeleton;
+        let socket = rig.bone_by_lower["reliquary_0"];
+        let parent = rig.bone_by_lower["reliquary_base"];
+        let tip = rig.bone_by_lower["reliquary_1"];
+        let hand = rig.bone_by_lower["weaponhand_l"];
+        let mut raw = Ag2Pose::from_reference(rig);
+        // No dash clip or large deltas needed. The hand is coincident but not FE;
+        // the tip is FE but has its own nonzero reference length.
+        for i in [socket, tip, hand] {
+            raw.transforms[i].pos += Vec3::new(0.125, -0.5, 0.25);
+        }
+        raw.transforms[socket].rot = Quat::from_rotation_x(0.65);
+        raw.transforms[socket].scale = 1.375;
+        let tasks = [
+            PoseTask {
+                deps: [0; 2],
+                dep_count: 0,
+                kind: PoseTaskKind::CachedPoseRead { slot: 1 },
+            },
+            PoseTask {
+                deps: [0; 2],
+                dep_count: 1,
+                kind: PoseTaskKind::CachedPoseWrite { slot: 2 },
+            },
+        ];
+        let mut cache = std::array::from_fn(|_| None);
+        cache[1] = Some(raw.clone());
+        let pose = evaluate_tasks(&tasks, &graph, &mut archive, &mut cache).unwrap();
+        assert_eq!(
+            cache[2].as_ref().unwrap().transforms[socket].pos,
+            raw.transforms[socket].pos
+        );
+        for (i, (out, src)) in pose.transforms.iter().zip(&raw.transforms).enumerate() {
+            assert_eq!(out.rot, src.rot);
+            assert_eq!(out.scale, src.scale);
+            assert_eq!(
+                out.pos,
+                if i == socket {
+                    rig.reference_pose[i].pos
+                } else {
+                    src.pos
+                },
+                "bone {i}"
+            );
+        }
+        let mut mid = Ag2Pose::from_reference(rig);
+        interpolate_poses(&pose, &Ag2Pose::from_reference(rig), 0.37, &mut mid);
+        let mut model = Vec::new();
+        mid.to_model_space(rig, &mut model);
+        assert_eq!(
+            model[socket].pos,
+            model[parent].mul(rig.reference_pose[socket]).pos
+        );
+        assert_eq!(model[tip].pos, model[socket].mul(mid.transforms[tip]).pos);
+    }
+
+    #[test]
+    #[ignore = "requires the 6913 Deadlock VPK"]
+    fn socket_pose_never_rewrites_deltas_or_another_graph() {
+        let mut archive = Ag2Archive::open_default().unwrap();
+        let graph = archive.graph(resource_id(GRAPH), None, None).unwrap();
+        let socket = graph.skeleton.bone_by_lower["reliquary_0"];
+        let mut other = (*graph).clone();
+        other.path.push_str(".other");
+        for (graph, additive) in [(&*graph, true), (&other, false)] {
+            let mut raw = Ag2Pose::from_reference(&graph.skeleton);
+            raw.additive = additive;
+            let pos = Vec3::Z * 400.;
+            raw.transforms[socket].pos = pos;
+            let mut cache = std::array::from_fn(|_| None);
+            cache[0] = Some(raw);
+            let task = PoseTask {
+                deps: [0; 2],
+                dep_count: 0,
+                kind: PoseTaskKind::CachedPoseRead { slot: 0 },
+            };
+            let out = evaluate_tasks(&[task], graph, &mut archive, &mut cache).unwrap();
+            assert_eq!(out.additive, additive);
+            assert_eq!(out.transforms[socket].pos, pos);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the 6913 Deadlock VPK"]
+    fn socket_pose_mounted_dash_keeps_raw_clip_but_pins_final_sample() {
+        let mut archive = Ag2Archive::open_default().unwrap();
+        let path = "models/heroes_staging/shiv/clips/dash_ground.vnmclip";
+        let graph = archive
+            .graph(resource_id(GRAPH), None, Some(&[resource_id(path)]))
+            .unwrap();
+        let time = 0.25241473; // 115804130, tick 4037
+        let rig = &graph.skeleton;
+        let raw = sample_clip(&archive.clip(path).unwrap(), time, rig);
+        let expected = Vec3::new(-3.160009, -8.263421, -2.930866);
+        assert!((raw.transforms[138].pos * 0.0254 - expected).length() < 1e-4);
+        let resource_idx = graph
+            .resources
+            .iter()
+            .position(|resource| resource == path)
+            .unwrap();
+        let task = PoseTask {
+            deps: [0; 2],
+            dep_count: 0,
+            kind: PoseTaskKind::Sample {
+                resource_idx,
+                normalized_time: time,
+            },
+        };
+        let mut cache = std::array::from_fn(|_| None);
+        let out = evaluate_tasks(&[task], &graph, &mut archive, &mut cache).unwrap();
+        assert_eq!(out.transforms[138].pos, rig.reference_pose[138].pos);
+        assert_eq!(out.transforms[138].rot, raw.transforms[138].rot);
+        assert_eq!(out.transforms[139].pos, raw.transforms[139].pos);
     }
 }

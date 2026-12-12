@@ -149,6 +149,7 @@ pub(super) enum IkWireLayout {
 struct CachedSkeleton {
     rig: Arc<Ag2Skeleton>,
     dependency_hash: Option<i64>,
+    sockets: Option<Arc<sockets::Verified>>,
 }
 
 impl IkWireLayout {
@@ -512,9 +513,22 @@ impl Ag2Archive {
             bone_by_lower,
         };
         Ok(CachedSkeleton {
+            sockets: sockets::load(&self.vpk, &rig, &root).map(Arc::new),
             rig: Arc::new(rig),
             dependency_hash: root.get("m_nSpecialDependencyHash").and_then(KvValue::as_i64),
         })
+    }
+
+    pub(super) fn socket_pins(&self, graph: &Ag2Graph) -> &[usize] {
+        let Some(Some(s)) = self.skeletons.get(&graph.skeleton.path) else {
+            return &[];
+        };
+        match &s.sockets {
+            Some(pins) if pins.graph == graph.path && Arc::ptr_eq(&s.rig, &graph.skeleton) => {
+                &pins.bones
+            }
+            _ => &[],
+        }
     }
 
     fn load_clip(&self, canonical_path: &str) -> Result<Ag2Clip> {
@@ -571,6 +585,447 @@ impl Ag2Archive {
 
     fn parse_kv3_data(&self, canonical_path: &str) -> Result<KvValue> {
         crate::vpk::read_kv3(&self.vpk, canonical_path)
+    }
+}
+
+// No FE solver: approximate only a position-driven socket with two opposite
+// welded supports. Never infer a pin from a track, a name or displacement alone.
+mod sockets {
+    use super::*;
+    const EPS: f32 = 0.001; // Source inches, for rest geometry only
+
+    pub(super) struct Verified {
+        pub(super) graph: String,
+        pub(super) bones: Vec<usize>,
+    }
+
+    fn array<'a>(obj: &'a KvValue, field: &str) -> Option<&'a [KvValue]> {
+        obj.get(field)?.as_array()
+    }
+
+    fn index(v: &KvValue) -> Option<usize> {
+        Some(v.as_u32()? as usize)
+    }
+
+    fn pos(v: &KvValue) -> Option<Vec3> {
+        let [x, y, z, ..] = v.as_array()? else {
+            return None;
+        };
+        let xyz = Vec3::new(kv_f32(x)?, kv_f32(y)?, kv_f32(z)?);
+        xyz.is_finite().then_some(xyz)
+    }
+
+    fn names(values: &[KvValue]) -> Option<HashMap<&str, usize>> {
+        let mut map = HashMap::with_capacity(values.len());
+        for (i, item) in values.iter().enumerate() {
+            let name = item.as_string()?;
+            if name.is_empty() || map.insert(name, i).is_some() {
+                return None;
+            }
+        }
+        Some(map)
+    }
+
+    pub(super) fn load(vpk: &VpkArchive, rig: &Ag2Skeleton, source: &KvValue) -> Option<Verified> {
+        // Do not mistake the ordinary loader's missing-pose defaults for evidence.
+        let n = rig.bone_names.len();
+        let locals = array(source, "m_parentSpaceReferencePose")?;
+        if source.get("m_ID")?.as_string()? != rig.path
+            || !matches!(source.get("m_bIsPropSkeleton")?, KvValue::Bool(false))
+            || rig.bone_by_lower.len() != n
+            || array(source, "m_boneIDs")?.len() != n
+            || !array(source, "m_parentIndices")?
+                .iter()
+                .map(KvValue::as_i64)
+                .eq(rig.parent_indices.iter().map(|&p| Some(i64::from(p))))
+            || locals.len() != n
+            || !locals.iter().all(|v| {
+                v.as_array().is_some_and(|a| {
+                    a.len() == 8 && a.iter().all(|x| kv_f32(x).is_some_and(f32::is_finite))
+                })
+            })
+        {
+            return None;
+        }
+        detect(rig, |path| {
+            let bytes = vpk.extract_entry(&crate::vpk::compiled_path(path)).ok()?;
+            let resource = S2Resource::parse(bytes).ok()?;
+            let block = |name: &str| {
+                if resource.blocks.iter().filter(|b| b.name == name).count() != 1 {
+                    return None;
+                }
+                decode_kv3(resource.block_bytes(name)?).ok()
+            };
+            Some((block("PHYS")?, block("DATA")?))
+        })
+    }
+
+    fn candidates(rig: &Ag2Skeleton) -> Option<Vec<usize>> {
+        // Conservative subset: a coincident interior joint between two real
+        // offsets. Reject leaves and all-zero chains before any model I/O.
+        let mut candidates = Vec::new();
+        for (tip, &parent) in rig.parent_indices.iter().enumerate() {
+            let Ok(i) = usize::try_from(parent) else {
+                continue;
+            };
+            let Ok(p) = usize::try_from(*rig.parent_indices.get(i)?) else {
+                continue;
+            };
+            if p < i
+                && i < tip
+                && rig.reference_pose[i].pos.length() < EPS
+                && rig.reference_pose[p].pos.length() >= EPS
+                && rig.reference_pose[tip].pos.length() >= EPS
+            {
+                candidates.push(i);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        Some(candidates)
+    }
+
+    struct Supports {
+        offsets: HashMap<usize, (usize, Vec3)>,
+        rods: HashMap<(usize, usize), bool>,
+    }
+
+    fn supports(fe: &KvValue, links: &[KvValue], fixed: usize, driven: usize) -> Option<Supports> {
+        let n = links.len();
+        let mut offsets = HashMap::new();
+        for entry in array(fe, "m_CtrlOffsets")? {
+            let child = index(entry.get("nCtrlChild")?)?;
+            let parent = index(entry.get("nCtrlParent")?)?;
+            if parent >= n
+                || index(links.get(child)?)? != parent
+                || offsets
+                    .insert(child, (parent, pos(entry.get("vOffset")?)?))
+                    .is_some()
+            {
+                return None;
+            }
+        }
+
+        // A minimum of zero alone allows free motion. Collapse duplicate
+        // rods but never count a shared endpoint twice or accept a conflict.
+        let mut rods = HashMap::new();
+        for rod in array(fe, "m_Rods")? {
+            let [a, b] = array(rod, "nNode")? else {
+                return None;
+            };
+            let (a, b) = (index(a)?, index(b)?);
+            let pair = (a.min(b), a.max(b));
+            if pair.1 >= n {
+                return None;
+            }
+            if pair.0 >= fixed || !(fixed..driven).contains(&pair.1) {
+                continue;
+            }
+            let weld = matches!(rod.get("flMinDist")?, KvValue::Float(0.0))
+                && matches!(rod.get("flMaxDist")?, KvValue::Float(0.0))
+                && matches!(rod.get("flRelaxationFactor")?, KvValue::Float(1.0));
+            if rods.insert(pair, weld).is_some_and(|prev| prev != weld) {
+                return None;
+            }
+        }
+
+        Some(Supports { offsets, rods })
+    }
+
+    fn welded(
+        fe: &KvValue,
+        rest: &[KvValue],
+        supports: &Supports,
+        c: usize,
+        p: usize,
+    ) -> Option<bool> {
+        let mut pairs = Vec::with_capacity(2);
+        for (&(u, v), &weld) in &supports.rods {
+            if !weld {
+                continue;
+            }
+            let &(cv, y) = supports.offsets.get(&v)?;
+            if cv != c {
+                continue;
+            }
+            if pairs.len() == 2 {
+                return None;
+            }
+            let &(pu, x) = supports.offsets.get(&u)?;
+            if pu != p || x.distance(y) >= EPS || pos(&rest[u])?.distance(pos(&rest[v])?) >= EPS {
+                return None;
+            }
+            pairs.push((u, v, x));
+        }
+        let &[(u, v, x), (s, t, y)] = pairs.as_slice() else {
+            return Some(false);
+        };
+        if u == s || v == t || x.length() < EPS || y.length() < EPS || (x + y).length() >= EPS {
+            return Some(false);
+        }
+        // The modeled support points, not just their control offsets, must
+        // straddle the intended socket center on both sides of the weld.
+        for (a, b, center) in [(u, s, p), (v, t, c)] {
+            let a = pos(&rest[a])?;
+            let b = pos(&rest[b])?;
+            let center = pos(&rest[center])?;
+            if a.distance(b) < EPS || (a * 0.5 + b * 0.5).distance(center) >= EPS {
+                return Some(false);
+            }
+        }
+        // The driven node's basis and inverse offset must use these very
+        // supports, not an unrelated weld elsewhere in the same model.
+        let unique = |list, key| {
+            let mut items = array(fe, list)?
+                .iter()
+                .filter(|row| row.get(key).and_then(index) == Some(c));
+            let item = items.next()?;
+            items.next().is_none().then_some(item)
+        };
+        let basis = unique("m_NodeBases", "nNode")?;
+        let a = index(basis.get("nNodeX1")?)?;
+        let b = index(basis.get("nNodeY1")?)?;
+        let reverse = unique("m_ReverseOffsets", "nBoneCtrl")?;
+        let r = index(reverse.get("nTargetNode")?)?;
+        Some(
+            a != b
+                && [a, b].contains(&v)
+                && [a, b].contains(&t)
+                && [v, t].contains(&r)
+                && pos(reverse.get("vOffset")?)?.distance(supports.offsets.get(&r)?.1) < EPS,
+        )
+    }
+
+    fn detect(
+        rig: &Ag2Skeleton,
+        fetch: impl FnOnce(&str) -> Option<(KvValue, KvValue)>,
+    ) -> Option<Verified> {
+        let candidates = candidates(rig)?;
+        // Same stem is only a lookup hint. Require an explicit, unambiguous
+        // reverse link to this rig and its default animation graph.
+        let stem = rig.path.strip_prefix("models/")?.strip_suffix(".vnmskel")?;
+        if stem
+            .split('/')
+            .any(|s| matches!(s, "" | "." | "..") || s.contains(':'))
+        {
+            return None;
+        }
+        let path = format!("models/{stem}.vmdl");
+        let (phys, data) = fetch(&path)?;
+        let [skel] = array(&data, "m_vecNmSkeletonRefs")? else {
+            return None;
+        };
+        if data.get("m_name")?.as_string()? != path || skel.as_string()? != rig.path {
+            return None;
+        }
+        let mut graph = None;
+        for entry in array(&data, "m_animGraph2Refs")? {
+            if entry.get("m_sIdentifier")?.as_string()?.is_empty()
+                && graph.replace(entry.get("m_hGraph")?.as_string()?).is_some()
+            {
+                return None;
+            }
+        }
+        let graph = graph.filter(|s| s.ends_with(".vnmgraph"))?;
+        let model = data.get("m_modelSkeleton")?;
+        let bones = names(array(model, "m_boneName")?)?;
+        let parents = array(model, "m_nParent")?;
+        let bind = array(model, "m_bonePosParent")?;
+        if bones.len() != parents.len() || bones.len() != bind.len() {
+            return None;
+        }
+
+        let fe = phys.get("m_pFeModel")?;
+        let controls = names(array(fe, "m_CtrlName")?)?;
+        let n = controls.len();
+        let fixed = index(fe.get("m_nStaticNodes")?)?;
+        let driven = index(fe.get("m_nFirstPositionDrivenNode")?)?;
+        let rest = array(fe, "m_InitPose")?;
+        let links = array(fe, "m_SkelParents")?;
+        if n != index(fe.get("m_nNodeCount")?)?
+            || n != rest.len()
+            || n != links.len()
+            || fixed >= driven
+            || driven >= n
+        {
+            return None;
+        }
+        let supports = supports(fe, links, fixed, driven)?;
+        let mut pinned = Vec::new();
+        for i in candidates {
+            let child = rig.bone_names[i].as_str();
+            let parent = rig.bone_names[rig.parent_indices[i] as usize].as_str();
+            let (Some(&c), Some(&p), Some(&b), Some(&bp)) = (
+                controls.get(child),
+                controls.get(parent),
+                bones.get(child),
+                bones.get(parent),
+            ) else {
+                continue;
+            };
+            if c < driven
+                || p >= fixed
+                || index(&parents[b])? != bp
+                || pos(&bind[b])?.length() >= EPS
+                || index(&links[c])? != p
+                || pos(&rest[c])?.distance(pos(&rest[p])?) >= EPS
+                || !array(fe, "m_LockToGoal")?
+                    .iter()
+                    .any(|node| index(node) == Some(p))
+            {
+                continue;
+            }
+
+            if welded(fe, rest, &supports, c, p)? {
+                pinned.push(i);
+            }
+        }
+        (!pinned.is_empty()).then(|| Verified {
+            graph: graph.to_owned(),
+            bones: pinned,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::{Value, json};
+
+        fn kv(v: &Value) -> KvValue {
+            match v {
+                Value::Object(m) => {
+                    KvValue::Object(m.iter().map(|(k, v)| (k.clone(), kv(v))).collect())
+                }
+                Value::Array(a) => KvValue::Array(a.iter().map(kv).collect()),
+                Value::String(s) => KvValue::String(s.clone()),
+                Value::Number(x) if x.is_i64() => KvValue::Int(x.as_i64().unwrap()),
+                Value::Number(x) => KvValue::Float(x.as_f64().unwrap()),
+                _ => panic!("unexpected fixture value"),
+            }
+        }
+
+        #[test]
+        fn socket_requires_model_links_and_two_independent_opposite_welds() {
+            let mut rig = Ag2Skeleton {
+                path: "models/test.vnmskel".into(),
+                bone_names: ["root", "base", "socket", "tip"].map(String::from).to_vec(),
+                parent_indices: vec![-1, 0, 1, 2],
+                reference_pose: [Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::Y]
+                    .map(|pos| SourceTransform {
+                        pos,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                masks: vec![],
+                bone_by_lower: Default::default(),
+            };
+            let fixture = json!({
+                "model":{
+                    "m_name":"models/test.vmdl", "m_vecNmSkeletonRefs":["models/test.vnmskel"],
+                    "m_animGraph2Refs":[{"m_sIdentifier":"","m_hGraph":"main.vnmgraph"}],
+                    "m_modelSkeleton":{"m_boneName":["base","socket"], "m_nParent":[-1,0],
+                                       "m_bonePosParent":[[1,0,0],[0,0,0]]}
+                },
+                "fe":{
+                    "m_CtrlName":["a","b","base","c","d","socket"], "m_nNodeCount":6,
+                    "m_nStaticNodes":3, "m_nFirstPositionDrivenNode":5, "m_LockToGoal":[2],
+                    "m_SkelParents":[2,2,-1,5,5,2],
+                    "m_InitPose":[[1,1,0],[1,-1,0],[1,0,0],[1,1,0],[1,-1,0],[1,0,0]],
+                    "m_NodeBases":[{"nNode":5,"nNodeX1":3,"nNodeY1":4}],
+                    "m_ReverseOffsets":[{"nBoneCtrl":5,"nTargetNode":3,"vOffset":[0,1,0]}],
+                    "m_CtrlOffsets":[
+                        {"nCtrlChild":0,"nCtrlParent":2,"vOffset":[0,1,0]},
+                        {"nCtrlChild":1,"nCtrlParent":2,"vOffset":[0,-1,0]},
+                        {"nCtrlChild":3,"nCtrlParent":5,"vOffset":[0,1,0]},
+                        {"nCtrlChild":4,"nCtrlParent":5,"vOffset":[0,-1,0]}
+                    ],
+                    "m_Rods":[
+                        {"nNode":[0,3],"flMinDist":0.0,"flMaxDist":0.0,"flRelaxationFactor":1.0},
+                        {"nNode":[3,0],"flMinDist":0.0,"flMaxDist":0.0,"flRelaxationFactor":1.0},
+                        {"nNode":[1,4],"flMinDist":0.0,"flMaxDist":0.0,"flRelaxationFactor":1.0}
+                    ]
+                }
+            });
+            let check = |f: &Value| {
+                detect(&rig, |path| {
+                    assert_eq!(path, "models/test.vmdl");
+                    Some((kv(&json!({"m_pFeModel": f["fe"]})), kv(&f["model"])))
+                })
+            };
+            let pins = check(&fixture).unwrap();
+            assert_eq!(pins.graph, "main.vnmgraph");
+            assert_eq!(pins.bones, [2]);
+            for (field, value) in [
+                ("/model/m_name", json!("models/other.vmdl")),
+                (
+                    "/model/m_vecNmSkeletonRefs",
+                    json!(["models/other.vnmskel"]),
+                ),
+                (
+                    "/model/m_vecNmSkeletonRefs",
+                    json!(["models/test.vnmskel", "models/other.vnmskel"]),
+                ),
+                (
+                    "/model/m_animGraph2Refs",
+                    json!([{"m_sIdentifier":"","m_hGraph":"a.vnmgraph"},{"m_sIdentifier":"","m_hGraph":"b.vnmgraph"}]),
+                ),
+                ("/model/m_modelSkeleton/m_nParent/1", json!(1)),
+                ("/fe/m_LockToGoal", json!([])),
+                ("/fe/m_NodeBases", json!([])),
+                ("/fe/m_SkelParents/5", json!(0)),
+                ("/fe/m_CtrlName/1", json!("base")),
+                ("/fe/m_Rods/2/nNode", json!([0, 3])),
+                ("/fe/m_Rods/2/flMaxDist", json!(3.0)),
+                ("/fe/m_Rods/0/flMaxDist", json!(3.0)),
+                ("/fe/m_Rods/2/flRelaxationFactor", json!(0.9)),
+                ("/fe/m_CtrlOffsets/1/nCtrlParent", json!(1)),
+                ("/fe/m_InitPose/4", json!([0, 0, 1])),
+                ("/fe/m_ReverseOffsets/0/nTargetNode", json!(1)),
+            ] {
+                let mut bad = fixture.clone();
+                *bad.pointer_mut(field).unwrap() = value;
+                assert!(check(&bad).is_none(), "{field}");
+            }
+            let mut same_side = fixture.clone();
+            for j in [1usize, 3] {
+                same_side["fe"]["m_CtrlOffsets"][j]["vOffset"] = json!([0, 1, 0]);
+            }
+            assert!(check(&same_side).is_none());
+
+            let mut collapsed = fixture.clone();
+            collapsed["fe"]["m_InitPose"]
+                .as_array_mut()
+                .unwrap()
+                .fill(json!([1, 0, 0]));
+            assert!(
+                check(&collapsed).is_none(),
+                "coincident support rest positions"
+            );
+
+            // Each pair still coincides across its rod to within EPS, but
+            // just one side of the weld is no longer centered on its control.
+            for (fixed_x, driven_x) in [(1.0015, 1.00075), (1.00075, 1.0015)] {
+                let mut off_center = fixture.clone();
+                off_center["fe"]["m_InitPose"] = json!([
+                    [fixed_x, 1, 0],
+                    [fixed_x, -1, 0],
+                    [1, 0, 0],
+                    [driven_x, 1, 0],
+                    [driven_x, -1, 0],
+                    [1, 0, 0],
+                ]);
+                assert!(check(&off_center).is_none(), "off-center support midpoint");
+            }
+
+            for (i, pos) in [(1, Vec3::ZERO), (2, Vec3::Y), (3, Vec3::ZERO)] {
+                let old = std::mem::replace(&mut rig.reference_pose[i].pos, pos);
+                assert!(detect(&rig, |_| panic!("no model read")).is_none());
+                rig.reference_pose[i].pos = old;
+            }
+        }
     }
 }
 
