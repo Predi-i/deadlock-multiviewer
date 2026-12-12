@@ -280,12 +280,27 @@ fn evaluate_bone_mask(ops: &[BoneMaskOp], skeleton: &Ag2Skeleton) -> Option<Vec<
     results.pop()
 }
 
+// A replay/resource mismatch can pair a pose with a delta in an ordinary
+// blend. The delta's neutral scale is zero, so interpolation shrinks every
+// link in the chain. Keep the sole absolute pose even at masked endpoints:
+// this is a fallback, not a reconstruction of the missing native animation.
+fn mixed_blend_fallback(a: &Ag2Pose, b: &Ag2Pose) -> Option<Ag2Pose> {
+    match (a.additive, b.additive) {
+        (false, true) => Some(a.clone()),
+        (true, false) => Some(b.clone()),
+        _ => None,
+    }
+}
+
 fn eval_local_blend(
     a: &Ag2Pose,
     b: &Ag2Pose,
     weight: f32,
     mask: Option<&[f32]>,
 ) -> Ag2Pose {
+    if let Some(pose) = mixed_blend_fallback(a, b) {
+        return pose;
+    }
     let n = a.transforms.len();
     let mut out = Vec::with_capacity(n);
     match mask {
@@ -309,7 +324,7 @@ fn eval_local_blend(
     }
     Ag2Pose {
         transforms: out,
-        additive: a.additive && b.additive,
+        additive: a.additive,
     }
 }
 
@@ -320,7 +335,9 @@ fn eval_additive_blend(
     mask: Option<&[f32]>,
 ) -> Ag2Pose {
     let n = base.transforms.len();
-    if mask.is_none() && weight <= 1e-5 {
+    // An absolute sample or reference fallback is not a delta. Adding its unit
+    // scale at every joint would double model-space scale at each level.
+    if !add.additive || (mask.is_none() && weight <= 1e-5) {
         return base.clone();
     }
     let mut out = Vec::with_capacity(n);
@@ -359,6 +376,9 @@ fn eval_model_space_blend(
     mask: Option<&[f32]>,
     skeleton: &Ag2Skeleton,
 ) -> Ag2Pose {
+    if let Some(pose) = mixed_blend_fallback(a, b) {
+        return pose;
+    }
     let n = a.transforms.len();
     let mut ms_a = Vec::with_capacity(n);
     let mut ms_b = Vec::with_capacity(n);
@@ -391,7 +411,7 @@ fn eval_model_space_blend(
     }
     Ag2Pose {
         transforms: local,
-        additive: false,
+        additive: a.additive,
     }
 }
 
@@ -834,6 +854,114 @@ mod tests {
             assert_eq!(bits(a), bits(b), "bone {i}, time {time}, additive {}", clip.additive);
         }
         (before, after)
+    }
+
+    #[test]
+    fn additive_blend_rejects_absolute_samples_and_blends() {
+        let (mut clip, mut skeleton) = fixture();
+        // 115804130, tick 3740: one or two absolute operands on the delta input.
+        for i in 1..16 {
+            skeleton.parent_indices[i] = i as i32 - 1;
+        }
+        let mut track = *clip.track_settings.last().unwrap();
+        track.scale.start = 1.0;
+        clip.track_settings = vec![track; skeleton.bone_names.len()];
+        let base = Ag2Pose::from_reference(&skeleton);
+        let sample = sample_clip(&clip, 0.0, &skeleton);
+        let blend = eval_local_blend(&base, &sample, 0.5, None);
+        assert_eq!(blend.transforms[0].pos, Vec3::new(-2.0, -2.5, -2.5));
+        assert!(!sample.additive && !blend.additive);
+
+        let once = eval_additive_blend(&base, &sample, 1.0, None);
+        let twice = eval_additive_blend(&once, &blend, 1.0, None);
+        let mut model = Vec::new();
+        for pose in [&once, &twice] {
+            pose.to_model_space(&skeleton, &mut model);
+            assert_eq!(model[15].scale, 1.0);
+            assert_eq!(model[15].pos, Vec3::X * 16.0);
+            for (bone, expected) in pose.transforms.iter().zip(&base.transforms) {
+                assert_eq!(bone.pos, expected.pos);
+                assert_eq!(bone.rot, expected.rot);
+                assert_eq!(bone.scale, expected.scale);
+            }
+        }
+
+        // The same numeric scale is a legitimate +1 when the clip is additive.
+        clip.additive = true;
+        let delta = sample_clip(&clip, 0.0, &skeleton);
+        let mut mask = vec![0.0; skeleton.bone_names.len()];
+        mask[0] = 0.5;
+        let valid = eval_additive_blend(&base, &delta, 1.0, Some(&mask));
+        assert_eq!(valid.transforms[0].scale, 1.5);
+        assert_eq!(valid.transforms[0].pos, Vec3::new(-1.5, -2.5, -2.5));
+        assert!(valid.transforms[0].rot.dot(Quat::from_rotation_x(0.15)).abs() > 0.99999);
+        assert_eq!(valid.transforms[1].scale, 1.0);
+    }
+
+    fn check_blend_domains(
+        blend: impl Fn(&Ag2Pose, &Ag2Pose, f32, Option<&[f32]>, &Ag2Skeleton) -> Ag2Pose,
+    ) {
+        let skeleton = Ag2Skeleton {
+            path: String::new(),
+            bone_names: vec![String::new(); 3],
+            parent_indices: vec![-1, 0, 1],
+            reference_pose: vec![SourceTransform {
+                pos: Vec3::X,
+                ..Default::default()
+            }; 3],
+            masks: vec![],
+            bone_by_lower: Default::default(),
+        };
+        let mut base = Ag2Pose::from_reference(&skeleton);
+        base.transforms[2].rot = Quat::from_rotation_y(0.3);
+        let zero = Ag2Pose::zero_additive(3);
+        let mut delta = zero.clone();
+        delta.transforms[0].pos = Vec3::Y * 4.0;
+        delta.transforms[0].rot = Quat::from_rotation_x(0.8);
+        let weights = [0.5, 1.0, 0.0];
+
+        // 115804130, tick 3842: 254/255 of a zero-scale delta collapsed the chain.
+        let mut model = Vec::new();
+        for (a, b) in [(&base, &delta), (&delta, &base)] {
+            for mask in [None, Some(weights.as_slice())] {
+                for weight in [254.0 / 255.0, 0.0, 1.0] {
+                    let pose = blend(a, b, weight, mask, &skeleton);
+                    assert!(!pose.additive);
+                    pose.to_model_space(&skeleton, &mut model);
+                    assert_eq!(model[2].scale, 1.0);
+                    assert_eq!(model[2].pos, Vec3::X * 3.0);
+                    assert_eq!(pose.transforms[2].rot, base.transforms[2].rot);
+                }
+            }
+        }
+
+        // Two deltas must still compose with an absolute pose via AdditiveBlend.
+        let aim = blend(&zero, &delta, 0.5, None, &skeleton);
+        assert!(aim.additive);
+        assert_eq!(aim.transforms[0].scale, 0.0);
+        let applied = eval_additive_blend(&base, &aim, 1.0, Some(&weights));
+        assert!(!applied.additive);
+        assert_eq!(applied.transforms[0].scale, 1.0);
+        assert_eq!(applied.transforms[0].pos, Vec3::X + Vec3::Y);
+        assert!(applied.transforms[0].rot.dot(Quat::from_rotation_x(0.2)).abs() > 0.99999);
+
+        // Identical numbers tagged absolute are authored scales, not deltas.
+        delta.additive = false;
+        let scaled = blend(&base, &delta, 1.0, Some(&weights), &skeleton);
+        assert!(!scaled.additive);
+        assert_eq!(scaled.transforms[0].scale, 0.5);
+        assert_eq!(scaled.transforms[1].scale, 0.0);
+        assert_eq!(scaled.transforms[2].scale, 1.0);
+    }
+
+    #[test]
+    fn local_blend_preserves_pose_domains() {
+        check_blend_domains(|a, b, weight, mask, _| eval_local_blend(a, b, weight, mask));
+    }
+
+    #[test]
+    fn overlay_and_model_space_blends_preserve_pose_domains() {
+        check_blend_domains(eval_model_space_blend);
     }
 
     #[test]
