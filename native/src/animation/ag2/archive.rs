@@ -554,31 +554,39 @@ fn parse_track_setting(entry: &KvValue) -> Result<TrackSetting> {
     })
 }
 
-/// Esoterica / Source 2 hierarchical bone mask expansion from sparse authored weights.
+/// Expand sparse authored weights along the skeleton hierarchy.
 ///
-/// Pass 1 linearly interpolates along every chain between two authored bones.
-/// Pass 2 propagates each bone's resolved weight top-down to unauthored descendants.
+/// Where gradients overlap, the viewer prefers the nearest authored descendant,
+/// breaking ties by lower bone index. This is a deterministic fallback, not a
+/// verified native conflict rule.
 pub(super) fn resolve_bone_mask(parents: &[i32], authored: &HashMap<usize, f32>) -> Vec<f32> {
     let count = parents.len();
     if authored.is_empty() {
         return vec![1.0; count];
     }
-    let mut result: Vec<Option<f32>> = (0..count).map(|i| authored.get(&i).copied()).collect();
+    let mut result = vec![0.0; count];
+    let mut distance = vec![usize::MAX; count];
+    let mut chain = Vec::new();
 
-    // Pass 1: linear gradients between every authored bone and its nearest authored ancestor.
-    for (&bone, &to) in authored {
-        if bone >= count {
+    // Pass 1: interpolate each authored bone to its nearest authored ancestor.
+    // Visit in index order so a strictly shorter path is required to replace a winner.
+    for (bone, &parent) in parents.iter().enumerate() {
+        let Some(&to) = authored.get(&bone) else {
             continue;
-        }
-        let mut chain = Vec::new();
-        let mut cur = parents[bone];
+        };
+        result[bone] = to;
+        distance[bone] = 0;
+        chain.clear();
+        let mut cur = parent;
         while cur >= 0 {
             let ci = cur as usize;
             if let Some(&from) = authored.get(&ci) {
                 let steps = (chain.len() + 1) as f32;
                 for (step, &idx) in chain.iter().enumerate() {
-                    if !authored.contains_key(&idx) {
-                        result[idx] = Some(to + (from - to) * (step + 1) as f32 / steps);
+                    let hops = step + 1;
+                    if hops < distance[idx] {
+                        distance[idx] = hops;
+                        result[idx] = to + (from - to) * hops as f32 / steps;
                     }
                 }
                 break;
@@ -588,20 +596,57 @@ pub(super) fn resolve_bone_mask(parents: &[i32], authored: &HashMap<usize, f32>)
         }
     }
 
-    // Pass 2: top-down inheritance for all unauthored descendants (and 0.0 above the first authored bone).
-    for bone in 0..count {
-        if result[bone].is_none() {
-            let p = parents[bone];
-            let inherited = if p >= 0 && (p as usize) < bone {
-                result[p as usize].unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            result[bone] = Some(inherited);
+    // Pass 2: unresolved bones inherit top-down, defaulting to zero above authored bones.
+    for (bone, &parent) in parents.iter().enumerate() {
+        if distance[bone] == usize::MAX && parent >= 0 && (parent as usize) < bone {
+            result[bone] = result[parent as usize];
         }
     }
 
-    result.into_iter().map(|w| w.unwrap_or(0.0)).collect()
+    result
+}
+
+#[cfg(test)]
+mod bone_mask_tests {
+    use super::{HashMap, resolve_bone_mask};
+
+    #[test]
+    fn nearest_authored_descendant_wins_only_on_the_shared_path() {
+        let mut authored = HashMap::from([(0, 0.0), (3, 0.0), (4, 0.0)]);
+        // Make the old last-writer rule choose the longer path for every hash seed.
+        // Swap roles next to exercise both index orders without moving any keys.
+        let mut leaves = authored.keys().copied().filter(|&bone| bone != 0);
+        let first = leaves.next().unwrap();
+        let last = leaves.next().unwrap();
+        for (near, far) in [(first, last), (last, first)] {
+            let mut parents = [-1, 0, 1, 1, 1];
+            parents[far] = 2;
+            *authored.get_mut(&near).unwrap() = 0.0;
+            *authored.get_mut(&far).unwrap() = 1.0;
+
+            let weights = resolve_bone_mask(&parents, &authored);
+            assert_eq!(weights[0], 0.0);
+            assert_eq!(weights[1], 0.0);
+            assert!((weights[2] - 2.0 / 3.0).abs() < 1e-6);
+            assert_eq!(weights[near], 0.0);
+            assert_eq!(weights[far], 1.0);
+        }
+    }
+
+    #[test]
+    fn ties_favor_lower_index_without_changing_independent_branches() {
+        // Leaves 2 and 3 compete at 1. The 0 -> 4 -> 5 gradient is independent.
+        // Unauthored leaves 6 and 7 inherit from 1 and 5 respectively.
+        let parents = [-1, 0, 1, 1, 0, 4, 1, 5];
+        for (low, high) in [(0.25, 1.0), (1.0, 0.25)] {
+            let authored = HashMap::from([(0, 0.5), (2, low), (3, high), (5, 0.0)]);
+            let mid = (0.5 + low) * 0.5;
+            assert_eq!(
+                resolve_bone_mask(&parents, &authored),
+                [0.5, mid, low, high, 0.25, 0.0, mid, 0.0]
+            );
+        }
+    }
 }
 
 #[inline]
