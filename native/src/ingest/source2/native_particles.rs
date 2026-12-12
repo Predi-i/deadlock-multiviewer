@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use bevy::math::{Quat, Vec3};
 use haste::valveprotos::common::{CMsgQuaternion, CMsgVector};
 
 use super::{entities::entity_index, particles::ParticleMessage};
@@ -9,6 +10,7 @@ use crate::{
     source2_resource::resource_id,
 };
 
+const POINT_FOLLOW_ATTACH: i32 = 5;
 const WORLD_ORIGIN_ATTACH: i32 = 8;
 /// Keep released one-shot particle effects alive in snapshots for up to 1.5 seconds (96 ticks).
 const RELEASED_TTL_TICKS: i32 = 96;
@@ -38,9 +40,49 @@ enum CpSource {
         handle: u32,
         bind_fallback: Option<[f32; 3]>,
         last_pos: Option<[f32; 3]>,
-        attachment_offset: Option<[f32; 3]>,
+        point_follow_attachment: Option<i32>,
+        attachment_offset: Option<AttachmentOffset>,
         explicit_offset: [f32; 3],
     },
+}
+
+#[derive(Clone, Copy)]
+enum AttachmentOffset {
+    World(Vec3),
+    ActorRelative { local: Vec3, last_world: Vec3 },
+}
+
+impl AttachmentOffset {
+    fn new(world: Vec3, point_follow: bool, rotation: Option<[f32; 4]>) -> Self {
+        if point_follow && let Some(q) = source_rotation(rotation) {
+            // Recover an actor-relative offset from the world sample. This follows the
+            // actor's rotation, but cannot recover an independently animated bone.
+            Self::ActorRelative {
+                local: q.inverse() * world,
+                last_world: world,
+            }
+        } else {
+            Self::World(world)
+        }
+    }
+
+    fn world_offset(&mut self, rotation: Option<[f32; 4]>) -> Vec3 {
+        match self {
+            Self::World(offset) => *offset,
+            Self::ActorRelative { local, last_world } => {
+                if let Some(q) = source_rotation(rotation) {
+                    *last_world = q * *local;
+                }
+                *last_world
+            }
+        }
+    }
+}
+
+fn source_rotation(rotation: Option<[f32; 4]>) -> Option<Quat> {
+    let q = Quat::from_array(rotation?);
+    let len_sq = q.length_squared();
+    (len_sq.is_finite() && len_sq > 1e-8).then(|| q.normalize())
 }
 
 #[derive(Clone, Copy)]
@@ -116,27 +158,28 @@ impl TrackedInstance {
                     handle,
                     bind_fallback,
                     last_pos,
+                    point_follow_attachment,
                     attachment_offset,
                     explicit_offset,
                 } => {
                     if let Some((ent_pos, rot)) = resolve(*handle) {
                         if let Some(fb) = bind_fallback.take() {
-                            let off = [
-                                fb[0] - ent_pos[0],
-                                fb[1] - ent_pos[1],
-                                fb[2] - ent_pos[2],
-                            ];
-                            let dist_sq = off[0] * off[0] + off[1] * off[1] + off[2] * off[2];
-                            if dist_sq < 128.0 * 128.0 {
-                                *attachment_offset = Some(off);
+                            let offset = Vec3::from_array(fb) - Vec3::from_array(ent_pos);
+                            if offset.length_squared() < 128.0 * 128.0 {
+                                *attachment_offset = Some(AttachmentOffset::new(
+                                    offset,
+                                    point_follow_attachment.is_some(),
+                                    rot,
+                                ));
                             }
                         }
-                        let off = attachment_offset.unwrap_or([0.0; 3]);
-                        let resolved = [
-                            ent_pos[0] + off[0] + explicit_offset[0],
-                            ent_pos[1] + off[1] + explicit_offset[1],
-                            ent_pos[2] + off[2] + explicit_offset[2],
-                        ];
+                        let offset = attachment_offset
+                            .as_mut()
+                            .map_or(Vec3::ZERO, |offset| offset.world_offset(rot));
+                        let resolved = (Vec3::from_array(ent_pos)
+                            + offset
+                            + Vec3::from_array(*explicit_offset))
+                        .to_array();
                         *last_pos = Some(resolved);
                         (resolved, rot)
                     } else if let Some(lp) = *last_pos {
@@ -292,6 +335,7 @@ impl NativeParticleTracker {
                                 handle,
                                 bind_fallback: None,
                                 last_pos: None,
+                                point_follow_attachment: None,
                                 attachment_offset: None,
                                 explicit_offset: [0.0; 3],
                             },
@@ -360,6 +404,9 @@ impl NativeParticleTracker {
                                     handle,
                                     bind_fallback: fallback,
                                     last_pos: fallback,
+                                    point_follow_attachment: bind.attachment.filter(|&index| {
+                                        bind.attach_type == Some(POINT_FOLLOW_ATTACH) && index > 0
+                                    }),
                                     attachment_offset: None,
                                     explicit_offset,
                                 },
@@ -562,6 +609,7 @@ mod tests {
                     fallback: Some(vec3(100.0, 200.0, 70.0)),
                     offset_position: None,
                     attach_type: None,
+                    attachment: None,
                 }),
                 ..Default::default()
             },
@@ -592,6 +640,130 @@ mod tests {
         let s3 = tracker.snapshot(3, |_| None);
         assert_eq!(s3.len(), 1);
         assert_eq!(s3[0].points[0].position, [120.0, 200.0, 70.0]);
+    }
+
+    #[test]
+    fn point_follow_wire_fixture_tracks_actor_rotation_with_a_fallback_sample() {
+        use haste::valveprotos::common::{
+            CUserMsgParticleManager, c_user_msg_particle_manager::UpdateParticleEnt,
+        };
+        use prost::Message as _;
+
+        // Bundled SourceTV fragment: UPDATE_ENT on tick 111952 for index 82523.
+        // Capture supplies the fallback; the later actor poses here are synthetic.
+        let tick = 111952;
+        let index = 82523;
+        let handle = 4145243;
+        let fallback = [-5612.96875, -4801.84375, 384.03125];
+        let wire = CUserMsgParticleManager {
+            r#type: 5,
+            index,
+            update_particle_ent: Some(UpdateParticleEnt {
+                control_point: Some(0),
+                entity_handle: Some(handle),
+                attach_type: Some(POINT_FOLLOW_ATTACH),
+                attachment: Some(3),
+                fallback_position: Some(vec3(fallback[0], fallback[1], fallback[2])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bind = ParticleMessage::decode(wire.encode_to_vec().as_slice()).expect("UPDATE_ENT");
+        assert_eq!(bind.bind.as_ref().unwrap().attachment, Some(3));
+
+        let mut tracker = NativeParticleTracker::default();
+        tracker.apply(
+            tick,
+            &ParticleMessage {
+                kind: 0,
+                index: Some(index),
+                create: Some(Create {
+                    resource: 0xb27aa51a475f6ce3,
+                    owner: Some(handle),
+                    attach_type: Some(1),
+                }),
+                ..Default::default()
+            },
+        );
+        tracker.apply(tick, &bind);
+        tracker.apply(
+            tick,
+            &ParticleMessage {
+                kind: 9,
+                index: Some(index),
+                ..Default::default()
+            },
+        );
+
+        let no_pose = tracker.snapshot(tick, |_| None);
+        assert_eq!(no_pose[0].points[0].position, fallback);
+        let origin = [fallback[0] - 16.0, fallback[1], fallback[2] - 8.0];
+        let first = tracker.snapshot(tick, |_| Some((origin, Some(Quat::IDENTITY.to_array()))));
+        assert_eq!(first[0].points[0].position, fallback);
+
+        let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+        let moved = tracker.snapshot(tick + 1, |_| Some(([100.0, 200.0, 30.0], Some(turn))));
+        let expected = Vec3::new(100.0, 216.0, 38.0);
+        let sample = Vec3::from_array(moved[0].points[0].position);
+        assert!(sample.distance(expected) < 1e-4);
+        assert!(moved[0].released);
+
+        let invalid = Some([f32::NAN, 0.0, 0.0, 1.0]);
+        let moved = tracker.snapshot(tick + 2, |_| Some(([110.0, 200.0, 30.0], invalid)));
+        let sample = Vec3::from_array(moved[0].points[0].position);
+        assert!(sample.distance(expected + Vec3::new(10.0, 0.0, 0.0)) < 1e-4);
+        let lost = tracker.snapshot(tick + 3, |_| None);
+        assert_eq!(lost[0].points[0].position, moved[0].points[0].position);
+    }
+
+    #[test]
+    fn other_bind_modes_and_unresolved_rotations_keep_the_world_offset() {
+        let cases = [
+            (Some(POINT_FOLLOW_ATTACH), None, Some(Quat::IDENTITY.to_array())),
+            (Some(POINT_FOLLOW_ATTACH), Some(0), Some(Quat::IDENTITY.to_array())),
+            (Some(POINT_FOLLOW_ATTACH), Some(-1), Some(Quat::IDENTITY.to_array())),
+            (Some(4), Some(3), Some(Quat::IDENTITY.to_array())),
+            (Some(POINT_FOLLOW_ATTACH), Some(3), None),
+            (Some(POINT_FOLLOW_ATTACH), Some(3), Some([0.0; 4])),
+        ];
+        for (attach_type, attachment, rotation) in cases {
+            let resource = resource_id("particles/generic/spirit_xp_earned.vpcf");
+            let mut tracker = NativeParticleTracker::default();
+            tracker.apply(
+                1,
+                &ParticleMessage {
+                    kind: 0,
+                    index: Some(1),
+                    create: Some(Create {
+                        resource,
+                        owner: Some(10),
+                        attach_type: Some(1),
+                    }),
+                    ..Default::default()
+                },
+            );
+            tracker.apply(
+                1,
+                &ParticleMessage {
+                    kind: 5,
+                    index: Some(1),
+                    bind: Some(Bind {
+                        point: 0,
+                        handle: Some(10),
+                        attach_type,
+                        attachment,
+                        fallback: Some(vec3(16.0, 0.0, 8.0)),
+                        offset_position: Some(vec3(3.0, 0.0, 0.0)),
+                    }),
+                    ..Default::default()
+                },
+            );
+            let first = tracker.snapshot(1, |_| Some(([0.0; 3], rotation)));
+            assert_eq!(first[0].points[0].position, [19.0, 0.0, 8.0]);
+            let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+            let moved = tracker.snapshot(2, |_| Some(([100.0, 200.0, 30.0], Some(turn))));
+            assert_eq!(moved[0].points[0].position, [119.0, 200.0, 38.0]);
+        }
     }
 
     #[test]

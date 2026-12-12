@@ -97,6 +97,8 @@ pub(super) struct Bind {
     pub(super) handle: Option<u32>,
     #[prost(int32, optional, tag = "3")]
     pub(super) attach_type: Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    pub(super) attachment: Option<i32>,
     #[prost(message, optional, tag = "5")]
     pub(super) fallback: Option<CMsgVector>,
     #[prost(message, optional, tag = "7")]
