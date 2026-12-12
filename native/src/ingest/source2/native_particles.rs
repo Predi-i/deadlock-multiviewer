@@ -10,6 +10,7 @@ use crate::{
     source2_resource::resource_id,
 };
 
+const CUSTOM_ORIGIN_FOLLOW_ATTACH: i32 = 3;
 const POINT_FOLLOW_ATTACH: i32 = 5;
 const WORLD_ORIGIN_ATTACH: i32 = 8;
 /// Keep released one-shot particle effects alive in snapshots for up to 1.5 seconds (96 ticks).
@@ -34,10 +35,19 @@ fn is_custom_rendered(resource: u64) -> bool {
 }
 
 #[derive(Clone, Copy)]
+struct CustomOriginFollow {
+    awaiting_spawn_transform: bool,
+    resolved_owner: bool,
+}
+
+type EntityPose = ([f32; 3], Option<[f32; 4]>);
+
+#[derive(Clone, Copy)]
 enum CpSource {
     World([f32; 3]),
     Entity {
         handle: u32,
+        custom_origin_follow: Option<CustomOriginFollow>,
         bind_fallback: Option<[f32; 3]>,
         // World-space attachment or fallback before the mutable explicit offset.
         last_anchor: Option<[f32; 3]>,
@@ -153,9 +163,25 @@ impl TrackedInstance {
         false
     }
 
+    fn point_is_frozen(&self, point: i32) -> bool {
+        self.stop_tick.is_some()
+            && point == 0
+            && self.points.get(&0).is_some_and(|cp| {
+                matches!(
+                    cp.source,
+                    CpSource::Entity {
+                        custom_origin_follow: Some(_),
+                        ..
+                    }
+                )
+            })
+    }
+
     fn snapshot(
         &mut self,
-        resolve: &mut impl FnMut(u32) -> Option<([f32; 3], Option<[f32; 4]>)>,
+        tick: i32,
+        resolve: &mut impl FnMut(u32) -> Option<EntityPose>,
+        serial_at: &mut impl FnMut(i32) -> Option<u32>,
     ) -> Option<NativeParticleInstance> {
         if self.points.is_empty() {
             return None;
@@ -166,13 +192,19 @@ impl TrackedInstance {
                 CpSource::World(p) => *p,
                 CpSource::Entity {
                     handle,
+                    custom_origin_follow,
                     bind_fallback,
                     last_anchor,
                     point_follow_attachment,
                     attachment_offset,
                     explicit_offset,
                 } => {
-                    if let Some((ent_pos, rot)) = resolve(*handle) {
+                    let follow_entity = custom_origin_follow.is_none() || self.stop_tick.is_none();
+                    let pose = follow_entity.then(|| resolve(*handle)).flatten();
+                    if let Some((ent_pos, rot)) = pose {
+                        if let Some(follow) = custom_origin_follow {
+                            follow.resolved_owner = true;
+                        }
                         let rot = source_rotation(rot);
                         if !cp.has_explicit_orientation && let Some(q) = rot {
                             cp.orientation = q.to_array();
@@ -191,6 +223,14 @@ impl TrackedInstance {
                             .as_mut()
                             .map_or(Vec3::ZERO, |offset| offset.world_offset(rot));
                         *last_anchor = Some((Vec3::from_array(ent_pos) + offset).to_array());
+                    } else if follow_entity
+                        && custom_origin_follow.is_some_and(|follow| follow.resolved_owner)
+                        && let Some(idx) = entity_index(*handle)
+                        && let Some(serial) = serial_at(idx)
+                        && serial & 0x3ff != *handle >> 14
+                    {
+                        // A replacement is definitive; a missing pose can recover.
+                        self.stop_tick = Some(tick);
                     }
                     let Some(anchor) = *last_anchor else { continue };
                     (Vec3::from_array(anchor) + Vec3::from_array(*explicit_offset)).to_array()
@@ -265,10 +305,12 @@ impl NativeParticleTracker {
                         for cp in inst.points.values_mut() {
                             if let CpSource::Entity {
                                 handle: h,
+                                custom_origin_follow,
                                 last_anchor,
                                 ..
                             } = &mut cp.source
                                 && *h == handle
+                                && (custom_origin_follow.is_none() || inst.stop_tick.is_none())
                             {
                                 *last_anchor = Some(pos);
                             }
@@ -326,6 +368,12 @@ impl NativeParticleTracker {
                         ControlPointState {
                             source: CpSource::Entity {
                                 handle,
+                                custom_origin_follow: (create.attach_type
+                                    == Some(CUSTOM_ORIGIN_FOLLOW_ATTACH))
+                                .then_some(CustomOriginFollow {
+                                    awaiting_spawn_transform: true,
+                                    resolved_owner: false,
+                                }),
                                 bind_fallback: None,
                                 last_anchor: None,
                                 point_follow_attachment: None,
@@ -357,6 +405,7 @@ impl NativeParticleTracker {
                 if let Some(inst) = self.indexed.get_mut(&index)
                     && let Some(up) = &packet.update_pos
                     && (0..64).contains(&up.point)
+                    && !inst.point_is_frozen(up.point)
                     && let Some(pos) = up.position.and_then(valid_vec)
                 {
                     let cp = inst.points.entry(up.point as u8).or_default();
@@ -368,6 +417,7 @@ impl NativeParticleTracker {
                 if let Some(inst) = self.indexed.get_mut(&index)
                     && let Some(up) = &packet.update_fallback
                     && (0..64).contains(&up.point)
+                    && !inst.point_is_frozen(up.point)
                     && let Some(pos) = up.position.and_then(valid_vec)
                 {
                     let cp = inst.points.entry(up.point as u8).or_default();
@@ -382,6 +432,7 @@ impl NativeParticleTracker {
                 if let Some(inst) = self.indexed.get_mut(&index)
                     && let Some(bind) = &packet.bind
                     && (0..64).contains(&bind.point)
+                    && !inst.point_is_frozen(bind.point)
                 {
                     let pt = bind.point as u8;
                     let fallback = bind.fallback.and_then(valid_vec);
@@ -395,6 +446,7 @@ impl NativeParticleTracker {
                             ControlPointState {
                                 source: CpSource::Entity {
                                     handle,
+                                    custom_origin_follow: None,
                                     bind_fallback: fallback,
                                     last_anchor: fallback,
                                     point_follow_attachment: bind.attachment.filter(|&index| {
@@ -428,6 +480,7 @@ impl NativeParticleTracker {
                 if let Some(inst) = self.indexed.get_mut(&index)
                     && let Some(off) = &packet.update_offset
                     && (0..64).contains(&off.point)
+                    && !inst.point_is_frozen(off.point)
                     && let Some(vec) = off.origin_offset.and_then(valid_vec)
                 {
                     if let Some(cp) = inst.points.get_mut(&(off.point as u8)) {
@@ -486,10 +539,27 @@ impl NativeParticleTracker {
                 if let Some(inst) = self.indexed.get_mut(&index)
                     && let Some(tr) = &packet.transform
                     && (0..64).contains(&tr.point)
+                    && !inst.point_is_frozen(tr.point)
                 {
                     let cp = inst.points.entry(tr.point as u8).or_default();
                     if let Some(pos) = tr.position.and_then(valid_vec) {
-                        cp.set_world_position(pos);
+                        // CREATE's CUSTOMORIGIN_FOLLOW CP0 can arrive with the previous
+                        // owner pose. Seed only the missing-pose fallback, never an offset.
+                        if tick == inst.start_tick
+                            && let CpSource::Entity {
+                                custom_origin_follow: Some(follow),
+                                last_anchor,
+                                ..
+                            } = &mut cp.source
+                            && follow.awaiting_spawn_transform
+                        {
+                            follow.awaiting_spawn_transform = false;
+                            if !follow.resolved_owner {
+                                *last_anchor = Some(pos);
+                            }
+                        } else {
+                            cp.set_world_position(pos);
+                        }
                     }
                     if let Some(q) = tr.orientation.and_then(valid_quat) {
                         cp.orientation = q;
@@ -509,25 +579,35 @@ impl NativeParticleTracker {
         }
     }
 
-    pub(super) fn snapshot(
+    pub(super) fn snapshot_with_serials(
         &mut self,
         tick: i32,
-        mut resolve: impl FnMut(u32) -> Option<([f32; 3], Option<[f32; 4]>)>,
+        mut resolve: impl FnMut(u32) -> Option<EntityPose>,
+        mut serial_at: impl FnMut(i32) -> Option<u32>,
     ) -> Vec<NativeParticleInstance> {
         self.indexed.retain(|_, inst| !inst.is_expired(tick));
         self.detached.retain(|inst| !inst.is_expired(tick));
         let mut out = Vec::with_capacity(self.indexed.len() + self.detached.len());
         for inst in self.indexed.values_mut() {
-            if let Some(snap) = inst.snapshot(&mut resolve) {
+            if let Some(snap) = inst.snapshot(tick, &mut resolve, &mut serial_at) {
                 out.push(snap);
             }
         }
         for inst in &mut self.detached {
-            if let Some(snap) = inst.snapshot(&mut resolve) {
+            if let Some(snap) = inst.snapshot(tick, &mut resolve, &mut serial_at) {
                 out.push(snap);
             }
         }
         out
+    }
+
+    #[cfg(test)]
+    fn snapshot(
+        &mut self,
+        tick: i32,
+        resolve: impl FnMut(u32) -> Option<EntityPose>,
+    ) -> Vec<NativeParticleInstance> {
+        self.snapshot_with_serials(tick, resolve, |_| None)
     }
 
     fn push_detached(&mut self, inst: TrackedInstance) {
@@ -568,6 +648,273 @@ mod tests {
             y: Some(y),
             z: Some(z),
             w: None,
+        }
+    }
+
+    const MOVING_OWNER: u32 = (756 << 14) | 2918;
+
+    fn create_with_owner(attach_type: i32) -> ParticleMessage {
+        ParticleMessage {
+            kind: 0,
+            index: Some(1),
+            create: Some(Create {
+                resource: 123,
+                owner: Some(MOVING_OWNER),
+                attach_type: Some(attach_type),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn transform(point: i32, x: f32) -> ParticleMessage {
+        use crate::ingest::source2::particles::ControlPointTransform;
+
+        ParticleMessage {
+            kind: 27,
+            index: Some(1),
+            transform: Some(ControlPointTransform {
+                point,
+                position: Some(vec3(x, 1.0, 1.0)),
+                orientation: Some(CMsgQuaternion {
+                    x: Some(1.0),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_origin_follow_uses_the_spawn_transform_only_as_a_fallback() {
+        let mut tracker = NativeParticleTracker::default();
+        tracker.apply(1, &create_with_owner(3));
+        tracker.apply(1, &transform(0, 10.0));
+        tracker.apply(1, &transform(1, 236.0));
+        let spawn = tracker.snapshot(1, |_| None);
+        assert_eq!(spawn[0].points[0].position, [10.0, 1.0, 1.0]);
+
+        // A one-tick lag at spawn is not an attachment offset.
+        let poses = [
+            (1, Some(12.0), 12.0),
+            (2, None, 12.0),
+            (3, Some(25.0), 25.0),
+        ];
+        for (tick, x, expected) in poses {
+            let frame = tracker.snapshot(tick, |handle| {
+                assert_eq!(handle, MOVING_OWNER);
+                x.map(|x| ([x, 2.0, 3.0], Some(Quat::IDENTITY.to_array())))
+            });
+            let points = &frame[0].points;
+            assert_eq!(points[0].position, [expected, 2.0, 3.0]);
+            assert_eq!(points[0].orientation, [1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(points[1].position, [236.0, 1.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn custom_origin_follow_seed_survives_earlier_position_packets() {
+        use crate::ingest::source2::particles::UpdatePos;
+
+        let earlier = [
+            ParticleMessage {
+                kind: 14,
+                update_entity_pos: Some(UpdateEntityPos {
+                    handle: Some(MOVING_OWNER),
+                    position: Some(vec3(50.0, 60.0, 70.0)),
+                }),
+                ..Default::default()
+            },
+            ParticleMessage {
+                kind: 4,
+                index: Some(1),
+                update_fallback: Some(UpdatePos {
+                    point: 0,
+                    position: Some(vec3(50.0, 60.0, 70.0)),
+                }),
+                ..Default::default()
+            },
+        ];
+        for packet in earlier {
+            let mut tracker = NativeParticleTracker::default();
+            tracker.apply(1, &create_with_owner(3));
+            tracker.apply(1, &packet);
+            tracker.apply(1, &transform(0, 10.0));
+
+            let fallback = tracker.snapshot(1, |_| None);
+            assert_eq!(fallback[0].points[0].position, [10.0, 1.0, 1.0]);
+            let origin = [12.0, 2.0, 3.0];
+            let resolved = tracker.snapshot(2, |_| Some((origin, None)));
+            assert_eq!(
+                resolved[0].points[0].position, origin,
+                "kind {}",
+                packet.kind
+            );
+        }
+    }
+
+    #[test]
+    fn custom_origin_follow_ignores_late_cp0_updates_after_stop() {
+        use crate::ingest::source2::particles::{UpdateOffset, UpdatePos};
+
+        let pos = Some(vec3(40.0, 50.0, 60.0));
+        let mut late_transform = transform(0, 100.0);
+        late_transform.transform.as_mut().unwrap().orientation = Some(CMsgQuaternion {
+            y: Some(1.0),
+            ..Default::default()
+        });
+        let late = [
+            ParticleMessage {
+                kind: 1,
+                index: Some(1),
+                update_pos: Some(UpdatePos {
+                    point: 0,
+                    position: pos,
+                }),
+                ..Default::default()
+            },
+            ParticleMessage {
+                kind: 4,
+                index: Some(1),
+                update_fallback: Some(UpdatePos {
+                    point: 0,
+                    position: pos,
+                }),
+                ..Default::default()
+            },
+            ParticleMessage {
+                kind: 5,
+                index: Some(1),
+                bind: Some(Bind {
+                    point: 0,
+                    handle: Some(MOVING_OWNER + (1 << 14)),
+                    fallback: pos,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ParticleMessage {
+                kind: 6,
+                index: Some(1),
+                update_offset: Some(UpdateOffset {
+                    point: 0,
+                    origin_offset: pos,
+                }),
+                ..Default::default()
+            },
+            late_transform,
+        ];
+        for packet in late {
+            let mut tracker = NativeParticleTracker::default();
+            tracker.apply(1, &create_with_owner(3));
+            tracker.apply(1, &transform(0, 10.0));
+            let origin = [12.0, 2.0, 3.0];
+            let active = tracker.snapshot(1, |_| Some((origin, None)));
+            tracker.entity_deleted(2, 2918);
+            tracker.apply(2, &packet);
+            let tail = tracker.snapshot(2, |_| None);
+            assert_eq!(tail[0].stop_tick, Some(2));
+            assert_eq!(tail[0].points[0].position, origin, "kind {}", packet.kind);
+            assert_eq!(
+                tail[0].points[0].orientation,
+                active[0].points[0].orientation
+            );
+        }
+    }
+
+    #[test]
+    fn custom_origin_follow_serial_replacement_is_not_a_temporary_pose_gap() {
+        let mut tracker = NativeParticleTracker::default();
+        tracker.apply(1, &create_with_owner(3));
+        tracker.apply(1, &transform(0, 10.0));
+
+        let replaced = |idx| {
+            assert_eq!(idx, 2918);
+            Some((MOVING_OWNER >> 14) + 1)
+        };
+        // A fallback alone does not establish that the binding ever resolved.
+        let pending = tracker.snapshot_with_serials(1, |_| None, replaced);
+        assert_eq!(pending[0].stop_tick, None);
+        assert_eq!(pending[0].points[0].position, [10.0, 1.0, 1.0]);
+
+        let last = [30.0, 20.0, 10.0];
+        let resolved = tracker.snapshot(2, |_| Some((last, None)));
+        assert_eq!(resolved[0].points[0].position, last);
+        let absent = tracker.snapshot_with_serials(3, |_| None, |_| None);
+        assert_eq!(absent[0].stop_tick, None);
+        assert_eq!(absent[0].points[0].position, last);
+
+        // A pose for the right serial may also be temporarily unavailable.
+        let hidden = tracker.snapshot_with_serials(
+            4,
+            |_| None,
+            |idx| {
+                assert_eq!(idx, 2918);
+                Some((1 << 10) | (MOVING_OWNER >> 14))
+            },
+        );
+        assert_eq!(hidden[0].stop_tick, None);
+        assert_eq!(hidden[0].points[0].position, last);
+
+        let moved = [31.0, 21.0, 11.0];
+        let resumed = tracker.snapshot(5, |_| Some((moved, None)));
+        assert_eq!(resumed[0].points[0].position, moved);
+        let reused = tracker.snapshot_with_serials(6, |_| None, replaced);
+        assert_eq!(reused[0].id, resolved[0].id);
+        assert_eq!(reused[0].stop_tick, Some(6));
+        assert_eq!(reused[0].points[0].position, moved);
+        let tail = tracker.snapshot(7, |_| panic!("a stopped binding must not resolve"));
+        assert_eq!(tail[0].points[0].position, moved);
+        assert!(tracker.snapshot(6 + STOPPED_TTL_TICKS, |_| None).is_empty());
+    }
+
+    #[test]
+    fn custom_origin_follow_freezes_on_delete_or_particle_index_reuse() {
+        for deleted in [true, false] {
+            let mut tracker = NativeParticleTracker::default();
+            tracker.apply(1, &create_with_owner(3));
+            tracker.apply(1, &transform(0, 10.0));
+            let last = [30.0, 20.0, 10.0];
+            let id = tracker.snapshot(1, |_| Some((last, None)))[0].id;
+            if deleted {
+                tracker.entity_deleted(2, 2918);
+            } else {
+                tracker.apply(2, &create_with_owner(3));
+            }
+            tracker.apply(
+                2,
+                &ParticleMessage {
+                    kind: 14,
+                    update_entity_pos: Some(UpdateEntityPos {
+                        handle: Some(MOVING_OWNER),
+                        position: Some(vec3(50.0, 60.0, 70.0)),
+                    }),
+                    ..Default::default()
+                },
+            );
+            let frame = tracker.snapshot(2, |_| Some(([999.0; 3], None)));
+            let tail = frame.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(tail.stop_tick, Some(2));
+            assert_eq!(tail.points[0].position, last);
+        }
+    }
+
+    #[test]
+    fn custom_origin_follow_does_not_override_later_transforms_or_world_origins() {
+        for (attach_type, tick, seeded) in [
+            (3, 1, true),
+            (3, 2, true),
+            (3, 2, false),
+            (WORLD_ORIGIN_ATTACH, 1, false),
+            (1, 1, false),
+        ] {
+            let mut tracker = NativeParticleTracker::default();
+            tracker.apply(1, &create_with_owner(attach_type));
+            if seeded {
+                tracker.apply(1, &transform(0, 10.0));
+            }
+            tracker.apply(tick, &transform(0, 45.0));
+            let frame = tracker.snapshot(3, |_| Some(([999.0; 3], None)));
+            assert_eq!(frame[0].points[0].position, [45.0, 1.0, 1.0]);
         }
     }
 

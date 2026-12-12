@@ -300,10 +300,11 @@ impl Visitor for MatchVisitor {
             }
         }
         let world_effects = self.essence_bombs.sample(tick).collect::<Vec<_>>();
-        let native_particles = self.native_particles.snapshot(tick, |handle| {
+        let resolve_entity_handle = |handle: u32| {
             let index = entity_index(handle)?;
             let entity = entities.get(&index)?;
             if !self.world_entities.visible(index)
+                || entity.serial() & 0x3ff != handle >> 14
                 || (entity.serializer_name_heq(PAWN) && !self.pawn_handles.contains_key(&handle))
             {
                 return None;
@@ -319,7 +320,12 @@ impl Visitor for MatchVisitor {
                 [q.x, q.y, q.z, q.w]
             });
             Some((pos, rot))
-        });
+        };
+        let native_particles = self.native_particles.snapshot_with_serials(
+            tick,
+            &resolve_entity_handle,
+            |index| entities.get(&index).map(|entity| entity.serial()),
+        );
         let links = self
             .particle_links
             .sample(entities, &self.pawn_handles, |index| {
