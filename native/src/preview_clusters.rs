@@ -54,6 +54,7 @@ use bevy::{
     shader::Shader,
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, Mutex},
 };
@@ -497,6 +498,16 @@ pub(crate) fn cull_material_clusters(
     (arg_start as u64 * 20, arg_count)
 }
 
+// Preserve the little-endian DrawIndexedIndirect layout. On Windows the CPU
+// fallback records are already in upload order, so borrow them directly.
+fn indirect_upload_bytes(args: &[[u32; 5]]) -> Cow<'_, [u8]> {
+    if cfg!(target_endian = "little") {
+        Cow::Borrowed(bytemuck::cast_slice(args))
+    } else {
+        Cow::Owned(args.iter().flatten().flat_map(|w| w.to_le_bytes()).collect())
+    }
+}
+
 pub(crate) fn prepare_preview_clusters(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -641,13 +652,7 @@ pub(crate) fn prepare_preview_clusters(
             gpu.indirect_cap = new_cap;
         }
         if let Some(buf) = &gpu.indirect_buffer {
-            let mut bytes = Vec::with_capacity(needed_bytes);
-            for rec in &gpu.cpu_args {
-                for w in rec {
-                    bytes.extend_from_slice(&w.to_le_bytes());
-                }
-            }
-            render_queue.write_buffer(buf, 0, &bytes);
+            render_queue.write_buffer(buf, 0, &indirect_upload_bytes(&gpu.cpu_args));
         }
     }
 }
@@ -797,5 +802,27 @@ impl<P: PhaseItem> RenderCommand<P> for DrawClusterIndirect {
             }
         }
         RenderCommandResult::Success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indirect_upload_preserves_little_endian_records_without_a_staging_copy() {
+        let args = [[12, 1, 0x1234_5678, (-7i32) as u32, 0], [3, 1, 4, 5, 0]];
+        let mut expected = Vec::new();
+        for record in args {
+            for word in record {
+                expected.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        let bytes = indirect_upload_bytes(&args);
+        assert_eq!(bytes.as_ref(), expected);
+        if cfg!(target_endian = "little") {
+            assert_eq!(bytes.as_ptr(), args.as_ptr().cast::<u8>());
+        }
+        assert!(indirect_upload_bytes(&[]).is_empty());
     }
 }
