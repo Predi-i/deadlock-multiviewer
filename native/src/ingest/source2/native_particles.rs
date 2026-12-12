@@ -474,6 +474,7 @@ impl NativeParticleTracker {
         tick: i32,
         mut resolve: impl FnMut(u32) -> Option<([f32; 3], Option<[f32; 4]>)>,
     ) -> Vec<NativeParticleInstance> {
+        self.indexed.retain(|_, inst| !inst.is_expired(tick));
         self.detached.retain(|inst| !inst.is_expired(tick));
         let mut out = Vec::with_capacity(self.indexed.len() + self.detached.len());
         for inst in self.indexed.values_mut() {
@@ -591,6 +592,72 @@ mod tests {
         let s3 = tracker.snapshot(3, |_| None);
         assert_eq!(s3.len(), 1);
         assert_eq!(s3[0].points[0].position, [120.0, 200.0, 70.0]);
+    }
+
+    #[test]
+    fn softly_stopped_indexed_particles_expire_without_per_index_destroy() {
+        use crate::ingest::source2::particles::{DestroyInvolving, DestroyNamed};
+
+        let mut tracker = NativeParticleTracker::default();
+        let resource = resource_id("particles/generic/spirit_xp_earned.vpcf");
+        let create = |index, owner| ParticleMessage {
+            kind: 0,
+            index: Some(index),
+            create: Some(Create {
+                resource,
+                owner: Some(owner),
+                attach_type: Some(0),
+            }),
+            ..Default::default()
+        };
+        let resolve = |_| Some(([10.0, 20.0, 30.0], None));
+
+        for index in 1..=4 {
+            tracker.apply(1, &create(index, 10 + index));
+        }
+        let initial = tracker.snapshot(1, resolve);
+        assert_eq!(initial.len(), 4);
+        tracker.apply(
+            2,
+            &ParticleMessage {
+                kind: 8,
+                destroy_involving: Some(DestroyInvolving {
+                    immediate: false,
+                    handle: Some(11),
+                }),
+                ..Default::default()
+            },
+        );
+        tracker.apply(
+            2,
+            &ParticleMessage {
+                kind: 23,
+                destroy_named: Some(DestroyNamed {
+                    resource,
+                    owner: Some(12),
+                    immediate: false,
+                }),
+                ..Default::default()
+            },
+        );
+        tracker.entity_deleted(2, 13);
+
+        let tail = tracker.snapshot(2 + STOPPED_TTL_TICKS - 1, resolve);
+        assert_eq!(tail.len(), 4);
+        assert!(tail[..3].iter().all(|effect| effect.stop_tick == Some(2)));
+        assert_eq!(tail[3].stop_tick, None);
+
+        let tick = 2 + STOPPED_TTL_TICKS;
+        let remaining = tracker.snapshot(tick, resolve);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, initial[3].id);
+        assert_eq!(tracker.indexed.len(), 1);
+
+        tracker.apply(tick + 1, &create(1, 15));
+        let reused = tracker.snapshot(tick + 1, resolve);
+        assert_eq!(reused.len(), 2);
+        assert_ne!(reused[0].id, initial[0].id);
+        assert_eq!(reused[0].stop_tick, None);
     }
 
     #[test]
