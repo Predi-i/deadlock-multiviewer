@@ -333,18 +333,42 @@ fn try_extract_bc7_512_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
 
 fn build_rgba8_256_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
     let decoded = hdr.decode_preview(data, RGBA_PAGE_SIZE).ok()?;
-    let mut current: Vec<u8> =
-        if decoded.width == RGBA_PAGE_SIZE && decoded.height == RGBA_PAGE_SIZE {
-            decoded.rgba
-        } else {
-            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-                ImageBuffer::from_raw(decoded.width, decoded.height, decoded.rgba)?;
-            image::imageops::resize(&img, RGBA_PAGE_SIZE, RGBA_PAGE_SIZE, FilterType::Triangle)
-                .into_raw()
-        };
+    let current = if decoded.width == RGBA_PAGE_SIZE && decoded.height == RGBA_PAGE_SIZE {
+        decoded.rgba
+    } else {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(decoded.width, decoded.height, decoded.rgba)?;
+        image::imageops::resize(&img, RGBA_PAGE_SIZE, RGBA_PAGE_SIZE, FilterType::Triangle)
+            .into_raw()
+    };
 
-    let mut out = Vec::with_capacity((RGBA_PAGE_SIZE * RGBA_PAGE_SIZE * 4 * 4 / 3) as usize);
-    let mut dim = RGBA_PAGE_SIZE;
+    Some(rgba_mip_chain(current, RGBA_PAGE_SIZE))
+}
+
+fn rgba_mip_chain(mut current: Vec<u8>, mut dim: u32) -> Vec<u8> {
+    // Rgba8UnormSrgb: average RGB in linear light, but leave alpha linear.
+    // Decoding half-byte boundaries lets us round back to sRGB without a pow
+    // per output channel. Scale linear light so ties in the sRGB toe are exact.
+    struct SrgbTables {
+        linear: [f64; 256],
+        round_up: [f64; 255],
+    }
+    static TABLES: std::sync::LazyLock<SrgbTables> = std::sync::LazyLock::new(|| {
+        let decode = |code: f64| {
+            let s = code / 255.0;
+            if s <= 0.04045 {
+                code
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4) * (12.92 * 255.0)
+            }
+        };
+        SrgbTables {
+            linear: std::array::from_fn(|i| decode(i as f64)),
+            round_up: std::array::from_fn(|i| decode(i as f64 + 0.5)),
+        }
+    });
+    let tables = &*TABLES;
+    let mut out = Vec::with_capacity((dim * dim * 4 * 4 / 3) as usize);
     for _ in 0..RGBA_MIPS {
         out.extend_from_slice(&current);
         if dim == 1 {
@@ -354,27 +378,31 @@ fn build_rgba8_256_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
         let mut next = vec![0u8; (next_dim * next_dim * 4) as usize];
         for y in 0..next_dim {
             for x in 0..next_dim {
-                let mut sum = [0u32; 4];
+                let mut rgb = [0.0; 3];
+                let mut alpha = 0u32;
                 for dy in 0..2 {
                     for dx in 0..2 {
                         let sx = (x * 2 + dx).min(dim - 1);
                         let sy = (y * 2 + dy).min(dim - 1);
                         let idx = ((sy * dim + sx) * 4) as usize;
-                        for c in 0..4 {
-                            sum[c] += u32::from(current[idx + c]);
+                        for c in 0..3 {
+                            rgb[c] += tables.linear[current[idx + c] as usize];
                         }
+                        alpha += u32::from(current[idx + 3]);
                     }
                 }
                 let dst = ((y * next_dim + x) * 4) as usize;
-                for c in 0..4 {
-                    next[dst + c] = ((sum[c] + 2) / 4) as u8;
+                for c in 0..3 {
+                    let mean = rgb[c] * 0.25;
+                    next[dst + c] = tables.round_up.partition_point(|&edge| edge <= mean) as u8;
                 }
+                next[dst + 3] = ((alpha + 2) / 4) as u8;
             }
         }
         current = next;
         dim = next_dim;
     }
-    Some(out)
+    out
 }
 
 fn solid_white_rgba_chain() -> Vec<u8> {
@@ -809,6 +837,56 @@ fn apply_vmat_rgb_tint(tint: &mut [f32; 4], values: &[KvValue]) {
             KvValue::Int(n) => *dst = *n as f32,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod rgba_mip_tests {
+    use super::*;
+
+    #[test]
+    fn midtown_layer_9_filters_in_linear_light() {
+        // Midtown v14 albedo-2.bin, layer 9, top-left footprint of the 4 -> 2 mip.
+        let mut mip = vec![0; 4 * 4 * 4];
+        mip[..8].copy_from_slice(&[117, 131, 225, 255, 70, 86, 215, 255]);
+        mip[16..24].copy_from_slice(&[138, 152, 226, 255, 100, 116, 215, 255]);
+        let chain = rgba_mip_chain(mip, 4);
+        assert_eq!(&chain[64..68], &[110, 124, 220, 255]);
+    }
+
+    #[test]
+    fn half_white_is_srgb_188_and_base_is_unchanged() {
+        let mip = [0, 0, 0, 255, 255, 255, 255, 255].repeat(2);
+        let chain = rgba_mip_chain(mip.clone(), 2);
+        assert_eq!(&chain[..16], &mip);
+        assert_eq!(&chain[16..], &[188, 188, 188, 255]);
+    }
+
+    #[test]
+    fn alpha_is_averaged_as_bytes_and_rounded_half_up() {
+        for (sum, expected) in [(1, 0), (2, 1), (3, 1), (255, 64)] {
+            let mut mip = vec![0; 16];
+            mip[3] = sum;
+            assert_eq!(rgba_mip_chain(mip, 2)[19], expected);
+        }
+    }
+
+    #[test]
+    fn rgb_rounds_to_nearest_encoded_byte_not_nearest_linear_code() {
+        let mip = vec![0, 10, 0, 255, 0, 10, 0, 255, 1, 11, 0, 255, 1, 11, 174, 255];
+        let chain = rgba_mip_chain(mip, 2);
+        // Re-encoded means: 0.5, 10.508337..., 91.500463... in byte units.
+        // The last mean is closer to code 91 in linear light but rounds to 92.
+        assert_eq!(&chain[16..], &[1, 11, 92, 255]);
+    }
+
+    #[test]
+    fn solid_color_survives_every_level() {
+        let pixel = [1, 11, 253, 127];
+        let mip = pixel.repeat((RGBA_PAGE_SIZE * RGBA_PAGE_SIZE) as usize);
+        let chain = rgba_mip_chain(mip, RGBA_PAGE_SIZE);
+        assert_eq!(chain.len(), solid_white_rgba_chain().len());
+        assert!(chain.chunks_exact(4).all(|p| p == pixel));
     }
 }
 
