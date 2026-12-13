@@ -18,6 +18,14 @@ The WIP at `e0fbe20` passed the native binary tests with four test threads, 368 
 
 The six ignored cases cover full-demo alerts, the mounted first-form rebind, the recorded Grid AG2 window and three mounted socket pose checks. Record prerequisites and run those explicitly for the affected work. Keep client equivalence and performance open until separately measured.
 
+## Repeatable short test loop
+
+1. Reproduce the smallest adverse case first. Run focused unit checks together, then the shortlist of relevant recorded windows or mounted cases. For local Rust checks, use one compiler job and one test thread at below-normal priority; do not start a second compiler or reader while the guarded test tree is active.
+2. Keep the fixture identity, tick boundary, mode and expected result unchanged. Retain one immutable bounded decode when several checks need identical frames. Report compiler and linker time separately from the tests. A fixture skipped due to missing input, a different range and an isolated positive are not replacements for a failing recorded integration case.
+3. Group shared-runtime changes at a single verified revision for independent follow-up. Run the expensive full suite at the integrated acceptance stage, not after every isolated edit. Keep strict inputs and evidence checks intact. Record CPU geometry, command submission, GPU visibility and pixel comparison as separate stages; headless tests cannot supply the last three by inference.
+
+For scale, the historical full-9 had a cached Cargo preparation of 1.77 seconds and 1206.64 seconds of tests (457 passed, four failed, 21 ignored). The reviewed P17 focused series had 26.85 seconds of tests and one 61-second compilation/link; P17b had 10.58 seconds of tests and one 32.80-second compilation/link. These were different scopes, not a comparable speed-up of the full suite.
+
 ## Parry trace selectors
 
 These are ordered particle commands from the historical `*-commands.ndjson` files in the local `2026-12-07-full-vfx-audit` directory. They can also be regenerated using `audit-particles` with `--trace` below. Reconcile resource IDs, owner handles and packet order before interpreting a changed trace. A handle here identifies the raw owner in the recording. Verify the pawn and hero using the entity stream.
