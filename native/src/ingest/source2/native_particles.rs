@@ -629,7 +629,7 @@ fn valid_quat(q: CMsgQuaternion) -> Option<[f32; 4]> {
         return None;
     }
     let len_sq = arr[0] * arr[0] + arr[1] * arr[1] + arr[2] * arr[2] + arr[3] * arr[3];
-    if len_sq > 1e-8 {
+    if len_sq.is_finite() && len_sq > 1e-8 {
         let inv = 1.0 / len_sq.sqrt();
         Some([arr[0] * inv, arr[1] * inv, arr[2] * inv, arr[3] * inv])
     } else {
@@ -649,6 +649,35 @@ mod tests {
             z: Some(z),
             w: None,
         }
+    }
+
+    #[test]
+    fn quaternion_validation_rejects_an_overflowing_norm_without_losing_real_rotation() {
+        let q = |[x, y, z, w]: [f32; 4]| CMsgQuaternion {
+            x: Some(x),
+            y: Some(y),
+            z: Some(z),
+            w: Some(w),
+        };
+        assert_eq!(valid_quat(CMsgQuaternion::default()), None);
+        for bad in [
+            [0.; 4],
+            [0., f32::NAN, 0., 1.],
+            [0., f32::INFINITY, 0., 1.],
+            [f32::MAX, 0., 0., 1.],
+        ] {
+            assert_eq!(valid_quat(q(bad)), None, "{bad:?}");
+        }
+        let identity = [0., 0., 0., 1.];
+        assert_eq!(valid_quat(q(identity)), Some(identity));
+        let non_unit = valid_quat(q([0., 0., -3., 4.])).expect("finite positive norm");
+        assert!(
+            Quat::from_array(non_unit).abs_diff_eq(Quat::from_xyzw(0., 0., -0.6, 0.8), 1e-6)
+        );
+        // Preserve the actual distinct stored World PM rotation (Air Dash #82682).
+        let wire = [0., 0., 0.017_179_713, 0.999_852_4];
+        let normalized = Quat::from_array(valid_quat(q(wire)).unwrap());
+        assert!(normalized.abs_diff_eq(Quat::from_array(wire).normalize(), 1e-6));
     }
 
     const MOVING_OWNER: u32 = (756 << 14) | 2918;
