@@ -23,7 +23,7 @@ function parseTrace(t) {
   assert(typeof t.meta.version === 'string' && t.meta.version.length && typeof t.meta.graph === 'string' &&
     t.meta.graph.endsWith('.vpcf'), 'missing graph or version');
   assert(/^[a-f0-9]{64}$/.test(t.meta.input), 'missing replay/setup digest');
-  assert(t.meta.unsupported?.length === 0 && t.meta.fixedSeed === true &&
+  assert(Array.isArray(t.meta.unsupported) && t.meta.unsupported.length === 0 && t.meta.fixedSeed === true &&
     t.meta.initialBeforeStart === true && int(t.meta.seed, 0xffffffff), 'unsupported runner state');
   assert(int(t.meta.hz, 1000) && t.meta.hz > 0, 'unbounded or invalid cadence');
   const {start, until} = t.meta;

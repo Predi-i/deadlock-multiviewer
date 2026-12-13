@@ -37,3 +37,14 @@ test('missing seed support, incomplete traces and a stale rewind cannot pass', (
   rewind.steps[1].count--;
   assert.throws(() => compare(reference, rewind, reference, tolerance), /not deterministic/);
 });
+
+test('only an explicitly empty unsupported-feature list certifies a runnable trace', () => {
+  for (const invalid of ['', {length: 0}, null, ['unresolved_control_point_type']]) {
+    for (const index of [2, 0, 1]) {
+      const trio = [reference, reference, reference].map(x => structuredClone(x));
+      trio[index].meta.unsupported = invalid;
+      assert.throws(() => compare(...trio, tolerance), /unsupported runner state/);
+    }
+  }
+  assert.equal(compare(reference, structuredClone(reference), reference, tolerance).particleSamples, 9);
+});
