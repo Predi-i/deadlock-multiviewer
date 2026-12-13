@@ -30,7 +30,12 @@ pub(crate) struct DynamicWorldProp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PropKey {
-    World(i32, u32),
+    World {
+        index: i32,
+        serial: u32,
+        // A PVS re-entry can occur between rendered snapshots without a new serial.
+        visible_since: i32,
+    },
     Hero { slot: usize, hero: u32, pawn: i32 },
 }
 
@@ -179,7 +184,11 @@ fn update_world_props(
 
     for (prop, pos, rot, scale) in timeline.world_prop_poses() {
         active_items.push((
-            PropKey::World(prop.entity_index, prop.serial),
+            PropKey::World {
+                index: prop.entity_index,
+                serial: prop.serial,
+                visible_since: prop.visible_since,
+            },
             prop.model,
             pos,
             rot,

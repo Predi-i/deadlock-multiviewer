@@ -645,6 +645,78 @@ mod hero_override_tests {
         visible
     }
 
+    // Counterexample uses either scene route's common PropKey with an injected
+    // warm model, so asynchronous I/O cannot hide the stale root.
+    #[test]
+    fn world_prop_reentry_retires_stale_root_without_a_rendered_gap() {
+        use crate::match_state::world_props::WorldProp;
+        use world_props::DynamicWorldProp;
+
+        fn sample(app: &mut App, tick: i32, prop: WorldProp) -> (Entity, bool) {
+            {
+                let mut director = app.world_mut().resource_mut::<Director>();
+                director.timeline.clock = f64::from(tick);
+                director.timeline.latch(&Frame {
+                    tick,
+                    world_props: vec![prop],
+                    players: vec![],
+                    effects: vec![],
+                    objectives: vec![],
+                    projectiles: vec![],
+                    links: vec![],
+                    native_particles: vec![],
+                    world_effects: vec![],
+                    pickups: vec![],
+                    urns: vec![],
+                    urn_return: None,
+                    rifts: vec![],
+                    match_time_secs: None,
+                });
+            }
+            app.update();
+            let world = app.world_mut();
+            let mut roots = world.query_filtered::<Entity, With<DynamicWorldProp>>();
+            let root = roots.single(world).expect("exactly one current model root");
+            let mut parts = world.query_filtered::<(&ChildOf, &InheritedVisibility), With<Mesh3d>>();
+            let mut parts = parts.iter(world).filter(|(parent, _)| parent.parent() == root);
+            let visible = parts.next().expect("warm model scene part").1.get();
+            assert!(parts.next().is_none(), "one mesh, no other owner");
+            (root, visible)
+        }
+
+        for focus in [false, true] {
+            let (mut app, requests, responses) = viewer();
+            app.world_mut().resource_mut::<Director>().focus = focus;
+            responses.send(decoded(41, 1)).unwrap();
+            let p = WorldProp {
+                entity_index: 73, serial: 7, visible_since: 100, model: 41,
+                position: [10., 20., 30.], rotation: None, scale: 1., team: 0,
+                render_color: [255; 4], translucent: false, mesh_group_mask: 1,
+            };
+            let (before, shown) = sample(&mut app, 120, p);
+            assert!(shown);
+            assert_eq!(sample(&mut app, 120, p), (before, true));
+            // An appearance update on the same lifetime may hide a part but
+            // should not create a replacement root. The VPK control passes.
+            assert_eq!(sample(&mut app, 120, WorldProp { mesh_group_mask: 0, ..p }), (before, false));
+
+            let reused = WorldProp { serial: 8, visible_since: 120, ..p };
+            let (new_serial, shown) = sample(&mut app, 121, reused);
+            assert!(shown);
+            assert_ne!(before, new_serial, "an actual serial replacement already reallocates once");
+            assert!(app.world().get::<DynamicWorldProp>(before).is_none());
+            assert_eq!(sample(&mut app, 121, reused), (new_serial, true));
+
+            // PVS leave/re-entry happened between samples; no absent scene
+            // frame was rendered. Same index/serial/model, new visible interval.
+            let (reentered, shown) = sample(&mut app, 121, WorldProp { visible_since: 121, ..reused });
+            assert!(shown);
+            assert!(requests.try_recv().is_err(), "warm model must not trigger I/O");
+            assert_ne!(new_serial, reentered, "must revoke the root at exact visibility-lifetime change");
+            assert!(app.world().get::<DynamicWorldProp>(new_serial).is_none());
+        }
+    }
+
     #[test]
     fn hero_override_handoff_has_one_visible_mesh_through_decode() {
         let (mut app, requests, responses) = viewer();
