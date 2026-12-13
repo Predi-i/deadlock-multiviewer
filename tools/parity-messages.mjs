@@ -101,7 +101,7 @@ export function packet(bytes, wanted, consume) {
     if (wanted.has(id)) {
       const part = Buffer.alloc(len);
       for (let i = 0; i < len; i++) part[i] = bits(8);
-      consume(id, order, fields(part));
+      consume(id, order, fields(part), part);
     } else {
       pos += 8 * len;
       consume(id, order, null);
