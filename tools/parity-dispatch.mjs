@@ -16,6 +16,9 @@ const branch = /(?:===?|!==?|=>|\b(?:if|unless|match|case|switch|matches!|eq_ign
 const identity = /(?:0x[0-9a-f_]{8,}|["'][a-f\d]{16}["']|\b\d[\d_]{12,}\b)/i;
 const marker = /(?:\b(?:ability_|citadel_ability_|hero_)|\.v(?:pcf|mdl|anim|mat)(?:_c)?\b|\.glb\b|(?:ABILITY|LIFE_DRAIN|BOMB|BEBOP|SOUL_BAG|HERO)_?[A-Z_]*\b)/;
 const quoted = /["'][^'"\n]+["']/;
+// Do not let a real serializer/property test on the same line exempt an
+// independent, explicit identity comparison.
+const literalIdentityComparison = /\b(?:hero(?:_?id)?|ability(?:_?(?:id|name|key))?|pawn|model(?:_?(?:id|name))?|resource(?:_?id)?|hash|clip|animation|parent(?:_?name)?|tick|effect|key|name|asset(?:_?id)?|id)\s*(?:===?|!==?)\s*(?:0x[\da-f_]+\b|\d[\d_]*[a-z\d]*\b|["'][^'"\n]+["']\s*(?=[)&|{;,]|$))/i;
 const owner = path =>
   /ingest\/source2\/(?:particles|native_particles)|match_state\/links|particles\/(?:archive|expr|sim)/.test(path) ? 'D' :
   /particles\/render|\.wgsl$|grid_atlas|export-director-combat|cameras/.test(path) ? 'F' :
@@ -55,7 +58,7 @@ export function scan(path, text) {
       const protocol = /(?:^const \w+\s*:.*=\s*fkey_from_path|\.serializer_name_heq\(|^#\[prost\(|\bm_[a-zA-Z]+[A-Z]|^["'](?:C_OP_|C_INIT_|C_EMIT_))/.test(line);
       const lookup = /(?:vdata|catalog|definitions?)\s*\.\s*(?:get|lookup|entry)\s*\(/i.test(line);
       const kind = inTest ? 'fixture' :
-        (branch.test(context) || table) && !protocol ? 'dispatch' :
+        ((branch.test(context) || table) && !protocol || literalIdentityComparison.test(context)) ? 'dispatch' :
         protocol ? 'protocol' :
         lookup ? 'lookup' :
         identity.test(line) || /(?:\.vpcf|\.vmdl|\.glb)/.test(line) ? 'asset' : 'review';

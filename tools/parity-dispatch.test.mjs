@@ -30,6 +30,20 @@ test('protocol, test resources and authored lookups are not dispatch', () => {
   assert.deepEqual(rows.map(r => [r.kind,r.line]), [['fixture',3],['dispatch',5]]);
 });
 
+test('a wire field or serializer guard cannot hide a separate literal identity check', () => {
+  for (const text of [
+    'if resource == 0x28cf_5bb9_104d_80ab && entity.serializer_name_heq(CLASS) { special(); }',
+    'if hero_id == 7 && m_bIsCrashingDown { special(); }',
+    'if entity.serializer_name_heq(CLASS) && ability_key === "copied" { special(); }',
+    'if entity.serializer_name_heq(CLASS) &&\n    model_id == 1849286448059815 { special(); }',
+  ]) {
+    assert.ok(review(text).some(row => row.kind === 'dispatch'), text);
+    assert.deepEqual(review(text, 'tools/replay.test.mjs'), []);
+  }
+  assert.deepEqual(review('if m_nItemID == 7 && entity.serializer_name_heq(CLASS) { consume(); }'), []);
+  assert.deepEqual(review('if resource == current && entity.serializer_name_heq(CLASS) { consume(); }'), []);
+});
+
 test('duplicating an exception and changing its selector are both changes', () => {
   const old = review('if hero == 7 {}');
   assert.equal(additions(old, [...old,...old]).length, 1);
