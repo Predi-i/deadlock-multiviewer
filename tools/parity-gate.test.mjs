@@ -3,7 +3,7 @@ import test from 'node:test';
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {countTests, inputs, step} from './parity-gate.mjs';
+import {checkScope, countTests, inputs, runRequired, step} from './parity-gate.mjs';
 
 function temp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'parity-gate-'));
@@ -40,4 +40,46 @@ test('child failures, ignored exits and stale log files never yield a green step
   assert.equal(run('empty', 0, 'node').ok, false);
   assert.equal(run('timeout', null).ok, false);
   assert.throws(() => run('renderer', 0), /EEXIST/);
+});
+
+test('failed receipts cannot start Rust even when requested', () => {
+  const stages = [['node'], ['receipts'], ['review'], ['strict'], ['native']];
+  for (const failure of ['receipts', null]) {
+    const report = {omitted: []}, seen = [];
+    const result = runRequired(stages, label => {
+      seen.push(label);
+      return {ok: label !== failure};
+    }, report);
+    if (failure) {
+      assert.equal(result, false);
+      assert.equal(report.failure, 'receipts');
+      assert.deepEqual(seen, ['node', 'receipts']);
+      assert.deepEqual(report.omitted, ['review: prerequisite failed', 'strict: prerequisite failed',
+        'native: prerequisite failed']);
+    } else {
+      assert.equal(result, true);
+      assert.deepEqual(seen, stages.map(stage => stage[0]));
+      assert.deepEqual(report.omitted, []);
+    }
+  }
+});
+
+test('do not accept matching pins for files different from the chosen receipts', async t => {
+  const out = temp(t), path = join(out, 'fresh.log'), stale = join(out, 'stale.log');
+  const pins = join(out, 'pins.json'), digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+  writeFileSync(path, 'abc'); writeFileSync(stale, 'abc');
+  writeFileSync(pins, JSON.stringify([{id: 'receipt', path, sha256: digest}]));
+  assert.equal((await inputs(pins, [path])).receipt, digest);
+  await assert.rejects(inputs(pins, [stale]), /scope file is not pinned/);
+});
+
+test('reject old code, another receipt run or another recording pin', () => {
+  const code = 'a'.repeat(64), sha = 'b'.repeat(64), pins = {demo: sha};
+  const cases = {run: 'chosen-run'};
+  const scope = {run: cases.run, code, recordingPin: 'demo', recordingSha256: sha};
+  checkScope(scope, cases, pins, code);
+  assert.throws(() => checkScope({...scope, code: 'c'.repeat(64)}, cases, pins, code), /code drift/);
+  assert.throws(() => checkScope({...scope, run: 'other'}, cases, pins, code), /receipt run/);
+  assert.throws(() => checkScope({...scope, recordingPin: 'constructor'}, cases, pins, code), /recording/);
+  assert.throws(() => checkScope(scope, cases, {demo: 'd'.repeat(64)}, code), /recording/);
 });
