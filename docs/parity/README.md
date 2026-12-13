@@ -8,11 +8,15 @@ Read [the integration walkthrough](integration.md) for the first joint cases, [t
 
 The original **local** checkpoint is `e0fbe201cec6aad15f5a9d8096a01bc80a3d66a4`. Its parent is `abf8612`. Start from the latest working tree. These revisions identify the audit inputs and are not checkout instructions.
 
-The parent session coordinates six workstreams. It owns interfaces, ambiguous edits, integration, independent checks and the final reply. It is not a seventh worker account. Use the user's requested model and effort only when supported by the host. Report the actual model, effort and available worker count. Do not silently substitute another model. If fewer concurrent slots are available, keep all six work orders and run them in batches. The parent can handle serial preparation and integration between batches. Do not create nested workers to bypass capacity.
+**Six concurrent subagents total.** Dot dispatches six peers. A is the technical lead and owns the A workstream. B through F are the five implementation owners. Every reference to the lead means A. Dot handles launches, status, message relay and the delivery of A's report. A owns technical decisions, interface contracts, integration, tests, commits and acceptance. A never approves its own changes.
 
-**Coordinator prompt for a new session**
+### Dispatch and review queue
 
-> Implement the spectator parity backlog in docs/parity/README.md. Follow repository and workspace rules first. Start from the current local working tree, including newer edits. Keep the six assignments A–F separate. Read verification.md, establish the baseline, locate the two local 6913 reports and resume the six existing ledgers. Identify a single writer for each shared boundary. Enforce the shared implementation rule below. Start all independent work, integrate small tested slices in the order below and keep processing subsequent waves. Do not stop after a plan, stubs, one successful case or worker summaries. Reconcile all 84 original tasks, six mandatory migrations, later findings and historical inventory rows. No visual inspection, push, game installation, VPK writes, cache format, wire, version or default changes. Report in Russian with commit IDs, command results, remaining IDs, blockers and next reproducible checks.
+1. Dot checks the current session's actual capacity and available settings. Request `gpt-6.3-astra` with `ultra` for all six, including A and any later reviewer. Report any mismatch. Do not silently substitute a different model. Use fresh contexts with explicit briefs. Launch A first, then B–F as direct peers. No nested agents. Send A the five handles and give each peer A's handle. Relay messages via Dot if direct messaging is unavailable.
+2. A publishes ownership, the initial interfaces and the integration order. B–F may immediately inspect their files and build failing cases. A keeps the shared checkout coherent, schedules expensive runs and prioritizes unblocking the five workers over later A tasks. Keep all 84 original tasks, six mandatory migrations, subsequent findings and historical rows in scope. Continue across waves.
+3. Keep an independent review **pending** from the start. Treat this as a dispatch instruction. Never assume a native queue. A nominates a stable integrated commit, changed paths, task IDs, tests and risks. Wait for a B–F worker to finish its handoff and for the host to confirm free capacity. Do not count a silent worker as a free slot. Keep A available. With five active agents and one confirmed vacancy, Dot may start one fresh reviewer R. At most six are active, including R. If only existing sessions can be reused, give the review to a free non-author. Never displace unfinished work by force.
+4. R is read-only on project files and ledgers. Check that the supplied revision is still being tested. Report drift, independent positive and negative results, any new identity-based override, false acceptance, missing draw, duplicate, regression and reproduction command. Send findings to A. A routes fixes to the owner, integrates them and requests another check at the new revision. Repeat within capacity. Keep pending reviews and owner follow-ups with A and Dot until complete.
+5. Require a non-author for each sign-off, particularly A's integration and audit code. A records the external verdict for A14. If R is unavailable, use an independent peer or leave the review open. The final review covers the combined revision, including changes made after earlier reviews. A provides the Russian technical report with commits, evidence, remaining IDs, blockers and next steps. Dot forwards it with actual dispatch and model details.
 
 ## Shared implementation rule
 
@@ -27,20 +31,20 @@ The six migrations A+001 through F+001 are required. Start them alongside the fi
 
 ### Six work orders
 
-Give each worker the common prompt and exactly one assignment. All file roots in the cards are relative to `native/src/` unless the path starts with `shared/`, `tools/`, `extractor/` or `docs/`.
+Give A the dispatch instructions above and [A.md](A.md). Give B–F the common prompt below and exactly one assignment each. Every agent needs the project root, both sets of workspace rules and paths to the existing reports and ledgers. All file roots in the cards are relative to `native/src/` unless the path starts with `shared/`, `tools/`, `extractor/` or `docs/`.
 
 > You own assignment LETTER. Read the applicable workspace and project rules, docs/parity/README.md, verification.md and LETTER.md. Read current sources and tests before using historical assertions. Work the register in wave order. Start independent tasks when a shared hook is pending. Implement changes and negative tests, then provide the lead small reviewed changes, measured evidence and exact interface requests. Change only your files and your evidence. Do not stage shared work, start game tools, inspect screenshots, create child agents, change global settings or declare parity from asset presence. Report any conflicting edits immediately. Continue until the assigned scope is exhausted or each remaining blocker has a reproducible next step.
 
 | Worker | Deliverable | First independent result | Review partner |
 | --- | --- | --- | --- |
-| [A · Evidence and audio](A.md) | Reproducible census, test runner, reference simulation, actual draw attribution, cost and audio | Reliable baseline, discovery of real examples and missing signals | F checks draw attribution, B checks audio ownership |
+| [A · Lead, evidence and audio](A.md) | Coordinate B–F, integrate, own census, test runner, reference simulation, draw attribution, cost and audio | Ownership, interfaces, baseline and fixture selectors | F checks draw attribution, B checks audio ownership, R or a non-author checks integration |
 | [B · Gameplay and HUD](B.md) | Slot identity, parry, modifiers, items, spectator state and UI | Slot tests plus a parry lifecycle with original-packet suppression | C checks event attribution |
 | [C · Combat](C.md) | Projectiles, NPC fire, impacts, melee and contact queries | NPC positive and negative controls plus both short Kelvin launches | E checks attachments and collisions |
 | [D · Particle simulation](D.md) | Protocol, graph compiler, control points, lifetime, CPU operators and providers | Replayable control-point input and first frequent missing operations | A checks deterministic replay |
 | [E · Actors and world](E.md) | Missing models, animated NPCs, objectives, loot, attachments, AG2 and physics | Neutral fallback plus current pose sampling contract | D checks attachment semantics |
 | [F · GPU and map](F.md) | Particle renderers, projection, map materials, lighting, cameras and screen effects | Countable draw, original light inputs and cable endpoints | A checks both modes |
 
-When capacity is limited, start A, B and D first where possible. Deliver their inputs before pausing a worker. Next start C, E and F. For subsequent waves rotate by dependency readiness. Substitute saved fixture data for a pending live provider only in tests. Require integration on the real provider before acceptance.
+With fewer slots keep A and rotate B, D, C, E and F as capacity permits, preserving handoffs and prioritizing unfinished implementation. Substitute saved fixture data for a pending live provider only in tests. Require integration on the real provider before acceptance.
 
 ## Baseline and safety
 

@@ -1,12 +1,12 @@
-# A · Evidence, regression automation and audio
+# A · Technical lead, evidence, regression automation and audio
 
 ## Assignment
 
 Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start A+001 in wave 1 and keep it open until the old exceptions are retired and tested.
 
-Read [the launch instructions](README.md) and [the fixture matrix](verification.md). Establish the reproducible baseline, give each worker exact examples, then automate the rerun. Own `extractor/src/**`, new audit tools, `native/src/diagnostics*`, `grid_atlas_*_audit.rs`, `perf.rs` and a new audio module. Leave plan bookkeeping to the lead except this file and your own local ledger. Request hooks in shared files. Coordinate any edits to the existing AG2, NPC or JavaScript test tools with their owners.
+You are the lead inside the six-agent limit. Coordinate B–F directly or through Dot. Do not launch agents. Read [dispatch and review](README.md#dispatch-and-review-queue) and [the fixture matrix](verification.md). Own the shared integration files, schedule, plan bookkeeping, tests and commits along with `extractor/src/**`, new audit tools, `native/src/diagnostics*`, `grid_atlas_*_audit.rs`, `perf.rs` and a new audio module. Coordinate edits to the existing AG2, NPC or JavaScript test tools with their owners.
 
-Start by sending the lead the installed build, inputs that actually exist, gaps in instrumentation and one positive and negative case per lane. Give B the earliest unambiguous active and successful parry examples with their owners. Give D raw ordered commands. Give F a tiny set of effects with countable draw submissions. Keep working while integrations are queued.
+Start by publishing ownership, the installed build, available inputs, gaps in instrumentation and one positive and negative case per lane. Give B the earliest unambiguous active and successful parry examples with their owners. Give D raw ordered commands. Give F a tiny set of effects with countable draw submissions. Prioritize shared interfaces and integration, then advance the remaining A register between handoffs. Queue an independent review through Dot as soon as a tested revision is ready. For A14 record a non-author's sign-off on your own work.
 
 ## Work register
 
