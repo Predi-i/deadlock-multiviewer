@@ -33,6 +33,14 @@ A present clip does not establish a trigger. Use direct sequence and packet evid
 
 The Grid bake and Focus selection currently use separate paths. Share state and clip selection. Respect the surface and UV requirements for any mesh decoding, deformation or simplification change. Use `tools/check-ag2-window.py` with its documented ignored fixture when available. Ensure it exercised real poses before reporting a pass.
 
+### E14 acceptance: Haze LOD leg collapse
+
+User report, not yet reproduced: in Grid LOD Haze's two legs can collapse into a single small point. This is a named regression fixture for E14, not a new task or a hero-specific exception. Keep missing prepared models for new heroes separate.
+
+- Reproduce Haze in Grid LOD and compare with Full at the exact same actor, resolved rig/model, replay tick and applied pose. Save both bind and posed geometry. Locate the first divergent stage: LOD export, joint mapping/skin weights (E12), or the selected/applied animation pose (E04/E14). Do not assume which fails.
+- Add an automated failure for the left and right leg vertex groups collapsing together or to near-zero extent when the paired Full/reference pose has finite, nonzero extent and separation. Match anatomy using verified joint/skin lineage, not vertex count or raw indices across LODs. A valid crouch/leg-crossing pose and legitimate simplification without collapse must pass; missing reference or lineage remains unqualified.
+- After fixing the shared path, run the same check across the remaining prepared hero LODs. Do not disable LOD or introduce a Haze-only workaround.
+
 ## Findings
 
 | ID | Wave | State | Implementation | Required evidence | Record |
