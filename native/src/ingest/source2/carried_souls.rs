@@ -58,25 +58,32 @@ impl CarriedSouls {
                 let Some(entry) = self.0.get_mut(&index) else {
                     return;
                 };
-                if let Some(binding) = &packet.bind
-                    && let Some(owner) = binding
-                        .handle
-                        .filter(|&owner| entity_index(owner).is_some())
-                    && binding.point == 0
-                {
-                    entry.owner = owner;
-                }
-                if let Some(visibility) = &packet.visibility {
-                    entry.visible = visibility.draw;
-                }
-                if let Some(transform) = &packet.transform
-                    && transform.point == 1
-                    && let Some(x) = transform.position.as_ref().and_then(|position| position.x)
-                    && x.is_finite()
-                {
-                    // holding_gold_neutral_model initializes radius to 0.5 and
-                    // scales it by the clamped CP1.x remap from [1, 3] to [1, 4].
-                    entry.scale = Some(0.5 + (x.clamp(1.0, 3.0) - 1.0) * 0.75);
+                match packet.kind {
+                    5 => {
+                        if let Some(binding) = &packet.bind
+                            && let Some(owner) = binding.handle
+                                .filter(|&owner| entity_index(owner).is_some())
+                            && binding.point == 0
+                        {
+                            entry.owner = owner;
+                        }
+                    }
+                    11 => {
+                        if let Some(visibility) = &packet.visibility {
+                            entry.visible = visibility.draw;
+                        }
+                    }
+                    27 => {
+                        if let Some(transform) = &packet.transform
+                            && transform.point == 1
+                            && let Some(x) = transform.position.as_ref().and_then(|position| position.x)
+                            && x.is_finite()
+                        {
+                            // Radius 0.5, scaled by the clamped CP1.x remap [1,3] -> [1,4].
+                            entry.scale = Some(0.5 + (x.clamp(1.0, 3.0) - 1.0) * 0.75);
+                        }
+                    }
+                    _ => unreachable!("outer carried-soul update kind already matched"),
                 }
             }
             _ => {}
@@ -105,6 +112,69 @@ impl CarriedSouls {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn carried_bag_updates_consume_only_their_own_typed_payload() {
+        use super::{CarriedSouls, ParticleMessage, SOUL_BAG};
+        use super::super::particles::{Bind, ControlPointTransform, Create, DrawState};
+        use haste::valveprotos::common::CMsgVector;
+        use prost::Message as _;
+
+        let pos = |[x, y, z]: [f32; 3]| CMsgVector {
+            x: Some(x), y: Some(y), z: Some(z), w: None,
+        };
+        let apply = |tracker: &mut CarriedSouls, tick, msg: ParticleMessage| {
+            let encoded = msg.encode_to_vec();
+            tracker.apply(tick, &ParticleMessage::decode(encoded.as_slice()).unwrap());
+        };
+        // Same initial ordering and values as the two retained bag lifetimes.
+        let observed = [
+            (112686, 83050, 3473504, 22, [-5555.21875, -5657., 871.90625], 1.146),
+            (113405, 83387, 12288084, 19, [6821.46875, 3461.59375, 433.40625], 1.94),
+        ];
+        for (kind, present, owner, visible, scale) in [
+            (5, true, 41, true, 0.6095), (11, true, 3473504, false, 0.6095),
+            (27, true, 3473504, true, 2.), (5, false, 3473504, true, 0.6095),
+            (11, false, 3473504, true, 0.6095), (27, false, 3473504, true, 0.6095),
+        ] {
+            let mut tracker = CarriedSouls::default();
+            for (tick, id, owner, attachment, fallback, x) in observed {
+                apply(&mut tracker, tick, ParticleMessage {
+                    kind: 0, index: Some(id), create: Some(Create {
+                        resource: SOUL_BAG, owner: Some(owner), attach_type: Some(2),
+                    }), ..Default::default()
+                });
+                apply(&mut tracker, tick, ParticleMessage {
+                    kind: 5, index: Some(id), bind: Some(Bind {
+                        point: 0, handle: Some(owner), attachment: Some(attachment),
+                        attach_type: Some(5), fallback: Some(pos(fallback)), ..Default::default()
+                    }), ..Default::default()
+                });
+                apply(&mut tracker, tick, ParticleMessage {
+                    kind: 27, index: Some(id), transform: Some(ControlPointTransform {
+                        point: 1, position: Some(pos([x, 1., 1.])), orientation: None,
+                    }), ..Default::default()
+                });
+            }
+            assert!((tracker.sample(3473504).unwrap().scale - 0.6095).abs() < 1e-4);
+            // Contradictory nested fields are synthetic; no such packet is claimed
+            // in the recording. Only the matching kind may mutate this lifetime.
+            apply(&mut tracker, 113406, ParticleMessage {
+                kind, index: Some(83050),
+                bind: (present || kind != 5).then_some(Bind {
+                    point: 0, handle: Some(41), ..Default::default()
+                }),
+                visibility: (present || kind != 11).then_some(DrawState { draw: false }),
+                transform: (present || kind != 27).then_some(ControlPointTransform {
+                    point: 1, position: Some(pos([3., 1., 1.])), orientation: None,
+                }), ..Default::default()
+            });
+            let entry = &tracker.0[&83050];
+            assert_eq!((entry.owner, entry.visible), (owner, visible), "kind {kind}");
+            assert!((entry.scale.unwrap() - scale).abs() < 1e-4, "kind {kind}");
+            assert!((tracker.sample(12288084).unwrap().scale - 1.205).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn recorded_carried_bags_resize_independently() -> anyhow::Result<()> {
