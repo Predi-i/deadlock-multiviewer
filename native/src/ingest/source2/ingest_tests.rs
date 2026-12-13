@@ -1,3 +1,5 @@
+mod a04_order;
+
 use super::demo_window::{self, scan_stream};
 use crate::{
     match_state::{Frame, ObjectiveKind, particles::is_world_particle_system_id},

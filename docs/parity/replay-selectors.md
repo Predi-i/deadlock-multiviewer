@@ -1,0 +1,13 @@
+# A04 recorded replay selectors
+
+The machine index retains first, repeated, shortest, overlapping, stopped and interrupted selectors, with expected result and an explicit unknown when actual full owner metadata is unavailable. The older PM-only rows remain unchanged: their packed residue is not a full entity serial. The independently checked supplement `A04-v2-B-exact-index.json` has SHA-256 `7322f6abafdc8eaf8a2ea3f7f3d258b1c89b55157070e7816e6092da6a341b8c` and keys the actual full-identity examples by source, resource, index, tick and kind. Immutable source/test logs are in `review-a04-v2` (manifest SHA-256 `c18cff8388f97f9c9ea2f223bec9d68871541d4000dd58e335dc368ff6f1ba08`).
+
+| Bounded replay | Exact selectors | Expected |
+| --- | --- | --- |
+| 115804130, retained ticks 3740–4232 | Pawn 76/542 and ability 2991/880. At 3761 outer command 3777, cast ordinal 6 precedes fire ordinal 16; at 4229 command 4246, 5 precedes 17. PM 966 and 1271 then receive their own CP0 and release. | Two distinct flight windows; the ordinary 3853 shot is not their launch. |
+| 90433228, retained ticks 2191–2224 | Caster 84/898 and barrel 2918/756 are distinct. At 2192 command 2262 cast precedes barrel creation; at 2196 command 2266 raw barrel-bound burn 452 and ready 453 receive their own CP0. At 2220 command 2290 the world burst 490 and its release precede deletion of the barrel. | Separate authoritative phases with the correct owner. The CPU baseline and the separate intermittent owned-burn miss are not the same test. |
+| 116596729, finish after tick 489 | 122 starts/stops at 120/121 (actor 71/217, outer 136/137), 123 at 133–299 (same owner), overlap 124 at 150–211 (different owner 67/923), 142 at 420–489 (same second actor, immediate indexed destroy after 69 active ticks). Each start and terminal edge has exact outer and packet ordinals. | First/shortest/soft example, repeated/overlapping originals, and an active-address interruption. This does not infer a player's cancelled cast from a destroy message. |
+
+Use `recorded_a04_kelvin_barrel_wire_order_and_full_serials` and `recorded_a04_generic_selectors_full_actor_and_command_order` in the authorized offline native test slot. They cap the source prefixes and close an outer tick only after observing the next command tick. The focused identity test rejects reversed order and a mismatched full serial whose low bits alias. Give a deliberate world owner no invented actor.
+
+The historical scoped cue prewarm/replay window contains 493 sampled frames and eight slots (`0x0ff`); Focus physical slot 2 (`0x002`) is a separate control. These are not the full twelve-slot throughput setup, rendered-pixel equality or GPU timing. The named geometry/retirement receipts are separate from raw order.
