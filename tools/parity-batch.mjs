@@ -12,6 +12,10 @@ const maxLine = 1024 * 1024;
 const maxAggregate = 64 * maxLine;
 const key = s => /^[0-9a-f]{16}$/.test(s);
 const positive = x => Number.isSafeInteger(x) && x > 0;
+const count = x => Number.isSafeInteger(x) && x >= 0;
+// Particle manager command numbers from the protocol, not resource IDs.
+const PM_CREATE = 0, PM_DESTROY = 7, PM_RELEASE = 9;
+const maxLiveIndices = 262144;
 const digest = async file => {
   const sha = createHash('sha256');
   for await (const chunk of createReadStream(file)) sha.update(chunk);
@@ -50,6 +54,16 @@ export function jobs(file, out, first, last) {
   ];
 }
 
+const coverageMarker = '[DM_AUDIT_END] ';
+function completion(stderr, stage, wire) {
+  const markers = (stderr ?? '').split(/\r?\n/).filter(line => line.startsWith(coverageMarker));
+  assert.equal(markers.length, 1, 'missing or repeated extraction completion');
+  const scope = JSON.parse(markers[0].slice(coverageMarker.length));
+  assert(scope.stage === stage && scope.packet_commands === wire.packetCommands &&
+    scope.last_packet_command_tick === wire.lastPacketCommandTick, 'partial packet-command coverage');
+  return scope;
+}
+
 export async function inspect([job, a, b, opt, trace], expected) {
   switch (job) {
     case 'audit-particles': {
@@ -59,17 +73,46 @@ export async function inspect([job, a, b, opt, trace], expected) {
       const resources = Object.entries(report.resources);
       assert(resources.length && resources.every(([id, x]) => key(id) && positive(x.creates)), 'bad resources');
       assert(positive(expected) && report.particle_messages === expected, 'PM count differs from wire');
-      let creates = 0;
+      const live = new Set(), kindCounts = new Map();
+      let creates = 0, releases = 0, untrackedReleases = 0, reused = 0;
       const events = await rows(trace, row => {
-        assert(Number.isInteger(row.tick) && Number.isInteger(row.index) && Number.isInteger(row.kind), 'bad PM event');
-        if (row.create) {
-          assert(Object.hasOwn(report.resources, row.create.id), 'unreported create');
+        assert(Number.isInteger(row.tick) && count(row.index) && row.index <= 0xffffffff &&
+          Number.isInteger(row.kind), 'bad PM event');
+        kindCounts.set(row.kind, (kindCounts.get(row.kind) ?? 0) + 1);
+        if (row.kind === PM_CREATE) {
+          assert(row.create && Object.hasOwn(report.resources, row.create.id), 'unreported create');
+          if (live.has(row.index)) reused++;
+          live.add(row.index);
+          assert(live.size <= maxLiveIndices, 'active PM index limit exceeded');
           creates++;
+        } else if (row.kind === PM_RELEASE) {
+          releases++;
+          if (!live.delete(row.index)) untrackedReleases++;
         }
       });
       assert.equal(events, expected, 'partial trace');
       assert.equal(creates, resources.reduce((s, [, r]) => s + r.creates, 0), 'partial create coverage');
-      return {events, creates, resources: resources.length};
+      const unknown = report.unknown_particle_kinds, retirement = report.index_retirement;
+      assert(unknown && typeof unknown === 'object' && !Array.isArray(unknown), 'missing unknown PM classification');
+      for (const [kind, n] of Object.entries(unknown)) {
+        const id = Number(kind);
+        assert(Number.isInteger(id) && id >= -2147483648 && id <= 2147483647 &&
+          String(id) === kind && positive(n) && kindCounts.get(id) === n, 'inconsistent unknown PM kind');
+      }
+      assert(retirement && [
+        'releases_seen', 'retired_after_known_create', 'release_without_observed_create',
+        'reused_without_release', 'immediate_destroy_requests', 'soft_destroy_requests',
+        'destroy_requests_without_payload',
+      ].every(k => count(retirement[k])), 'missing or malformed PM index retirement');
+      assert.equal(retirement.releases_seen, releases, 'release count differs from trace');
+      assert.equal(retirement.release_without_observed_create, untrackedReleases, 'untracked release count differs from trace');
+      assert.equal(retirement.retired_after_known_create, releases - untrackedReleases, 'retirements differ from trace');
+      assert.equal(retirement.reused_without_release, reused, 'reuse count differs from trace');
+      assert.equal(retirement.immediate_destroy_requests + retirement.soft_destroy_requests +
+        retirement.destroy_requests_without_payload, kindCounts.get(PM_DESTROY) ?? 0,
+        'indexed destroy requests differ from trace');
+      return {events, creates, resources: resources.length, unknown_particle_kinds: unknown,
+        index_retirement: retirement};
     }
     case 'audit-animation': {
       const changes = await rows(b, row => {
@@ -118,7 +161,8 @@ export async function batch({binary, file, out, first, last, census, execute = s
   const save = () => writeFileSync(join(out, 'status.json'), JSON.stringify(report, null, 2) + '\n');
   try {
     const wire = census(file);
-    assert(!wire.prefix && positive(wire.ids[145].count), 'incomplete recording');
+    assert(!wire.prefix && positive(wire.ids[145].count) && positive(wire.packetCommands) &&
+      Number.isInteger(wire.lastPacketCommandTick), 'incomplete recording');
     report.unselected = wire.other;
     report.absent = Object.keys(wire.ids).filter(id => !wire.ids[id].count);
     writeFileSync(join(out, 'wire.json'), JSON.stringify(wire) + '\n', {flag: 'wx'});
@@ -127,11 +171,13 @@ export async function batch({binary, file, out, first, last, census, execute = s
       report.results.push(step);
       const start = performance.now();
       const p = execute(binary, args, {shell: false, windowsHide: true,
-        timeout: 900000, maxBuffer: 1024 * 1024, encoding: 'utf8'});
+        timeout: 900000, maxBuffer: 1024 * 1024, encoding: 'utf8',
+        env: {...process.env, DM_PARITY_COVERAGE: '1'}});
       step.exit = p.status;
       step.ms = Math.round(performance.now() - start);
       if (p.error) throw p.error;
       assert.equal(p.status, 0, args[0] + ' failed, unsupported, or timed out');
+      step.coverage = completion(p.stderr, args[0], wire);
       step.counts = await inspect(args, wire.ids[145].count);
       step.validated = true;
       save();
@@ -140,6 +186,9 @@ export async function batch({binary, file, out, first, last, census, execute = s
     assert.equal(await digest(binary), exe, 'extractor changed');
     report.ok = true;
     return report;
+  } catch (error) {
+    report.failure = error.message;
+    throw error;
   } finally {
     save();
   }

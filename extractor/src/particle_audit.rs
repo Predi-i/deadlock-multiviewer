@@ -1,8 +1,10 @@
+use crate::audit_coverage::AuditCoverage;
 mod origins;
 
 use anyhow::{ensure, Context as _, Result};
 use haste::{
     demofile::DemoFile,
+    demostream::CmdHeader,
     parser::{Context, Parser, Visitor},
     valveprotos::{
         common::{CUserMsgParticleManager, EBaseUserMessages, ParticleMessage},
@@ -24,6 +26,8 @@ struct Audit {
     particle_messages: usize,
     undecodable_messages: usize,
     creates_without_resource: usize,
+    unknown_particle_kinds: BTreeMap<i32, usize>,
+    index_retirement: IndexRetirement,
     resources: BTreeMap<String, Observation>,
     #[serde(skip)]
     slots: HashMap<u32, String>,
@@ -33,6 +37,8 @@ struct Audit {
     reference_trace: bool,
     #[serde(skip)]
     origins: Option<origins::Origins>,
+    #[serde(skip)]
+    coverage: AuditCoverage,
 }
 
 #[derive(Default, Serialize)]
@@ -48,12 +54,35 @@ struct Observation {
     runtime_assets: BTreeSet<String>,
 }
 
+/// Index receipts from decoded packets, not proof of a GPU lifetime or
+/// evidence about packets before a recording started.
+#[derive(Default, Serialize)]
+struct IndexRetirement {
+    releases_seen: usize,
+    retired_after_known_create: usize,
+    // No currently tracked resource-bearing CREATE (e.g. late/missing CREATE
+    // or a duplicate RELEASE). The malformed CREATE count remains separate.
+    release_without_observed_create: usize,
+    reused_without_release: usize,
+    // Direct indexed DESTROY requests, never inferred scope/retirement.
+    immediate_destroy_requests: usize,
+    soft_destroy_requests: usize,
+    destroy_requests_without_payload: usize,
+}
+
 impl Audit {
     fn apply(&mut self, tick: i32, packet: CUserMsgParticleManager) {
         use ParticleMessage::*;
 
-        if packet.r#type == GameParticleManagerEventCreate as i32 {
-            self.slots.remove(&packet.index);
+        let event = ParticleMessage::try_from(packet.r#type).ok();
+        if event.is_none() {
+            *self.unknown_particle_kinds.entry(packet.r#type).or_default() += 1;
+        }
+
+        if event == Some(GameParticleManagerEventCreate) {
+            if self.slots.remove(&packet.index).is_some() {
+                self.index_retirement.reused_without_release += 1;
+            }
             let Some(id) = packet
                 .create_particle
                 .and_then(|create| create.particle_name_index)
@@ -72,12 +101,29 @@ impl Audit {
             return;
         }
 
-        let Some(id) = self.slots.get(&packet.index) else {
-            return;
-        };
+        let observed_id = self.slots.get(&packet.index);
+        match event {
+            Some(GameParticleManagerEventRelease) => {
+                self.index_retirement.releases_seen += 1;
+                if observed_id.is_some() {
+                    self.index_retirement.retired_after_known_create += 1;
+                } else {
+                    self.index_retirement.release_without_observed_create += 1;
+                }
+            }
+            Some(GameParticleManagerEventDestroy) => match &packet.destroy_particle {
+                Some(event) if event.destroy_immediately.unwrap_or(false) => {
+                    self.index_retirement.immediate_destroy_requests += 1;
+                }
+                Some(_) => self.index_retirement.soft_destroy_requests += 1,
+                None => self.index_retirement.destroy_requests_without_payload += 1,
+            },
+            _ => {}
+        }
+        let Some(id) = observed_id else { return };
         let observation = self.resources.get_mut(id).expect("slot has an observation");
-        match ParticleMessage::try_from(packet.r#type) {
-            Ok(GameParticleManagerEventUpdateEnt) => {
+        match event {
+            Some(GameParticleManagerEventUpdateEnt) => {
                 observation.entity_bindings += 1;
                 if let Some(update) = packet.update_particle_ent {
                     observation
@@ -85,7 +131,7 @@ impl Audit {
                         .insert(update.control_point.unwrap_or_default());
                 }
             }
-            Ok(GameParticleManagerEventUpdateTransform) => {
+            Some(GameParticleManagerEventUpdateTransform) => {
                 if let Some(update) = packet.update_particle_transform {
                     observation.transforms += 1;
                     observation
@@ -93,8 +139,8 @@ impl Audit {
                         .insert(update.control_point.unwrap_or_default());
                 }
             }
-            Ok(GameParticleManagerEventDestroy) => observation.destroys += 1,
-            Ok(GameParticleManagerEventRelease) => {
+            Some(GameParticleManagerEventDestroy) => observation.destroys += 1,
+            Some(GameParticleManagerEventRelease) => {
                 observation.releases += 1;
                 self.slots.remove(&packet.index);
             }
@@ -192,6 +238,11 @@ impl Audit {
 }
 
 impl Visitor for &mut Audit {
+    fn on_cmd(&mut self, _: &Context, header: &CmdHeader, _: &[u8]) -> Result<()> {
+        self.coverage.observe(header);
+        Ok(())
+    }
+
     fn on_packet(&mut self, ctx: &Context, kind: u32, data: &[u8]) -> Result<()> {
         if kind == EBaseUserMessages::UmParticleManager as u32 {
             self.particle_messages += 1;
@@ -266,7 +317,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         audit.particle_messages,
         audit.resources.len()
     );
-    Ok(())
+    audit.coverage.emit("audit-particles")
 }
 
 #[cfg(test)]
@@ -275,6 +326,80 @@ mod tests {
     use haste::valveprotos::common::c_user_msg_particle_manager::{
         CreateParticle, UpdateParticleTransform,
     };
+
+    #[test]
+    fn unknown_and_retirement_receipts_do_not_infer_missing_lifetimes() {
+        use haste::valveprotos::{
+            common::c_user_msg_particle_manager::DestroyParticle, prost::Message as _,
+        };
+        use ParticleMessage::*;
+        let mut audit = Audit::default();
+        let event = |kind: i32, index| CUserMsgParticleManager {
+            r#type: kind,
+            index,
+            ..Default::default()
+        };
+        let release = |index| event(GameParticleManagerEventRelease as i32, index);
+        let create = |id| {
+            let mut packet = event(GameParticleManagerEventCreate as i32, 4);
+            packet.create_particle = Some(CreateParticle {
+                particle_name_index: id,
+                ..Default::default()
+            });
+            packet
+        };
+        let destroy = |index, mode: Option<bool>| {
+            let mut packet = event(GameParticleManagerEventDestroy as i32, index);
+            packet.destroy_particle = mode.map(|immediate| DestroyParticle {
+                destroy_immediately: Some(immediate),
+            });
+            packet
+        };
+
+        // A release from a partially observed window is still an observed
+        // request, but cannot create or retire a tracked resource.
+        audit.apply(1, release(8));
+        let unknown = event(4242, 8).encode_to_vec();
+        let unknown = CUserMsgParticleManager::decode(&*unknown).expect("decoded unknown enum");
+        audit.apply(2, unknown);
+        assert!(audit.resources.is_empty() && audit.slots.is_empty());
+
+        audit.apply(3, create(Some(10)));
+        audit.apply(4, event(GameParticleManagerEventCanFreeze as i32, 4));
+        audit.apply(5, event(-77, 4));
+        assert_eq!(audit.slots.get(&4).map(String::as_str), Some("000000000000000a"));
+
+        audit.apply(6, destroy(4, Some(true)));
+        audit.apply(7, destroy(4, Some(false)));
+        audit.apply(8, destroy(8, None));
+        audit.apply(9, release(4));
+        audit.apply(10, release(4));
+        audit.apply(11, create(Some(11)));
+        audit.apply(12, create(Some(12))); // no RELEASE for resource 11
+        audit.apply(13, release(4));
+        audit.apply(14, create(Some(13)));
+        audit.apply(15, create(None));      // legacy slot removal still happens
+        audit.apply(16, release(4));
+
+        let json = serde_json::to_value(&audit).expect("audit JSON");
+        assert_eq!(json["unknown_particle_kinds"], json!({ "-77": 1, "4242": 1 }));
+        assert_eq!(json["index_retirement"], json!({
+            "releases_seen": 5,
+            "retired_after_known_create": 2,
+            "release_without_observed_create": 3,
+            "reused_without_release": 2,
+            "immediate_destroy_requests": 1,
+            "soft_destroy_requests": 1,
+            "destroy_requests_without_payload": 1
+        }));
+        assert_eq!(audit.creates_without_resource, 1);
+        assert!(audit.slots.is_empty());
+        assert_eq!(audit.resources["000000000000000a"].releases, 1);
+        assert_eq!(audit.resources["000000000000000a"].destroys, 2);
+        assert_eq!(audit.resources["000000000000000b"].releases, 0);
+        assert_eq!(audit.resources["000000000000000c"].releases, 1);
+        assert_eq!(audit.resources["000000000000000d"].releases, 0);
+    }
 
     #[test]
     fn released_and_reused_indices_keep_separate_observations() {

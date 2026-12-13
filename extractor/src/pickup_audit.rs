@@ -1,3 +1,4 @@
+use crate::audit_coverage::AuditCoverage;
 use anyhow::{bail, Context as _, Result};
 use haste::{
     demofile::DemoFile,
@@ -16,7 +17,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io::BufReader,
+    io::{BufReader, BufWriter, Write},
     path::Path,
 };
 
@@ -157,6 +158,7 @@ struct AuditReport {
 }
 
 struct PickupAudit {
+    coverage: AuditCoverage,
     classes: HashMap<u64, String>,
     report: AuditReport,
     particle_names: HashMap<u64, &'static str>,
@@ -206,6 +208,7 @@ impl PickupAudit {
             .map(|s| (crate::source2_resource::resource_id(s), s))
             .collect();
         Self {
+            coverage: AuditCoverage::default(),
             classes: HashMap::new(),
             report: AuditReport::default(),
             particle_names,
@@ -215,6 +218,7 @@ impl PickupAudit {
 
 impl Visitor for &mut PickupAudit {
     fn on_cmd(&mut self, _: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+        self.coverage.observe(header);
         if header.cmd == EDemoCommands::DemClassInfo {
             let info = CDemoClassInfo::decode(data)?;
             for c in info.classes {
@@ -390,6 +394,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         bail!("Usage: audit-pickups <report.json> <recording.bin|.dem> [...]");
     };
     anyhow::ensure!(!inputs.is_empty(), "Provide at least one recording");
+    AuditCoverage::require_single_input(inputs.len())?;
+    let mut coverage = AuditCoverage::default();
     let mut reports = BTreeMap::new();
     for input in inputs {
         let mut audit = PickupAudit::new();
@@ -399,8 +405,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             Some("dem") => Parser::from_stream_with_visitor(DemoFile::start_reading(reader)?, &mut audit)?.run_to_end()?,
             _ => bail!("Expected .bin or .dem: {input}"),
         }
+        coverage = audit.coverage;
         reports.insert(input.clone(), audit.report);
     }
-    serde_json::to_writer_pretty(File::create(output)?, &reports)?;
-    Ok(())
+    let mut writer = BufWriter::new(File::create(output)?);
+    serde_json::to_writer_pretty(&mut writer, &reports)?;
+    writer.flush()?;
+    coverage.emit("audit-pickups")
 }

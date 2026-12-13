@@ -158,6 +158,7 @@ export function census(file, wanted, through = 0x7fffffff) {
   const name = basename(file);
   const report = {name: /^(\d+\.dem|broadcast\.bin)$/.test(name) ? name : 'redacted',
     through, build: null, patch: null, prefix: false, classes: {}, ids: {}, other: {}, pmKinds: {},
+    packetCommands: 0, lastPacketCommandTick: null,
     abilityKeys: Object.create(null), notifications: Object.create(null),
     sounds: {withSource: 0, matchedStop: 0, unmatchedStop: 0, changed: 0, evicted: 0}};
   for (const id of wanted) report.ids[id] = {count: 0, fields: {}};
@@ -176,6 +177,8 @@ export function census(file, wanted, through = 0x7fffffff) {
         if (Number.isInteger(h[1]) && /^[A-Za-z0-9_]{1,200}$/.test(name ?? '')) report.classes[h[1]] = name;
       });
     } else {
+      report.packetCommands++;
+      report.lastPacketCommandTick = tick;
       const bytes = file.endsWith('.bin') ? data : fields(data)[3];
       if (!bytes) continue;
       report.lastTick = tick;

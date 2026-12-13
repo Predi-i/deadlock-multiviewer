@@ -1,3 +1,4 @@
+use crate::audit_coverage::AuditCoverage;
 use crate::source2_projectiles::{particle_def, ProjectileClasses, NULL_MODEL};
 use anyhow::{bail, Context as _, Result};
 use haste::{
@@ -9,7 +10,12 @@ use haste::{
 };
 use haste_broadcast::BroadcastFile;
 use serde::Serialize;
-use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufReader, BufWriter, Write},
+    path::Path,
+};
 
 const MODEL: u64 = fkey_from_path(&[
     "CBodyComponent",
@@ -23,6 +29,7 @@ const SEQUENCE: u64 = fkey_from_path(&["m_baseLayer", "m_hSequence"]);
 
 #[derive(Default)]
 struct Audit {
+    coverage: AuditCoverage,
     observations: BTreeMap<(String, Option<u64>, Option<u32>), Observation>,
     projectiles: Option<ProjectileClasses>,
 }
@@ -40,6 +47,7 @@ struct Observation {
 
 impl Visitor for &mut Audit {
     fn on_cmd(&mut self, _: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+        self.coverage.observe(header);
         if let Some(classes) = &mut self.projectiles {
             classes.read_command(header, data)?;
         }
@@ -98,7 +106,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     let mut audit = Audit::default();
     scan(input, &mut audit)?;
-    write(output, audit)
+    write("audit-world", output, audit)
 }
 
 pub(super) fn projectiles(args: &[String]) -> Result<()> {
@@ -106,6 +114,7 @@ pub(super) fn projectiles(args: &[String]) -> Result<()> {
         bail!("Usage: audit-projectiles <report.json> <replay.dem|broadcast.bin> [...]");
     };
     anyhow::ensure!(!inputs.is_empty(), "Provide at least one recording");
+    AuditCoverage::require_single_input(inputs.len())?;
     let mut audit = Audit {
         projectiles: Some(ProjectileClasses::default()),
         ..Audit::default()
@@ -113,7 +122,7 @@ pub(super) fn projectiles(args: &[String]) -> Result<()> {
     for input in inputs {
         scan(input, &mut audit)?;
     }
-    write(output, audit)
+    write("audit-projectiles", output, audit)
 }
 
 fn scan(input: &str, audit: &mut Audit) -> Result<()> {
@@ -134,7 +143,7 @@ fn scan(input: &str, audit: &mut Audit) -> Result<()> {
     Ok(())
 }
 
-fn write(output: &str, audit: Audit) -> Result<()> {
+fn write(stage: &str, output: &str, audit: Audit) -> Result<()> {
     let result: Vec<_> = audit
         .observations
         .into_iter()
@@ -147,6 +156,8 @@ fn write(output: &str, audit: Audit) -> Result<()> {
             })
         })
         .collect();
-    serde_json::to_writer_pretty(File::create_new(output)?, &result)?;
-    Ok(())
+    let mut writer = BufWriter::new(File::create_new(output)?);
+    serde_json::to_writer_pretty(&mut writer, &result)?;
+    writer.flush()?;
+    audit.coverage.emit(stage)
 }

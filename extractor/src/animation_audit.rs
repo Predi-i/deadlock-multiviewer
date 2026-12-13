@@ -1,6 +1,8 @@
+use crate::audit_coverage::AuditCoverage;
 use anyhow::{bail, Context as _, Result};
 use haste::{
     demofile::DemoFile,
+    demostream::CmdHeader,
     entities::{fkey_from_path, DeltaHeader, Entity},
     fieldvalue::FieldValue,
     fxhash,
@@ -110,6 +112,7 @@ struct Sample<'a> {
 }
 
 struct Audit {
+    coverage: AuditCoverage,
     writer: BufWriter<File>,
     ticks: RangeInclusive<i32>,
     pending: BTreeSet<i32>,
@@ -119,6 +122,11 @@ struct Audit {
 }
 
 impl Visitor for &mut Audit {
+    fn on_cmd(&mut self, _: &Context, header: &CmdHeader, _: &[u8]) -> Result<()> {
+        self.coverage.observe(header);
+        Ok(())
+    }
+
     fn on_entity(&mut self, _: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
         if entity.serializer_name_heq(PAWN) {
             if delta == DeltaHeader::DELETE {
@@ -202,6 +210,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     }
     let reader = BufReader::new(File::open(input).with_context(|| format!("Opening {input}"))?);
     let mut audit = Audit {
+        coverage: AuditCoverage::default(),
         writer: BufWriter::new(File::create_new(output)?),
         ticks,
         pending: BTreeSet::new(),
@@ -221,5 +230,5 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         "Wrote {} changed pose recipes to {output} ({} pawn updates without a complete recipe)",
         audit.samples, audit.incomplete
     );
-    Ok(())
+    audit.coverage.emit("audit-animation")
 }

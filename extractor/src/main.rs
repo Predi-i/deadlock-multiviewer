@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 
 mod animation_audit;
+mod audit_coverage;
 mod particle_audit;
 mod pickup_audit;
 mod status_audit;
