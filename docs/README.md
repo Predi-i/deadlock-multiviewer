@@ -2,7 +2,7 @@
 
 | Guide | Contents |
 | --- | --- |
-| [Six-agent parity plan](parity/README.md) | Local baseline, 84 work items, ownership, integration and resumption |
+| [Six-agent parity plan](parity/README.md) | Local baseline, 84 original tasks, six mandatory migrations, ownership and resumption |
 | [Signature slots and VFX priorities](parity/roster.md) | All 168 main slots, eight development slots and cumulative operator coverage |
 | [Parity verification](parity/verification.md) | Real replay selectors, command examples, controls and integrated acceptance |
 | [Parity audit](parity-audit.md) | Historical resource inventory and known limitations |

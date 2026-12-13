@@ -9,6 +9,7 @@ const owners = [...'ABCDEF'];
 const planDir = fileURLToPath(new URL('../docs/parity/', import.meta.url));
 const tasks = owners.flatMap(owner => Array.from({length: 14}, (_, i) => owner + String(i + 1).padStart(2, '0')));
 const scopeDigest = 'dd5f3b994dfd55d8af60b3664946582664a743cb60928657aa05b00b5257588f';
+const migrationDigest = '26159d90af888683a3fd41428357dd6b00bad52519d2a11f2be4303b4bbf0fd1';
 const states = ['OPEN', 'ACTIVE', 'PARTIAL', 'BLOCKED', 'REVIEW', 'DONE'];
 const outcomes = ['OPEN', 'PARTIAL', 'BLOCKED', 'VERIFIED', 'NONVISUAL'];
 const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -20,6 +21,7 @@ function check(ok, message) {
 export function readWork(load = owner => read(join(planDir, owner + '.md'))) {
   const found = new Map();
   const baseline = [];
+  const migrations = [];
   for (const owner of owners) {
     let nextFinding = 1;
     for (const line of load(owner).split(/\r?\n/)) {
@@ -32,6 +34,7 @@ export function readWork(load = owner => read(join(planDir, owner + '.md'))) {
       else {
         const expected = owner + '+' + String(nextFinding++).padStart(3, '0');
         check(id === expected, 'Unexpected finding ' + id + ', expected ' + expected);
+        if (id === owner + '+001') migrations.push([id, wave, work, proof]);
       }
       check(['1', '2', '3'].includes(wave) && work && proof && states.includes(state) && record, 'Incomplete task ' + id);
       if (state !== 'OPEN') check(record !== '-', 'Missing record ' + id);
@@ -43,6 +46,7 @@ export function readWork(load = owner => read(join(planDir, owner + '.md'))) {
   }
   for (const id of tasks) check(found.has(id), 'Missing task ' + id);
   check(hash(baseline) === scopeDigest, 'Baseline scope or evidence criteria changed. Preserve the 84 rows and append findings separately.');
+  check(hash(migrations) === migrationDigest, 'Mandatory migration changed or missing. Preserve A+001 through F+001.');
   return [...found.values()];
 }
 

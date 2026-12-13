@@ -20,13 +20,19 @@ test('six assignments stay complete, unique and in their own file', () => {
   assert.throws(mutate(t => t.replace('Record commit,', 'Omit commit,')), /Baseline scope/);
 });
 
+test('all six migrations retain their work and acceptance requirements', () => {
+  assert.equal(readWork().filter(row => row.id.endsWith('+001')).length, 6);
+  assert.throws(mutate(t => t.replace(/^\| A\+\d+ .*$/gm, '')), /Mandatory migration/);
+  assert.throws(mutate(t => t.replace('Inventory production branches', 'Ignore production branches')), /Mandatory migration/);
+});
+
 test('additional findings stay in the queue and use the same evidence rules', () => {
-  const fresh = owner => load(owner).replace(/^\s*\|\s*[A-F]\+.*$/gm, '');
+  const fresh = owner => load(owner).replace(/^\s*\|\s*[A-F]\+(?!001\s).*$/gm, '');
   const append = (id, state) => () => readWork(owner => fresh(owner) + (owner === 'A'
     ? '\n| ' + id + ' | 2 | ' + state + ' | New cue | Replay twice | test=fixture result=pass |' : ''));
-  assert.equal(append('A+001', 'REVIEW')().find(row => row.id === 'A+001').state, 'REVIEW');
-  assert.throws(append('A+002', 'OPEN'), /expected A\+001/);
-  assert.throws(append('A+001', 'DONE'), /independent review/);
+  assert.equal(append('A+002', 'REVIEW')().find(row => row.id === 'A+002').state, 'REVIEW');
+  assert.throws(append('A+003', 'OPEN'), /expected A\+002/);
+  assert.throws(append('A+002', 'DONE'), /independent review/);
 });
 
 test('open work needs a next action when blocked and closed work needs a review', () => {

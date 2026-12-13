@@ -2,6 +2,8 @@
 
 ## Assignment
 
+Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start F+001 in wave 1 and keep it open until the old exceptions are retired and tested.
+
 Read [the launch instructions](README.md), [fixture matrix](verification.md) and [parity audit](../parity-audit.md). Own `particles/{render*,material.rs,particle_s2.wgsl}`, `grid_atlas.rs`, atlas and scene WGSL, `grid_material.rs`, `preview_clusters.rs`, `map_vpk/**` except physics, `scene/{map,particle_material}.rs`, `cameras*`, `ziplines.rs`, `shared/{preview_clusters,voxel_vis}.rs` and related renderer tests. A owns instrumentation modules. D edits renderer descriptors in archive.rs. The lead integrates shared registration.
 
 Start by giving A exact batch-to-instance and tile mappings. Give D the fields required for both pipelines before changing rendering. Keep experimental passes isolated and measurable. Begin light and cable primitives on synthetic input. Work on one pass and one regression at a time.
@@ -30,3 +32,9 @@ Start by giving A exact batch-to-instance and tile mappings. Give D the fields r
 A correct submission has a resolved resource, nonempty primitives, correct lifetime, active view and matching instance. Compare geometry, UVs and shading math deterministically. Treat actor colour, material blend and depth decisions separately. A new light on the Bevy scene does not automatically light custom atlas shaders.
 
 For map work retain existing decal order and occlusion changes. Inventory full data first. Use an in-memory prototype for features that require a cache contract change. Report the exact proposed change and migration cost to the lead for approval. Keep the existing application usable while later passes remain incomplete.
+
+## Findings
+
+| ID | Wave | State | Implementation | Required evidence | Record |
+| --- | --- | --- | --- | --- | --- |
+| F+001 | 1 | OPEN | Prove or restore actual Life Drain beam submission before retiring the render exclusion. Use the same rope or beam pipeline for other links. Replace duplicate is_custom_rendered_resource filtering and verify C’s area primitives. With E audit tools/export-director-combat.ps1 for stale per-effect texture exports. | Record a failing control for a tracked link with no draw, then nonempty draws and cleanup for 84005, a second tether, all three bomb phases and the carried-soul control in Grid and Focus. Show no identity branch in the new renderer and no duplicate draws. | - |

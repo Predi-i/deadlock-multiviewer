@@ -2,6 +2,8 @@
 
 ## Assignment
 
+Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start D+001 in wave 1 and keep it open until the old exceptions are retired and tested.
+
 Read [the launch instructions](README.md), [fixture matrix](verification.md) and [batch audit](../vfx-batch-audit.md). Own `ingest/source2/{native_particles,particles,particle_systems}.rs`, `match_state/{particles,links}.rs` and `particles/{archive,expr,sim,mod,ability_tests}.rs`. You are the sole editor of `archive.rs`, including renderer definitions. Publish an exhaustive renderer descriptor boundary with F before adding variants. Coordinate any module declarations and all new input contracts.
 
 First run the same fixed-tick scenario twice. Give A a CPU state summary. Give B and C an idempotent way to request missing phases, E a pose sampling request and F an orientation/sequence example. Generate implementation priorities using current graphs and historical frequency. Do not mark an operator supported based on a class string alone.
@@ -29,4 +31,10 @@ First run the same fixed-tick scenario twice. Give A a CPU state summary. Give B
 
 For each new operator inspect the actual compiled fields and their defaults, implement parsing, execute the math, test at fixed ticks, then inspect downstream consumption programmatically. Check coordinate system, angle units, initial versus current values, integer fields, ranges, strengths and random sample order. Record any reference gaps. A registered factory can still require a game-specific input.
 
-The six selected operations are a prioritization exercise. Three CPU entries plus the distance constraint belong here. F renders StandardLight and Omni2Light. The 104 graphs and 644,921 historical starts are a union of name dependencies, never an acceptance target for rendered output. Recompute against fresh data and preserve unchanged custom effects.
+The six selected operations are a prioritization exercise. Three CPU entries plus the distance constraint belong here. F renders StandardLight and Omni2Light. The 104 graphs and 644,921 historical starts are a union of name dependencies, never an acceptance target for rendered output. Recompute against fresh data. Preserve measured behavior during migration and remove superseded exceptions.
+
+## Findings
+
+| ID | Wave | State | Implementation | Required evidence | Record |
+| --- | --- | --- | --- | --- | --- |
+| D+001 | 1 | OPEN | Replace Life Drain resource equality and LinkKind::LifeDrain with a shared two-endpoint binding and authored graph semantics. Remove the per-resource ingest exclusion with C and F once each replacement is proven. Distinguish the carried-soul route and preserve legitimate ownership. | Replay link 84005 and an unrelated moving tether with different identifiers. Test attachment loss, brightness inputs, neutral target, soft stop, rewind and independent casts. Demonstrate exactly one owner for each of the five previously excluded roots. | - |

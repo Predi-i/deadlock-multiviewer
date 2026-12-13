@@ -2,6 +2,8 @@
 
 ## Assignment
 
+Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start A+001 in wave 1 and keep it open until the old exceptions are retired and tested.
+
 Read [the launch instructions](README.md) and [the fixture matrix](verification.md). Establish the reproducible baseline, give each worker exact examples, then automate the rerun. Own `extractor/src/**`, new audit tools, `native/src/diagnostics*`, `grid_atlas_*_audit.rs`, `perf.rs` and a new audio module. Leave plan bookkeeping to the lead except this file and your own local ledger. Request hooks in shared files. Coordinate any edits to the existing AG2, NPC or JavaScript test tools with their owners.
 
 Start by sending the lead the installed build, inputs that actually exist, gaps in instrumentation and one positive and negative case per lane. Give B the earliest unambiguous active and successful parry examples with their owners. Give D raw ordered commands. Give F a tiny set of effects with countable draw submissions. Keep working while integrations are queued.
@@ -30,3 +32,9 @@ Start by sending the lead the installed build, inputs that actually exist, gaps 
 Use `extractor/src/main.rs` for the real argument order. `audit-world` and `audit-particles` accept the input first. `audit-projectiles` and `audit-pickups` expect the report first. `audit-animation` accepts tick bounds. Reuse the reference trace with origins, preserving the distinction between sampled positions and actual packets. Consult [VFX automation](../vfx-automation.md) and [historical batch](../vfx-batch-audit.md). Check that any named helper actually exists in this checkout.
 
 Send B, C, D, E and F reproducible fixture selectors as soon as they are indexed. Keep audio work independent of the audit path. If a dependency or settings change needs approval, finish the decode and offline numerical checks while that decision stays open.
+
+## Findings
+
+| ID | Wave | State | Implementation | Required evidence | Record |
+| --- | --- | --- | --- | --- | --- |
+| A+001 | 1 | OPEN | Inventory production branches tied to hero names, numeric IDs, ability substrings, resource hashes, clip lists, shaders and asset exporters. Classify data lookups, protocol fields, test fixtures and behavioral overrides separately. Add a repeatable diff check for new overrides and reconcile removals with B–F. | Show a seeded name check and an equivalent hash check fail review while a fixture and VData lookup pass. Track each existing override to a removal commit or an open ID. Verify Grid and Focus submissions for each retired bypass. | - |

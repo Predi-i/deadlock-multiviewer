@@ -12,7 +12,18 @@ The parent session coordinates six workstreams. It owns interfaces, ambiguous ed
 
 **Coordinator prompt for a new session**
 
-> Implement the spectator parity backlog in docs/parity/README.md. Follow repository and workspace rules first. Start from the current local working tree, including newer edits. Keep the six assignments A–F separate. Read verification.md, establish the baseline, locate the two local 6913 reports and resume the six existing ledgers. Identify a single writer for each shared boundary. Start all independent work, integrate small tested slices in the order below and keep processing subsequent waves. Do not stop after a plan, stubs, one successful case or worker summaries. Reconcile all 84 tasks and historical inventory rows, preserve new findings and report missing evidence honestly. No visual inspection, push, game installation, VPK writes, cache format, wire, version or default changes. Report in Russian with commit IDs, command results, remaining IDs, blockers and next reproducible checks.
+> Implement the spectator parity backlog in docs/parity/README.md. Follow repository and workspace rules first. Start from the current local working tree, including newer edits. Keep the six assignments A–F separate. Read verification.md, establish the baseline, locate the two local 6913 reports and resume the six existing ledgers. Identify a single writer for each shared boundary. Enforce the shared implementation rule below. Start all independent work, integrate small tested slices in the order below and keep processing subsequent waves. Do not stop after a plan, stubs, one successful case or worker summaries. Reconcile all 84 original tasks, six mandatory migrations, later findings and historical inventory rows. No visual inspection, push, game installation, VPK writes, cache format, wire, version or default changes. Report in Russian with commit IDs, command results, remaining IDs, blockers and next reproducible checks.
+
+## Shared implementation rule
+
+The six migrations A+001 through F+001 are required. Start them alongside the first wave. Every hero or ability named in a card is a regression case. Implement the underlying mechanic once. Reject production behavior selected by a specific hero ID, ability substring, resource hash, model name, replay tick or equivalent hand-written exception. Moving the same switch to JSON, a recipe per hero, a shader or a build script does not satisfy this rule.
+
+1. Select the implementation by recorded event, authored component, graph operator, rig structure, material or validated field semantics. Keys may locate authored data. Preserve real differences in that data, exact protocol fields and named test fixtures. Trace the source of each parameter. Do not erase existing asset mappings simply because they name a hero.
+2. Before replacing a special case, record what it actually does, including missing output. Require a regression test for that case, an unrelated consumer of the same mechanism or a renamed synthetic equivalent, and an adverse case. Change identifiers while preserving semantics, then vary the data while keeping identifiers constant. Prove behavior follows the data.
+3. Replace one family at a time. Compare inputs, lifecycle, transforms, Grid and Focus submissions, cleanup and cost. Remove the obsolete bypass, duplicate constants, registration, dead consumers and stale documentation in the tested integration. Preserve existing user assets. A dependency that cannot yet be derived stays PARTIAL or BLOCKED with an owner, evidence and next step. Do not count compatibility fallbacks as completed migrations.
+4. The lead reviews the production diff and records the removed branches and remaining exceptions for every lane. A owns detection and independent replay evidence. B owns classification, C owns the area tracker and its content module, D owns link semantics and ingest routing, E owns rig preparation and F owns renderer routing and the combat exporter. The lead edits shared registration and rehearsal code. Reject a patch that passes only the named example.
+
+**First regression to investigate.** At `e0fbe20`, `ingest/source2/native_particles.rs` and `particles/render.rs` exclude the same five resources. Four belong to Lady Geist and one to carried souls. The Life Drain link reaches the timeline, but the only calls found to `effect_links()` are in a test. Treat the beam as unverified. Trace instance 84005 at tick 114037 to an actual draw before claiming it works. Keep carried souls as a separate positive control during migration.
 
 ### Six work orders
 
@@ -83,7 +94,7 @@ Only for recovery with a **new, unused** directory use `node tools/parity-plan.m
 
 ### Task status
 
-Edit only the state and record cells of the 84 baseline rows during execution. Preserve IDs and criteria. No raw pipe inside a cell. Use stable test names, relative files and run IDs. Keep personal paths and raw logs local.
+Edit only the state and record cells of the 84 baseline rows and six mandatory migration rows during execution. Preserve IDs and criteria. No raw pipe inside a cell. Use stable test names, relative files and run IDs. Keep personal paths and raw logs local.
 
 | State | Record requirement |
 | --- | --- |
@@ -96,7 +107,7 @@ Edit only the state and record cells of the 84 baseline rows during execution. P
 
 Example partial record — `source=115804130 tick=4229 flight=sampled next=verify-encoded-slot-2-before-4231`. Example review format — `test=<actual-test> result=<run-id-and-outcome> review=<reviewer-and-revision>`. Replace all examples with measured results.
 
-The checker pins the original order, wave, work and acceptance columns by digest. Append new findings under a **Findings** heading in the relevant card with the same six columns and sequential IDs such as `B+001`, `B+002`. Include the source or new build key in the work column. Each new row participates in the same checks and final gate. Keep rows even when superseded and link the replacement. Review the Git diff for deleted findings, especially the last one. The tool cannot discover an issue that nobody recorded.
+The checker pins the original order, wave, work and acceptance columns by digest, including the six mandatory migrations. Append new findings under **Findings** in the relevant card with the same six columns and sequential IDs starting at `B+002` for lane B. Include the source or new build key in the work column. Each new row participates in the same checks and final gate. Keep rows even when superseded and link the replacement. Review the Git diff for deleted findings, especially the last one. The tool cannot discover an issue that nobody recorded.
 
 ### Exact historical coverage
 

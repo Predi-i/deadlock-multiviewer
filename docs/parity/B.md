@@ -2,6 +2,8 @@
 
 ## Assignment
 
+Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start B+001 in wave 1 and keep it open until the old exceptions are retired and tested.
+
 Read [the launch instructions](README.md) and [fixture matrix](verification.md). Own `ingest/mod.rs`, `ingest/source2/{entities,animation}.rs`, new ability and modifier modules, `content.rs` and its hero catalog, `match_state/animation.rs`, `alerts.rs` and `operator/**`. C owns `events.rs` and the projectile catalog. Request calls and frame fields through the lead. E owns actor poses and geometry. F owns render passes. Use D's instance resolver for any new particle request.
 
 First deliver one trace tying a hero, a parry window and a distinct outcome together. In parallel fix slot classification against the existing hero lookup. Do not equate holding heavy melee with parrying. Do not infer success from a stun alone.
@@ -31,3 +33,9 @@ First deliver one trace tying a hero, a parry window and a distinct outcome toge
 - Probe `m_flParryStartTime`, `m_flParryActiveTime`, `m_bAttackParried` and `m_flParrySuccessEndTime`, plus the active and disabled bits. Preserve hold, whiff, cooldown and end visual times as separate inputs. Read current values instead of copying sample durations.
 - Direct resources include `melee_parry`, `melee_parry_success`, `melee_parry_debuff` and `spellbreaker_parry_success`. Verify `melee_parry_attack` on its actual ability. Parrying a boss may suppress melee instead of stunning. Hand F a per-view status request and D a provenance-tagged start or stop. Notify E of animation edges. Confirm that no second flash appears when the packet arrives first or last.
 - Separate a predicted fallback from a replayed event in evidence. If a field does not arrive, retain the exact unanswered question in the register.
+
+## Findings
+
+| ID | Wave | State | Implementation | Required evidence | Record |
+| --- | --- | --- | --- | --- | --- |
+| B+001 | 1 | OPEN | Remove is_ultimate_name substring dispatch in both Source 2 and rehearsal with C and the lead. Resolve slot, lifetime, form and activation from packet history and the authored catalog. Keep ambiguous historical names unknown. Treat m_bIsCrashingDown as a measured field with explicit semantics. Keep parry independent of hero identity. | Replay renamed and copied abilities, an unseen key in slot four, a misleading name in another slot, and missing slot metadata. Two different pawns must use the same parry logic. No replacement list of hero names or hashes. | - |

@@ -2,6 +2,8 @@
 
 ## Assignment
 
+Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start E+001 in wave 1 and keep it open until the old exceptions are retired and tested.
+
 Read [the launch instructions](README.md), [fixture matrix](verification.md) and [hero animation](../hero-animation.md). Own `animation/**`, `ingest/source2/{world_entities,world_props,pickups,carried_souls}.rs`, matching state modules, `content/pickups.rs`, `shared/source2_pickups.rs` and scene actor, objective, world prop, VPK model cache, pickup, urn, rift and bounds modules. Own world-model and hero asset preparation tests. D owns particle sampling. B owns hero catalog and gameplay state. F owns GPU work.
 
 Start at the existing ObjectiveArt lookup in `scene/objectives.rs`. The fallback in `world_props.rs` does not automatically reach an entity already classified as an objective. Preserve that classification. Send D a stable pose contract early. Use read-only asset analysis and the existing VPK decoder. Do not run game compilers or install content.
@@ -30,3 +32,9 @@ Start at the existing ObjectiveArt lookup in `scene/objectives.rs`. The fallback
 A present clip does not establish a trigger. Use direct sequence and packet evidence first, measured state transitions next, an explicitly approximate choice last. For simultaneous shots keep the callback bound to the active actor and rig. The current health filter can drop the actor before a terminal clip. Preserve a separate finite visual lifetime only for a proven terminal event.
 
 The Grid bake and Focus selection currently use separate paths. Share state and clip selection. Respect the surface and UV requirements for any mesh decoding, deformation or simplification change. Use `tools/check-ag2-window.py` with its documented ignored fixture when available. Ensure it exercised real poses before reporting a pass.
+
+## Findings
+
+| ID | Wave | State | Implementation | Required evidence | Record |
+| --- | --- | --- | --- | --- | --- |
+| E+001 | 1 | OPEN | Replace the Bebop parent-name cloth branch in tools/prepare-authored-heroes.mjs with a verified rig or binding rule. Audit the clip catalog and hand-picked ultimate fallbacks. Derive action phases from authored graphs and rig metadata where available. Remove redundant mappings and keep unresolved manual dependencies open. | Test equivalent renamed hierarchies, a different rig and missing bindings. Compare full and LOD attachment and action results. Reconcile all 49 catalog entries and 185 slot records at baseline. Keep proven assets available during migration. | - |

@@ -2,6 +2,8 @@
 
 ## Assignment
 
+Apply the [shared implementation rule](README.md#shared-implementation-rule) to every change. Start C+001 in wave 1 and keep it open until the old exceptions are retired and tested.
+
 Read [the launch instructions](README.md), [fixture matrix](verification.md) and [ability evidence](../ability-evidence.md). Own `shared/source2_projectiles.rs`, `ingest/source2/{events,bullet_travel,abilities_vdata,essence_bomb}.rs`, `match_state/{projectiles,world_effects}.rs`, `scene/{effects,essence_bomb*}`, `camera_clip.rs`, `map_vpk/physics.rs` and `tools/check-npc-fire.py`. B resolves names and parry outcomes. E owns classification precedence in world_entities. F handles world rendering and shared particle batches. Ask the lead for packet dispatch and timeline wiring.
 
 Start with positive and negative NPC shots and a two-tick Kelvin flight. Preserve the existing single-shot fallback when identifiers conflict. These are replay visuals. Never change simulated match outcomes.
@@ -30,3 +32,9 @@ Start with positive and negative NPC shots and a two-tick Kelvin flight. Preserv
 Start with the exact source identity. For FireBullets keep shooter lifetime, shot ID, pellet when available, ability entity and tick. A reused index must never terminate another flight. Check an incoming burst against active candidates before applying same-tick removals. When two assignments still fit, preserve both and report ambiguity. A generic tracer must stop when a stronger path owns the **same phase**.
 
 For the short-flight cases, measure the last correct sample, first omitted tick, impact tick and submitted views. The current projection can stop after ten ticks for an unconfirmed arc. Extending that constant cannot establish the missing trajectory. Require an independent intermediate sample or mark the path approximate. Keep geometry changes subject to the full repository invariants.
+
+## Findings
+
+| ID | Wave | State | Implementation | Required evidence | Record |
+| --- | --- | --- | --- | --- | --- |
+| C+001 | 1 | OPEN | Replace the EssenceBombs tracker, content/essence_bomb.rs constants and scene/essence_bomb paths with reusable area phases, world anchors, radius inputs, projection and lifetime semantics. Coordinate registration removal with the lead and resource routing with D and F. Preserve unrelated projectile and pickup handling. | Compare warning CP2.X, burst CP1.X, residue, release, cancellation, index reuse and rewind on the recorded bomb plus an unrelated area with changed radius and lifetime. Verify the common path without the old tracker. | - |
