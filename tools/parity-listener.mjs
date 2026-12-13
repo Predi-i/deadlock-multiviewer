@@ -82,8 +82,11 @@ export class ListenerProbe {
     this.#voices.set(id, {id, pcm, position, reach, priority, loop, gain, cursor: 0, token});
     return token;
   }
+  hasVoice(token) {
+    return !!token && token.epoch === this.#epoch && this.#voices.get(token.id)?.token === token;
+  }
   stop(token) {
-    if (!token || token.epoch !== this.#epoch || this.#voices.get(token.id)?.token !== token) return false;
+    if (!this.hasVoice(token)) return false;
     return this.#voices.delete(token.id);
   }
   render(frames) {
