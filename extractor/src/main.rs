@@ -13,6 +13,7 @@ use std::io::{BufReader, BufWriter};
 mod animation_audit;
 mod particle_audit;
 mod pickup_audit;
+mod status_audit;
 #[path = "../../shared/source2_projectiles.rs"]
 mod source2_projectiles;
 #[path = "../../shared/source2_resource.rs"]
@@ -334,6 +335,9 @@ fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|mode| mode == "audit-world") {
         return world_audit::run(&args[2..]);
+    }
+    if args.get(1).is_some_and(|mode| mode == "audit-status") {
+        return status_audit::run(&args[2..]);
     }
     if args.get(1).is_some_and(|mode| mode == "audit-pickups") {
         return pickup_audit::run(&args[2..]);
