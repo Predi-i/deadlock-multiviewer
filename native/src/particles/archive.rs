@@ -18,6 +18,9 @@ use source2_model::{
 use super::expr::{FloatExpr, SetMethod, VecExpr, kv_color_rgb, kv_f32, kv_vec3};
 use crate::vpk::{PathScope, ResourcePaths};
 
+#[cfg(test)]
+mod a05_mounts;
+
 pub(crate) const MAX_SIM_PARTICLES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
