@@ -2,6 +2,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { legSupportedCloth } from './hero-cloth.mjs';
 import { attachHeroSockets } from './hero-attachments.mjs';
 import { readActionLayers } from './hero-action-layers.mjs';
 import { prepareHeroPoseBasis } from './hero-pose-basis.mjs';
@@ -69,16 +70,9 @@ const clipNames = {
   air: ['in_air_loop_apex', 'jump_apex_loop', 'jump_in_air_loop', 'in_air_loop', 'in_air_loop_down', 'jump_downwards_loop', 'jump_air', 'jump_ground'],
   melee: ['melee_dash', 'melee_quick_1', 'melee_start', 'melee_in_air_dash'],
   cast: ['cast_loop', 'cast_start', 'generic_cast_loop', 'generic_cast_start', 'cast_channeling_loop', 'generic_cast_channeling_loop', 'cast_end'],
-  ult: [
-    'ability_ult_loop', 'ability_ult_start', 'ability_ult_intro', 'ability_ult_level_flight', 'ability_ult_fly_up_loop', 'ability_ult_fly_towards_ground_loop',
-    'ability_heavybarrage_fire', 'ability_heavybarrage_idle',
-    'ability_ult_throw', 'ability_ult_windup', 'airdrop_pitch_center', 'stone_form_cast', 'ability_bearer_idle',
-    'ability_superslash_ult_dash', 'ability_superslash_ult_start', 'ability_pigeon_assault_channeling_loop',
-    'ability_last_stand_casting_loop', 'ability_last_stand_idle', 'ability_vacuum_alt_loop', 'ability_vacuum_alt_start',
-    'ability_bullet_flurry', 'ability_bullet_flurry_intro', 'ability_goo_ball_intro',
-    'lasso_cast', 'lasso_idle', 'ability_paradoxical_swap_cast',
-    'ability_guided_arrow_missile_channel',
-  ],
+  // Phase-aware exports play action slots. Only preserve an explicit
+  // generic legacy clip; never borrow a named action from another slot.
+  ult: ['ult'],
   stun: ['knockdown_large_loop', 'knockdown_large_loop_on_ground', 'knockdown_medium_loop', 'sleep_idle', 'sleep_stand_idle'],
   death: ['death_01', 'death_static_1', 'death_generic', 'death_in_air', 'death_running_2', 'death_idle_01',
     'knockdown_large_intro', 'knockdown_large_start', 'knockdown_large', 'knockdown_large_loop', 'knockdown_large_loop_on_ground'],
@@ -117,7 +111,7 @@ const diagonalClips = Object.fromEntries(['ne', 'nw', 'se', 'sw'].flatMap((direc
   [`crouch_${direction}`, ['weapon_crouch_run', 'item_crouch_run', 'primary_crouch_walk', 'weapon_crouch_run_cartoony'].map((name) => `${name}_${direction}`)],
 ]));
 
-function anchorCloth(nodes) {
+function anchorCloth(nodes, legParents) {
   const parents = new Map(nodes.flatMap((node, id) => (node.children ?? []).map((child) => [child, id])));
   const rest = new Map();
   function transform(id) {
@@ -139,10 +133,11 @@ function anchorCloth(nodes) {
   const legs = nodes.flatMap((node, i) => /^leg_(upper|lower)_[LR]$/i.test(node.name) ? [i] : []);
   for (const id of cloth) {
     const node = nodes[id];
+    if (!parents.has(id)) continue;
     const world = transform(id);
     const at = mat4.getTranslation(vec3.create(), world);
     const chest = torso.filter((i) => /^(pelvis|hips|spine_\d+)$/i.test(nodes[i].name));
-    const legCloth = nodes[parents.get(id)].name === 'bebop' && legs.length;
+    const legCloth = legs.length && legParents.has(parents.get(id));
     const candidates = legCloth ? legs : chest.length ? chest : torso;
     const anchor = [...candidates].sort((a, b) => distance(a) - distance(b))[0];
     function distance(i) {
@@ -189,7 +184,8 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
   const visibleMeshes = defaultMeshes(data, originalMeshes);
   const originalSkins = doc.skins;
   const originalNodes = doc.nodes.slice();
-  const clothJoints = anchorCloth(originalNodes);
+  const legParents = legSupportedCloth(originalNodes, originalSkins, originalMeshes, visibleMeshes, table);
+  const clothJoints = anchorCloth(originalNodes, legParents);
   const nodeParents = new Map(
     originalNodes.flatMap((node, id) => (node.children ?? []).map((child) => [child, id])),
   );
