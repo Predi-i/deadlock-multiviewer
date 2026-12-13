@@ -477,6 +477,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
 }
 
 #[cfg(test)]
+mod copy_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -542,7 +545,110 @@ mod tests {
             }
         }
         assert!(matched > 16 && ready > 16, "real values must not silently decode as unknown");
+
+        // The raw ItemPurchaseNotification at 112533 has sender=-1. Prior
+        // AbilitiesChanged names a roster slot, not a pawn identity. The
+        // controller's matched inventory is the independent owner witness.
+        const COUNTERSPELL: u64 = 1_955_841_979;
+        let memberships = |f: &serde_json::Value| -> std::collections::BTreeMap<_,_> {
+            f["actors"].as_array().unwrap().iter().filter_map(|a| {
+                let key = (
+                    a["controller"]["index"].as_i64()?, a["controller"]["serial"].as_u64()?,
+                    a["wire_owner"].as_u64()?, a["pawn"]["serial"].as_u64()?,
+                    a["team"].as_u64()?,
+                );
+                let items = a["upgrades"].as_array()?;
+                Some((key, items.iter().any(|token| token.as_u64()==Some(COUNTERSPELL))))
+            }).collect()
+        };
+        let before=memberships(&frames[0]);
+        let after=memberships(&frames[15]);
+        let seen = before.keys().filter(|k|after.contains_key(*k)).count();
+        let gained:Vec<_>=after.iter().filter_map(|(k,owns)| {
+            (before.get(k)==Some(&false) && *owns).then_some(*k)
+        }).collect();
+        assert!(seen>=2, "need a distinct stable-lifetime negative control");
+        assert_eq!(gained.len(),1,"one replicated inventory gained the exact token");
+        let mut edges = 0;
+        for (i,pair) in frames.windows(2).enumerate() {
+            if memberships(&pair[0]).get(&gained[0])==Some(&false)
+                && memberships(&pair[1]).get(&gained[0])==Some(&true)
+            {
+                edges += 1;
+                let result = pair[1]["tick"].as_i64().unwrap();
+                assert!((112533..=112535).contains(&result));
+                eprintln!("status.inventory_matched={seen} status.inventory_change_frame={} frame_in_window={i}",result);
+            }
+        }
+        assert_eq!(edges,1,"one observed ownership edge, not absence followed by an unknown gap");
+        let known_planes = frames.iter().flat_map(|f| f["actors"].as_array().unwrap())
+            .filter(|a| ["modifier_enabled", "modifier_disabled", "modifier_predicted"].iter()
+                .all(|&p|a[p].as_array().is_some_and(|words|words.iter().any(|w|w.is_u64())))).count();
+        let clip_samples=frames.iter().flat_map(|f|f["actors"].as_array().unwrap())
+            .flat_map(|a|a["abilities"].as_array().into_iter().flatten())
+            .filter(|b|b["clip"].is_i64() && b["bonus_clip"].is_i64())
+            .count();
+        assert!(known_planes>0 && clip_samples>0, "source masks and clip fields must produce real values");
+        eprintln!("status.known_planes={known_planes} status.clip_samples={clip_samples}");
         eprintln!("status.frames={} status.current_pawns={matched} status.known_hp={ready}", frames.len());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "one bounded mounted capture; reports actual words, not inferred impact duration"]
+    fn recorded_status_planes_around_simultaneous_impact() -> Result<()> {
+        // Bundled real #338: 112378 status_impact=24, refresh=false.
+        // Status impact bits (notification) and replicated state bits (snapshot)
+        // are two different enums. Don't use one in place of the other.
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native/assets/demo/broadcast.bin");
+        let output = std::env::temp_dir().join(format!(
+            "multiviewer-status-impact-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        let args = [
+            input.to_str().context("test fixture filename")?.to_owned(),
+            output.to_str().context("test output filename")?.to_owned(),
+            "112366".to_owned(), "112634".to_owned(),
+        ];
+        run(&args)?;
+        let result=std::fs::read(&output);
+        std::fs::remove_file(output)?;
+        let payload: serde_json::Value=serde_json::from_slice(&result?)?;
+        let frames=payload["frames"].as_array().context("missing frames")?;
+        assert_eq!(frames.len(),269);
+        // Evidence-only for this specific 6913 fixture. Never dispatch by
+        // these IDs or assume this enum layout for an older replay.
+        let wires=[7372877,12288084];
+        let state_names=["modifier_enabled","modifier_disabled","modifier_predicted"];
+        let state_bits=[14,17,20,81,153,205];
+        let mut identities=std::collections::BTreeMap::new();
+        let mut samples=std::collections::BTreeMap::new();
+        let mut coverage=0;
+        for f in frames {
+            let at=f["tick"].as_i64().unwrap();
+            let actors=f["actors"].as_array().unwrap();
+            for w in wires {
+                let Some(a)=actors.iter().find(|a|a["wire_owner"].as_u64()==Some(w)) else {continue;};
+                let full=a["pawn"]["serial"].as_u64().unwrap();
+                assert_eq!(full&1023,w>>14);
+                assert!(identities.insert(w,full).is_none_or(|old|old==full));
+                let bits:Vec<_>=state_names.iter().map(|&plane| state_bits.iter().map(|&i|{
+                    a[plane].as_array()
+                        .and_then(|words|words.get(i/32))
+                        .and_then(|v|v.as_u64())
+                        .map(|v|v&(1u64<<(i%32))!=0)
+                }).collect::<Vec<_>>()).collect();
+                coverage+=usize::from(bits.iter().flatten().any(Option::is_some));
+                if samples.get(&w) != Some(&bits) {
+                    eprintln!("status.observe_tick={at} fixture_wire_role={} raw_states={bits:?}",
+                        if w==wires[0] {"target"} else {"caster"});
+                    samples.insert(w,bits);
+                }
+            }
+        }
+        assert_eq!(identities.len(),2,"require two distinct current actor lifetimes");
+        assert!(coverage>0,"at least one measured word, not a fully unknown mask");
         Ok(())
     }
 
