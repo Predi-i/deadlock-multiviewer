@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { legSupportedCloth } from './hero-cloth.mjs';
+import { proceduralLegClothNodes } from './hero-procedural-cloth.mjs';
 import { attachHeroSockets } from './hero-attachments.mjs';
 import { readActionLayers } from './hero-action-layers.mjs';
 import { prepareHeroPoseBasis } from './hero-pose-basis.mjs';
@@ -184,6 +185,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
   const visibleMeshes = defaultMeshes(data, originalMeshes);
   const originalSkins = doc.skins;
   const originalNodes = doc.nodes.slice();
+  const proceduralLegCloth = proceduralLegClothNodes(data, originalNodes);
   const legParents = legSupportedCloth(originalNodes, originalSkins, originalMeshes, visibleMeshes, table);
   const clothJoints = anchorCloth(originalNodes, legParents);
   const nodeParents = new Map(
@@ -639,7 +641,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
       const s = clip.samplers[c.sampler];
       const target = doc.nodes[c.target.node];
       if (target.name?.startsWith('$cloth')) continue;
-      if (originalNodes[0].name === 'priest' && /^skirt/i.test(target.name)) continue;
+      if (proceduralLegCloth.has(c.target.node)) continue;
       // The replay owns world translation. Keep the root's basis rotation from the
       // clip because external Source clips express the pelvis in that local basis.
       const root = target.name?.toLowerCase() === 'root_motion';
