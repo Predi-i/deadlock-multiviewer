@@ -74,7 +74,13 @@ export async function inspect([job, a, b, opt, trace], expected) {
     case 'audit-animation': {
       const changes = await rows(b, row => {
         assert(Number.isInteger(row.tick) && row.tick >= +opt && row.tick <= +trace &&
-          Number.isInteger(row.pawn) && Number.isInteger(row.serial) && row.recipe, 'bad animation sample');
+          Number.isInteger(row.pawn) && row.pawn >= 0 &&
+          Number.isInteger(row.serial) && row.serial >= 0 && key(row.graph_id) &&
+          Number.isInteger(row.algorithm) && Number.isInteger(row.version) &&
+          Array.isArray(row.topology) && Array.isArray(row.dynamic) &&
+          row.topology.length + row.dynamic.length > 0 &&
+          row.topology.every(x => Number.isInteger(x) && x >= 0 && x <= 255) &&
+          row.dynamic.every(x => Number.isInteger(x) && x >= 0 && x <= 255), 'bad animation sample');
       });
       return {changes};
     }

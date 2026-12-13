@@ -22,7 +22,8 @@ function fixture(t) {
       write(trace, {index: 17, tick: 20, kind: 0, create: {id}});
     } else if (job === 'audit-animation') {
       assert.equal(a, file);
-      write(b, {tick: 22, pawn: 511, serial: 32, recipe: {}});
+      write(b, {tick: 22, pawn: 511, serial: 32, graph_id: 'a0be4358f0023331',
+        algorithm: 2, version: 3, topology: [0, 3], dynamic: [4, 87, 255]});
     } else if (job === 'audit-pickups') {
       assert.equal(b, file);
       write(a, {[file]: {observed: {pickup: {}}}});
