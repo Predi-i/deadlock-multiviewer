@@ -31,6 +31,7 @@ export function receipt(line, run, view) {
   const slots = Number(r.slots);
   assert(view !== 'Focus' || !(slots & (slots - 1)), 'non-exclusive Focus');
   assert(instance(r.instance) && resource(r.resource), 'invalid instance');
+  assert(instance(r.seq) && uint(r.batch), 'missing extraction or batch identity');
   assert(uint(r.subsystem) && uint(r.renderer), 'invalid renderer');
   assert(uint(r.count) && +r.count > 0 && uint(r.first) &&
     +r.count + +r.first <= 0xffffffff, 'empty or overflowing range');
@@ -52,6 +53,10 @@ export function pair({run, cases}) {
       c.from < c.until && c.until <= 0x80000000, 'empty or invalid window');
     assert(c.expect === 'encoded' || c.expect === 'absent', 'unknown expectation');
     positive ||= c.expect === 'encoded';
+    if (c.expect === 'absent') {
+      assert(Number.isInteger(c.refresh) && c.refresh >= c.from && c.refresh < c.until,
+        'specify the actual refreshed tick in each absent window');
+    }
     assert(mask(c.slots) && !(Number(c.slots) & (Number(c.slots) - 1)), 'choose one target slot per case');
     for (const field of ['renderer', 'subsystem']) {
       if (field in c) assert(Number.isInteger(c[field]) && uint(c[field]), 'invalid filter');
@@ -63,6 +68,8 @@ export function pair({run, cases}) {
   }
   assert(positive, 'need an encoded control');
   const totals = {Grid: 0, Focus: 0};
+  const seen = new Set();
+  const extractions = new Map();
   const negatives = cases.filter(c => c.expect === 'absent').map(c => ({c, Grid: false, Focus: false}));
   return {
     add(line, view) {
@@ -70,9 +77,21 @@ export function pair({run, cases}) {
       const r = receipt(line, run, view);
       if (!r) return;
       assert(++totals[view] <= 32768, 'unbounded or concatenated audit');
+      const frameKey = view + '/' + r.seq;
+      if (!extractions.has(frameKey)) {
+        extractions.set(frameKey, {tick: r.tick, slots: r.slots, batches: new Map()});
+      }
+      const frame = extractions.get(frameKey);
+      assert(r.tick === frame.tick, 'one extraction cannot publish several ticks');
+      if (view === 'Focus') assert(r.slots === frame.slots, 'Focus changed slot within one extraction');
+      if (!frame.batches.has(r.batch)) frame.batches.set(r.batch, r.slots);
+      assert(r.slots === frame.batches.get(r.batch), 'batch changed visible slots within one extraction');
+      const id = [view, r.seq, r.batch, r.first].join('/');
+      assert(!seen.has(id), 'duplicate receipt within one extraction');
+      seen.add(id);
       for (const neg of negatives) {
         const {c} = neg;
-        if (r.tick >= c.from && r.tick < c.until && (r.slots & Number(c.slots))) neg[view] = true;
+        if (r.tick === c.refresh && (r.slots & Number(c.slots))) neg[view] = true;
       }
       for (const {c, row} of byInstance.get(r.instance) ?? []) {
         if (r.tick < c.from || r.tick >= c.until || !(r.slots & Number(c.slots))) continue;
@@ -80,7 +99,7 @@ export function pair({run, cases}) {
         if (('renderer' in c && +r.renderer !== c.renderer) ||
           ('subsystem' in c && +r.subsystem !== c.subsystem)) continue;
         assert(c.expect !== 'absent', c.name + ': unexpected ' + view + ' draw at ' + r.tick);
-        row[view] += r.count;
+        row[view] += r.count; // Index totals across sampled extractions, not logical onsets.
       }
     },
     finish() {
