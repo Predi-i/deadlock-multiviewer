@@ -117,6 +117,10 @@ pub(super) fn projectiles(args: &[String]) -> Result<()> {
 }
 
 fn scan(input: &str, audit: &mut Audit) -> Result<()> {
+    // Network class numbers are local to each stream, even in a combined report.
+    if let Some(classes) = &mut audit.projectiles {
+        *classes = ProjectileClasses::default();
+    }
     let reader = BufReader::new(File::open(input).with_context(|| format!("Opening {input}"))?);
     match Path::new(input).extension().and_then(|ext| ext.to_str()) {
         Some("bin") => {

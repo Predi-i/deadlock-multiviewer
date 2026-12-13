@@ -8,7 +8,7 @@ use haste::{
         prost::Message as _,
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 // Source 2 resource ID of models/null.vmdl. Many projectile entities supply a particle instead.
 pub(crate) const NULL_MODEL: u64 = 0x5288ad8c97770ec0;
@@ -59,8 +59,15 @@ pub(crate) fn projectile_width(entity: &Entity) -> Option<f32> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
+// A stream's serializer schema is fixed, even if an entity omits fields in
+// a delta. Cache one decision per declaration, never across matches.
+struct DeclaredClass {
+    name: String,
+    projectile: OnceLock<bool>,
+}
+
 #[derive(Default)]
-pub(crate) struct ProjectileClasses(HashMap<u64, String>);
+pub(crate) struct ProjectileClasses(HashMap<u64, DeclaredClass>);
 
 impl ProjectileClasses {
     pub(crate) fn read_command(
@@ -73,23 +80,87 @@ impl ProjectileClasses {
                 .classes
                 .into_iter()
                 .filter_map(|class| class.network_name)
-                .filter(|name| is_projectile(name))
-                .map(|name| (fxhash::hash_bytes(name.as_bytes()), name))
+                .map(|name| {
+                    (
+                        fxhash::hash_bytes(name.as_bytes()),
+                        DeclaredClass {
+                            name,
+                            projectile: OnceLock::new(),
+                        },
+                    )
+                })
                 .collect();
         }
         Ok(())
     }
 
     pub(crate) fn class(&self, entity: &Entity) -> Option<&str> {
-        self.0
-            .get(&entity.serializer().serializer_name.hash)
-            .map(String::as_str)
+        let schema = entity.serializer();
+        let class = self.0.get(&schema.serializer_name.hash)?;
+        let projectile = class.projectile.get_or_init(|| {
+            has_flight_fields(schema.fields.iter().map(|field| field.var_name.hash))
+        });
+        projectile.then_some(class.name.as_str())
     }
 }
 
-pub(crate) fn is_projectile(name: &str) -> bool {
-    name == "CItemExplosiveBarrel"
-        || (name.contains("Projectile")
-            && !name.contains("TouchVolume")
-            && !name.contains("Trigger"))
+/// The legacy resource is a string; newer serializers use a resource handle.
+/// Test the declaration, not values: stationary, invisible or untextured
+/// projectiles remain projectiles, and ability/item helpers are not flights.
+fn has_flight_fields(fields: impl IntoIterator<Item = u64>) -> bool {
+    const VELOCITY: u64 = fxhash::hash_bytes(b"m_vInitialVelocity");
+    const SPEED: u64 = fxhash::hash_bytes(b"m_flProjectileSpeed");
+    let mut mask = 0;
+    for field in fields {
+        mask |= match field {
+            ABILITY_ID => 1,
+            PARTICLE_RADIUS => 2,
+            VELOCITY => 4,
+            SPEED => 8,
+            PARTICLE_DEF | PARTICLE_NAME => 16,
+            _ => 0,
+        };
+        if mask == 31 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projectile_class_depends_on_schema_not_display_name_or_values() {
+        let hashes = |fields: &[&str]| {
+            has_flight_fields(fields.iter().map(|s| fxhash::hash_bytes(s.as_bytes())))
+        };
+        // CItemExplosiveBarrel in 90433228 and the newer broadcast share
+        // motion fields but only one of the two trail field encodings.
+        for resource in ["m_sParticleName", "m_hParticleDef"] {
+            let contract = [
+                "m_vInitialVelocity",
+                "m_abilityID",
+                "m_flProjectileSpeed",
+                "m_flParticleRadius",
+                resource,
+            ];
+            assert!(hashes(&contract));
+            assert!(hashes(&contract.into_iter().rev().collect::<Vec<_>>()));
+            for missing in 0..contract.len() {
+                let mut altered = contract;
+                altered[missing] = "m_flGravityScale";
+                assert!(!hashes(&altered));
+            }
+        }
+        // Ability and item serializers have cast state, a touch volume
+        // has collision fields. None of those identifies a flight.
+        assert!(!hashes(&[
+            "m_eAbilitySlot",
+            "m_flCooldownEnd",
+            "m_nSubclassID"
+        ]));
+        assert!(!hashes(&["m_nCollisionGroup", "m_vecMins", "m_vecMaxs"]));
+    }
 }
