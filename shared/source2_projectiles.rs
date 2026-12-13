@@ -132,6 +132,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorded_touch_volume_fields_stay_nonflight_beside_both_real_encodings() {
+        // Exact 67 shared names from saved SendTables in 11 sources:
+        // CCitadelProjectileTouchVolume is a proper subset of the actual
+        // 76-field projectile declaration, for both resource encodings.
+        let volume = "
+            m_flAnimTime m_hOwnerEntity CBodyComponent m_pEntity m_nPlatformType \
+            m_MoveCollide m_MoveType m_nSubclassID m_flCreateTime m_ubInterpolationFrame \
+            m_iTeamNum m_pModifierProp m_hEffectEntity m_fEffects m_flElasticity \
+            m_flGravityScale m_bGravityDisabled m_bAnimatedEveryTick m_flNavIgnoreUntilTime m_pChoreoComponent \
+            m_pDestructiblePartsSystemComponent m_nRenderMode m_nRenderFX m_clrRender m_vecRenderAttributes \
+            m_bRenderToCubemaps m_bExpandRenderBoundsToIncludeCloth m_bNoInterpolate m_nInteractsAs m_nInteractsWith \
+            m_nInteractsExclude m_nEntityId m_nOwnerId m_nHierarchyId m_nDetailLayerMask \
+            m_nDetailLayerMaskType m_nTargetDetailLayer m_nCollisionGroup m_nCollisionFunctionMask m_vecMins \
+            m_vecMaxs m_usSolidFlags m_nSolidType m_triggerBloat m_nSurroundType \
+            m_CollisionGroup m_nEnablePhysics m_vecSpecifiedSurroundingMins m_vecSpecifiedSurroundingMaxs m_vCapsuleCenter1 \
+            m_vCapsuleCenter2 m_flCapsuleRadius m_iGlowType m_iGlowTeam m_nGlowRange \
+            m_nGlowRangeMin m_glowColorOverride m_bFlashing m_flGlowTime m_flGlowStartTime \
+            m_flGlowBackfaceMult m_fadeMinDist m_fadeMaxDist m_flFadeScale m_flShadowStrength \
+            m_nObjectCulling m_bvDisabledHitGroups";
+        let decoys = ["m_flTimeScale", "m_vInitialPosition", "m_vecSpawnPosition", "m_flMaxLifetime"];
+        let hash = |name: &str| fxhash::hash_bytes(name.as_bytes());
+        for (trail, field) in [
+            ("m_hParticleDef", "m_bExpandRenderBoundsToIncludeCloth"),
+            ("m_sParticleName", "m_flSimulationTime"),
+        ] {
+            let fields = volume.split_ascii_whitespace().map(|name| {
+                if name == "m_bExpandRenderBoundsToIncludeCloth" { field } else { name }
+            });
+            assert_eq!(fields.clone().count(), 67);
+            assert!(!has_flight_fields(fields.clone().map(hash)));
+            assert!(!has_flight_fields(fields.clone().chain(decoys).map(hash)));
+            let exact = decoys.into_iter().chain([
+                "m_vInitialVelocity", "m_abilityID", "m_flProjectileSpeed", "m_flParticleRadius", trail,
+            ]);
+            assert!(has_flight_fields(fields.clone().chain(exact).map(hash)));
+        }
+    }
+
+    #[test]
     fn projectile_class_depends_on_schema_not_display_name_or_values() {
         let hashes = |fields: &[&str]| {
             has_flight_fields(fields.iter().map(|s| fxhash::hash_bytes(s.as_bytes())))
