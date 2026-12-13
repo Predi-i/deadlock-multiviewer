@@ -21,7 +21,7 @@ use std::{
 };
 use ziplines::ZiplineRoute;
 
-const CACHE_VERSION: u32 = 8;
+const CACHE_VERSION: u32 = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MapCacheFingerprint {
@@ -30,6 +30,7 @@ struct MapCacheFingerprint {
     map_vpk_mtime_ns: u128,
     pak_vpk_len: u64,
     pak_vpk_mtime_ns: u128,
+    core_vpk_stamp: Option<(u64, u128)>,
     albedo_page_count: usize,
 }
 
@@ -77,12 +78,20 @@ fn current_vpk_stamp() -> Result<(PathBuf, PathBuf, MapCacheFingerprint)> {
     let (map_path, pak_path) = midtown_vpk_paths()?;
     let (map_len, map_mtime) = file_stamp(&map_path)?;
     let (pak_len, pak_mtime) = file_stamp(&pak_path)?;
+    let core_vpk_stamp = pak_path
+        .parent()
+        .and_then(Path::parent)
+        .map(|game| game.join("core/pak01_dir.vpk"))
+        .filter(|core| core.is_file())
+        .map(|core| file_stamp(&core))
+        .transpose()?;
     let fp = MapCacheFingerprint {
         version: CACHE_VERSION,
         map_vpk_len: map_len,
         map_vpk_mtime_ns: map_mtime,
         pak_vpk_len: pak_len,
         pak_vpk_mtime_ns: pak_mtime,
+        core_vpk_stamp,
         albedo_page_count: 0,
     };
     Ok((map_path, pak_path, fp))
@@ -99,6 +108,7 @@ fn fingerprint_matches(cached: &MapCacheFingerprint, expected: &MapCacheFingerpr
         && cached.map_vpk_mtime_ns == expected.map_vpk_mtime_ns
         && cached.pak_vpk_len == expected.pak_vpk_len
         && cached.pak_vpk_mtime_ns == expected.pak_vpk_mtime_ns
+        && cached.core_vpk_stamp == expected.core_vpk_stamp
         && cached.albedo_page_count > 0
 }
 
@@ -169,7 +179,7 @@ fn write_atomic(path: &Path, write_fn: impl FnOnce(&mut BufWriter<File>) -> Resu
 }
 
 /// Load Midtown map, visibility, lightmap, albedo pages, camera collision, and ziplines.
-/// Uses an auto-invalidating disk cache keyed on `dl_midtown.vpk` + `pak01_dir.vpk`.
+/// Uses an auto-invalidating disk cache stamped with Midtown, Citadel and optional Core VPKs.
 pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
     let (map_path, pak_path, mut fp) = current_vpk_stamp()?;
     let dir = cache_dir(assets_dir);
@@ -228,27 +238,19 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
     })?;
 
     // Convert built archive into raw bytes directly (no extra disk read needed).
-    let mut vertex_bytes = Vec::with_capacity(built.archive.vertices.len() * 48);
+    let mut vertex_bytes = Vec::with_capacity(
+        built.archive.vertices.len() * crate::preview_clusters_format::CLUSTER_VERTEX_BYTES,
+    );
     for v in &built.archive.vertices {
-        for f in v.position {
-            vertex_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        for f in v.normal {
-            vertex_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        for f in v.uv0 {
-            vertex_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        for f in v.uv1 {
-            vertex_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        vertex_bytes.extend_from_slice(&v.color);
-        vertex_bytes.extend_from_slice(&v.surface);
+        vertex_bytes.extend_from_slice(&v.to_le_bytes());
     }
-    let mut index_bytes = Vec::with_capacity(built.archive.indices.len() * 4);
+    let raw_idx_len = built.archive.indices.len() * 2;
+    let padded_idx_len = (raw_idx_len + 3) & !3;
+    let mut index_bytes = Vec::with_capacity(padded_idx_len);
     for &idx in &built.archive.indices {
         index_bytes.extend_from_slice(&idx.to_le_bytes());
     }
+    index_bytes.resize(padded_idx_len, 0);
 
     let clusters = PreviewClustersRaw {
         materials: built.archive.materials,
@@ -288,6 +290,28 @@ pub(crate) fn load_or_build_collision(assets_dir: &Path) -> Result<Vec<[Vec3; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_invalidation_checks_core_vpk_when_present() {
+        let cached = MapCacheFingerprint {
+            version: CACHE_VERSION,
+            map_vpk_len: 1,
+            map_vpk_mtime_ns: 2,
+            pak_vpk_len: 3,
+            pak_vpk_mtime_ns: 4,
+            core_vpk_stamp: Some((5, 6)),
+            albedo_page_count: 1,
+        };
+        let mut expected = cached.clone();
+        assert!(fingerprint_matches(&cached, &expected));
+        expected.core_vpk_stamp = Some((5, 7));
+        assert!(!fingerprint_matches(&cached, &expected));
+        expected.core_vpk_stamp = None;
+        assert!(!fingerprint_matches(&cached, &expected));
+        expected.core_vpk_stamp = cached.core_vpk_stamp;
+        expected.version -= 1;
+        assert!(!fingerprint_matches(&cached, &expected));
+    }
 
     #[test]
     fn vpk_ziplines_and_visibility_extract_cleanly() {

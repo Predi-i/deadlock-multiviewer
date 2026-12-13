@@ -3,6 +3,7 @@ use super::{
     grid_objectives::{
         BAKED_FRAMES, BakedGridModel, BakedUnitPart, BreakableChunks, bake_gltf,
     },
+    vpk_model_cache::VpkModelCache,
 };
 use crate::{
     TICKS_PER_SECOND,
@@ -47,6 +48,8 @@ struct Visual {
     playing: Option<AnimationNodeIndex>,
     baked_frame: Option<usize>,
     baked_parts: Vec<Entity>,
+    baked_vis_parts: Vec<(Entity, u64)>,
+    last_mesh_group_mask: Option<u64>,
 }
 
 struct RigidModel {
@@ -96,6 +99,12 @@ pub(crate) struct ObjectiveArt {
     model_paths: HashMap<u64, String>,
 }
 
+impl ObjectiveArt {
+    pub(crate) fn model_path(&self, model_id: u64) -> Option<&str> {
+        self.model_paths.get(&model_id).map(String::as_str)
+    }
+}
+
 const MID_BOSS: &str = "models/npc/midboss/midboss.vmdl";
 
 pub(super) fn spawn(
@@ -111,7 +120,10 @@ pub(super) fn spawn(
         let name = path.rsplit('/').next().unwrap().trim_end_matches(".vmdl");
         let full = format!("combat/world-models/{name}/{name}.glb");
         let grid = format!("combat/world-models/{name}/{name}-grid.glb");
-        let asset = if !director.focus && director.assets.join(&grid).is_file() {
+        // Keep full GLBs for multi-phase boss models (only 2 Patrons on the map) so Phase 2
+        // clips and mesh groups remain intact in Grid mode.
+        let keep_full = path.contains("patron_");
+        let asset = if !director.focus && !keep_full && director.assets.join(&grid).is_file() {
             grid
         } else {
             full
@@ -200,6 +212,7 @@ fn model_pose(obj: &Objective, next: Option<&Objective>, blend: f32) -> Transfor
 struct ModelAnimation {
     graph: Handle<AnimationGraph>,
     idle: AnimationNodeIndex,
+    phase2_idle: Option<AnimationNodeIndex>,
     walk: AnimationNodeIndex,
 }
 
@@ -231,6 +244,12 @@ fn animation_for(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<Mo
         "underhand_hover_idle",
         "chinatown_bell_tower_sign_02_idle",
     ])?;
+    let phase2 = clip(&[
+        "patron_sapphire_phase2_idle",
+        "phase_two_idle",
+        "transformed_idle",
+    ])
+    .filter(|h| *h != idle);
     let walk = clip(&[
         "no_target_run_n",
         "run_n",
@@ -239,20 +258,50 @@ fn animation_for(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<Mo
         "walk_n",
     ])
     .unwrap_or(idle);
-    let (graph, nodes) = AnimationGraph::from_clips([idle.clone(), walk.clone()]);
+    let mut clip_list = vec![idle.clone(), walk.clone()];
+    let has_phase2 = phase2.is_some();
+    if let Some(p2) = phase2 {
+        clip_list.push(p2.clone());
+    }
+    let (graph, nodes) = AnimationGraph::from_clips(clip_list);
     Some(ModelAnimation {
         graph: graphs.add(graph),
         idle: nodes[0],
         walk: nodes[1],
+        phase2_idle: has_phase2.then(|| nodes[2]),
     })
+}
+
+fn build_gltf_mesh_group_masks(
+    gltf: &Gltf,
+    gltf_meshes: &Assets<GltfMesh>,
+    ref_masks: &[u64],
+) -> HashMap<AssetId<Mesh>, u64> {
+    let mut map = HashMap::new();
+    if ref_masks.is_empty() || gltf.meshes.len() != ref_masks.len() {
+        return map;
+    }
+    for (mesh_handle, &mask) in gltf.meshes.iter().zip(ref_masks) {
+        if let Some(gm) = gltf_meshes.get(mesh_handle) {
+            for prim in &gm.primitives {
+                map.insert(prim.mesh.id(), mask);
+            }
+        }
+    }
+    map
 }
 
 #[derive(Default)]
 pub(crate) struct WorldVisuals {
     tick: Option<i32>,
+    last_clock: f64,
+    last_focus: bool,
+    all_ready: bool,
     entities: HashMap<(i32, u32), Visual>,
     seen: HashSet<(i32, u32)>,
-    models: HashMap<u64, Handle<Gltf>>,
+    models: HashMap<u64, (AssetId<Gltf>, Option<Handle<Gltf>>)>,
+    patched_gltfs: HashSet<AssetId<Gltf>>,
+    mesh_group_masks: HashMap<AssetId<Gltf>, HashMap<AssetId<Mesh>, u64>>,
     rigid_models: HashMap<AssetId<Gltf>, Option<RigidModel>>,
     animations: HashMap<AssetId<Gltf>, Option<ModelAnimation>>,
     baked_models: HashMap<(AssetId<Gltf>, bool), Option<BakedGridModel>>,
@@ -263,7 +312,7 @@ pub(crate) struct WorldVisuals {
 pub(crate) struct ObjectiveAssets<'w> {
     nodes: Res<'w, Assets<GltfNode>>,
     gltf_meshes: Res<'w, Assets<GltfMesh>>,
-    materials: Res<'w, Assets<StandardMaterial>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
     scenes: Res<'w, Assets<Scene>>,
     clips: Res<'w, Assets<AnimationClip>>,
     inv_bindposes: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
@@ -271,6 +320,8 @@ pub(crate) struct ObjectiveAssets<'w> {
     actor_materials: ResMut<'w, Assets<GridActorMaterial>>,
     unit_materials: ResMut<'w, Assets<GridUnitMaterial>>,
     buffers: ResMut<'w, Assets<ShaderStorageBuffer>>,
+    vpk_cache: ResMut<'w, VpkModelCache>,
+    perf: Option<Res<'w, crate::perf::PerformanceSettings>>,
 }
 
 pub(crate) fn update_objectives(
@@ -293,14 +344,15 @@ pub(crate) fn update_objectives(
     >,
     mut models: Query<(&mut Transform, Option<&SceneInstance>), With<WorldModel>>,
     mut unit_mats: Query<&mut MeshMaterial3d<GridUnitMaterial>>,
+    mut vis_q: Query<(Option<&Mesh3d>, &mut Visibility), Without<ObjectiveMarker>>,
     children: Query<&Children>,
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
     obj_assets: ObjectiveAssets,
 ) {
     let ObjectiveAssets {
         nodes: _,
-        gltf_meshes: _,
-        materials,
+        gltf_meshes,
+        mut materials,
         scenes,
         clips,
         inv_bindposes,
@@ -308,9 +360,32 @@ pub(crate) fn update_objectives(
         mut actor_materials,
         mut unit_materials,
         mut buffers,
+        mut vpk_cache,
+        perf,
     } = obj_assets;
     let state = &mut *visual_state;
     let timeline = &director.timeline;
+    let min_ticks = if director.focus {
+        0.5
+    } else {
+        perf.as_ref()
+            .map_or(0.5, |p| (p.objectives_min_step() * TICKS_PER_SECOND).max(0.5))
+    };
+    let same_or_forward_tick = if min_ticks > 0.5 {
+        timeline.last_tick >= state.tick
+    } else {
+        state.tick == timeline.last_tick
+    };
+    if state.all_ready
+        && state.last_focus == director.focus
+        && same_or_forward_tick
+        && (timeline.clock - state.last_clock).abs() < min_ticks
+    {
+        return;
+    }
+    state.last_clock = timeline.clock;
+    state.last_focus = director.focus;
+    let mut all_ready = !timeline.objectives.is_empty();
     if timeline.last_tick < state.tick {
         for (_, visual) in state.entities.drain() {
             commands.queue(move |world: &mut World| {
@@ -350,6 +425,8 @@ pub(crate) fn update_objectives(
             visual.playing = None;
             visual.baked_frame = None;
             visual.baked_parts.clear();
+            visual.baked_vis_parts.clear();
+            visual.last_mesh_group_mask = None;
             visual.model_id = model_id;
             visual.focus_mode = director.focus;
         }
@@ -358,14 +435,46 @@ pub(crate) fn update_objectives(
         if let Some(id) = model_id
             && let Some(path) = art.model_paths.get(&id)
         {
-            let model_asset = state
-                .models
-                .entry(id)
-                .or_insert_with(|| assets.load(path.clone()));
-            if let Some(gltf) = gltfs.get(model_asset.id())
-                && let Some(scene) = gltf.scenes.first()
-                && assets.is_loaded_with_dependencies(model_asset.id())
-            {
+            let is_breakable = obj.kind == ObjectiveKind::Breakable;
+            let (gltf_id, has_handle) = {
+                let entry = state.models.entry(id).or_insert_with(|| {
+                    let h = assets.load(path.clone());
+                    (h.id(), Some(h))
+                });
+                (entry.0, entry.1.is_some())
+            };
+            let already_baked = !director.focus
+                && state
+                    .baked_models
+                    .get(&(gltf_id, is_breakable))
+                    .is_some_and(Option::is_some);
+            let gltf_ready = already_baked
+                || (has_handle
+                    && gltfs.get(gltf_id).is_some_and(|g| g.scenes.first().is_some())
+                    && assets.is_loaded_with_dependencies(gltf_id));
+            if gltf_ready {
+                if !already_baked
+                    && let Some(gltf) = gltfs.get(gltf_id)
+                    && state.patched_gltfs.insert(gltf_id)
+                {
+                    let meta = vpk_cache.meta(id);
+                    if !meta.alpha_test_materials.is_empty() {
+                        for (mat_name, mat_handle) in &gltf.named_materials {
+                            if meta
+                                .alpha_test_materials
+                                .contains(&mat_name.to_ascii_lowercase())
+                                && let Some(mat) = materials.get_mut(mat_handle)
+                                && matches!(mat.alpha_mode, AlphaMode::Blend)
+                            {
+                                mat.alpha_mode = AlphaMode::Mask(0.3);
+                            }
+                        }
+                    }
+                    let masks =
+                        build_gltf_mesh_group_masks(gltf, &gltf_meshes, &meta.ref_mesh_group_masks);
+                    state.mesh_group_masks.insert(gltf_id, masks);
+                }
+                let gltf_masks = state.mesh_group_masks.get(&gltf_id);
                 let next_obj = next.and_then(|frame| {
                     let index = frame
                         .objectives
@@ -376,14 +485,17 @@ pub(crate) fn update_objectives(
                 });
                 let mut pose = model_pose(obj, next_obj, blend);
                 if !director.focus {
-                    let is_breakable = obj.kind == ObjectiveKind::Breakable;
+                    let empty_masks = HashMap::new();
+                    let masks_ref = gltf_masks.unwrap_or(&empty_masks);
                     let baked = state
                         .baked_models
-                        .entry((model_asset.id(), is_breakable))
+                        .entry((gltf_id, is_breakable))
                         .or_insert_with(|| {
+                            let gltf = gltfs.get(gltf_id)?;
                             bake_gltf(
                                 gltf,
                                 is_breakable,
+                                masks_ref,
                                 &scenes,
                                 &clips,
                                 &inv_bindposes,
@@ -395,6 +507,14 @@ pub(crate) fn update_objectives(
                                 director.preview_distance,
                             )
                         });
+                    if baked.is_some()
+                        && let Some((_, handle_slot)) = state.models.get_mut(&id)
+                    {
+                        // Release Handle<Gltf> immediately after Grid bake so Bevy frees all
+                        // StandardMaterials, unused PBR normal/AO/ORM textures, AnimationClips,
+                        // and pre-merge breakable Meshes from VRAM and RAM.
+                        *handle_slot = None;
+                    }
                     match baked {
                         Some(BakedGridModel::Breakable(_)) => {
                             if let Some(old) = visual.model.take() {
@@ -403,7 +523,7 @@ pub(crate) fn update_objectives(
                             state.breakable_chunks.upsert(
                                 key,
                                 id,
-                                model_asset.id(),
+                                gltf_id,
                                 pose,
                             );
                             model_ready = true;
@@ -415,63 +535,117 @@ pub(crate) fn update_objectives(
                             if visual.model.is_none() {
                                 if let [
                                     BakedUnitPart::Skinned {
-                                        mesh, idle_frames, ..
+                                        mesh,
+                                        idle_frames,
+                                        mesh_group_mask,
+                                        ..
                                     },
                                 ] = unit.parts.as_slice()
                                 {
+                                    let vis = if (*mesh_group_mask & obj.mesh_group_mask) != 0 {
+                                        Visibility::Inherited
+                                    } else {
+                                        Visibility::Hidden
+                                    };
                                     let entity = commands
                                         .spawn((
                                             WorldModel,
                                             Mesh3d(mesh.clone()),
                                             MeshMaterial3d(idle_frames[0].clone()),
                                             pose,
+                                            vis,
                                             range,
                                         ))
                                         .id();
                                     visual.model = Some(entity);
                                     visual.baked_parts = vec![entity];
+                                    visual.baked_vis_parts = vec![(entity, *mesh_group_mask)];
+                                    visual.last_mesh_group_mask = Some(obj.mesh_group_mask);
                                 } else {
                                     let root = commands
                                         .spawn((WorldModel, pose, Visibility::Inherited))
                                         .id();
                                     let mut skinned_entities = Vec::new();
+                                    let mut vis_entities = Vec::new();
                                     commands.entity(root).with_children(|parent| {
                                         for part in &unit.parts {
                                             match part {
                                                 BakedUnitPart::Skinned {
-                                                    mesh, idle_frames, ..
+                                                    mesh,
+                                                    idle_frames,
+                                                    mesh_group_mask,
+                                                    ..
                                                 } => {
+                                                    let vis = if (*mesh_group_mask
+                                                        & obj.mesh_group_mask)
+                                                        != 0
+                                                    {
+                                                        Visibility::Inherited
+                                                    } else {
+                                                        Visibility::Hidden
+                                                    };
                                                     let child = parent
                                                         .spawn((
                                                             Mesh3d(mesh.clone()),
                                                             MeshMaterial3d(idle_frames[0].clone()),
+                                                            vis,
                                                             range.clone(),
                                                         ))
                                                         .id();
                                                     skinned_entities.push(child);
+                                                    vis_entities.push((child, *mesh_group_mask));
                                                 }
                                                 BakedUnitPart::Static {
                                                     mesh,
                                                     material,
                                                     local,
+                                                    mesh_group_mask,
                                                 } => {
-                                                    parent.spawn((
-                                                        Mesh3d(mesh.clone()),
-                                                        MeshMaterial3d(material.clone()),
-                                                        *local,
-                                                        range.clone(),
-                                                    ));
+                                                    let vis = if (*mesh_group_mask
+                                                        & obj.mesh_group_mask)
+                                                        != 0
+                                                    {
+                                                        Visibility::Inherited
+                                                    } else {
+                                                        Visibility::Hidden
+                                                    };
+                                                    let child = parent
+                                                        .spawn((
+                                                            Mesh3d(mesh.clone()),
+                                                            MeshMaterial3d(material.clone()),
+                                                            *local,
+                                                            vis,
+                                                            range.clone(),
+                                                        ))
+                                                        .id();
+                                                    vis_entities.push((child, *mesh_group_mask));
                                                 }
                                             }
                                         }
                                     });
                                     visual.model = Some(root);
                                     visual.baked_parts = skinned_entities;
+                                    visual.baked_vis_parts = vis_entities;
+                                    visual.last_mesh_group_mask = Some(obj.mesh_group_mask);
                                 }
                             } else if let Some(model) = visual.model
                                 && let Ok((mut transform, _)) = models.get_mut(model)
                             {
                                 transform.set_if_neq(pose);
+                            }
+
+                            if visual.last_mesh_group_mask != Some(obj.mesh_group_mask) {
+                                visual.last_mesh_group_mask = Some(obj.mesh_group_mask);
+                                for &(child, part_mask) in &visual.baked_vis_parts {
+                                    if let Ok((_, mut vis)) = vis_q.get_mut(child) {
+                                        let target = if (part_mask & obj.mesh_group_mask) != 0 {
+                                            Visibility::Inherited
+                                        } else {
+                                            Visibility::Hidden
+                                        };
+                                        vis.set_if_neq(target);
+                                    }
+                                }
                             }
 
                             let moving = next.zip(next_obj).is_some_and(|(frame, sample)| {
@@ -487,9 +661,18 @@ pub(crate) fn update_objectives(
                                 }
                                 BakedUnitPart::Static { .. } => false,
                             });
+                            let has_phase2 = obj.phase >= 1
+                                && unit.parts.iter().any(|p| match p {
+                                    BakedUnitPart::Skinned { phase2_frames, .. } => {
+                                        !phase2_frames.is_empty()
+                                    }
+                                    BakedUnitPart::Static { .. } => false,
+                                });
                             let use_walk = moving && has_walk;
                             let dur = if use_walk {
                                 unit.walk_duration
+                            } else if has_phase2 {
+                                unit.phase2_duration
                             } else {
                                 unit.idle_duration
                             };
@@ -502,6 +685,8 @@ pub(crate) fn update_objectives(
                             };
                             let key_frame = if use_walk {
                                 BAKED_FRAMES + frame_in_clip
+                            } else if has_phase2 {
+                                2 * BAKED_FRAMES + frame_in_clip
                             } else {
                                 frame_in_clip
                             };
@@ -510,6 +695,7 @@ pub(crate) fn update_objectives(
                                 for part in &unit.parts {
                                     let BakedUnitPart::Skinned {
                                         idle_frames,
+                                        phase2_frames,
                                         walk_frames,
                                         ..
                                     } = part
@@ -521,6 +707,10 @@ pub(crate) fn update_objectives(
                                     {
                                         let target = if use_walk && !walk_frames.is_empty() {
                                             walk_frames[frame_in_clip.min(walk_frames.len() - 1)]
+                                                .clone()
+                                        } else if has_phase2 && !phase2_frames.is_empty() {
+                                            phase2_frames
+                                                [frame_in_clip.min(phase2_frames.len() - 1)]
                                                 .clone()
                                         } else {
                                             idle_frames[frame_in_clip.min(idle_frames.len() - 1)]
@@ -538,7 +728,10 @@ pub(crate) fn update_objectives(
                     }
                 }
 
-                if !model_ready {
+                if !model_ready
+                    && let Some(gltf) = gltfs.get(gltf_id)
+                    && let Some(scene) = gltf.scenes.first()
+                {
                 let rigid: Option<&RigidModel> = None;
                 if let Some(rigid) = rigid {
                     pose = pose.mul_transform(rigid.local);
@@ -565,10 +758,29 @@ pub(crate) fn update_objectives(
                         || instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
                 }
                 if model_ready
+                    && let Some(masks) = gltf_masks
+                    && !masks.is_empty()
+                    && visual.last_mesh_group_mask != Some(obj.mesh_group_mask)
+                {
+                    visual.last_mesh_group_mask = Some(obj.mesh_group_mask);
+                    for desc in children.iter_descendants(model) {
+                        if let Ok((Some(mesh3d), mut vis)) = vis_q.get_mut(desc)
+                            && let Some(&part_mask) = masks.get(&mesh3d.0.id())
+                        {
+                            let target = if (part_mask & obj.mesh_group_mask) != 0 {
+                                Visibility::Inherited
+                            } else {
+                                Visibility::Hidden
+                            };
+                            vis.set_if_neq(target);
+                        }
+                    }
+                }
+                if model_ready
                     && rigid.is_none()
                     && let Some(animation) = state
                         .animations
-                        .entry(model_asset.id())
+                        .entry(gltf_id)
                         .or_insert_with(|| animation_for(gltf, &mut graphs))
                 {
                     if visual.player.is_none() {
@@ -587,6 +799,10 @@ pub(crate) fn update_objectives(
                         });
                         let node = if moving {
                             animation.walk
+                        } else if obj.phase >= 1
+                            && let Some(p2) = animation.phase2_idle
+                        {
+                            p2
                         } else {
                             animation.idle
                         };
@@ -613,6 +829,9 @@ pub(crate) fn update_objectives(
             }
         }
 
+        if !model_ready && model_id.is_some_and(|id| art.model_paths.contains_key(&id)) {
+            all_ready = false;
+        }
         if model_ready {
             if let Some(marker) = visual.marker.take() {
                 commands.entity(marker).despawn();
@@ -643,6 +862,7 @@ pub(crate) fn update_objectives(
             }
         }
     }
+    state.all_ready = all_ready;
     if !director.focus {
         state.breakable_chunks.finish_frame(
             &mut commands,
@@ -679,6 +899,8 @@ mod tests {
             model: None,
             rotation: Some([0.0, 280.86, 0.0]),
             scale: Some(1.0),
+            phase: 0,
+            mesh_group_mask: u64::MAX,
         };
         let tf = model_pose(&trooper, None, 0.0);
         let forward = tf.rotation * Vec3::Z;
@@ -688,5 +910,12 @@ mod tests {
             forward.dot(expected) > 0.99,
             "forward {forward:?} must align with {expected:?}"
         );
+    }
+
+    #[test]
+    fn update_objectives_has_no_ecs_query_conflicts() {
+        let mut world = World::new();
+        let mut sys = bevy::ecs::system::IntoSystem::into_system(update_objectives);
+        sys.initialize(&mut world);
     }
 }

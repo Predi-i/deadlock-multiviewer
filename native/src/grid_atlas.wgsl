@@ -34,7 +34,9 @@ fn dusk_sky_color(dir: vec3<f32>) -> vec3<f32> {
 
     // Subtle warm sunset glow along the Midtown dusk azimuth.
     let sun_dir = normalize(vec3<f32>(-0.46, 0.12, 0.88));
-    let sun_glow = pow(max(dot(d, sun_dir), 0.0), 6.0) * smoothstep(-0.15, 0.35, d.y);
+    let sd = max(dot(d, sun_dir), 0.0);
+    let sd2 = sd * sd;
+    let sun_glow = (sd2 * sd2 * sd2) * smoothstep(-0.15, 0.35, d.y);
     sky += vec3<f32>(0.36, 0.17, 0.09) * sun_glow;
     return sky;
 }
@@ -82,13 +84,34 @@ fn sky_fragment(in: SkyRaster) -> @location(0) vec4<f32> {
 @group(1) @binding(2) var lightmap_atlas: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
 
+fn decode_pos_21(p: vec2<u32>) -> vec3<f32> {
+    let qx = p.x & 0x1FFFFFu;
+    let qy = (p.x >> 21u) | ((p.y & 0x3FFu) << 11u);
+    let qz = (p.y >> 10u) & 0x1FFFFFu;
+    let scale = 768.0 / 2097151.0;
+    return vec3<f32>(f32(qx), f32(qy), f32(qz)) * scale + vec3<f32>(-384.0);
+}
+
+fn decode_oct_snorm8(packed: u32) -> vec3<f32> {
+    let sx = bitcast<i32>(packed << 24u) >> 24;
+    let sy = bitcast<i32>(packed << 16u) >> 24;
+    let ex = clamp(f32(sx) / 127.0, -1.0, 1.0);
+    let ey = clamp(f32(sy) / 127.0, -1.0, 1.0);
+    var n = vec3<f32>(ex, ey, 1.0 - abs(ex) - abs(ey));
+    if n.z < 0.0 {
+        let sx_f = select(-1.0, 1.0, n.x >= 0.0);
+        let sy_f = select(-1.0, 1.0, n.y >= 0.0);
+        n = vec3<f32>((1.0 - abs(n.y)) * sx_f, (1.0 - abs(n.x)) * sy_f, n.z);
+    }
+    return normalize(n);
+}
+
 struct ClusterVertex {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) albedo_uv: vec2<f32>,
-    @location(3) lighting_uv: vec2<f32>,
-    @location(4) tint: vec4<f32>,
-    @location(5) surface: vec4<u32>,
+    @location(0) pos_packed: vec2<u32>,
+    @location(1) albedo_uv: vec2<f32>,
+    @location(2) lighting_uv: vec2<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) norm_surf: u32,
 }
 
 struct ClusterRaster {
@@ -104,21 +127,32 @@ struct ClusterRaster {
 @vertex
 fn cluster_vertex(in: ClusterVertex) -> ClusterRaster {
     var out: ClusterRaster;
-    out.clip_position = view.clip_from_world * vec4<f32>(in.position, 1.0);
-    out.world_position = in.position;
-    out.normal = in.normal;
-    out.albedo_uv = in.albedo_uv;
+    let pos = decode_pos_21(in.pos_packed);
+    out.clip_position = view.clip_from_world * vec4<f32>(pos, 1.0);
+    out.world_position = pos;
+    out.normal = decode_oct_snorm8(in.norm_surf);
+    out.albedo_uv = in.albedo_uv * 64.0;
     out.lighting_uv = in.lighting_uv;
     out.tint = in.tint;
-    out.surface = in.surface;
+    out.surface = vec4<u32>(
+        (in.norm_surf >> 16u) & 0xFFu,
+        (in.norm_surf >> 24u) & 0x3Fu,
+        (in.norm_surf >> 30u) & 1u,
+        (in.norm_surf >> 31u) & 1u,
+    );
     return out;
 }
 
 @fragment
 fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
     let source = textureSample(albedo_atlas, albedo_sampler, in.albedo_uv, i32(in.surface.x)) * in.tint;
+#ifdef ATLAS_OVERLAY
+    if source.a <= 0.0 {
+        discard;
+    }
+#endif
 #ifdef ATLAS_MASK
-    if source.a < (f32(in.surface.y) / 255.0) {
+    if source.a < (f32(in.surface.y) / 63.0) {
         discard;
     }
 #endif
@@ -133,8 +167,8 @@ fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
         // Unlit/emissive architectural signage & lit windows catch subtle HDR bloom.
         illumination = vec3<f32>(1.15);
     } else if in.surface.z != 0u {
-        // Raw Source 2 BC6H SH2 DC irradiance scaled to Bevy HDR units.
-        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * (3100.0 * view.fog_range.z), vec3<f32>(8.0));
+        // Downsampled 2K HDR lightmap (pre-scaled by 1024x in Rg11b10Ufloat) -> Bevy HDR units.
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * ((3100.0 / 1024.0) * view.fog_range.z), vec3<f32>(8.0));
         let sculpt = mix(0.88, 1.10, sun * 0.50 + hemi * 0.50);
         illumination = irradiance * 0.85 * sculpt + sky_fill * 0.14;
     } else {
@@ -143,15 +177,19 @@ fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
     }
 
     let linear = source.rgb * illumination;
-    let view_dir = in.world_position - view.world_position.xyz;
     let fog = fog_factor(in.world_position, view.world_position.xyz, view.fog_range);
-    let fog_color = dusk_sky_color(view_dir) * 0.85;
+    let fog_color = dusk_sky_color(in.world_position - view.world_position.xyz) * 0.85;
+#ifdef ATLAS_OVERLAY
+    return vec4<f32>(mix(linear, fog_color, fog), source.a);
+#else
     return vec4<f32>(mix(linear, fog_color, fog), 1.0);
+#endif
 }
 
 #else
 
 @group(1) @binding(0) var<storage, read> instances: array<AtlasInstance>;
+@group(1) @binding(1) var<storage, read> draw_instances: array<u32>;
 @group(2) @binding(0) var base_tex: texture_2d<f32>;
 @group(2) @binding(1) var base_samp: sampler;
 @group(2) @binding(2) var emissive_tex: texture_2d<f32>;
@@ -195,7 +233,8 @@ struct MeshRaster {
 @vertex
 fn mesh_vertex(in: MeshVertex) -> MeshRaster {
     var out: MeshRaster;
-    let inst = instances[in.instance_idx];
+    let real_inst_idx = draw_instances[in.instance_idx];
+    let inst = instances[real_inst_idx];
 #ifdef VERTEX_UVS_A
     var uv = in.uv;
 #else
@@ -225,14 +264,22 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
     let s2_fade_start = inst.emissive.y;
     let s2_fade_end = inst.emissive.z;
     if s2_max_sz > 0.0001 || (s2_fade_end > s2_fade_start && s2_fade_end > 0.0001) {
-        let clip_center = view.clip_from_world * vec4<f32>(in.position, 1.0);
-        let clip_w = max(clip_center.w, 0.05);
-        let screen_frac = max(half_w, half_h) / max(clip_w * view.sky_params.y, 0.001);
-        if s2_fade_end > s2_fade_start && s2_fade_end > 0.0001 {
-            s2_size_fade = 1.0 - clamp((screen_frac - s2_fade_start) / (s2_fade_end - s2_fade_start), 0.0, 1.0);
+        let radius = max(half_w, half_h);
+        var size_ratio = 0.0;
+        if mode >= 1.5 && mode < 2.5 {
+            // Trail ribbons retain projected sizing.
+            let clip_center = view.clip_from_world * vec4<f32>(in.position, 1.0);
+            let clip_w = max(clip_center.w, 0.05);
+            size_ratio = radius / max(clip_w * view.sky_params.y, 0.001);
+        } else {
+            // SpriteCards fade on unclamped radius per unit of camera distance.
+            size_ratio = radius / max(distance(in.position, view.world_position.xyz), 0.00001);
         }
-        if s2_max_sz > 0.0001 && screen_frac > s2_max_sz {
-            let s = s2_max_sz / screen_frac;
+        if s2_fade_end > s2_fade_start && s2_fade_end > 0.0001 {
+            s2_size_fade = 1.0 - clamp((size_ratio - s2_fade_start) / (s2_fade_end - s2_fade_start), 0.0, 1.0);
+        }
+        if s2_max_sz > 0.0001 && size_ratio > s2_max_sz {
+            let s = s2_max_sz / size_ratio;
             half_w = half_w * s;
             half_h = half_h * s;
         }
@@ -376,7 +423,7 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
     out.world_normal = world_n;
     out.uv = uv;
     out.color = vcolor;
-    out.instance_idx = in.instance_idx;
+    out.instance_idx = real_inst_idx;
     return out;
 }
 
@@ -535,8 +582,11 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let linear = albedo.rgb * (shadow_fill + key_light) + vec3<f32>(spec) + rim + inst.emissive.rgb * emissive_sample * 1.45;
 
     let fog = fog_factor(in.world_position, view.world_position.xyz, view.fog_range);
-    let fog_color = dusk_sky_color(in.world_position - view.world_position.xyz) * 0.85;
-    let lit = mix(linear, fog_color, fog);
+    var lit = linear;
+    if fog > 0.001 {
+        let fog_color = dusk_sky_color(in.world_position - view.world_position.xyz) * 0.85;
+        lit = mix(linear, fog_color, fog);
+    }
 #ifdef ATLAS_OPAQUE
     return vec4<f32>(lit, 1.0);
 #else
@@ -659,6 +709,12 @@ fn bloom_down_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c * 0.5 + (a + b + d + e) * 0.125, 1.0);
 }
 
+@fragment
+fn tonemap_direct_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
+    let hdr = textureSampleLevel(post_tex_a, post_samp, in.uv, 0.0).rgb;
+    return vec4<f32>(deadlock_filmic_tonemap(hdr), 1.0);
+}
+
 #ifdef POST_DUAL
 @fragment
 fn bloom_up_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
@@ -770,7 +826,7 @@ fn fxaa_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     uv2 = select(uv2 + step_uv, uv2, r2);
 
     if !both {
-        for (var i: i32 = 2; i < 12; i = i + 1) {
+        for (var i: i32 = 2; i < 6; i = i + 1) {
             if !r1 {
                 end1 = fxaa_luma(textureSampleLevel(post_tex_a, post_samp, clamp_tile(uv1, bounds), 0.0).rgb) - l_avg;
             }

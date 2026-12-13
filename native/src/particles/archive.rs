@@ -16,7 +16,7 @@ use source2_model::{
 };
 
 use super::expr::{FloatExpr, SetMethod, VecExpr, kv_color_rgb, kv_f32, kv_vec3};
-use crate::source2_resource::resource_id;
+use crate::vpk::{PathScope, ResourcePaths};
 
 pub(crate) const MAX_SIM_PARTICLES: usize = 256;
 
@@ -308,6 +308,11 @@ pub(crate) enum InitDef {
         cp: u8,
         rotation_offset: Vec3,
     },
+    Orient2DRelToCp {
+        cp: u8,
+        field_output: u32,
+        rot_offset: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -469,6 +474,11 @@ pub(crate) enum OpDef {
     NormalLock {
         cp: u8,
     },
+    SetChildControlPoints {
+        first_cp: u8,
+        num_cps: u8,
+        set_orientation: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -536,6 +546,7 @@ pub(crate) enum RendererDef {
     Models {
         models: Vec<String>,
         scale_multiplier: FloatExpr,
+        component_scale: VecExpr,
         ignore_radius: bool,
         color_blend: Vec3,
         alpha_scale: FloatExpr,
@@ -565,6 +576,7 @@ pub(crate) struct CompiledSystem {
     pub(crate) constant_sequence: u32,
     pub(crate) screen_space: bool,
     pub(crate) has_ropes: bool,
+    pub(crate) drives_control_points: bool,
     pub(crate) pre_emission: Vec<PreEmissionDef>,
     pub(crate) emitters: Vec<EmitterEntry>,
     pub(crate) initializers: Vec<InitDef>,
@@ -606,8 +618,7 @@ pub(crate) struct VpkParticleArchive {
     vpk_path: PathBuf,
     vpk: Arc<VpkArchive>,
     core_vpk: Option<Arc<VpkArchive>>,
-    by_id: HashMap<u64, String>,
-    models_by_id: HashMap<u64, String>,
+    paths: Arc<ResourcePaths>,
     systems: HashMap<String, Option<Arc<CompiledSystem>>>,
 }
 
@@ -620,26 +631,19 @@ impl VpkParticleArchive {
 
     pub(crate) fn from_vpk(vpk_path: PathBuf, vpk: Arc<VpkArchive>) -> Self {
         let core_vpk = crate::vpk::shared_core_pak01();
-        let mut by_id = HashMap::new();
-        let mut models_by_id = HashMap::new();
-        for entry in vpk.list_entries() {
-            let lower = entry.replace('\\', "/").to_ascii_lowercase();
-            if let Some(canonical) = lower.strip_suffix("_c") {
-                if canonical.ends_with(".vpcf") {
-                    by_id.insert(resource_id(canonical), canonical.to_owned());
-                } else if canonical.ends_with(".vmdl") {
-                    models_by_id.insert(resource_id(canonical), canonical.to_owned());
-                }
-            }
-        }
+        let paths = ResourcePaths::for_archive(&vpk, PathScope::Particles);
         Self {
             vpk_path,
             vpk,
             core_vpk,
-            by_id,
-            models_by_id,
+            paths,
             systems: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_paths(&self) -> &Arc<ResourcePaths> {
+        &self.paths
     }
 
     fn extract_entry(&self, compiled: &str) -> Result<Vec<u8>> {
@@ -655,15 +659,40 @@ impl VpkParticleArchive {
     }
 
     pub(crate) fn path_for_id(&self, id: u64) -> Option<&str> {
-        self.by_id.get(&id).map(String::as_str)
+        self.paths.particles.get(&id).map(String::as_str)
     }
 
     pub(crate) fn model_path_for_id(&self, id: u64) -> Option<&str> {
-        self.models_by_id.get(&id).map(String::as_str)
+        self.paths.models.get(&id).map(String::as_str)
+    }
+
+    pub(crate) fn has_cached_system_id(&self, id: u64) -> bool {
+        let Some(path) = self.paths.particles.get(&id) else {
+            return true;
+        };
+        let canonical = normalize_canonical(path);
+        self.systems.contains_key(&canonical)
+    }
+
+    pub(crate) fn insert_compiled_system(&mut self, id: u64, sys: Option<Arc<CompiledSystem>>) {
+        if let Some(path) = self.paths.particles.get(&id) {
+            self.systems.insert(normalize_canonical(path), sys);
+        }
+    }
+
+    /// Share the parsed directories and path indexes, but not compiled systems.
+    pub(crate) fn clone_for_worker(&self) -> Self {
+        Self {
+            vpk_path: self.vpk_path.clone(),
+            vpk: Arc::clone(&self.vpk),
+            core_vpk: self.core_vpk.as_ref().map(Arc::clone),
+            paths: Arc::clone(&self.paths),
+            systems: HashMap::new(),
+        }
     }
 
     pub(crate) fn system_by_id(&mut self, id: u64) -> Option<Arc<CompiledSystem>> {
-        let path = self.by_id.get(&id)?.clone();
+        let path = self.paths.particles.get(&id)?.clone();
         self.system_by_path(&path)
     }
 
@@ -690,7 +719,7 @@ impl VpkParticleArchive {
             return None;
         }
         let compiled = self.parse_kv3_data(canonical).ok().map(|kv| {
-            let mut sys = compile_single_system(canonical, &kv);
+            let mut sys = compile_single_system(canonical, &kv, self);
             if let Some(children) = kv.get("m_Children").and_then(KvValue::as_array) {
                 for ch in children {
                     if ch.get("m_bDisableChild").and_then(KvValue::as_bool) == Some(true) {
@@ -729,7 +758,11 @@ impl VpkParticleArchive {
         let res = S2Resource::parse(bytes)?;
         let header = source2_model::vtex::VtexHeader::parse(&res)?;
         let sequences = header.sprite_sheet_sequences(&res.data).unwrap_or_default();
-        let mut decoded = header.decode_preview(&res.data, 512)?;
+        // Keep flipbook sprite sheets at up to 256px and single-frame glow/noise textures at 128px
+        // (16x smaller VRAM than 512px RGBA8 while staying crisp on 384x240..512x320 Grid tiles).
+        let is_flipbook = sequences.iter().any(|s| s.frames.len() > 1);
+        let max_dim = if is_flipbook { 256 } else { 128 };
+        let mut decoded = header.decode_preview(&res.data, max_dim)?;
         // BC7 quantization can dip solid-255 alpha down to ~250, and some grayscale/glow
         // or model tint textures (e.g. generic_soul_orb.vmat) decode with constant 0 alpha.
         // Treat both as opaque_alpha (so sprites luminance-key them), and promote all-zero
@@ -866,7 +899,11 @@ impl VpkParticleArchive {
     }
 }
 
-fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
+fn compile_single_system(
+    canonical: &str,
+    kv: &KvValue,
+    archive: &VpkParticleArchive,
+) -> CompiledSystem {
     let raw_max = kv
         .get("m_nMaxParticles")
         .and_then(KvValue::as_i64)
@@ -1072,7 +1109,9 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         let strength = parse_op_strength(item);
         let emitter = match cls {
             "C_OP_InstantaneousEmitter" => Some(EmitterDef::Instantaneous {
-                count: FloatExpr::parse(item.get("m_nParticlesToEmit"), 1.0),
+                // Source 2 C_OP_InstantaneousEmitter defaults m_nParticlesToEmit to 100
+                // (clamped by m_nMaxParticles during simulation).
+                count: FloatExpr::parse(item.get("m_nParticlesToEmit"), 100.0),
                 start_time: FloatExpr::parse(item.get("m_flStartTime"), 0.0),
             }),
             "C_OP_ContinuousEmitter" | "C_OP_NoiseEmitter" => Some(EmitterDef::Continuous {
@@ -1336,6 +1375,20 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 initializers.push(InitDef::RemapTransformOrientationToRotations {
                     cp,
                     rotation_offset,
+                });
+            }
+            "C_INIT_Orient2DRelToCP" => {
+                let cp = item
+                    .get("m_nCP")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 63) as u8;
+                let field_output = parse_field_output(item.get("m_nFieldOutput"), 4);
+                let rot_offset = item.get("m_flRotOffset").and_then(kv_f32).unwrap_or(0.0);
+                initializers.push(InitDef::Orient2DRelToCp {
+                    cp,
+                    field_output,
+                    rot_offset,
                 });
             }
             _ => {}
@@ -1634,6 +1687,27 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
             "C_OP_NormalLock" => Some(OpDef::NormalLock {
                 cp: parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber"),
             }),
+            "C_OP_SetChildControlPoints" | "C_OP_SetControlPointsToParticle" => {
+                let first_cp = item
+                    .get("m_nFirstControlPoint")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 63) as u8;
+                let num_cps = item
+                    .get("m_nNumControlPoints")
+                    .and_then(KvValue::as_i64)
+                    .unwrap_or(1)
+                    .clamp(1, 32) as u8;
+                let set_orientation = item
+                    .get("m_bSetOrientation")
+                    .and_then(KvValue::as_bool)
+                    .unwrap_or(false);
+                Some(OpDef::SetChildControlPoints {
+                    first_cp,
+                    num_cps,
+                    set_orientation,
+                })
+            }
             _ => None,
         };
         if let Some(op) = op {
@@ -1688,11 +1762,50 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 if item.get("m_bRefract").and_then(KvValue::as_bool) == Some(true) {
                     continue;
                 }
-                let textures = parse_texture_inputs(item);
+                let mut textures = parse_texture_inputs(item);
+                let mut projected_additive = false;
+                let mut projected_tint = None;
+                if textures.is_empty() && cls == "C_OP_RenderProjected" {
+                    let vmat_path = item
+                        .get("m_vecProjectedMaterials")
+                        .and_then(KvValue::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find_map(|entry| {
+                                entry.get("m_hMaterial").and_then(KvValue::as_string)
+                            })
+                        })
+                        .or_else(|| {
+                            item.get("m_hProjectedMaterial")
+                                .and_then(KvValue::as_string)
+                        })
+                        .filter(|s| !s.is_empty());
+                    if let Some(vmat) = vmat_path {
+                        let meta = archive.override_material_meta(vmat);
+                        if let Some(tex_path) = meta.tex_path {
+                            textures.push(TextureInput {
+                                path: normalize_canonical(&tex_path),
+                                gradient_stops: None,
+                                channels: ChannelMix::Rgba,
+                                blend_mode: TextureBlendMode::Multiply,
+                                blend: 1.0,
+                                uv_scale: [1.0, 1.0],
+                                uv_offset: [FloatExpr::literal(0.0), FloatExpr::literal(0.0)],
+                                uv_rotation_deg: 0.0,
+                                is_uv_distortion: false,
+                            });
+                            projected_additive = meta.additive;
+                            projected_tint = meta.color;
+                        }
+                    }
+                }
                 if textures.is_empty() {
                     continue;
                 }
-                let blend_mode = parse_blend_mode(item);
+                let blend_mode = if projected_additive {
+                    BlendMode::Add
+                } else {
+                    parse_blend_mode(item)
+                };
                 let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0);
                 let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0);
                 let orientation = if cls == "C_OP_RenderProjected" {
@@ -1715,6 +1828,9 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
                 let mut color_blend =
                     VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
+                if let Some(ptint) = projected_tint {
+                    color_blend *= ptint;
+                }
                 if let Some(lut_tint) = parse_color_lookup_tint(item) {
                     color_blend *= lut_tint;
                 }
@@ -1900,6 +2016,7 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                     continue;
                 }
                 let scale_multiplier = FloatExpr::parse(item.get("m_flRadiusScale"), 1.0);
+                let component_scale = VecExpr::parse(item.get("m_vecComponentScale"), Vec3::ONE);
                 let ignore_radius = item
                     .get("m_bIgnoreRadius")
                     .and_then(KvValue::as_bool)
@@ -1926,6 +2043,7 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
                 renderers.push(RendererDef::Models {
                     models,
                     scale_multiplier,
+                    component_scale,
                     ignore_radius,
                     color_blend,
                     alpha_scale,
@@ -1940,6 +2058,9 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
     let has_ropes = renderers
         .iter()
         .any(|r| matches!(r, RendererDef::Ropes { .. }));
+    let drives_control_points = operators
+        .iter()
+        .any(|entry| matches!(entry.op, OpDef::SetChildControlPoints { .. }));
 
     CompiledSystem {
         path: canonical.to_owned(),
@@ -1954,6 +2075,7 @@ fn compile_single_system(canonical: &str, kv: &KvValue) -> CompiledSystem {
         constant_sequence,
         screen_space,
         has_ropes,
+        drives_control_points,
         pre_emission,
         emitters,
         initializers,

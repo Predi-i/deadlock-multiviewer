@@ -1,6 +1,10 @@
 use super::Director;
 use crate::{
+    alerts::AlertDirector,
+    app::BoundedDemo,
+    bridge::DeadlockBridge,
     ingest::Message,
+    particles::render::cue_audit_model,
     scene::{map::MidtownReady, warmup::SceneWarmup},
 };
 use bevy::prelude::*;
@@ -10,7 +14,10 @@ pub(crate) fn read_feed(
     time: Res<Time>,
     map: Res<MidtownReady>,
     warmup: Option<Res<SceneWarmup>>,
+    bounded_demo: Option<Res<BoundedDemo>>,
     mut director: ResMut<Director>,
+    mut alerts: ResMut<AlertDirector>,
+    bridge: Res<DeadlockBridge>,
 ) {
     let d = &mut *director;
     let mut disconnected = false;
@@ -35,8 +42,12 @@ pub(crate) fn read_feed(
                 Message::ResolvedRelay(_) => {}
                 Message::Frame(frame) => {
                     if d.last_ingress_tick.is_none_or(|last| last < frame.tick) {
+                        if d.last_ingress_tick.is_none() {
+                            alerts.clear();
+                        }
                         d.last_ingress_tick = Some(frame.tick);
                         d.last_arrival = Some(Instant::now());
+                        alerts.ingest_live_frame(&frame, d.active_match);
                         d.timeline.push_live(frame);
                     }
                 }
@@ -47,6 +58,7 @@ pub(crate) fn read_feed(
         d.receiver = None;
         d.last_arrival = None;
         d.timeline.reset(super::Source::Live);
+        alerts.clear();
     }
     let mut delta = time.delta_secs_f64();
     if let Some(tick) = d.capture_tick {
@@ -57,6 +69,47 @@ pub(crate) fn read_feed(
         .is_some_and(SceneWarmup::hold_initial_rehearsal);
     let starting_rehearsal = waiting && d.timeline.source == super::Source::Demo;
     // Load the first roster and camera pose while holding the rehearsal clock.
-    d.timeline
-        .advance(delta, map.ready() && !starting_rehearsal);
+    let map_ready = map.ready() && !starting_rehearsal;
+    if d.timeline.source == super::Source::Live {
+        d.timeline.advance_with_client_clock(
+            delta,
+            map_ready,
+            bridge.client_match_time(d.active_match, Instant::now()),
+        );
+    } else {
+        let auditing = bounded_demo.is_some() && cue_audit_model().is_some();
+        let delta = rehearsal_delta(delta, map_ready, d.capture_tick, auditing);
+        d.timeline.advance(delta, map_ready);
+    }
+}
+
+// A slow update can skip a short cue entirely. Limit only the audit replay
+// clock, not the benchmark timer, warmup, or screenshot positioning.
+fn rehearsal_delta(delta: f64, ready: bool, capture_tick: Option<i32>, auditing: bool) -> f64 {
+    if auditing && ready && capture_tick.is_none() {
+        delta.min(1. / crate::TICKS_PER_SECOND)
+    } else {
+        delta
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rehearsal_delta;
+
+    #[test]
+    fn bounded_cue_audit_caps_slow_updates_without_forcing_a_step() {
+        let tick = 1. / crate::TICKS_PER_SECOND;
+        assert_eq!(rehearsal_delta(4. * tick, true, None, true), tick);
+        assert_eq!(rehearsal_delta(tick / 2., true, None, true), tick / 2.);
+        assert_eq!(rehearsal_delta(0., true, None, true), 0.);
+    }
+
+    #[test]
+    fn ordinary_rehearsals_loading_and_capture_keep_their_delta() {
+        let slow = 4. / crate::TICKS_PER_SECOND;
+        assert_eq!(rehearsal_delta(slow, true, None, false), slow);
+        assert_eq!(rehearsal_delta(slow, false, None, true), slow);
+        assert_eq!(rehearsal_delta(slow, true, Some(99), true), slow);
+    }
 }

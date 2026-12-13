@@ -7,6 +7,8 @@ use super::*;
 fn players() -> Vec<Player> {
     (1..=12)
         .map(|slot| Player {
+            controller_index: i32::from(slot),
+            pawn_index: i32::from(slot) + 100,
             animation: Default::default(),
             pose_recipe: None,
             soul_bag: None,
@@ -22,6 +24,9 @@ fn players() -> Vec<Player> {
             body_yaw: 0.,
             hp: 100,
             max_hp: 100,
+            hidden: false,
+            scale: 1.0,
+            model_override: None,
             flags: PlayerFlags::default(),
         })
         .collect()
@@ -36,6 +41,7 @@ fn death_camera_keeps_its_own_corpse_until_base_or_respawn() {
         effects: Vec::new(),
         objectives: Vec::new(),
         projectiles: Vec::new(),
+        world_props: Vec::new(),
         links: Vec::new(),
         native_particles: Vec::new(),
         world_effects: Vec::new(),
@@ -43,6 +49,7 @@ fn death_camera_keeps_its_own_corpse_until_base_or_respawn() {
         urns: Vec::new(),
         urn_return: None,
         rifts: Vec::new(),
+        match_time_secs: None,
     };
     frame.players[6].hp = 0;
     director.latch(&frame);
@@ -72,6 +79,7 @@ fn melee_start_survives_the_end_of_a_short_replay_flag() {
         effects: Vec::new(),
         objectives: Vec::new(),
         projectiles: Vec::new(),
+        world_props: Vec::new(),
         links: Vec::new(),
         native_particles: Vec::new(),
         world_effects: Vec::new(),
@@ -79,6 +87,7 @@ fn melee_start_survives_the_end_of_a_short_replay_flag() {
         urns: Vec::new(),
         urn_return: None,
         rifts: Vec::new(),
+        match_time_secs: None,
     };
     director.latch(&frame);
     frame.tick = 112472;
@@ -108,6 +117,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         effects: Vec::new(),
         objectives: Vec::new(),
         projectiles: Vec::new(),
+        world_props: Vec::new(),
         links: Vec::new(),
         native_particles: Vec::new(),
         world_effects: Vec::new(),
@@ -115,6 +125,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         urns: Vec::new(),
         urn_return: None,
         rifts: Vec::new(),
+        match_time_secs: None,
     });
     assert!(!director.timeline.roster_valid);
     let mut roster = players();
@@ -125,6 +136,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         effects: Vec::new(),
         objectives: Vec::new(),
         projectiles: Vec::new(),
+        world_props: Vec::new(),
         links: Vec::new(),
         native_particles: Vec::new(),
         world_effects: Vec::new(),
@@ -132,6 +144,7 @@ fn roster_validation_rejects_duplicate_slots_and_wrong_teams() {
         urns: Vec::new(),
         urn_return: None,
         rifts: Vec::new(),
+        match_time_secs: None,
     });
     assert!(!director.timeline.roster_valid);
 }
@@ -156,6 +169,8 @@ fn retrying_a_match_reuses_the_address_from_the_failed_feed() {
     let mut app = App::new();
     app.init_resource::<Time>()
         .init_resource::<MidtownReady>()
+        .init_resource::<crate::alerts::AlertDirector>()
+        .insert_resource(crate::bridge::DeadlockBridge::disconnected_for_test())
         .insert_resource(director)
         .add_systems(Update, read_feed);
     app.update();

@@ -17,10 +17,10 @@ use std::{
     sync::Arc,
 };
 
-const BC7_PAGE_SIZE: u32 = 512;
-const BC7_MIPS: u32 = 10; // 512..=1
-const RGBA_PAGE_SIZE: u32 = 256;
-const RGBA_MIPS: u32 = 9; // 256..=1
+const BC7_PAGE_SIZE: u32 = 128;
+const BC7_MIPS: u32 = 8; // 128..=1 (16x smaller VRAM vs 512px, extracted directly from Source 2 BC7 mips)
+const RGBA_PAGE_SIZE: u32 = 128;
+const RGBA_MIPS: u32 = 8; // 128..=1
 const MAX_LAYERS_PER_PAGE: usize = 256;
 const EXTRA_COMPRESSED_MIP_SIZE: u32 = 4;
 
@@ -44,22 +44,22 @@ impl TextureArrayData {
         } else {
             TextureFormat::Rgba8UnormSrgb
         };
-        let mut img = Image::new(
+        let mut img = Image::new_uninit(
             Extent3d {
                 width: self.width,
                 height: self.height,
                 depth_or_array_layers: self.layers.max(1),
             },
             TextureDimension::D2,
-            self.data,
             format,
             RenderAssetUsages::RENDER_WORLD,
         );
         img.texture_descriptor.mip_level_count = self.mip_levels;
+        img.data = Some(self.data);
         img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
             address_mode_u: ImageAddressMode::Repeat,
             address_mode_v: ImageAddressMode::Repeat,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: 4,
             ..ImageSamplerDescriptor::linear()
         });
         img
@@ -424,6 +424,8 @@ pub(crate) struct ResolvedMaterial {
     pub(crate) alpha_cutoff_u8: u8,
     pub(crate) double_sided: bool,
     pub(crate) depth_bias: i32,
+    /// None for non-overlay shaders; otherwise the authored occlusion flag.
+    pub(crate) overlay_writes_occlusion: Option<bool>,
     pub(crate) unlit: bool,
     pub(crate) tint: [f32; 4],
     pub(crate) use_vertex_color: bool,
@@ -559,6 +561,7 @@ impl MaterialAtlasBuilder {
             alpha_cutoff_u8: 0,
             double_sided: false,
             depth_bias: 0,
+            overlay_writes_occlusion: None,
             unlit: false,
             tint: [1.0; 4],
             use_vertex_color: false,
@@ -728,7 +731,9 @@ impl MaterialAtlasBuilder {
             || int_param("F_TWO_SIDED") != 0
             || shader.contains("foliage")
             || mask;
-        let depth_bias = if shader == "citadel_overlay.vfx"
+        let overlay_writes_occlusion =
+            (shader == "citadel_overlay.vfx").then(|| int_param("F_WRITE_OCCLUSION") != 0);
+        let depth_bias = if overlay_writes_occlusion.is_some()
             || int_param("F_DEPTHBIAS") != 0
             || int_param("F_DEPTH_BIAS") != 0
         {
@@ -755,6 +760,7 @@ impl MaterialAtlasBuilder {
             alpha_cutoff_u8,
             double_sided,
             depth_bias,
+            overlay_writes_occlusion,
             unlit,
             tint,
             use_vertex_color,
@@ -1079,4 +1085,58 @@ fn alpha_test_reference_respects_shader_and_mask_mode() {
     assert_eq!(vmat_alpha_cutoff("pbr.vfx", false, false, layered), 0);
     assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, false, |_| Some(-1.0)), 0);
     assert_eq!(vmat_alpha_cutoff("pbr.vfx", true, false, |_| Some(1.5)), 255);
+}
+
+#[cfg(test)]
+#[test]
+fn midtown_alpha_test_cutoffs_match_authored_references_and_packed_surfaces() {
+    let Ok((map_path, pak_path)) = crate::map_vpk::midtown_vpk_paths() else {
+        return;
+    };
+    let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+    let pak = VpkArchive::open(&pak_path).expect("open Citadel VPK");
+    let mut atlas = MaterialAtlasBuilder::new();
+
+    // Imported byte and 6-bit cutoff sampled by both the cluster and grid shaders.
+    let expected = [
+        ("materials/metal/grate01.vmat_c", 128, 32),
+        ("materials/models/editor/editor_transparent.vmat_c", 128, 32),
+        (
+            "models/architecture/windows/materials/window_bars_a.vmat_c",
+            28,
+            7,
+        ),
+        ("materials/models/props_nature/leaves_01.vmat_c", 179, 44),
+    ];
+    let resolved = expected.map(|(path, _, _)| {
+        let mat = atlas.resolve_material(path, &pak, &map);
+        assert!(!mat.skip && mat.mask, "{path}");
+        let packed = crate::preview_clusters_format::pack_norm_surf(
+            [0.0, 1.0, 0.0],
+            [mat.layer, mat.alpha_cutoff_u8, 1, u8::from(mat.unlit)],
+        );
+        (path, mat.alpha_cutoff_u8, (packed >> 24) & 0x3f)
+    });
+    assert_eq!(resolved, expected);
+}
+
+#[cfg(test)]
+#[test]
+fn midtown_preserves_the_authored_overlay_shader_and_occlusion_flag() {
+    let Ok((map_path, pak_path)) = crate::map_vpk::midtown_vpk_paths() else {
+        return;
+    };
+    let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+    let pak = VpkArchive::open(&pak_path).expect("open Citadel VPK");
+    let mut atlas = MaterialAtlasBuilder::new();
+
+    let regular = atlas.resolve_material("materials/overlays/sigil_markings_01.vmat", &pak, &map);
+    assert_eq!(regular.overlay_writes_occlusion, Some(false));
+    assert_ne!((regular.page_idx, regular.layer), (0, 0));
+
+    let writes = atlas.resolve_material("materials/overlays/drip_a.vmat", &pak, &map);
+    assert_eq!(writes.overlay_writes_occlusion, Some(true));
+
+    let plain = atlas.resolve_material("materials/models/solids/black.vmat", &pak, &map);
+    assert_eq!(plain.overlay_writes_occlusion, None);
 }

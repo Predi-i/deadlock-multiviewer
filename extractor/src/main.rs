@@ -12,8 +12,11 @@ use std::io::{BufReader, BufWriter};
 
 mod animation_audit;
 mod particle_audit;
+mod pickup_audit;
 #[path = "../../shared/source2_projectiles.rs"]
 mod source2_projectiles;
+#[path = "../../shared/source2_resource.rs"]
+mod source2_resource;
 mod world_audit;
 
 const CTRL_HASH: u64 = fxhash::hash_bytes(b"CCitadelPlayerController");
@@ -331,6 +334,9 @@ fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|mode| mode == "audit-world") {
         return world_audit::run(&args[2..]);
+    }
+    if args.get(1).is_some_and(|mode| mode == "audit-pickups") {
+        return pickup_audit::run(&args[2..]);
     }
     let demo_path = args.get(1).context("Usage: <demo.dem> <out.json> [sample_interval]")?;
     let out_path = args.get(2).map(String::as_str).unwrap_or("match_frames.json");

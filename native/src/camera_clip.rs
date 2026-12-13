@@ -33,7 +33,7 @@ fn ray_aabb(origin: Vec3A, inv_dir: Vec3A, min: Vec3A, max: Vec3A, limit: f32) -
     let tbig = t0.max(t1);
     let tmin = tsmall.max_element().max(0.0);
     let tmax = tbig.min_element().min(limit);
-    (tmin <= tmax && tmax >= 0.005).then_some(tmin)
+    (tmin <= tmax).then_some(tmin)
 }
 
 impl CameraClip {
@@ -47,31 +47,92 @@ impl CameraClip {
     }
 
     pub(super) fn camera_position(&self, origin: Vec3, desired: Vec3) -> Vec3 {
+        self.stop(origin, desired, CLEARANCE)
+    }
+
+    pub(super) fn stop(&self, origin: Vec3, desired: Vec3, radius: f32) -> Vec3 {
         let offset = desired - origin;
-        let length = offset.length();
-        if length < 0.01 {
-            return desired;
+        let Some(direction) = offset.try_normalize() else {
+            return origin;
+        };
+        match self.trace(origin, direction, offset.length(), radius) {
+            Some(hit) => origin + direction * hit.distance,
+            None => desired,
         }
-        let direction = offset / length;
-        let mut nearest = self.cast_ray(origin, direction, length + CLEARANCE);
-        // Whisker rays prevent the camera near-plane from clipping corners, doorways, or ivy.
-        let right = direction.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = right.cross(direction).normalize_or(Vec3::Y);
-        let whisker = 0.34;
-        for spread in [right * whisker, -right * whisker, up * whisker, -up * whisker] {
-            let whisker_offset = offset + spread;
-            let whisker_len = whisker_offset.length();
-            if whisker_len > 0.02 {
-                let hit = self.cast_ray(origin, whisker_offset / whisker_len, length + CLEARANCE);
-                nearest = nearest.min(hit);
+    }
+
+    /// Keep the full near plane on the player side of the map. Project the
+    /// requested endpoint onto contact planes, preserving tangential travel
+    /// (e.g. back along a side wall). Re-sweep from the eye after each slide:
+    /// the path around a corner isn't necessarily visible from the player.
+    pub(super) fn slide(&self, eye: Vec3, mut desired: Vec3, radius: f32) -> Vec3 {
+        for _ in 0..3 {
+            let arm = desired - eye;
+            let Some(direction) = arm.try_normalize() else {
+                return eye;
+            };
+            let Some(hit) = self.trace(eye, direction, arm.length(), radius) else {
+                return desired;
+            };
+            let remainder = arm - direction * hit.distance;
+            let mut normal = hit.normal;
+            let mut push = hit.overlap - remainder.dot(normal);
+            // The entry normal amplifies a graze over the remaining arm. Prefer
+            // the eye's tangent to the edge or vertex if it moves the tip less.
+            let d2 = hit.radial.length_squared();
+            let axis = hit.radial.cross(normal);
+            if d2 > radius * radius && axis.length_squared() > f32::EPSILON * d2 {
+                let side = axis.cross(hit.radial).normalize();
+                let tangent =
+                    hit.radial * (radius / d2) + side * (1. - radius * radius / d2).sqrt();
+                let shift = -arm.dot(tangent);
+                if shift >= 0. && shift < push {
+                    normal = tangent;
+                    push = shift;
+                }
             }
+            desired += normal * (push + 0.0001);
         }
-        origin + direction * (nearest - CLEARANCE).clamp(0., length)
+        // A non-convex obstruction can need more constraints. Never return
+        // an untested endpoint, even if the slide budget was exhausted.
+        self.stop(eye, desired, radius)
     }
 
     pub(super) fn cast_ray(&self, origin: Vec3, direction: Vec3, limit: f32) -> f32 {
+        self.trace(origin, direction, limit, 0.)
+            .map_or(limit, |contact| contact.distance)
+    }
+
+    // A recorded body point may penetrate map trim. Require a common
+    // outward face at the endpoint, not a wall somewhere along either ray.
+    #[cfg(test)]
+    pub(super) fn shared_endpoint_contact(
+        &self,
+        cam: Vec3,
+        eye: Vec3,
+        chest: Vec3,
+        near: f32,
+        hull: f32,
+    ) -> bool {
+        let rays = [cam, eye].map(|p| p - chest);
+        for ray in rays {
+            let len = ray.length();
+            if len <= near || self.cast_ray(chest + ray, -ray / len, len) < len - hull {
+                return false;
+            }
+        }
+        let dirs = rays.map(Vec3::normalize);
+        self.triangles.iter().any(|&tri| {
+            let [a, b, c] = tri;
+            let normal = (b - a).cross(c - a);
+            dirs.iter()
+                .all(|&dir| normal.dot(dir) > 0. && hit(tri, chest, dir, near).is_some())
+        })
+    }
+
+    fn trace(&self, origin: Vec3, direction: Vec3, limit: f32, radius: f32) -> Option<Contact> {
         if self.nodes.is_empty() {
-            return limit;
+            return None;
         }
         let orig = Vec3A::from(origin);
         let inv_dir = Vec3A::new(
@@ -79,10 +140,14 @@ impl CameraClip {
             safe_recip(direction.y),
             safe_recip(direction.z),
         );
+        let pad = Vec3A::splat(radius);
+        let interval = |idx: usize, end| {
+            let node = self.nodes[idx];
+            ray_aabb(orig, inv_dir, node.min - pad, node.max + pad, end)
+        };
+        interval(0, limit)?;
         let mut nearest = limit;
-        if ray_aabb(orig, inv_dir, self.nodes[0].min, self.nodes[0].max, nearest).is_none() {
-            return limit;
-        }
+        let mut result = None;
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
         while sp > 0 {
@@ -93,16 +158,25 @@ impl CameraClip {
                 let start = node.left_or_first as usize;
                 let end = start + node.count as usize;
                 for &tri in &self.triangles[start..end] {
-                    if let Some(distance) = hit(tri, origin, direction, nearest) {
-                        nearest = distance;
+                    let contact = if radius == 0. {
+                        hit(tri, origin, direction, nearest).map(|distance| Contact {
+                            distance,
+                            ..default()
+                        })
+                    } else {
+                        sweep(tri, origin, direction, nearest, radius)
+                    };
+                    if let Some(contact) = contact {
+                        nearest = contact.distance;
+                        result = Some(contact);
                     }
                 }
                 continue;
             }
             let left = node_idx + 1;
             let right = node.left_or_first as usize;
-            let t_left = ray_aabb(orig, inv_dir, self.nodes[left].min, self.nodes[left].max, nearest);
-            let t_right = ray_aabb(orig, inv_dir, self.nodes[right].min, self.nodes[right].max, nearest);
+            let t_left = interval(left, nearest);
+            let t_right = interval(right, nearest);
             match (t_left, t_right) {
                 (Some(tl), Some(tr)) => {
                     if tl <= tr {
@@ -128,8 +202,113 @@ impl CameraClip {
                 _ => {}
             }
         }
-        nearest
+        result
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Contact {
+    distance: f32,
+    normal: Vec3,
+    overlap: f32,
+    // Eye offset from a vertex or edge axis; zero for flat faces.
+    radial: Vec3,
+}
+
+// Entry into a ball, or into the cylinder around an edge after projecting
+// out that edge's axis. Use the small root without subtractive cancellation.
+fn entry(delta: Vec3, velocity: Vec3, radius: f32, limit: f32) -> Option<f32> {
+    let c = delta.length_squared() - radius * radius;
+    let b = delta.dot(velocity);
+    if c <= 0. {
+        // A spawn or camera pivot may start inside the padding. Let the
+        // arm separate rather than sticking at the pivot indefinitely.
+        return (b < 0. || (delta + velocity * limit).length_squared() < radius * radius)
+            .then_some(0.);
+    }
+    if b >= 0. {
+        return None;
+    }
+    let discriminant = b * b - velocity.length_squared() * c;
+    if discriminant < 0. {
+        return None;
+    }
+    let t = c / (discriminant.sqrt() - b);
+    (t <= limit).then_some(t)
+}
+
+// First contact with a two-sided triangle expanded by the camera hull:
+// two offset faces, three finite edge cylinders and three vertex caps.
+fn sweep(
+    [a, b, c]: [Vec3; 3],
+    origin: Vec3,
+    direction: Vec3,
+    mut limit: f32,
+    radius: f32,
+) -> Option<Contact> {
+    let edges = [(a, b), (b, c), (c, a)];
+    if let Some(winding) = (b - a).cross(c - a).try_normalize() {
+        let signed = (origin - a).dot(winding);
+        let normal = if signed < 0. { -winding } else { winding };
+        let start = signed.abs();
+        let speed = direction.dot(normal);
+        let end = start + speed * limit;
+        if start.min(end) > radius {
+            return None;
+        }
+        let distance = if start <= radius {
+            0.
+        } else {
+            (radius - start) / speed
+        };
+        let centre = origin + direction * distance;
+        if edges
+            .iter()
+            .all(|&(p, q)| (q - p).cross(centre - p).dot(winding) >= -1e-6)
+        {
+            if speed >= 0. && end >= radius {
+                return None;
+            }
+            return Some(Contact {
+                distance,
+                normal,
+                overlap: (radius - start).max(0.),
+                radial: Vec3::ZERO,
+            });
+        }
+    }
+    let mut best = None;
+    for (p, q) in edges {
+        let rel = origin - p;
+        let axis = q - p;
+        let len_sq = axis.length_squared();
+        // Vertices are checked separately, including zero-length edges.
+        for point in [true, false] {
+            let (delta, velocity) = if point {
+                (rel, direction)
+            } else if len_sq > 1e-12 {
+                let project = |v: Vec3| v - axis * (v.dot(axis) / len_sq);
+                (project(rel), project(direction))
+            } else {
+                continue;
+            };
+            let Some(distance) = entry(delta, velocity, radius, limit) else {
+                continue;
+            };
+            if !point && !(0. ..=len_sq).contains(&(rel + direction * distance).dot(axis)) {
+                continue;
+            }
+            let separation = delta + velocity * distance;
+            best = Some(Contact {
+                distance,
+                normal: separation.normalize_or(-direction),
+                overlap: (radius - separation.length()).max(0.),
+                radial: delta,
+            });
+            limit = distance;
+        }
+    }
+    best
 }
 
 #[inline]
@@ -229,6 +408,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_endpoint_contact_rejects_an_intervening_wall() {
+        let chest = Vec3::ZERO;
+        let eye = Vec3::Y * 0.38;
+        let cam = Vec3::new(1., 0.6, 0.);
+        let trim = [
+            Vec3::new(-1., 0.01, -1.),
+            Vec3::new(0., 0.01, 1.),
+            Vec3::new(1., 0.01, -1.),
+        ];
+        let wall = [
+            Vec3::new(0.5, 0., -1.),
+            Vec3::new(0.5, 0.4, 0.),
+            Vec3::new(0.5, 0., 1.),
+        ];
+        let contact = |tris| {
+            CameraClip::from_triangles(tris).shared_endpoint_contact(cam, eye, chest, 0.1, 0.161)
+        };
+        assert!(!contact(vec![]));
+        assert!(contact(vec![trim]));
+        assert!(!contact(vec![[trim[2], trim[1], trim[0]]]));
+        assert!(!contact(vec![wall, trim]));
+    }
+
+    #[test]
     fn shoulder_camera_stays_on_the_player_side_of_a_wall() {
         let clip = CameraClip::from_triangles(vec![[
             Vec3::new(1., -2., -2.),
@@ -260,5 +463,54 @@ mod tests {
             .fold(100.0f32, f32::min);
         let bvh = clip.cast_ray(origin, dir, 100.0);
         assert!((brute - bvh).abs() < 1e-5, "brute={brute} bvh={bvh}");
+    }
+
+    #[test]
+    fn collision_regression_sweep_catches_slivers_and_rejects_false_whisker_hits() {
+        // This two-sided sliver crosses the camera's clearance ball between
+        // the centre and the axial feelers. No ray samples the contact.
+        let sliver = [
+            Vec3::new(0.9, 0.05, 0.05),
+            Vec3::new(0.9, 0.08, 0.05),
+            Vec3::new(0.9, 0.05, 0.08),
+        ];
+        for tri in [sliver, [sliver[0], sliver[2], sliver[1]]] {
+            let clip = CameraClip::from_triangles(vec![tri]);
+            let p = clip.camera_position(Vec3::ZERO, Vec3::X * 2.);
+            assert!(p.x > 0.82 && p.x < 0.831, "missed diagonal vertex {p:?}");
+        }
+        let outside = CameraClip::from_triangles(vec![[
+            Vec3::new(1.4, 0.21, -0.1),
+            Vec3::new(1.4, 0.27, -0.1),
+            Vec3::new(1.4, 0.24, 0.1),
+        ]]);
+        assert_eq!(
+            outside.camera_position(Vec3::ZERO, 2. * Vec3::X),
+            2. * Vec3::X
+        );
+    }
+
+    #[test]
+    fn collision_regression_parallel_edge_in_bvh_and_contact_at_origin() {
+        // The narrow edge is parallel to Z. Its endpoints are far from
+        // the boom, but the edge itself enters the clearance ball.
+        let mut mesh = vec![[
+            Vec3::new(1., 0.08, -1.),
+            Vec3::new(1., 0.08, 1.),
+            Vec3::new(1., 2., 0.),
+        ]];
+        for i in 1..25 {
+            mesh.push(mesh[0].map(|v| v + Vec3::Y * i as f32));
+        }
+        let clip = CameraClip::from_triangles(mesh);
+        let hit = clip.camera_position(Vec3::ZERO, 2. * Vec3::X);
+        assert!((hit.x - 0.94).abs() < 0.0002, "wrong edge contact {hit:?}");
+        let touching = CameraClip::from_triangles(vec![[
+            Vec3::new(0.002, -2., -2.),
+            Vec3::new(0.002, 2., -2.),
+            Vec3::new(0.002, 0., 2.),
+        ]]);
+        assert_eq!(touching.camera_position(Vec3::ZERO, Vec3::X), Vec3::ZERO);
+        assert_eq!(touching.camera_position(Vec3::ZERO, -Vec3::X), -Vec3::X);
     }
 }

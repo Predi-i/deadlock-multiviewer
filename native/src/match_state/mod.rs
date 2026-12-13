@@ -7,6 +7,7 @@ pub(crate) mod pose_recipe;
 pub(crate) mod projectiles;
 pub(crate) mod rift;
 pub(crate) mod world_effects;
+pub(crate) mod world_props;
 
 use std::sync::Arc;
 
@@ -58,6 +59,8 @@ impl Default for PlayerFlags {
 #[derive(Clone, Debug)]
 pub struct Player {
     pub slot: u8,
+    pub controller_index: i32,
+    pub pawn_index: i32,
     pub hero: u32,
     pub team: u8,
     pub name: String,
@@ -69,6 +72,9 @@ pub struct Player {
     pub body_yaw: f32,
     pub hp: i32,
     pub max_hp: i32,
+    pub hidden: bool,
+    pub scale: f32,
+    pub(crate) model_override: Option<u64>,
     pub flags: PlayerFlags,
     pub(crate) animation: animation::PawnAnimation,
     pub(crate) pose_recipe: Option<pose_recipe::PoseRecipe>,
@@ -142,6 +148,8 @@ pub struct Objective {
     pub(crate) model: Option<u64>,
     pub(crate) rotation: Option<[f32; 3]>,
     pub(crate) scale: Option<f32>,
+    pub(crate) phase: u8,
+    pub(crate) mesh_group_mask: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +159,7 @@ pub struct Frame {
     pub effects: Vec<Effect>,
     pub objectives: Vec<Objective>,
     pub(crate) projectiles: Vec<projectiles::Projectile>,
+    pub(crate) world_props: Vec<world_props::WorldProp>,
     pub(crate) links: Vec<links::EffectLink>,
     pub(crate) native_particles: Vec<particles::NativeParticleInstance>,
     pub(crate) world_effects: Vec<world_effects::WorldEffect>,
@@ -158,7 +167,8 @@ pub struct Frame {
     pub(crate) urns: Vec<pickups::UrnItem>,
     pub(crate) urn_return: Option<pickups::UrnReturnAltar>,
     pub(crate) rifts: Vec<rift::RiftState>,
+    pub(crate) match_time_secs: Option<f64>,
 }
 
 mod timeline;
-pub(crate) use timeline::{Source, Timeline};
+pub(crate) use timeline::{LIVE_HISTORY_SECS, Source, Timeline};

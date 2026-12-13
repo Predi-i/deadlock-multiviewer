@@ -68,6 +68,10 @@ const GR_KOTH_LOC: u64 = fkey_from_path(&["m_pGameRules", "m_vKothCashInCurrentL
 const GR_KOTH_CASHIN_START: u64 = fkey_from_path(&["m_pGameRules", "m_timeKothCashInStarted"]);
 const GR_KOTH_GIVEUP: u64 = fkey_from_path(&["m_pGameRules", "m_timeKothGiveUp"]);
 const GR_KOTH_STATES: u64 = fkey_from_path(&["m_pGameRules", "m_vecTeamKothStates"]);
+const GR_GAME_START_TIME: u64 = fkey_from_path(&["m_pGameRules", "m_flGameStartTime"]);
+const GR_GAME_PAUSED: u64 = fkey_from_path(&["m_pGameRules", "m_bGamePaused"]);
+const GR_PAUSE_START_TICK: u64 = fkey_from_path(&["m_pGameRules", "m_nPauseStartTick"]);
+const GR_TOTAL_PAUSED_TICKS: u64 = fkey_from_path(&["m_pGameRules", "m_nTotalPausedTicks"]);
 
 #[derive(prost::Message)]
 struct ReturnIdolMsg {
@@ -444,6 +448,22 @@ impl WorldPickups {
         rifts.sort_unstable_by_key(|r| r.entity_index);
 
         (pickups, urns, urn_return, rifts)
+    }
+
+    pub(super) fn game_clock_params<'a>(
+        &self,
+        entity_at: impl Fn(i32) -> Option<&'a Entity>,
+    ) -> Option<(f32, i32, Option<i32>)> {
+        let entity = self.gamerules_idx.and_then(entity_at)?;
+        let start = entity
+            .get_value::<f32>(&GR_GAME_START_TIME)
+            .filter(|v| v.is_finite() && *v > 0.001)?;
+        let paused_ticks = signed(entity, GR_TOTAL_PAUSED_TICKS).unwrap_or(0);
+        let pause_start = boolean(entity, GR_GAME_PAUSED)
+            .filter(|&is_paused| is_paused)
+            .and_then(|_| signed(entity, GR_PAUSE_START_TICK))
+            .filter(|&t| t > 0);
+        Some((start, paused_ticks, pause_start))
     }
 
     fn fallback_return_altar(&self) -> Option<UrnReturnAltar> {

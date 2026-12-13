@@ -1,8 +1,9 @@
 use super::materials::{MaterialAtlasBuilder, TextureArrayData};
 use crate::{
     preview_clusters_format::{
-        ClusterEntry, ClusterMacroBlock, ClusterMaterialDesc, ClusterVertex,
-        PreviewClustersArchive, VisWordMask,
+        CLUSTER_VERTEX_BYTES, ClusterEntry, ClusterMacroBlock, ClusterMaterialDesc, ClusterVertex,
+        ClusterOverlayDesc, PreviewClustersArchive, VisWordMask, encode_pos_21, encode_uv0_snorm16,
+        encode_uv1_unorm16, pack_norm_surf,
     },
     spatial,
     voxel_vis::{VoxelVisibility, scene_aabb_to_source},
@@ -15,8 +16,9 @@ use source2_model::{
 };
 use std::collections::{BTreeMap, HashMap};
 
-const CELL_SIZE: f32 = 8.0;
-const MACRO_CELLS: i32 = 4; // 4 * 8m = 32m macro blocks
+const CELL_SIZE: f32 = 5.0;
+const MACRO_CELLS: i32 = 5; // 5 * 5m = 25m macro blocks
+const MIN_LOD0_EXTENT_IN: f32 = 22.0; // Strip < 55 cm micro-clutter (bolts, candles, debris)
 
 const FMT_R32G32B32_FLOAT: u32 = 6;
 const FMT_R32G32_FLOAT: u32 = 16;
@@ -53,11 +55,19 @@ struct DecodedDrawCall {
     uv0: Option<Vec<[f32; 2]>>,
     uv_lightmap: Option<Vec<[f32; 2]>>,
     colors: Option<Vec<[u8; 4]>>,
-    indices: Vec<u32>,
+    indices_lod0: Vec<u32>,
+    indices_lod1: Vec<u32>,
+    extent_in: f32,
 }
 
 struct DecodedModel {
+    /// All drawcalls in raw model order (required by `m_aggregateMeshes.m_nDrawCallIndex`).
     drawcalls: Vec<Option<DecodedDrawCall>>,
+    /// Subset of drawcall indices to emit for standalone props (`m_sceneObjects` / `.vents_c`),
+    /// selecting a single clean LOD (preferring LOD1 when authored, else LOD0) and default mesh group.
+    prop_drawcall_indices: Vec<usize>,
+    /// Approximate bounding-box max extent in Source inches across prop drawcalls.
+    prop_extent_in: f32,
     skins: HashMap<String, HashMap<String, String>>,
 }
 
@@ -476,6 +486,450 @@ fn read_colors(buf: &RawBuffer, f: &LayoutField) -> Option<Vec<[u8; 4]>> {
     Some(out)
 }
 
+struct DisjointSet(Vec<u32>);
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self((0..n as u32).collect())
+    }
+    fn find(&mut self, mut x: u32) -> u32 {
+        while self.0[x as usize] != x {
+            let p = self.0[x as usize];
+            self.0[x as usize] = self.0[p as usize];
+            x = p;
+        }
+        x
+    }
+    fn union(&mut self, a: u32, b: u32) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.0[ra as usize] = rb;
+        }
+    }
+}
+
+/// Computes each triangle's 3D position-connected component extent (in Source inches) inside a
+/// potentially pre-merged `agg_merge` drawcall, and returns `(lod0_src, lod1_src)` where:
+/// - `lod0_src` omits only sub-25cm (`< 10 in`) micro-clutter (bolts/rivets/debris).
+/// - `lod1_src` omits `< 40 in` (`< 1.0 m`) decorative props past 24m (sub-9px on 640x400 tiles),
+///   while preserving 100% of structural architecture (walls, roofs, floors, arches, cornices >= 1m).
+fn filter_components_by_extent(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    min_lod0_in: f32,
+    min_lod1_in: f32,
+) -> (Vec<u32>, Vec<u32>) {
+    let n = positions.len();
+    let mut dsu = DisjointSet::new(n);
+    for tri in indices.chunks_exact(3) {
+        dsu.union(tri[0], tri[1]);
+        dsu.union(tri[1], tri[2]);
+    }
+    // Stitch coincident positions (0.25 in grid) across UV/normal seams so a multi-material-seam
+    // wall or cornice stays one unified 3D component with its true full physical extent.
+    let mut pbuckets: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(n);
+    for (vi, &p) in positions.iter().enumerate() {
+        let key = (
+            (p[0] * 4.0).round() as i32,
+            (p[1] * 4.0).round() as i32,
+            (p[2] * 4.0).round() as i32,
+        );
+        if let Some(&prev) = pbuckets.get(&key) {
+            dsu.union(vi as u32, prev);
+        } else {
+            pbuckets.insert(key, vi as u32);
+        }
+    }
+    let mut bounds: HashMap<u32, ([f32; 3], [f32; 3])> = HashMap::new();
+    for (vi, &p) in positions.iter().enumerate() {
+        let r = dsu.find(vi as u32);
+        let e = bounds
+            .entry(r)
+            .or_insert(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
+        for k in 0..3 {
+            e.0[k] = e.0[k].min(p[k]);
+            e.1[k] = e.1[k].max(p[k]);
+        }
+    }
+    let mut lod0_src = Vec::with_capacity(indices.len());
+    let mut lod1_src = Vec::with_capacity(indices.len());
+    for tri in indices.chunks_exact(3) {
+        let r = dsu.find(tri[0]);
+        let (mn, mx) = bounds[&r];
+        let ext = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
+        if ext >= min_lod0_in {
+            lod0_src.extend_from_slice(tri);
+            if ext >= min_lod1_in {
+                lod1_src.extend_from_slice(tri);
+            }
+        }
+    }
+    (lod0_src, lod1_src)
+}
+
+fn tri_mesh_area(positions: &[[f32; 3]], indices: &[u32]) -> f32 {
+    let mut area = 0.0f64;
+    for tri in indices.chunks_exact(3) {
+        let a = positions[tri[0] as usize];
+        let b = positions[tri[1] as usize];
+        let c = positions[tri[2] as usize];
+        let ab = [
+            f64::from(b[0] - a[0]),
+            f64::from(b[1] - a[1]),
+            f64::from(b[2] - a[2]),
+        ];
+        let ac = [
+            f64::from(c[0] - a[0]),
+            f64::from(c[1] - a[1]),
+            f64::from(c[2] - a[2]),
+        ];
+        let cx = ab[1] * ac[2] - ab[2] * ac[1];
+        let cy = ab[2] * ac[0] - ab[0] * ac[2];
+        let cz = ab[0] * ac[1] - ab[1] * ac[0];
+        area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+    }
+    area as f32
+}
+
+fn tri_mesh_bounds(positions: &[[f32; 3]], indices: &[u32]) -> ([f32; 3], [f32; 3]) {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for &i in indices {
+        let p = positions[i as usize];
+        for k in 0..3 {
+            mn[k] = mn[k].min(p[k]);
+            mx[k] = mx[k].max(p[k]);
+        }
+    }
+    (mn, mx)
+}
+
+fn tri_max_uv_density(
+    positions: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+    min_edge_in: f32,
+) -> f32 {
+    let mut worst = 0.0f32;
+    for tri in indices.chunks_exact(3) {
+        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let pa = positions[a as usize];
+            let pb = positions[b as usize];
+            let dx = pa[0] - pb[0];
+            let dy = pa[1] - pb[1];
+            let dz = pa[2] - pb[2];
+            let world_len = (dx * dx + dy * dy + dz * dz).sqrt();
+            if world_len < min_edge_in {
+                continue;
+            }
+            let ua = uvs[a as usize];
+            let ub = uvs[b as usize];
+            let du = ua[0] - ub[0];
+            let dv = ua[1] - ub[1];
+            let uv_len = (du * du + dv * dv).sqrt();
+            worst = worst.max(uv_len / world_len);
+        }
+    }
+    worst
+}
+
+/// Simplifies a drawcall into `(indices_lod0, Vec::new())` using attribute-aware quadrics
+/// (`meshopt_simplifyWithAttributes`) with smooth-bevel pre-welding and built-in mathematical
+/// verification (area preservation, AABB drift, UV0/lightmap density, and UV-island isolation).
+fn simplify_drawcall_lods(
+    positions: &[[f32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    uv0: Option<&[[f32; 2]]>,
+    uv_lm: Option<&[[f32; 2]]>,
+    filtered_idx: &[u32],
+    extent: f32,
+) -> (Vec<u32>, Vec<u32>) {
+    let (lod0_src, _) =
+        filter_components_by_extent(positions, filtered_idx, MIN_LOD0_EXTENT_IN, 40.0);
+    if lod0_src.len() < 3 {
+        return (Vec::new(), Vec::new());
+    }
+    let tri_count0 = lod0_src.len() / 3;
+    if tri_count0 <= 12 {
+        return (lod0_src, Vec::new());
+    }
+
+    // Build UV/topology island DSU + smooth-bevel pre-weld map (never crosses UV seams or >=60 deg creases).
+    let mut island_uf = DisjointSet::new(positions.len());
+    for tri in lod0_src.chunks_exact(3) {
+        island_uf.union(tri[0], tri[1]);
+        island_uf.union(tri[1], tri[2]);
+    }
+    let mut weld_remap: Vec<u32> = (0..positions.len() as u32).collect();
+    {
+        let mut pos_buckets: HashMap<(i32, i32, i32), Vec<u32>> =
+            HashMap::with_capacity(positions.len());
+        for (vi, &p) in positions.iter().enumerate() {
+            let key = (
+                (p[0] * 100.0).round() as i32,
+                (p[1] * 100.0).round() as i32,
+                (p[2] * 100.0).round() as i32,
+            );
+            let bucket = pos_buckets.entry(key).or_default();
+            let mut welded_to = None;
+            for &oi in bucket.iter() {
+                let o = oi as usize;
+                let uv_ok = uv0.is_none_or(|u| {
+                    (u[vi][0] - u[o][0])
+                        .abs()
+                        .max((u[vi][1] - u[o][1]).abs())
+                        <= 0.002
+                });
+                let lm_ok = uv_lm.is_none_or(|lm| {
+                    (lm[vi][0] - lm[o][0])
+                        .abs()
+                        .max((lm[vi][1] - lm[o][1]).abs())
+                        <= 0.002
+                });
+                if uv_ok && lm_ok {
+                    island_uf.union(vi as u32, oi);
+                    if welded_to.is_none() {
+                        let norm_ok = normals.is_none_or(|n| {
+                            let dot = n[vi][0] * n[o][0] + n[vi][1] * n[o][1] + n[vi][2] * n[o][2];
+                            dot >= 0.45
+                        });
+                        if norm_ok {
+                            welded_to = Some(weld_remap[o]);
+                        }
+                    }
+                }
+            }
+            if let Some(target) = welded_to {
+                weld_remap[vi] = target;
+            }
+            bucket.push(vi as u32);
+        }
+    }
+
+    let mut welded_src = Vec::with_capacity(lod0_src.len());
+    for tri in lod0_src.chunks_exact(3) {
+        let a = weld_remap[tri[0] as usize];
+        let b = weld_remap[tri[1] as usize];
+        let c = weld_remap[tri[2] as usize];
+        if a != b && b != c && a != c {
+            welded_src.push(a);
+            welded_src.push(b);
+            welded_src.push(c);
+        }
+    }
+    if welded_src.len() < 3 {
+        return (lod0_src, Vec::new());
+    }
+
+    let mut pos_bytes = Vec::with_capacity(positions.len() * 12);
+    for p in positions {
+        for f in p {
+            pos_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let Ok(adapter) = meshopt::VertexDataAdapter::new(&pos_bytes, 12, 0) else {
+        return (welded_src, Vec::new());
+    };
+
+    // Pack 7 f32 attributes per vertex: [uv0.x, uv0.y, lm.x, lm.y, nx, ny, nz].
+    // Zero weights disable absent channels cleanly inside meshopt.
+    let mut attrs = Vec::with_capacity(positions.len() * 7);
+    for i in 0..positions.len() {
+        let u0 = uv0.map_or([0.0, 0.0], |v| v[i]);
+        let lm = uv_lm.map_or([0.0, 0.0], |v| v[i]);
+        let n = normals.map_or([0.0, 0.0, 0.0], |v| v[i]);
+        attrs.extend_from_slice(&[u0[0], u0[1], lm[0], lm[1], n[0], n[1], n[2]]);
+    }
+    let attr_stride = 7 * std::mem::size_of::<f32>();
+
+    // Build smart topological boundary corner locks:
+    // - Lock open-border corners (> 14 deg bend) and T-junctions so silhouettes/cornices never develop holes.
+    // - Leave straight/collinear boundary & UV-seam vertices UNLOCKED so meshopt collapses subdivided walls!
+    let mut corner_locks = vec![false; positions.len()];
+    {
+        let mut dir_edges: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::with_capacity(welded_src.len());
+        for tri in welded_src.chunks_exact(3) {
+            dir_edges.insert((tri[0], tri[1]));
+            dir_edges.insert((tri[1], tri[2]));
+            dir_edges.insert((tri[2], tri[0]));
+        }
+        let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in &dir_edges {
+            if !dir_edges.contains(&(b, a)) {
+                adj.entry(a).or_default().push(b);
+                adj.entry(b).or_default().push(a);
+            }
+        }
+        for (v, nbrs) in adj {
+            if nbrs.len() != 2 {
+                corner_locks[v as usize] = true;
+            } else {
+                let p = positions[v as usize];
+                let p0 = positions[nbrs[0] as usize];
+                let p1 = positions[nbrs[1] as usize];
+                let e0 = [p0[0] - p[0], p0[1] - p[1], p0[2] - p[2]];
+                let e1 = [p1[0] - p[0], p1[1] - p[1], p1[2] - p[2]];
+                let l0 = (e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2]).sqrt();
+                let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
+                if l0 < 1e-4 || l1 < 1e-4 {
+                    corner_locks[v as usize] = true;
+                } else {
+                    let dot = (e0[0] * e1[0] + e0[1] * e1[1] + e0[2] * e1[2]) / (l0 * l1);
+                    // Collinear edges have dot == -1.0; lock any corner bending > ~14 deg.
+                    if dot > -0.97 {
+                        corner_locks[v as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let no_locks = vec![false; positions.len()];
+
+    // meshopt normalizes positions by `1 / extent` before adding `(w * attr)^2`, while
+    // `ErrorAbsolute` divides `err_in` by `extent`. Dividing attribute weights by `extent`
+    // keeps UV0, lightmap, and normal tolerances invariant across 40 in props and 5000 in blocks.
+    let inv_ext = 1.0 / extent.max(12.0);
+    let run_pass = |src_idx: &[u32],
+                    target_pct: usize,
+                    min_tris: usize,
+                    err_in: f32,
+                    c_uv0_in: f32,
+                    c_lm_in: f32,
+                    c_n_in: f32,
+                    locks: &[bool],
+                    opts: meshopt::SimplifyOptions|
+     -> Vec<u32> {
+        let tris = src_idx.len() / 3;
+        if tris <= min_tris {
+            return src_idx.to_vec();
+        }
+        let target_idx = (tris * target_pct / 100).max(min_tris).min(tris) * 3;
+        let w_uv0 = if uv0.is_some() { c_uv0_in * inv_ext } else { 0.0 };
+        let w_lm = if uv_lm.is_some() { c_lm_in * inv_ext } else { 0.0 };
+        let w_n = if normals.is_some() { c_n_in * inv_ext } else { 0.0 };
+        let weights = [w_uv0, w_uv0, w_lm, w_lm, w_n, w_n, w_n];
+        meshopt::simplify_with_attributes_and_locks(
+            src_idx,
+            &adapter,
+            &attrs,
+            &weights,
+            attr_stride,
+            locks,
+            target_idx,
+            err_in,
+            opts,
+            None,
+        )
+    };
+
+    let src_area = tri_mesh_area(positions, &lod0_src);
+    let (src_min, src_max) = tri_mesh_bounds(positions, &lod0_src);
+    let orig_uv0_dens = uv0.map_or(0.0, |u| tri_max_uv_density(positions, u, &lod0_src, 1.0));
+    let orig_lm_dens = uv_lm.map_or(0.0, |u| tri_max_uv_density(positions, u, &lod0_src, 1.0));
+
+    let island_root: Vec<u32> = (0..positions.len() as u32)
+        .map(|i| island_uf.find(i))
+        .collect();
+
+    let is_safe = |cand: &[u32], check_islands: bool| -> bool {
+        if cand.len() < 3 {
+            return false;
+        }
+        if src_area > 500.0 {
+            let ratio = tri_mesh_area(positions, cand) / src_area;
+            if !(0.925..=1.045).contains(&ratio) {
+                return false;
+            }
+        }
+        let (bmin, bmax) = tri_mesh_bounds(positions, cand);
+        for k in 0..3 {
+            if (bmin[k] - src_min[k]).abs() > 3.5 || (bmax[k] - src_max[k]).abs() > 3.5 {
+                return false;
+            }
+        }
+        if check_islands {
+            for tri in cand.chunks_exact(3) {
+                let ra = island_root[tri[0] as usize];
+                let rb = island_root[tri[1] as usize];
+                let rc = island_root[tri[2] as usize];
+                if ra != rb || rb != rc {
+                    return false;
+                }
+            }
+        }
+        if let Some(u) = uv0 {
+            if tri_max_uv_density(positions, u, cand, 6.0) > orig_uv0_dens * 1.5 + 0.015 {
+                return false;
+            }
+        }
+        if let Some(lm) = uv_lm {
+            if tri_max_uv_density(positions, lm, cand, 6.0) > orig_lm_dens * 1.5 + 0.004 {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Tier 0: smart corner-locked borders (collapses collinear wall/seam edges while locking corners!),
+    // verified against ALL 5 invariants (area, AABB, UV-island isolation, UV0 & LM density).
+    let t0_err = if extent < 48.0 { 2.0 } else { 5.0 };
+    let t0 = run_pass(
+        &welded_src,
+        8,
+        6,
+        t0_err,
+        140.0,
+        450.0,
+        5.0,
+        &corner_locks,
+        meshopt::SimplifyOptions::ErrorAbsolute,
+    );
+    if t0.len() < welded_src.len() && is_safe(&t0, true) {
+        return (t0, Vec::new());
+    }
+
+    // Tier 1: LockBorder aggressive simplification (scale-invariant weights).
+    let lock_opts = meshopt::SimplifyOptions::LockBorder | meshopt::SimplifyOptions::ErrorAbsolute;
+    let agg_err = if extent < 48.0 { 2.0 } else { 5.0 };
+    let agg = run_pass(
+        &welded_src,
+        8,
+        6,
+        agg_err,
+        120.0,
+        400.0,
+        5.0,
+        &no_locks,
+        lock_opts,
+    );
+    if agg.len() < welded_src.len() && is_safe(&agg, true) {
+        return (agg, Vec::new());
+    }
+
+    // Tier 2: safe fallback for concave moldings / tight trim-sheet UV folds.
+    let safe_err = if extent < 48.0 { 1.0 } else { 2.0 };
+    let safe = run_pass(
+        &welded_src,
+        12,
+        8,
+        safe_err,
+        400.0,
+        1200.0,
+        12.0,
+        &no_locks,
+        lock_opts,
+    );
+    let lod0 = if safe.len() >= 3 && safe.len() < welded_src.len() && is_safe(&safe, true) {
+        safe
+    } else {
+        welded_src
+    };
+
+    (lod0, Vec::new())
+}
+
 fn decode_mesh_drawcalls(vbib: &RawVbib, mesh_data: &KvValue) -> Vec<Option<DecodedDrawCall>> {
     let mut out = Vec::new();
     let Some(scene_objs) = mesh_data.get("m_sceneObjects").and_then(KvValue::as_array) else {
@@ -598,45 +1052,129 @@ fn decode_mesh_drawcalls(vbib: &RawVbib, mesh_data: &KvValue) -> Vec<Option<Deco
                     .or_else(|| kv_string(dc, "m_pMaterial"))
                     .unwrap_or_default();
 
-                // Lightly simplify high-poly drawcalls ONCE before instancing (cuts cold build 5x & VRAM 2-3x
-                // with sub-centimeter error and locked borders so seams stay 100% watertight).
-                let final_indices = if c_idx.len() / 3 > 160 {
-                    let mut pos_bytes = Vec::with_capacity(c_pos.len() * 12);
-                    for p in &c_pos {
-                        pos_bytes.extend_from_slice(&p[0].to_le_bytes());
-                        pos_bytes.extend_from_slice(&p[1].to_le_bytes());
-                        pos_bytes.extend_from_slice(&p[2].to_le_bytes());
+                // Strip sub-centimeter micro-triangles (~< 0.5 sq in) and compute local extent.
+                let mut filtered_idx = Vec::with_capacity(c_idx.len());
+                let mut bmin = [f32::INFINITY; 3];
+                let mut bmax = [f32::NEG_INFINITY; 3];
+                for tri in c_idx.chunks_exact(3) {
+                    let a = c_pos[tri[0] as usize];
+                    let b = c_pos[tri[1] as usize];
+                    let c = c_pos[tri[2] as usize];
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let cx = ab[1] * ac[2] - ab[2] * ac[1];
+                    let cy = ab[2] * ac[0] - ab[0] * ac[2];
+                    let cz = ab[0] * ac[1] - ab[1] * ac[0];
+                    if cx * cx + cy * cy + cz * cz < 1.0 {
+                        continue;
                     }
-                    if let Ok(adapter) = meshopt::VertexDataAdapter::new(&pos_bytes, 12, 0) {
-                        let target = ((c_idx.len() / 3) * 45 / 100).max(64) * 3;
-                        let simp = meshopt::simplify(
-                            &c_idx,
-                            &adapter,
-                            target,
-                            0.015,
-                            meshopt::SimplifyOptions::LockBorder,
-                            None,
-                        );
-                        if simp.len() >= 3 && simp.len() < c_idx.len() {
-                            simp
-                        } else {
-                            c_idx
+                    for p in [a, b, c] {
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(p[k]);
+                            bmax[k] = bmax[k].max(p[k]);
                         }
-                    } else {
-                        c_idx
                     }
-                } else {
-                    c_idx
-                };
+                    filtered_idx.extend_from_slice(tri);
+                }
+                if filtered_idx.len() < 3 {
+                    return None;
+                }
+                let extent = (bmax[0] - bmin[0])
+                    .max(bmax[1] - bmin[1])
+                    .max(bmax[2] - bmin[2])
+                    .max(1.0);
+                let (mut indices_lod0, mut indices_lod1) = simplify_drawcall_lods(
+                    &c_pos,
+                    c_norm.as_deref(),
+                    c_uv0.as_deref(),
+                    c_uv_lm.as_deref(),
+                    &filtered_idx,
+                    extent,
+                );
+                if indices_lod0.len() < 3 {
+                    return None;
+                }
+
+                // Compact drawcall vertices to only those referenced by LOD0 or LOD1, and optimize
+                // GPU post-transform vertex cache locality.
+                let mut vmap = vec![u32::MAX; c_pos.len()];
+                let mut f_pos = Vec::new();
+                let mut f_norm = c_norm.as_ref().map(|_| Vec::new());
+                let mut f_uv0 = c_uv0.as_ref().map(|_| Vec::new());
+                let mut f_uv_lm = c_uv_lm.as_ref().map(|_| Vec::new());
+                let mut f_col = c_col.as_ref().map(|_| Vec::new());
+                for list in [&mut indices_lod0, &mut indices_lod1] {
+                    for idx in list.iter_mut() {
+                        let old = *idx as usize;
+                        let mapped = vmap[old];
+                        if mapped == u32::MAX {
+                            let new_id = f_pos.len() as u32;
+                            vmap[old] = new_id;
+                            f_pos.push(c_pos[old]);
+                            if let (Some(src), Some(dst)) = (&c_norm, &mut f_norm) {
+                                dst.push(src[old]);
+                            }
+                            if let (Some(src), Some(dst)) = (&c_uv0, &mut f_uv0) {
+                                dst.push(src[old]);
+                            }
+                            if let (Some(src), Some(dst)) = (&c_uv_lm, &mut f_uv_lm) {
+                                dst.push(src[old]);
+                            }
+                            if let (Some(src), Some(dst)) = (&c_col, &mut f_col) {
+                                dst.push(src[old]);
+                            }
+                            *idx = new_id;
+                        } else {
+                            *idx = mapped;
+                        }
+                    }
+                }
+                // Center each triangle-connected island's albedo UV0 by an exact integer shift
+                // (100% lossless under AddressMode::Repeat) so Snorm16x2 [-64..64] never clamps.
+                if let Some(uvs) = &mut f_uv0 {
+                    let mut uv_dsu = DisjointSet::new(uvs.len());
+                    for tri in indices_lod0.chunks_exact(3) {
+                        uv_dsu.union(tri[0], tri[1]);
+                        uv_dsu.union(tri[1], tri[2]);
+                    }
+                    let mut ranges: HashMap<u32, ([f32; 2], [f32; 2])> = HashMap::new();
+                    for (vi, &uv) in uvs.iter().enumerate() {
+                        let r = uv_dsu.find(vi as u32);
+                        let e = ranges
+                            .entry(r)
+                            .or_insert(([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]));
+                        e.0[0] = e.0[0].min(uv[0]);
+                        e.0[1] = e.0[1].min(uv[1]);
+                        e.1[0] = e.1[0].max(uv[0]);
+                        e.1[1] = e.1[1].max(uv[1]);
+                    }
+                    for (vi, uv) in uvs.iter_mut().enumerate() {
+                        let r = uv_dsu.find(vi as u32);
+                        let (mn, mx) = ranges[&r];
+                        let su = ((mn[0] + mx[0]) * 0.5).floor();
+                        let sv = ((mn[1] + mx[1]) * 0.5).floor();
+                        uv[0] -= su;
+                        uv[1] -= sv;
+                    }
+                }
+
+                if indices_lod0.len() >= 3 {
+                    meshopt::optimize_vertex_cache_in_place(&mut indices_lod0, f_pos.len());
+                }
+                if indices_lod1.len() >= 3 {
+                    meshopt::optimize_vertex_cache_in_place(&mut indices_lod1, f_pos.len());
+                }
 
                 Some(DecodedDrawCall {
                     material,
-                    positions: c_pos,
-                    normals: c_norm,
-                    uv0: c_uv0,
-                    uv_lightmap: c_uv_lm,
-                    colors: c_col,
-                    indices: final_indices,
+                    positions: f_pos,
+                    normals: f_norm,
+                    uv0: f_uv0,
+                    uv_lightmap: f_uv_lm,
+                    colors: f_col,
+                    indices_lod0,
+                    indices_lod1,
+                    extent_in: extent,
                 })
             })();
             out.push(decoded);
@@ -680,6 +1218,70 @@ fn parse_material_groups(data_kv: &KvValue) -> HashMap<String, HashMap<String, S
     skins
 }
 
+fn compute_prop_extent(drawcalls: &[Option<DecodedDrawCall>], indices: &[usize]) -> f32 {
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for &idx in indices {
+        let Some(Some(dc)) = drawcalls.get(idx) else {
+            continue;
+        };
+        for &p in &dc.positions {
+            any = true;
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+    }
+    if !any {
+        return 0.0;
+    }
+    (bmax[0] - bmin[0])
+        .max(bmax[1] - bmin[1])
+        .max(bmax[2] - bmin[2])
+}
+
+fn select_prop_mesh_indices(
+    mesh_count: usize,
+    lod_masks: Option<&[KvValue]>,
+    mesh_group_masks: Option<&[KvValue]>,
+    default_group_mask: u64,
+) -> Vec<usize> {
+    let eligible: Vec<(usize, u64)> = (0..mesh_count)
+        .filter_map(|idx| {
+            if let Some(gmasks) = mesh_group_masks
+                && let Some(gm) = gmasks.get(idx).and_then(KvValue::as_u64)
+                && gm != 0
+                && (gm & default_group_mask) == 0
+            {
+                return None;
+            }
+            let lmask = lod_masks
+                .and_then(|m| m.get(idx))
+                .and_then(KvValue::as_u64)
+                .unwrap_or(0);
+            Some((idx, lmask))
+        })
+        .collect();
+    // Prefer Valve's artist-authored LOD1 (bit 1) for 640x400 preview tiles when present,
+    // otherwise fall back to LOD0 (bit 0) — never stacking multiple LODs on top of each other!
+    let has_lod1 = eligible
+        .iter()
+        .any(|&(_, m)| m != 0 && (m & 2) != 0 && (m & 1) == 0);
+    let target_bit = if has_lod1 { 2u64 } else { 1u64 };
+    let picked: Vec<usize> = eligible
+        .iter()
+        .filter(|&&(_, m)| m == 0 || (m & target_bit) != 0)
+        .map(|&(idx, _)| idx)
+        .collect();
+    if !picked.is_empty() {
+        picked
+    } else {
+        eligible.into_iter().map(|(idx, _)| idx).collect()
+    }
+}
+
 fn decode_vmdl(
     norm_path: &str,
     map_vpk: &VpkArchive,
@@ -695,6 +1297,19 @@ fn decode_vmdl(
         .as_ref()
         .map(parse_material_groups)
         .unwrap_or_default();
+    let lod_masks = data_kv
+        .as_ref()
+        .and_then(|d| d.get("m_refLODGroupMasks"))
+        .and_then(KvValue::as_array);
+    let default_group_mask = data_kv
+        .as_ref()
+        .and_then(|d| d.get("m_nDefaultMeshGroupMask"))
+        .and_then(KvValue::as_u64)
+        .unwrap_or(u64::MAX);
+    let mesh_group_masks = data_kv
+        .as_ref()
+        .and_then(|d| d.get("m_refMeshGroupMasks"))
+        .and_then(KvValue::as_array);
 
     // 1. Check embedded_meshes in CTRL or DATA block.
     for blk_name in ["CTRL", "DATA"] {
@@ -703,8 +1318,15 @@ fn decode_vmdl(
             && let Some(embs) = kv.get("embedded_meshes").and_then(KvValue::as_array)
             && !embs.is_empty()
         {
+            let selected_meshes = select_prop_mesh_indices(
+                embs.len(),
+                lod_masks,
+                mesh_group_masks,
+                default_group_mask,
+            );
             let mut drawcalls = Vec::new();
-            for emb in embs {
+            let mut prop_drawcall_indices = Vec::new();
+            for (emb_idx, emb) in embs.iter().enumerate() {
                 let Some(data_blk_idx) =
                     kv_usize(emb, "m_nDataBlock").or_else(|| kv_usize(emb, "data_block"))
                 else {
@@ -725,42 +1347,38 @@ fn decode_vmdl(
                 let Ok(vbib) = parse_vbib_from_mesh_entry(&res, emb) else {
                     continue;
                 };
+                let start_dc = drawcalls.len();
                 drawcalls.extend(decode_mesh_drawcalls(&vbib, &mesh_data));
+                if selected_meshes.contains(&emb_idx) {
+                    prop_drawcall_indices.extend(start_dc..drawcalls.len());
+                }
             }
             if !drawcalls.is_empty() {
-                return Some(DecodedModel { drawcalls, skins });
+                let prop_extent_in = compute_prop_extent(&drawcalls, &prop_drawcall_indices);
+                return Some(DecodedModel {
+                    drawcalls,
+                    prop_drawcall_indices,
+                    prop_extent_in,
+                    skins,
+                });
             }
         }
     }
 
-    // 2. Fallback: external m_refMeshes (.vmesh_c), LOD0 only.
-    let data_kv = data_kv?;
+    // 2. Fallback: external m_refMeshes (.vmesh_c), single clean LOD.
+    let data_kv = data_kv.as_ref()?;
     let ref_meshes = data_kv.get("m_refMeshes").and_then(KvValue::as_array)?;
-    let lod_masks = data_kv
-        .get("m_refLODGroupMasks")
-        .and_then(KvValue::as_array);
-    let default_group_mask = data_kv
-        .get("m_nDefaultMeshGroupMask")
-        .and_then(KvValue::as_u64)
-        .unwrap_or(u64::MAX);
-    let mesh_group_masks = data_kv
-        .get("m_refMeshGroupMasks")
-        .and_then(KvValue::as_array);
+    let selected_meshes = select_prop_mesh_indices(
+        ref_meshes.len(),
+        lod_masks,
+        mesh_group_masks,
+        default_group_mask,
+    );
 
     let mut drawcalls = Vec::new();
+    let mut prop_drawcall_indices = Vec::new();
     for (idx, mval) in ref_meshes.iter().enumerate() {
-        if let Some(masks) = lod_masks
-            && let Some(mask) = masks.get(idx).and_then(KvValue::as_u64)
-            && mask != 0
-            && (mask & 1) == 0
-        {
-            continue;
-        }
-        if let Some(gmasks) = mesh_group_masks
-            && let Some(gm) = gmasks.get(idx).and_then(KvValue::as_u64)
-            && gm != 0
-            && (gm & default_group_mask) == 0
-        {
+        if !selected_meshes.contains(&idx) {
             continue;
         }
         let Some(mpath) = mval.as_string() else {
@@ -792,11 +1410,22 @@ fn decode_vmdl(
             parse_vbib_from_mesh_entry(&mres, &mdata).ok()
         };
         if let Some(vbib) = vbib {
+            let start_dc = drawcalls.len();
             drawcalls.extend(decode_mesh_drawcalls(&vbib, &mdata));
+            prop_drawcall_indices.extend(start_dc..drawcalls.len());
         }
     }
 
-    (!drawcalls.is_empty()).then_some(DecodedModel { drawcalls, skins })
+    if drawcalls.is_empty() {
+        return None;
+    }
+    let prop_extent_in = compute_prop_extent(&drawcalls, &prop_drawcall_indices);
+    Some(DecodedModel {
+        drawcalls,
+        prop_drawcall_indices,
+        prop_extent_in,
+        skins,
+    })
 }
 
 fn parse_transform_3x4(val: Option<&KvValue>) -> [f32; 12] {
@@ -854,73 +1483,58 @@ fn parse_tint(val: Option<&KvValue>) -> [f32; 4] {
     ]
 }
 
+#[derive(Clone, Copy, Default)]
+struct SceneOverlay {
+    declared: bool,
+    render_order: i32,
+}
+
+impl SceneOverlay {
+    fn from_object(object: &KvValue, flags_key: &str) -> Self {
+        Self {
+            declared: object
+                .get(flags_key)
+                .and_then(KvValue::as_string)
+                .is_some_and(|s| s.contains("OVERLAY")),
+            render_order: object
+                .get("m_nOverlayRenderOrder")
+                .and_then(KvValue::as_i64)
+                .and_then(|order| i32::try_from(order).ok())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn resolve(self, material_occlusion: Option<bool>) -> Option<ClusterOverlayDesc> {
+        (self.declared || material_occlusion.is_some()).then_some(ClusterOverlayDesc {
+            render_order: self.render_order,
+            write_occlusion: material_occlusion.unwrap_or(false),
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct BatchKey {
     tagged_page: usize,
     mask: bool,
     double_sided: bool,
     depth_bias: i32,
+    overlay: Option<ClusterOverlayDesc>,
 }
 
-fn simplify_cluster_lod1_fast(vertices: &[ClusterVertex], tris: &[u32]) -> Option<Vec<u32>> {
-    if tris.len() / 3 < 32 {
+#[derive(Default)]
+struct CellTris {
+    lod0: Vec<u32>,
+    lod1: Vec<u32>,
+}
+
+fn placed_entity_values(row: &KvValue) -> Option<&KvValue> {
+    let values = row.get("keyValues3Data")?.get("values")?;
+    // point_template children have template-local transforms, not world placements.
+    // Index zero is the first definition, so test for the key, not its truthiness.
+    if values.get("_template_lump_ent_index").is_some() {
         return None;
     }
-    let mut by_surface: BTreeMap<[u8; 4], Vec<u32>> = BTreeMap::new();
-    for tri in tris.chunks_exact(3) {
-        let surf = vertices[tri[0] as usize].surface;
-        if vertices[tri[1] as usize].surface != surf || vertices[tri[2] as usize].surface != surf {
-            return None;
-        }
-        by_surface.entry(surf).or_default().extend_from_slice(tri);
-    }
-
-    let mut out = Vec::with_capacity(tris.len() / 2);
-    let mut any_simplified = false;
-
-    for (_surf, group_tris) in by_surface {
-        let tri_count = group_tris.len() / 3;
-        if tri_count < 32 {
-            out.extend_from_slice(&group_tris);
-            continue;
-        }
-        let mut map: HashMap<u32, u32> = HashMap::new();
-        let mut rev: Vec<u32> = Vec::new();
-        let mut local_pos: Vec<u8> = Vec::new();
-        let mut local_idx = Vec::with_capacity(group_tris.len());
-        for &gi in &group_tris {
-            let li = *map.entry(gi).or_insert_with(|| {
-                let id = rev.len() as u32;
-                rev.push(gi);
-                let v = &vertices[gi as usize];
-                for f in v.position {
-                    local_pos.extend_from_slice(&f.to_le_bytes());
-                }
-                id
-            });
-            local_idx.push(li);
-        }
-        let target = (tri_count * 50 / 100).max(24) * 3;
-        let Ok(adapter) = meshopt::VertexDataAdapter::new(&local_pos, 12, 0) else {
-            out.extend_from_slice(&group_tris);
-            continue;
-        };
-        let simplified = meshopt::simplify(
-            &local_idx,
-            &adapter,
-            target,
-            0.025,
-            meshopt::SimplifyOptions::LockBorder,
-            None,
-        );
-        if simplified.len() >= 3 && simplified.len() <= group_tris.len() * 85 / 100 {
-            out.extend(simplified.into_iter().map(|li| rev[li as usize]));
-            any_simplified = true;
-        } else {
-            out.extend_from_slice(&group_tris);
-        }
-    }
-    any_simplified.then_some(out)
+    Some(values)
 }
 
 pub(crate) fn build_world_clusters(
@@ -962,7 +1576,8 @@ pub(crate) fn build_world_clusters(
     let mut atlas = MaterialAtlasBuilder::new();
     let mut model_cache: HashMap<String, Option<DecodedModel>> = HashMap::new();
     let mut vertices: Vec<ClusterVertex> = Vec::with_capacity(2_000_000);
-    let mut batch_buckets: BTreeMap<BatchKey, BTreeMap<[i32; 3], Vec<u32>>> = BTreeMap::new();
+    let mut vertex_positions: Vec<[f32; 3]> = Vec::with_capacity(2_000_000);
+    let mut batch_buckets: BTreeMap<BatchKey, BTreeMap<[i32; 3], CellTris>> = BTreeMap::new();
     let mut stats = WorldBuildStats {
         worldnodes: worldnode_paths.len(),
         ..Default::default()
@@ -972,7 +1587,7 @@ pub(crate) fn build_world_clusters(
                              mat_path: &str,
                              xf: [f32; 12],
                              obj_tint: [f32; 4],
-                             extra_bias: i32,
+                             scene_overlay: SceneOverlay,
                              lm_scale: [f32; 2],
                              atlas: &mut MaterialAtlasBuilder| {
         let mat = atlas.resolve_material(mat_path, pak_vpk, map_vpk);
@@ -997,6 +1612,7 @@ pub(crate) fn build_world_clusters(
 
         let base_v = vertices.len() as u32;
         vertices.reserve(dc.positions.len());
+        vertex_positions.reserve(dc.positions.len());
         for i in 0..dc.positions.len() {
             let [px, py, pz] = dc.positions[i];
             let wx = xf[0] * px + xf[1] * py + xf[2] * pz + xf[3];
@@ -1042,45 +1658,56 @@ pub(crate) fn build_world_clusters(
                 ((mat.tint[3] * obj_tint[3] * vc[3]).clamp(0.0, 1.0) * 255.0).round() as u8,
             ];
 
+            vertex_positions.push(pos);
             vertices.push(ClusterVertex {
-                position: pos,
-                normal: norm,
-                uv0,
-                uv1,
+                pos_packed: encode_pos_21(pos),
+                uv0: encode_uv0_snorm16(uv0),
+                uv1: encode_uv1_unorm16(uv1),
                 color,
-                surface,
+                norm_surf: pack_norm_surf(norm, surface),
             });
         }
 
+        let extra_bias = if scene_overlay.declared { 64 } else { 0 };
         let key = BatchKey {
             tagged_page: mat.page_idx,
             mask: mat.mask,
             double_sided: mat.double_sided,
             depth_bias: mat.depth_bias.max(extra_bias),
+            overlay: scene_overlay.resolve(mat.overlay_writes_occlusion),
         };
         let mat_buckets = batch_buckets.entry(key).or_default();
-        for tri in dc.indices.chunks_exact(3) {
-            let i0 = base_v + tri[0];
-            let (i1, i2) = if flip {
-                (base_v + tri[2], base_v + tri[1])
-            } else {
-                (base_v + tri[1], base_v + tri[2])
-            };
-            let p0 = vertices[i0 as usize].position;
-            let p1 = vertices[i1 as usize].position;
-            let p2 = vertices[i2 as usize].position;
-            let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
-            let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
-            let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
-            let cell = [
-                (cx / CELL_SIZE).floor() as i32,
-                (cy / CELL_SIZE).floor() as i32,
-                (cz / CELL_SIZE).floor() as i32,
-            ];
-            let entry = mat_buckets.entry(cell).or_default();
-            entry.push(i0);
-            entry.push(i1);
-            entry.push(i2);
+        let bucket_tris = |src: &[u32], is_lod1: bool, mat_buckets: &mut BTreeMap<[i32; 3], CellTris>| {
+            for tri in src.chunks_exact(3) {
+                let i0 = base_v + tri[0];
+                let (i1, i2) = if flip {
+                    (base_v + tri[2], base_v + tri[1])
+                } else {
+                    (base_v + tri[1], base_v + tri[2])
+                };
+                let p0 = vertex_positions[i0 as usize];
+                let p1 = vertex_positions[i1 as usize];
+                let p2 = vertex_positions[i2 as usize];
+                let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
+                let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
+                let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+                let cell = [
+                    (cx / CELL_SIZE).floor() as i32,
+                    (cy / CELL_SIZE).floor() as i32,
+                    (cz / CELL_SIZE).floor() as i32,
+                ];
+                let entry = mat_buckets.entry(cell).or_default();
+                let dst = if is_lod1 { &mut entry.lod1 } else { &mut entry.lod0 };
+                dst.push(i0);
+                dst.push(i1);
+                dst.push(i2);
+            }
+        };
+        bucket_tris(&dc.indices_lod0, false, mat_buckets);
+        // Keep overlays in LOD1 so `preview_clusters.rs` distance-culls them cleanly at 34m
+        // instead of popping facade trims/signs out at the 18m LOD1 boundary.
+        if !dc.indices_lod1.is_empty() {
+            bucket_tris(&dc.indices_lod1, true, mat_buckets);
         }
     };
 
@@ -1090,6 +1717,50 @@ pub(crate) fn build_world_clusters(
             .with_context(|| format!("Extracting worldnode {wn_path}"))?;
         let wn_res = Resource::parse(wn_bytes)?;
         let wn_kv = kv3::parse(wn_res.block_bytes("DATA").context("worldnode DATA")?)?;
+
+        // Pre-decode all unique models referenced in this worldnode in parallel across CPU cores.
+        let mut to_decode: Vec<String> = Vec::new();
+        {
+            let mut seen = std::collections::HashSet::new();
+            for arr_key in ["m_aggregateSceneObjects", "m_sceneObjects"] {
+                if let Some(arr) = wn_kv.get(arr_key).and_then(KvValue::as_array) {
+                    for obj in arr {
+                        if let Some(model_ref) = kv_str(obj, "m_renderableModel")
+                            && !model_ref.is_empty()
+                        {
+                            let norm = normalize_resource_path(model_ref);
+                            if !model_cache.contains_key(&norm) && seen.insert(norm.clone()) {
+                                to_decode.push(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !to_decode.is_empty() {
+            let thread_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(16);
+            let mut decoded_slots: Vec<Option<DecodedModel>> =
+                (0..to_decode.len()).map(|_| None).collect();
+            let chunk_size = to_decode.len().div_ceil(thread_count).max(1);
+            std::thread::scope(|s| {
+                for (paths_chunk, out_chunk) in to_decode
+                    .chunks(chunk_size)
+                    .zip(decoded_slots.chunks_mut(chunk_size))
+                {
+                    s.spawn(move || {
+                        for (path, slot) in paths_chunk.iter().zip(out_chunk.iter_mut()) {
+                            *slot = decode_vmdl(path, map_vpk, pak_vpk);
+                        }
+                    });
+                }
+            });
+            for (path, decoded) in to_decode.into_iter().zip(decoded_slots.into_iter()) {
+                model_cache.insert(path, decoded);
+            }
+        }
 
         let lm_scale = wn_kv
             .get("m_nodeLightingInfo")
@@ -1130,9 +1801,19 @@ pub(crate) fn build_world_clusters(
                 if agg_meshes.is_empty() {
                     let xf = parse_transform_3x4(obj.get("m_vTransform"));
                     let tint = parse_tint(obj.get("m_vTintColor"));
-                    for dc in model.drawcalls.iter().flatten() {
-                        emit_drawcall(dc, &dc.material, xf, tint, 0, lm_scale, &mut atlas);
-                        stats.aggregate_meshes_emitted += 1;
+                    for &dc_idx in &model.prop_drawcall_indices {
+                        if let Some(Some(dc)) = model.drawcalls.get(dc_idx) {
+                            emit_drawcall(
+                                dc,
+                                &dc.material,
+                                xf,
+                                tint,
+                                SceneOverlay::default(),
+                                lm_scale,
+                                &mut atlas,
+                            );
+                            stats.aggregate_meshes_emitted += 1;
+                        }
                     }
                     continue;
                 }
@@ -1169,17 +1850,23 @@ pub(crate) fn build_world_clusters(
                     let Some(Some(dc)) = model.drawcalls.get(dc_idx) else {
                         continue;
                     };
-                    let tint = parse_tint(am.get("m_vTintColor"));
-                    let extra_bias = if am
-                        .get("m_objectFlags")
-                        .and_then(KvValue::as_string)
-                        .is_some_and(|s| s.contains("OVERLAY"))
-                    {
-                        64
+                    let max_scale = if has_xform {
+                        (xf[0] * xf[0] + xf[4] * xf[4] + xf[8] * xf[8])
+                            .sqrt()
+                            .max((xf[1] * xf[1] + xf[5] * xf[5] + xf[9] * xf[9]).sqrt())
+                            .max((xf[2] * xf[2] + xf[6] * xf[6] + xf[10] * xf[10]).sqrt())
                     } else {
-                        0
+                        1.0
                     };
-                    emit_drawcall(dc, &dc.material, xf, tint, extra_bias, lm_scale, &mut atlas);
+                    // Skip tiny decorative fragments: < 36 in (~90 cm) for repeated instanced props
+                    // (e.g. 1,317 candles, bottles, small sconces), < 22 in (~55 cm) for static pieces.
+                    let min_ext = if has_xform { 36.0 } else { 22.0 };
+                    if dc.extent_in * max_scale < min_ext {
+                        continue;
+                    }
+                    let tint = parse_tint(am.get("m_vTintColor"));
+                    let overlay = SceneOverlay::from_object(am, "m_objectFlags");
+                    emit_drawcall(dc, &dc.material, xf, tint, overlay, lm_scale, &mut atlas);
                     stats.aggregate_meshes_emitted += 1;
                     if has_xform {
                         stats.fragment_instances_emitted += 1;
@@ -1206,24 +1893,27 @@ pub(crate) fn build_world_clusters(
                     continue;
                 };
                 let xf = parse_transform_3x4(obj.get("m_vTransform"));
+                let max_scale = (xf[0] * xf[0] + xf[4] * xf[4] + xf[8] * xf[8])
+                    .sqrt()
+                    .max((xf[1] * xf[1] + xf[5] * xf[5] + xf[9] * xf[9]).sqrt())
+                    .max((xf[2] * xf[2] + xf[6] * xf[6] + xf[10] * xf[10]).sqrt());
+                // Skip tiny decorative props (< 28 Source inches ~ 70 cm).
+                if model.prop_extent_in * max_scale < 28.0 {
+                    continue;
+                }
                 let tint = parse_tint(obj.get("m_vTintColor"));
                 let skin_name = kv_str(obj, "m_skin").unwrap_or("").to_ascii_lowercase();
                 let skin_map = (!skin_name.is_empty()).then(|| model.skins.get(&skin_name)).flatten();
-                let extra_bias = if obj
-                    .get("m_nObjectTypeFlags")
-                    .and_then(KvValue::as_string)
-                    .is_some_and(|s| s.contains("OVERLAY"))
-                {
-                    64
-                } else {
-                    0
-                };
-                for dc in model.drawcalls.iter().flatten() {
+                let overlay = SceneOverlay::from_object(obj, "m_nObjectTypeFlags");
+                for &dc_idx in &model.prop_drawcall_indices {
+                    let Some(Some(dc)) = model.drawcalls.get(dc_idx) else {
+                        continue;
+                    };
                     let mat_path = skin_map
                         .and_then(|sm| sm.get(&normalize_resource_path(&dc.material)))
                         .map(String::as_str)
                         .unwrap_or(&dc.material);
-                    emit_drawcall(dc, mat_path, xf, tint, extra_bias, lm_scale, &mut atlas);
+                    emit_drawcall(dc, mat_path, xf, tint, overlay, lm_scale, &mut atlas);
                 }
                 stats.scene_objects_emitted += 1;
             }
@@ -1272,10 +1962,7 @@ pub(crate) fn build_world_clusters(
             .get("m_entityKeyValues")
             .and_then(KvValue::as_array)
             .unwrap_or(&[]);
-        for row in rows {
-            let Some(vals) = row.get("keyValues3Data").and_then(|r| r.get("values")) else {
-                continue;
-            };
+        for vals in rows.iter().filter_map(placed_entity_values) {
             let cls = kv_str(vals, "classname").unwrap_or("");
             if !matches!(
                 cls,
@@ -1342,89 +2029,55 @@ pub(crate) fn build_world_clusters(
             let skin_map = (!skin_name.is_empty())
                 .then(|| model.skins.get(&skin_name))
                 .flatten();
-            for dc in model.drawcalls.iter().flatten() {
+            for &dc_idx in &model.prop_drawcall_indices {
+                let Some(Some(dc)) = model.drawcalls.get(dc_idx) else {
+                    continue;
+                };
                 let mat_path = skin_map
                     .and_then(|sm| sm.get(&normalize_resource_path(&dc.material)))
                     .map(String::as_str)
                     .unwrap_or(&dc.material);
-                emit_drawcall(dc, mat_path, xf, tint, 0, [1.0, 1.0], &mut atlas);
+                emit_drawcall(
+                    dc,
+                    mat_path,
+                    xf,
+                    tint,
+                    SceneOverlay::default(),
+                    [1.0, 1.0],
+                    &mut atlas,
+                );
             }
             stats.scene_objects_emitted += 1;
         }
     }
 
-    // Build spatial macro-blocks, 8m clusters, PVS bitmasks, and parallel LOD1 simplification.
+    // Build spatial macro-blocks, 12m clusters, and PVS bitmasks directly from pre-simplified LOD0/LOD1.
     let mut materials = Vec::with_capacity(batch_buckets.len());
-    let mut batch_list: Vec<(BatchKey, BTreeMap<[i32; 3], Vec<u32>>)> =
-        batch_buckets.into_iter().collect();
-
-    // Flatten opaque clusters for parallel LOD1 simplification.
-    struct PendingCluster {
-        batch_idx: usize,
-        mkey: [i32; 3],
-        lod0: Vec<u32>,
-        opaque: bool,
-    }
-    let mut pending: Vec<PendingCluster> = Vec::new();
-    for (batch_idx, (key, buckets)) in batch_list.drain(..).enumerate() {
+    let mut grouped: Vec<BTreeMap<[i32; 3], Vec<CellTris>>> = Vec::with_capacity(batch_buckets.len());
+    for (key, buckets) in batch_buckets {
         let real_page = atlas.remap_page_index(key.tagged_page);
         materials.push(ClusterMaterialDesc {
             page_uri: format!("albedo-{real_page}.bin"),
             mask: key.mask,
             double_sided: key.double_sided,
             depth_bias: key.depth_bias,
+            overlay: key.overlay,
             macro_start: 0,
             macro_count: 0,
         });
+        let mut by_macro: BTreeMap<[i32; 3], Vec<CellTris>> = BTreeMap::new();
         for (cell, tris) in buckets {
+            if tris.lod0.is_empty() && tris.lod1.is_empty() {
+                continue;
+            }
             let mkey = [
                 cell[0].div_euclid(MACRO_CELLS),
                 cell[1].div_euclid(MACRO_CELLS),
                 cell[2].div_euclid(MACRO_CELLS),
             ];
-            pending.push(PendingCluster {
-                batch_idx,
-                mkey,
-                lod0: tris,
-                opaque: !key.mask,
-            });
+            by_macro.entry(mkey).or_default().push(tris);
         }
-    }
-
-    // Parallel LOD0 light simplification + LOD1 simplification across CPU cores.
-    let thread_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
-    let mut lod_results: Vec<(Vec<u32>, Option<Vec<u32>>)> = vec![(Vec::new(), None); pending.len()];
-    let chunk_size = pending.len().div_ceil(thread_count).max(1);
-    std::thread::scope(|s| {
-        for (p_chunk, r_chunk) in pending
-            .chunks(chunk_size)
-            .zip(lod_results.chunks_mut(chunk_size))
-        {
-            let verts_ref = &vertices;
-            s.spawn(move || {
-                for (p, r) in p_chunk.iter().zip(r_chunk.iter_mut()) {
-                    let lod1 = if p.opaque {
-                        simplify_cluster_lod1_fast(verts_ref, &p.lod0)
-                    } else {
-                        None
-                    };
-                    *r = (p.lod0.clone(), lod1);
-                }
-            });
-        }
-    });
-
-    // Group clusters back by (batch_idx, mkey).
-    let mut grouped: Vec<BTreeMap<[i32; 3], Vec<(Vec<u32>, Option<Vec<u32>>)>>> =
-        vec![BTreeMap::new(); materials.len()];
-    for (p, (lod0, lod1)) in pending.into_iter().zip(lod_results.into_iter()) {
-        grouped[p.batch_idx]
-            .entry(p.mkey)
-            .or_default()
-            .push((lod0, lod1));
+        grouped.push(by_macro);
     }
 
     let words = vis.bitfield_words();
@@ -1432,7 +2085,71 @@ pub(crate) fn build_world_clusters(
     let mut macro_blocks = Vec::new();
     let mut clusters = Vec::new();
     let mut vis_masks = Vec::new();
-    let mut indices = Vec::new();
+    let mut indices: Vec<u16> = Vec::new();
+    let mut compact_vertices: Vec<ClusterVertex> = Vec::with_capacity(vertices.len() / 2);
+    let mut chunk_base: usize = 0;
+    let mut chunk_dedup: HashMap<[u8; CLUSTER_VERTEX_BYTES], u16> = HashMap::with_capacity(65536);
+
+    let compute_normal_cone = |positions: &[[f32; 3]], lod0: &[u32], lod1: &[u32]| -> [i8; 4] {
+        let mut sum = [0.0f64; 3];
+        let mut count = 0usize;
+        let mut face_normals: Vec<[f32; 3]> = Vec::with_capacity((lod0.len() + lod1.len()) / 3);
+        for tri in lod0.chunks_exact(3).chain(lod1.chunks_exact(3)) {
+            let p0 = positions[tri[0] as usize];
+            let p1 = positions[tri[1] as usize];
+            let p2 = positions[tri[2] as usize];
+            let ab = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let ac = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let nx = ab[1] * ac[2] - ab[2] * ac[1];
+            let ny = ab[2] * ac[0] - ab[0] * ac[2];
+            let nz = ab[0] * ac[1] - ab[1] * ac[0];
+            let len2 = nx * nx + ny * ny + nz * nz;
+            if len2 < 1e-12 {
+                continue;
+            }
+            let inv = len2.sqrt().recip();
+            let n = [nx * inv, ny * inv, nz * inv];
+            sum[0] += f64::from(n[0]);
+            sum[1] += f64::from(n[1]);
+            sum[2] += f64::from(n[2]);
+            face_normals.push(n);
+            count += 1;
+        }
+        if count == 0 {
+            return [0, 0, 0, 127];
+        }
+        let alen = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+        if alen < 1e-6 {
+            return [0, 0, 0, 127];
+        }
+        let axis = [
+            (sum[0] / alen) as f32,
+            (sum[1] / alen) as f32,
+            (sum[2] / alen) as f32,
+        ];
+        let mut min_dot = 1.0f32;
+        for n in &face_normals {
+            let d = n[0] * axis[0] + n[1] * axis[1] + n[2] * axis[2];
+            min_dot = min_dot.min(d);
+        }
+        // Only cull clusters whose normals stay within < ~80 deg half-angle of axis.
+        if min_dot <= 0.15 {
+            return [0, 0, 0, 127];
+        }
+        let sin_alpha = (1.0 - min_dot * min_dot).max(0.0).sqrt();
+        // Add conservative +0.035 margin for i8 axis quantization and float rounding.
+        let safe_sin = (sin_alpha + 0.035).min(1.0);
+        let cutoff = (safe_sin * 127.0).ceil() as i32;
+        if cutoff >= 126 {
+            return [0, 0, 0, 127];
+        }
+        [
+            (axis[0] * 127.0).round().clamp(-127.0, 127.0) as i8,
+            (axis[1] * 127.0).round().clamp(-127.0, 127.0) as i8,
+            (axis[2] * 127.0).round().clamp(-127.0, 127.0) as i8,
+            cutoff as i8,
+        ]
+    };
 
     for (mat_idx, by_macro) in grouped.into_iter().enumerate() {
         let macro_start = macro_blocks.len() as u32;
@@ -1442,11 +2159,100 @@ pub(crate) fn build_world_clusters(
             let mut mwords = vec![0u32; words];
             let cluster_start = clusters.len() as u32;
 
-            for (lod0_tris, lod1_opt) in cell_list {
+            // Split any ultra-dense cell whose raw vertex refs exceed u16 capacity (65,535).
+            let mut pieces: Vec<CellTris> = Vec::with_capacity(cell_list.len());
+            for cell in cell_list {
+                const MAX_INDICES_PER_PIECE: usize = 60_000;
+                if cell.lod0.len() + cell.lod1.len() <= MAX_INDICES_PER_PIECE {
+                    pieces.push(cell);
+                } else {
+                    // Split into sub-clusters of <= 20,000 tris each so local u16 indices never overflow.
+                    let mut l0_off = 0usize;
+                    let mut l1_off = 0usize;
+                    while l0_off < cell.lod0.len() || l1_off < cell.lod1.len() {
+                        let l0_end = (l0_off + 30_000).min(cell.lod0.len());
+                        let l1_end = (l1_off + 30_000).min(cell.lod1.len());
+                        pieces.push(CellTris {
+                            lod0: cell.lod0[l0_off..l0_end].to_vec(),
+                            lod1: cell.lod1[l1_off..l1_end].to_vec(),
+                        });
+                        l0_off = l0_end;
+                        l1_off = l1_end;
+                    }
+                }
+            }
+
+            // Assign each piece a vertex chunk (`base_vertex`) with exact byte-tuple deduplication
+            // so all indices fit in `u16` (half index VRAM!) while keeping contiguous LOD0 spans.
+            let mut piece_base_verts: Vec<i32> = Vec::with_capacity(pieces.len());
+            let mut piece_lod0_u16: Vec<Vec<u16>> = Vec::with_capacity(pieces.len());
+            let mut piece_lod1_u16: Vec<Vec<u16>> = Vec::with_capacity(pieces.len());
+            let mut seen_piece: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            for cell in &pieces {
+                seen_piece.clear();
+                for &vi in cell.lod0.iter().chain(cell.lod1.iter()) {
+                    seen_piece.insert(vi);
+                }
+                if (compact_vertices.len() - chunk_base) + seen_piece.len() > 65_535 {
+                    chunk_base = compact_vertices.len();
+                    chunk_dedup.clear();
+                }
+                let base_v = chunk_base as i32;
+                let mut map_list = |src: &[u32]| -> Vec<u16> {
+                    let mut dst = Vec::with_capacity(src.len());
+                    for &vi in src {
+                        let v = vertices[vi as usize];
+                        let key = v.to_le_bytes();
+                        let local = *chunk_dedup.entry(key).or_insert_with(|| {
+                            let id = (compact_vertices.len() - chunk_base) as u16;
+                            compact_vertices.push(v);
+                            id
+                        });
+                        dst.push(local);
+                    }
+                    dst
+                };
+                let l0 = map_list(&cell.lod0);
+                let l1 = map_list(&cell.lod1);
+                piece_base_verts.push(base_v);
+                piece_lod0_u16.push(l0);
+                piece_lod1_u16.push(l1);
+            }
+
+            // Emit ALL LOD0 slices for this macro block contiguously first.
+            let mut lod0_spans = Vec::with_capacity(pieces.len());
+            for l0 in &piece_lod0_u16 {
+                let f = indices.len() as u32;
+                let c = l0.len() as u32;
+                indices.extend_from_slice(l0);
+                stats.lod0_tris += l0.len() / 3;
+                lod0_spans.push((f, c));
+            }
+            let mut lod1_spans = Vec::with_capacity(pieces.len());
+            for (i, l1) in piece_lod1_u16.iter().enumerate() {
+                if l1.is_empty() {
+                    // Single-LOD mode: alias LOD1 to LOD0 (zero extra index bytes!).
+                    lod1_spans.push(lod0_spans[i]);
+                } else {
+                    let f = indices.len() as u32;
+                    let c = l1.len() as u32;
+                    indices.extend_from_slice(l1);
+                    stats.lod1_tris += l1.len() / 3;
+                    lod1_spans.push((f, c));
+                }
+            }
+
+            for (((cell, (lod0_first, lod0_count)), (lod1_first, lod1_count)), base_vertex) in
+                pieces
+                    .into_iter()
+                    .zip(lod0_spans.into_iter())
+                    .zip(lod1_spans.into_iter())
+                    .zip(piece_base_verts.into_iter())
+            {
                 let mut min = [f32::INFINITY; 3];
                 let mut max = [f32::NEG_INFINITY; 3];
-                for &vi in &lod0_tris {
-                    let p = vertices[vi as usize].position;
+                for &vi in cell.lod0.iter().chain(cell.lod1.iter()) {
+                    let p = vertex_positions[vi as usize];
                     for a in 0..3 {
                         min[a] = min[a].min(p[a]);
                         max[a] = max[a].max(p[a]);
@@ -1457,12 +2263,13 @@ pub(crate) fn build_world_clusters(
                     mmax[a] = mmax[a].max(max[a]);
                 }
 
+                let normal_cone = compute_normal_cone(&vertex_positions, &cell.lod0, &cell.lod1);
                 let (mut smin, mut smax) = scene_aabb_to_source(min, max);
-                // Pad AABB by 64 Source units (0.64m) so thin walls/floors sitting on voxel
-                // boundaries always register in the air voxels on both sides.
+                // Pad AABB by 24 Source units (~0.60m) so thin walls on voxel boundaries still
+                // register in adjacent air voxels without leaking PVS through walls into rooms behind.
                 for a in 0..3 {
-                    smin[a] -= 64.0;
-                    smax[a] += 64.0;
+                    smin[a] -= 24.0;
+                    smax[a] += 24.0;
                 }
                 vis.get_clusters_for_box(smin, smax, &mut cbits);
                 let vis_start = vis_masks.len() as u32;
@@ -1478,22 +2285,6 @@ pub(crate) fn build_world_clusters(
                 }
                 let vis_count = vis_masks.len() as u32 - vis_start;
 
-                let lod0_first = indices.len() as u32;
-                let lod0_count = lod0_tris.len() as u32;
-                indices.extend_from_slice(&lod0_tris);
-                stats.lod0_tris += lod0_tris.len() / 3;
-
-                let (lod1_first, lod1_count) = if let Some(lod1) = lod1_opt {
-                    let f = indices.len() as u32;
-                    let c = lod1.len() as u32;
-                    stats.lod1_tris += lod1.len() / 3;
-                    indices.extend_from_slice(&lod1);
-                    (f, c)
-                } else {
-                    stats.lod1_tris += lod0_tris.len() / 3;
-                    (lod0_first, lod0_count)
-                };
-
                 clusters.push(ClusterEntry {
                     min,
                     max,
@@ -1503,6 +2294,8 @@ pub(crate) fn build_world_clusters(
                     lod1_count,
                     vis_start,
                     vis_count,
+                    base_vertex,
+                    normal_cone,
                 });
             }
 
@@ -1531,22 +2324,7 @@ pub(crate) fn build_world_clusters(
         materials[mat_idx].macro_count = macro_blocks.len() as u32 - macro_start;
     }
 
-    // Compact vertex buffer so only vertices referenced by LOD0/LOD1 are stored in VRAM & cache.
-    let mut vert_remap = vec![u32::MAX; vertices.len()];
-    let mut compact_vertices = Vec::with_capacity(vertices.len() / 2);
-    for idx in &mut indices {
-        let old = *idx as usize;
-        let mapped = vert_remap[old];
-        if mapped == u32::MAX {
-            let new_idx = compact_vertices.len() as u32;
-            vert_remap[old] = new_idx;
-            compact_vertices.push(vertices[old]);
-            *idx = new_idx;
-        } else {
-            *idx = mapped;
-        }
-    }
-    drop(vert_remap);
+    drop(chunk_dedup);
     drop(vertices);
 
     let albedo_pages = atlas.finalize();
@@ -1567,4 +2345,815 @@ pub(crate) fn build_world_clusters(
         albedo_pages,
         stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_lump_marker_rejects_zero_and_nonzero_but_keeps_same_unmarked_prop() {
+        let make_row = |class: &str, model: &str, index: Option<i64>| {
+            let mut values = BTreeMap::from([
+                ("classname".into(), KvValue::String(class.into())),
+                ("model".into(), KvValue::String(model.into())),
+                (
+                    "origin".into(),
+                    KvValue::Array(vec![KvValue::Float(-84.5), KvValue::Int(0), KvValue::Int(26)]),
+                ),
+            ]);
+            if let Some(i) = index {
+                values.insert("_template_lump_ent_index".into(), KvValue::Int(i));
+            }
+            let data = KvValue::Object(BTreeMap::from([("values".into(), KvValue::Object(values))]));
+            KvValue::Object(BTreeMap::from([("keyValues3Data".into(), data)]))
+        };
+        let frame = "models/props_signage/sign_frame_01.vmdl";
+        let shop = "models/props_gameplay/shop/shop_01.vmdl";
+        for (class, model) in [
+            ("citadel_prop_dynamic", frame),
+            ("citadel_shop_prop_dynamic", shop),
+        ] {
+            let placed = make_row(class, model, None);
+            let values = placed_entity_values(&placed).expect("unmarked world placement");
+            assert_eq!(kv_str(values, "model"), Some(model));
+            for i in [0, 1, 2] {
+                let definition = make_row(class, model, Some(i));
+                assert!(placed_entity_values(&definition).is_none(), "{class} index {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn midtown_template_lumps_exclude_local_shop_definitions_and_keep_placements() {
+        fn rows(lump: &KvValue) -> &[KvValue] {
+            lump.get("m_entityKeyValues").and_then(KvValue::as_array).unwrap()
+        }
+        let Ok((map_path, _)) = super::super::midtown_vpk_paths() else {
+            return; // The marker test above also runs without an installed game.
+        };
+        let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+        let default =
+            crate::vpk::read_kv3(&map, "maps/dl_midtown/entities/default_ents.vents").unwrap();
+        let placements = rows(&default).iter().filter_map(placed_entity_values);
+        let shops = placements
+            .clone()
+            .filter(|v| kv_str(v, "classname") == Some("citadel_shop_prop_dynamic"))
+            .filter(|v| kv_str(v, "model") == Some("models/props_gameplay/shop/shop_01.vmdl"));
+        assert_eq!(shops.count(), 8);
+        let parents: std::collections::BTreeSet<_> = placements
+            .filter(|v| kv_str(v, "classname") == Some("point_template"))
+            .filter_map(|v| kv_str(v, "entityLumpName"))
+            .collect();
+
+        // Build 6912: each of four shops references open and closed child lumps.
+        const OPEN: &[&str] = &[
+            "models/props_endgame/amber_hand_candles/candle_wax_small01.vmdl",
+            "models/props_gameplay/shop/open_sign_01.vmdl",
+        ];
+        const CLOSED: &[&str] = &[
+            "models/wallstreet/exchange_paper_single_01.vmdl",
+            "models/props_signage/sign_frame_01.vmdl",
+            "models/props_signage/sign_closed_01.vmdl",
+        ];
+        let mut leaked = 0;
+        for site in [3568, 3578, 3675, 3676] {
+            for (suffix, models) in [(158, OPEN), (178, CLOSED)] {
+                let name = format!("14781_{site}_{suffix}#entityLumpName");
+                assert!(
+                    parents.contains(name.as_str()),
+                    "missing point_template {name}"
+                );
+                let path = format!("maps/dl_midtown/entities/{name}.vents");
+                let lump = crate::vpk::read_kv3(&map, &path).unwrap();
+                let definitions = rows(&lump);
+                assert_eq!(definitions.len(), models.len(), "{name}");
+                for (i, row) in definitions.iter().enumerate() {
+                    let v = row.get("keyValues3Data").unwrap().get("values").unwrap();
+                    assert_eq!(kv_str(v, "classname"), Some("citadel_prop_dynamic"));
+                    assert_eq!(kv_str(v, "model"), Some(models[i]));
+                    assert_eq!(kv_u32(v, "_template_lump_ent_index"), Some(i as u32));
+                }
+                leaked += definitions.iter().filter_map(placed_entity_values).count();
+            }
+        }
+        assert_eq!(leaked, 0, "template-local shop props leaked into the world");
+    }
+
+    #[test]
+    fn scene_overlays_keep_authored_orders_separate_from_plain_batches() {
+        let make = |declared, render_order| {
+            let flags = if declared { "OBJECT_TYPE_OVERLAY" } else { "OBJECT_TYPE_MODEL" };
+            KvValue::Object(BTreeMap::from([
+                ("m_nObjectTypeFlags".into(), KvValue::String(flags.into())),
+                ("m_nOverlayRenderOrder".into(), KvValue::Int(render_order)),
+            ]))
+        };
+        let early = SceneOverlay::from_object(&make(true, -1), "m_nObjectTypeFlags");
+        let later = SceneOverlay::from_object(&make(true, 8), "m_nObjectTypeFlags");
+        assert_eq!(early.resolve(Some(true)).unwrap().render_order, -1);
+        assert!(early.resolve(Some(true)).unwrap().write_occlusion);
+        assert_eq!(later.resolve(None).unwrap().render_order, 8);
+        assert!(!later.resolve(None).unwrap().write_occlusion);
+        assert!(early.resolve(None) < later.resolve(None));
+
+        let shader_only = SceneOverlay::from_object(&make(false, 5), "m_nObjectTypeFlags");
+        assert_eq!(shader_only.resolve(None), None);
+        assert_eq!(shader_only.resolve(Some(false)).unwrap().render_order, 5);
+        assert_eq!(
+            SceneOverlay::default().resolve(Some(false)).unwrap().render_order,
+            0
+        );
+    }
+
+    #[test]
+    fn current_midtown_worldnode_has_ordered_overlays() {
+        let Ok((map_path, _)) = super::super::midtown_vpk_paths() else {
+            return;
+        };
+        let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+        let bytes = map
+            .extract_entry("maps/dl_midtown/worldnodes/n0.vwnod_c")
+            .expect("extract Midtown worldnode");
+        let resource = Resource::parse(bytes).expect("parse worldnode");
+        let worldnode = kv3::parse(resource.block_bytes("DATA").unwrap()).expect("read worldnode");
+        let objs = worldnode.get("m_sceneObjects").and_then(KvValue::as_array).unwrap();
+        let orders: std::collections::BTreeSet<_> = objs
+            .iter()
+            .filter_map(|obj| SceneOverlay::from_object(obj, "m_nObjectTypeFlags").resolve(None))
+            .map(|o| o.render_order)
+            .collect();
+        assert!(orders.contains(&0));
+        assert!(orders.iter().any(|&order| order > 0));
+    }
+
+    fn tri_uv_max_edge_span(uvs: &[[f32; 2]], tri: &[u32]) -> f32 {
+        let a = uvs[tri[0] as usize];
+        let b = uvs[tri[1] as usize];
+        let c = uvs[tri[2] as usize];
+        let dab = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+        let dbc = (b[0] - c[0]).abs().max((b[1] - c[1]).abs());
+        let dca = (c[0] - a[0]).abs().max((c[1] - a[1]).abs());
+        dab.max(dbc).max(dca)
+    }
+
+    fn mesh_bounds(positions: &[[f32; 3]], indices: &[u32]) -> ([f32; 3], [f32; 3]) {
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for &vi in indices {
+            let p = positions[vi as usize];
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+        (bmin, bmax)
+    }
+
+    fn mesh_area(positions: &[[f32; 3]], indices: &[u32]) -> f32 {
+        let mut area = 0.0f32;
+        for tri in indices.chunks_exact(3) {
+            let a = positions[tri[0] as usize];
+            let b = positions[tri[1] as usize];
+            let c = positions[tri[2] as usize];
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let cx = ab[1] * ac[2] - ab[2] * ac[1];
+            let cy = ab[2] * ac[0] - ab[0] * ac[2];
+            let cz = ab[0] * ac[1] - ab[1] * ac[0];
+            area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        }
+        area
+    }
+
+    #[test]
+    fn simplify_preserves_uv_seams_and_lightmap_charts() {
+        // Subdivided 80x40 in wall split along x=40 into two disjoint UV0 islands
+        // ([0.0..0.2] vs [0.8..1.0]) and two disjoint UV1 lightmap charts ([0.10..0.14] vs [0.80..0.84]).
+        let cols_half = 4usize;
+        let rows = 4usize;
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv0 = Vec::new();
+        let mut uv_lm = Vec::new();
+        let mut idx = Vec::new();
+
+        for side in 0..2 {
+            let base = pos.len() as u32;
+            let x0 = if side == 0 { 0.0 } else { 40.0 };
+            let u0_base = if side == 0 { 0.0 } else { 0.8 };
+            let lm_base = if side == 0 { 0.10 } else { 0.80 };
+            for r in 0..=rows {
+                for c in 0..=cols_half {
+                    let fx = c as f32 / cols_half as f32;
+                    let fy = r as f32 / rows as f32;
+                    pos.push([x0 + fx * 40.0, fy * 40.0, 0.0]);
+                    norm.push([0.0, 0.0, 1.0]);
+                    uv0.push([u0_base + fx * 0.2, fy * 0.2]);
+                    uv_lm.push([lm_base + fx * 0.04, 0.10 + fy * 0.04]);
+                }
+            }
+            let stride = (cols_half + 1) as u32;
+            for r in 0..rows as u32 {
+                for c in 0..cols_half as u32 {
+                    let v00 = base + r * stride + c;
+                    let v10 = v00 + 1;
+                    let v01 = v00 + stride;
+                    let v11 = v01 + 1;
+                    idx.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+                }
+            }
+        }
+
+        let orig_max_uv0 = idx
+            .chunks_exact(3)
+            .map(|t| tri_uv_max_edge_span(&uv0, t))
+            .fold(0.0f32, f32::max);
+        let orig_max_lm = idx
+            .chunks_exact(3)
+            .map(|t| tri_uv_max_edge_span(&uv_lm, t))
+            .fold(0.0f32, f32::max);
+
+        let (lod0, lod1) = simplify_drawcall_lods(
+            &pos,
+            Some(&norm),
+            Some(&uv0),
+            Some(&uv_lm),
+            &idx,
+            80.0,
+        );
+
+        assert!(lod0.len() < idx.len(), "LOD0 must simplify redundant coplanar grid");
+        assert!(lod1.is_empty(), "Single-LOD mode omits duplicate LOD1 index buffer");
+
+        for (label, lod) in [("lod0", &lod0)] {
+            assert!(!lod.is_empty(), "{label} must not be empty");
+            let area = mesh_area(&pos, lod);
+            assert!(
+                (area - 3200.0).abs() < 1.0,
+                "{label} lost wall area (hole detected): got {area}, expected 3200"
+            );
+            for tri in lod.chunks_exact(3) {
+                let u_span = tri_uv_max_edge_span(&uv0, tri);
+                let l_span = tri_uv_max_edge_span(&uv_lm, tri);
+                // Any triangle spanning across the seam jumps from 0.2 -> 0.8 (delta >= 0.6).
+                assert!(
+                    u_span <= 0.2005,
+                    "{label} crossed UV0 seam! span={u_span} (orig_max={orig_max_uv0})"
+                );
+                assert!(
+                    l_span <= 0.0405,
+                    "{label} crossed lightmap UV1 chart! span={l_span} (orig_max={orig_max_lm})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simplify_preserves_coplanar_trim_sheet_uv_fold() {
+        // Completely coplanar wall with NO UV seam:
+        // y in [0..80]: green plaster mapped to v in [0.0..0.2]
+        // y in [80..96]: patterned molding strip mapped to v in [0.2..0.95] (sharp UV gradient fold).
+        // Position-only simplification collapses y=80 and bleeds the molding strip across the wall.
+        let cols = 8usize;
+        let ys = [0.0f32, 20.0, 40.0, 60.0, 80.0, 88.0, 96.0];
+        let vs = [0.0f32, 0.05, 0.10, 0.15, 0.20, 0.575, 0.95];
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv0 = Vec::new();
+        let mut idx = Vec::new();
+
+        for (r, (&y, &v)) in ys.iter().zip(vs.iter()).enumerate() {
+            let _ = r;
+            for c in 0..=cols {
+                let fx = c as f32 / cols as f32;
+                pos.push([fx * 160.0, y, 0.0]);
+                norm.push([0.0, 0.0, 1.0]);
+                uv0.push([fx * 0.5, v]);
+            }
+        }
+        let stride = (cols + 1) as u32;
+        for r in 0..(ys.len() - 1) as u32 {
+            for c in 0..cols as u32 {
+                let v00 = r * stride + c;
+                let v10 = v00 + 1;
+                let v01 = v00 + stride;
+                let v11 = v01 + 1;
+                idx.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+
+        let (lod0, lod1) = simplify_drawcall_lods(
+            &pos,
+            Some(&norm),
+            Some(&uv0),
+            None,
+            &idx,
+            160.0,
+        );
+
+        assert!(lod0.len() < idx.len(), "LOD0 should still simplify flat interior strips");
+        assert!(lod1.len() < idx.len(), "LOD1 should still simplify flat interior strips");
+
+        assert!(lod1.is_empty(), "Single-LOD mode omits duplicate LOD1 index buffer");
+        for (label, lod) in [("lod0", &lod0)] {
+            for tri in lod.chunks_exact(3) {
+                let cy = (pos[tri[0] as usize][1]
+                    + pos[tri[1] as usize][1]
+                    + pos[tri[2] as usize][1])
+                    / 3.0;
+                if cy < 75.0 {
+                    let max_v = uv0[tri[0] as usize][1]
+                        .max(uv0[tri[1] as usize][1])
+                        .max(uv0[tri[2] as usize][1]);
+                    assert!(
+                        max_v <= 0.205,
+                        "{label} collapsed coplanar trim-sheet fold! green plaster tri (cy={cy}) samples molding v={max_v}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simplify_preserves_open_border_cornice_without_holes() {
+        // Thin 120 x 16 in architectural cornice strip with open borders (must never disappear or shrink).
+        let cols = 12usize;
+        let rows = 2usize;
+        let mut pos = Vec::new();
+        let mut norm = Vec::new();
+        let mut uv0 = Vec::new();
+        let mut idx = Vec::new();
+        for r in 0..=rows {
+            for c in 0..=cols {
+                let fx = c as f32 / cols as f32;
+                let fy = r as f32 / rows as f32;
+                pos.push([fx * 120.0, fy * 16.0, 0.0]);
+                norm.push([0.0, 0.0, 1.0]);
+                uv0.push([fx * 2.0, fy * 0.25]);
+            }
+        }
+        let stride = (cols + 1) as u32;
+        for r in 0..rows as u32 {
+            for c in 0..cols as u32 {
+                let v00 = r * stride + c;
+                let v10 = v00 + 1;
+                let v01 = v00 + stride;
+                let v11 = v01 + 1;
+                idx.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+            }
+        }
+
+        let (lod0, lod1) = simplify_drawcall_lods(
+            &pos,
+            Some(&norm),
+            Some(&uv0),
+            None,
+            &idx,
+            120.0,
+        );
+
+        assert!(lod1.is_empty(), "Single-LOD mode omits duplicate LOD1 index buffer");
+        for (label, lod) in [("lod0", &lod0)] {
+            assert!(!lod.is_empty(), "{label} dropped architectural cornice strip!");
+            let area = mesh_area(&pos, lod);
+            assert!(
+                (area - 1920.0).abs() < 1.0,
+                "{label} cornice area shrank (hole detected): got {area}, expected 1920"
+            );
+            let (bmin, bmax) = mesh_bounds(&pos, lod);
+            assert!(bmin[0].abs() < 1e-3 && (bmax[0] - 120.0).abs() < 1e-3);
+            assert!(bmin[1].abs() < 1e-3 && (bmax[1] - 16.0).abs() < 1e-3);
+        }
+    }
+
+    fn max_uv_density(positions: &[[f32; 3]], uvs: &[[f32; 2]], indices: &[u32], min_edge_in: f32) -> f32 {
+        let mut max_d = 0.0f32;
+        for tri in indices.chunks_exact(3) {
+            for (i, j) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let pa = positions[i as usize];
+                let pb = positions[j as usize];
+                let dx = pa[0] - pb[0];
+                let dy = pa[1] - pb[1];
+                let dz = pa[2] - pb[2];
+                let plen = (dx * dx + dy * dy + dz * dz).sqrt();
+                if plen < min_edge_in {
+                    continue;
+                }
+                let ua = uvs[i as usize];
+                let ub = uvs[j as usize];
+                let du = ua[0] - ub[0];
+                let dv = ua[1] - ub[1];
+                let ulen = (du * du + dv * dv).sqrt();
+                max_d = max_d.max(ulen / plen);
+            }
+        }
+        max_d
+    }
+
+    struct UnionFind(Vec<u32>);
+    impl UnionFind {
+        fn new(n: usize) -> Self {
+            Self((0..n as u32).collect())
+        }
+        fn find(&mut self, mut x: u32) -> u32 {
+            while self.0[x as usize] != x {
+                let p = self.0[x as usize];
+                self.0[x as usize] = self.0[p as usize];
+                x = p;
+            }
+            x
+        }
+        fn union(&mut self, a: u32, b: u32) {
+            let ra = self.find(a);
+            let rb = self.find(b);
+            if ra != rb {
+                self.0[ra as usize] = rb;
+            }
+        }
+    }
+
+    #[test]
+    fn filter_components_by_extent_keeps_walls_and_drops_distant_clutter() {
+        // Merged drawcall containing one 160x80 in building wall + one 18x18 in decorative vent
+        // + one 4x4 in micro-bolt (disconnected 3D components in the same drawcall).
+        let pos = vec![
+            // Wall (160 x 80 in)
+            [0.0, 0.0, 0.0],
+            [160.0, 0.0, 0.0],
+            [160.0, 80.0, 0.0],
+            [0.0, 80.0, 0.0],
+            // Vent prop (18 x 18 in, offset 500 in away)
+            [500.0, 0.0, 0.0],
+            [518.0, 0.0, 0.0],
+            [518.0, 18.0, 0.0],
+            [500.0, 18.0, 0.0],
+            // Micro-bolt (4 x 4 in)
+            [600.0, 0.0, 0.0],
+            [604.0, 0.0, 0.0],
+            [604.0, 4.0, 0.0],
+        ];
+        let idx = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10];
+        let (lod0_src, lod1_src) = filter_components_by_extent(&pos, &idx, 10.0, 40.0);
+        // LOD0 keeps wall (2 tris) + vent (2 tris), drops micro-bolt (1 tri).
+        assert_eq!(lod0_src.len() / 3, 4);
+        // LOD1 keeps wall (2 tris), omits distant 18 in vent and 4 in bolt.
+        assert_eq!(lod1_src.len() / 3, 2);
+        assert!((mesh_area(&pos, &lod1_src) - 12800.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn real_midtown_vpk_models_preserve_uv_seams_and_bounds() {
+        let Ok((map_path, _pak_path)) = super::super::midtown_vpk_paths() else {
+            return; // Deadlock not installed in this environment.
+        };
+        let Ok(map_vpk) = VpkArchive::open(&map_path) else {
+            return;
+        };
+
+        // Pick a deterministic sample of real Midtown aggregate/building vmdl_c files,
+        // prioritizing multi-material architectural blocks (agg_merge, walls, trims, facades).
+        let mut vmdls: Vec<String> = map_vpk
+            .list_entries()
+            .into_iter()
+            .filter(|p| p.ends_with(".vmdl_c"))
+            .collect();
+        vmdls.sort();
+        let sample: Vec<String> = vmdls
+            .iter()
+            .filter(|p| {
+                p.contains("agg_merge")
+                    || p.contains("trim")
+                    || p.contains("wall")
+                    || p.contains("hideout")
+                    || p.contains("brown_stone")
+            })
+            .take(16)
+            .cloned()
+            .collect();
+        assert!(
+            !sample.is_empty(),
+            "Expected architectural models in dl_midtown.vpk"
+        );
+
+        let mut total_orig_tris = 0usize;
+        let mut total_lod0_tris = 0usize;
+        let mut total_lod1_tris = 0usize;
+        let mut checked_drawcalls = 0usize;
+
+        for model_path in &sample {
+            let Ok(bytes) = map_vpk.extract_entry(model_path) else {
+                continue;
+            };
+            let Ok(res) = Resource::parse(bytes) else {
+                continue;
+            };
+            let mut meshes = Vec::new();
+            for blk_name in ["CTRL", "DATA"] {
+                if let Some(blk_bytes) = res.block_bytes(blk_name)
+                    && let Ok(kv) = kv3::parse(blk_bytes)
+                    && let Some(embs) = kv.get("embedded_meshes").and_then(KvValue::as_array)
+                    && !embs.is_empty()
+                {
+                    for emb in embs {
+                        let Some(data_blk_idx) =
+                            kv_usize(emb, "m_nDataBlock").or_else(|| kv_usize(emb, "data_block"))
+                        else {
+                            continue;
+                        };
+                        let Some(mesh_blk) = res.blocks.get(data_blk_idx) else {
+                            continue;
+                        };
+                        let Some(mesh_bytes) = res
+                            .data
+                            .get(mesh_blk.offset..mesh_blk.offset + mesh_blk.size)
+                        else {
+                            continue;
+                        };
+                        let Ok(mesh_kv) = kv3::parse(mesh_bytes) else {
+                            continue;
+                        };
+                        let Ok(vbib) = parse_vbib_from_mesh_entry(&res, emb) else {
+                            continue;
+                        };
+                        meshes.push((vbib, mesh_kv));
+                    }
+                    break;
+                }
+            }
+            for (vbib, mesh_kv) in &meshes {
+                let Some(scene_objs) = mesh_kv.get("m_sceneObjects").and_then(KvValue::as_array)
+                else {
+                    continue;
+                };
+                for so in scene_objs {
+                    let Some(dcs) = so.get("m_drawCalls").and_then(KvValue::as_array) else {
+                        continue;
+                    };
+                    for dc in dcs {
+                        let Some(ib_idx) =
+                            dc.get("m_indexBuffer").and_then(|v| kv_usize(v, "m_hBuffer"))
+                        else {
+                            continue;
+                        };
+                        let Some(ib) = vbib.index_buffers.get(ib_idx) else {
+                            continue;
+                        };
+                        let start_index = kv_usize(dc, "m_nStartIndex").unwrap_or(0);
+                        let index_count = kv_usize(dc, "m_nIndexCount").unwrap_or(0);
+                        let base_vertex = kv_usize(dc, "m_nBaseVertex").unwrap_or(0);
+                        if index_count < 3 {
+                            continue;
+                        }
+                        let mut candidates: Vec<&RawBuffer> = dc
+                            .get("m_vertexBuffers")
+                            .and_then(KvValue::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| kv_usize(v, "m_hBuffer"))
+                                    .filter_map(|i| vbib.vertex_buffers.get(i))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for vb in &vbib.vertex_buffers {
+                            if !candidates.iter().any(|c| std::ptr::eq(*c, vb)) {
+                                candidates.push(vb);
+                            }
+                        }
+                        let Some((pos_buf, pos_field)) = candidates.iter().copied().find_map(|b| {
+                            let f = b.fields.iter().find(|f| f.semantic_name == "POSITION")?;
+                            Some((b, f))
+                        }) else {
+                            continue;
+                        };
+                        let Some(positions) = read_positions_s2(pos_buf, pos_field) else {
+                            continue;
+                        };
+                        let vcount = pos_buf.element_count;
+                        let find_attr = |sem: &str, sem_idx: Option<u32>| {
+                            candidates.iter().copied().find_map(|b| {
+                                if b.element_count != vcount {
+                                    return None;
+                                }
+                                let f = b.fields.iter().find(|f| {
+                                    f.semantic_name == sem
+                                        && sem_idx.is_none_or(|idx| f.semantic_index == idx)
+                                })?;
+                                Some((b, f))
+                            })
+                        };
+                        let normals = find_attr("NORMAL", Some(0))
+                            .or_else(|| find_attr("NORMAL", None))
+                            .and_then(|(b, f)| read_normals_s2(b, f));
+                        let uv0 = find_attr("TEXCOORD", Some(0)).and_then(|(b, f)| read_uvs(b, f));
+                        let uv_lm =
+                            find_attr("TEXCOORD", Some(3)).and_then(|(b, f)| read_uvs(b, f));
+
+                        let mut remap: HashMap<u32, u32> = HashMap::new();
+                        let mut c_pos = Vec::new();
+                        let mut c_norm = normals.as_ref().map(|_| Vec::new());
+                        let mut c_uv0 = uv0.as_ref().map(|_| Vec::new());
+                        let mut c_uv_lm = uv_lm.as_ref().map(|_| Vec::new());
+                        let mut c_idx = Vec::with_capacity(index_count);
+                        let mut ok = true;
+                        for k in 0..index_count {
+                            let idx_pos = (start_index + k) * ib.element_size;
+                            let raw = if ib.element_size == 2 {
+                                let Some(b) = ib.data.get(idx_pos..idx_pos + 2) else {
+                                    ok = false;
+                                    break;
+                                };
+                                u16::from_le_bytes(b.try_into().unwrap()) as usize
+                            } else if ib.element_size == 4 {
+                                let Some(b) = ib.data.get(idx_pos..idx_pos + 4) else {
+                                    ok = false;
+                                    break;
+                                };
+                                u32::from_le_bytes(b.try_into().unwrap()) as usize
+                            } else {
+                                ok = false;
+                                break;
+                            };
+                            let v = raw + base_vertex;
+                            if v >= vcount {
+                                ok = false;
+                                break;
+                            }
+                            let next = remap.len() as u32;
+                            let di = *remap.entry(v as u32).or_insert_with(|| {
+                                c_pos.push(positions[v]);
+                                if let (Some(src), Some(dst)) = (&normals, &mut c_norm) {
+                                    dst.push(src[v]);
+                                }
+                                if let (Some(src), Some(dst)) = (&uv0, &mut c_uv0) {
+                                    dst.push(src[v]);
+                                }
+                                if let (Some(src), Some(dst)) = (&uv_lm, &mut c_uv_lm) {
+                                    dst.push(src[v]);
+                                }
+                                next
+                            });
+                            c_idx.push(di);
+                        }
+                        if !ok || c_idx.len() < 3 {
+                            continue;
+                        }
+                        let mut filtered = Vec::with_capacity(c_idx.len());
+                        for tri in c_idx.chunks_exact(3) {
+                            let a = c_pos[tri[0] as usize];
+                            let b = c_pos[tri[1] as usize];
+                            let c = c_pos[tri[2] as usize];
+                            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                            let cx = ab[1] * ac[2] - ab[2] * ac[1];
+                            let cy = ab[2] * ac[0] - ab[0] * ac[2];
+                            let cz = ab[0] * ac[1] - ab[1] * ac[0];
+                            if cx * cx + cy * cy + cz * cz >= 1.0 {
+                                filtered.extend_from_slice(tri);
+                            }
+                        }
+                        if filtered.len() < 3 {
+                            continue;
+                        }
+                        let (orig_min, orig_max) = mesh_bounds(&c_pos, &filtered);
+                        let extent = (orig_max[0] - orig_min[0])
+                            .max(orig_max[1] - orig_min[1])
+                            .max(orig_max[2] - orig_min[2])
+                            .max(1.0);
+
+                        // Connected components of UV0+UV1-continuous vertex neighborhoods:
+                        // merge ONLY exact coincident vertices whose UV0 and UV1 match (< 0.002),
+                        // so two distinct UV islands or lightmap charts remain disjoint components.
+                        let mut uf = UnionFind::new(c_pos.len());
+                        for tri in filtered.chunks_exact(3) {
+                            uf.union(tri[0], tri[1]);
+                            uf.union(tri[1], tri[2]);
+                        }
+                        {
+                            let mut pos_buckets: HashMap<(i32, i32, i32), Vec<u32>> =
+                                HashMap::with_capacity(c_pos.len());
+                            for (vi, &p) in c_pos.iter().enumerate() {
+                                let key = (
+                                    (p[0] * 100.0).round() as i32,
+                                    (p[1] * 100.0).round() as i32,
+                                    (p[2] * 100.0).round() as i32,
+                                );
+                                let bucket = pos_buckets.entry(key).or_default();
+                                for &oi in bucket.iter() {
+                                    let o = oi as usize;
+                                    let uv_ok = c_uv0.as_ref().is_none_or(|u| {
+                                        (u[vi][0] - u[o][0])
+                                            .abs()
+                                            .max((u[vi][1] - u[o][1]).abs())
+                                            <= 0.002
+                                    });
+                                    let lm_ok = c_uv_lm.as_ref().is_none_or(|lm| {
+                                        (lm[vi][0] - lm[o][0])
+                                            .abs()
+                                            .max((lm[vi][1] - lm[o][1]).abs())
+                                            <= 0.002
+                                    });
+                                    if uv_ok && lm_ok {
+                                        uf.union(vi as u32, oi);
+                                    }
+                                }
+                                bucket.push(vi as u32);
+                            }
+                        }
+                        let orig_uv0_dens = c_uv0
+                            .as_ref()
+                            .map_or(0.0f32, |u| max_uv_density(&c_pos, u, &filtered, 1.0));
+                        let orig_lm_dens = c_uv_lm
+                            .as_ref()
+                            .map_or(0.0f32, |u| max_uv_density(&c_pos, u, &filtered, 1.0));
+                        let (lod0_src, _) = filter_components_by_extent(
+                            &c_pos,
+                            &filtered,
+                            MIN_LOD0_EXTENT_IN,
+                            40.0,
+                        );
+
+                        let (lod0, lod1) = simplify_drawcall_lods(
+                            &c_pos,
+                            c_norm.as_deref(),
+                            c_uv0.as_deref(),
+                            c_uv_lm.as_deref(),
+                            &filtered,
+                            extent,
+                        );
+
+                        checked_drawcalls += 1;
+                        total_orig_tris += filtered.len() / 3;
+                        total_lod0_tris += lod0.len() / 3;
+                        total_lod1_tris += lod1.len() / 3;
+
+                        if lod0_src.len() >= 3 {
+                            assert!(!lod0.is_empty(), "{model_path}: empty LOD0");
+                        }
+
+                        for (label, src, lod, max_aabb_drift, min_area_ratio) in [
+                            ("lod0", &lod0_src, &lod0, 4.5f32, 0.90f32),
+                        ] {
+                            if lod.is_empty() || src.len() < 3 {
+                                continue;
+                            }
+                            let src_area = mesh_area(&c_pos, src);
+                            let lod_area = mesh_area(&c_pos, lod);
+                            if src_area > 500.0 {
+                                let ratio = lod_area / src_area;
+                                assert!(
+                                    ratio >= min_area_ratio && ratio <= 1.05,
+                                    "{model_path} {label}: surface area hole/bloat! ratio={ratio:.4} (orig={src_area:.1}, got={lod_area:.1})"
+                                );
+                            }
+                            let (src_min, src_max) = mesh_bounds(&c_pos, src);
+                            let (bmin, bmax) = mesh_bounds(&c_pos, lod);
+                            for k in 0..3 {
+                                assert!(
+                                    (bmin[k] - src_min[k]).abs() <= max_aabb_drift
+                                        && (bmax[k] - src_max[k]).abs() <= max_aabb_drift,
+                                    "{model_path} {label}: AABB collapsed on axis {k}: orig=[{:.1}, {:.1}] got=[{:.1}, {:.1}]",
+                                    src_min[k],
+                                    src_max[k],
+                                    bmin[k],
+                                    bmax[k]
+                                );
+                            }
+                            for tri in lod.chunks_exact(3) {
+                                let ra = uf.find(tri[0]);
+                                let rb = uf.find(tri[1]);
+                                let rc = uf.find(tri[2]);
+                                assert!(
+                                    ra == rb && rb == rc,
+                                    "{model_path} {label}: triangle bridged disjoint UV/topology islands ({ra}, {rb}, {rc})!"
+                                );
+                            }
+                            if let Some(u) = &c_uv0 {
+                                let d = max_uv_density(&c_pos, u, lod, 6.0);
+                                assert!(
+                                    d <= orig_uv0_dens * 1.6 + 0.02,
+                                    "{model_path} {label}: UV0 density stretched! got={d:.4} orig={orig_uv0_dens:.4}"
+                                );
+                            }
+                            if let Some(lm) = &c_uv_lm {
+                                let d = max_uv_density(&c_pos, lm, lod, 6.0);
+                                assert!(
+                                    d <= orig_lm_dens * 1.6 + 0.005,
+                                    "{model_path} {label}: lightmap UV1 density stretched! got={d:.4} orig={orig_lm_dens:.4}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(checked_drawcalls > 20, "Expected to audit >20 real drawcalls");
+        eprintln!(
+            "Midtown VPK audit ({checked_drawcalls} drawcalls across {} models): orig={total_orig_tris} tris -> lod0={total_lod0_tris} ({:.1}%) -> lod1={total_lod1_tris} ({:.1}%)",
+            sample.len(),
+            100.0 * total_lod0_tris as f64 / total_orig_tris.max(1) as f64,
+            100.0 * total_lod1_tris as f64 / total_orig_tris.max(1) as f64,
+        );
+    }
 }

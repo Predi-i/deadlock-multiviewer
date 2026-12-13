@@ -10,7 +10,7 @@ use self::{
 };
 use crate::{
     SLOT_COUNT,
-    match_state::{Timeline, pose_recipe::PoseRecipe},
+    match_state::{Player, Timeline, pose_recipe::PoseRecipe},
 };
 use bevy::prelude::*;
 use std::sync::Arc;
@@ -23,28 +23,37 @@ struct EvaluatedSample {
     pose: Ag2Pose,
 }
 
-struct SlotState {
+// Keep only the identity used by Player::same_player, not a whole frame's recipe.
+struct PoseOwner {
+    slot: u8,
     hero: u32,
+    team: u8,
+    name: String,
+}
+
+struct SlotState {
+    owner: Option<PoseOwner>,
     graph_id: u64,
     graph_iteration: i32,
     serialization_iteration: i32,
-    last_eval_tick: Option<i32>,
+    last_shown_tick: Option<i32>,
     cached_poses: [Option<Ag2Pose>; 64],
     prev_sample: Option<EvaluatedSample>,
     next_sample: Option<EvaluatedSample>,
     blended: Ag2Pose,
     blended_skeleton: Option<Arc<Ag2Skeleton>>,
     has_blended: bool,
+    last_blend_clock: f64,
 }
 
 impl Default for SlotState {
     fn default() -> Self {
         Self {
-            hero: u32::MAX,
+            owner: None,
             graph_id: 0,
             graph_iteration: 0,
             serialization_iteration: 0,
-            last_eval_tick: None,
+            last_shown_tick: None,
             cached_poses: std::array::from_fn(|_| None),
             prev_sample: None,
             next_sample: None,
@@ -54,13 +63,14 @@ impl Default for SlotState {
             },
             blended_skeleton: None,
             has_blended: false,
+            last_blend_clock: f64::NEG_INFINITY,
         }
     }
 }
 
 impl SlotState {
     fn reset(&mut self) {
-        self.last_eval_tick = None;
+        self.last_shown_tick = None;
         for entry in &mut self.cached_poses {
             *entry = None;
         }
@@ -68,24 +78,46 @@ impl SlotState {
         self.next_sample = None;
         self.blended_skeleton = None;
         self.has_blended = false;
+        self.last_blend_clock = f64::NEG_INFINITY;
     }
 
-    fn sync_identity(&mut self, hero: u32, recipe: &PoseRecipe, tick: i32) {
-        let seek_back = self
-            .last_eval_tick
-            .is_some_and(|prev| tick < prev || tick - prev > 128);
-        if self.hero != hero
+    fn belongs_to(&self, player: &Player) -> bool {
+        self.owner.as_ref().is_some_and(|owner| {
+            owner.slot == player.slot
+                && owner.hero == player.hero
+                && owner.team == player.team
+                && owner.name == player.name
+        })
+    }
+
+    /// Returns true for another presentation of the same player, tick and graph identity.
+    fn sync_identity(&mut self, player: &Player, recipe: &PoseRecipe, tick: i32) -> bool {
+        // Lookahead may have evaluated a later recipe without advancing the playhead.
+        let seek = self.last_shown_tick.is_some_and(|prev| {
+            tick.checked_sub(prev)
+                .is_none_or(|delta| !(0..=128).contains(&delta))
+        });
+        let same_player = self.belongs_to(player);
+        if !same_player
             || self.graph_id != recipe.graph_id
             || self.graph_iteration != recipe.graph_iteration
             || self.serialization_iteration != recipe.serialization_iteration
-            || seek_back
+            || seek
         {
             self.reset();
-            self.hero = hero;
+            if !same_player {
+                self.owner = Some(PoseOwner {
+                    slot: player.slot,
+                    hero: player.hero,
+                    team: player.team,
+                    name: player.name.clone(),
+                });
+            }
             self.graph_id = recipe.graph_id;
             self.graph_iteration = recipe.graph_iteration;
             self.serialization_iteration = recipe.serialization_iteration;
         }
+        self.last_shown_tick.replace(tick) == Some(tick)
     }
 }
 
@@ -145,7 +177,11 @@ impl Ag2Runtime {
         }
 
         let state = &mut self.slots[slot];
-        state.sync_identity(shown_player.hero, shown_recipe, shown_tick);
+        let same_tick = state.sync_identity(shown_player, shown_recipe, shown_tick);
+
+        if same_tick && state.has_blended && (timeline.clock - state.last_blend_clock).abs() < 0.25 {
+            return true;
+        }
 
         // Reuse next_sample as prev_sample when advancing by one tick!
         if state
@@ -166,7 +202,6 @@ impl Ag2Runtime {
                     shown_recipe,
                     &mut state.cached_poses,
                 );
-                state.last_eval_tick = Some(shown_tick);
             }
         }
 
@@ -203,7 +238,6 @@ impl Ag2Runtime {
                     next_recipe,
                     &mut state.cached_poses,
                 );
-                state.last_eval_tick = Some(next_tick);
             }
         } else {
             state.next_sample = None;
@@ -219,7 +253,28 @@ impl Ag2Runtime {
         }
         state.blended_skeleton = Some(Arc::clone(&prev.skeleton));
         state.has_blended = true;
+        state.last_blend_clock = timeline.clock;
         true
+    }
+
+    /// Cadence may hold a pose across ticks, but not across players or graphs.
+    /// Check the shown identities even when update_slot was deferred.
+    pub(super) fn slot_skeleton_for(&self, slot: usize, shown: &Player) -> Option<&Ag2Skeleton> {
+        let state = self.slots.get(slot)?;
+        let recipe = shown.pose_recipe.as_ref()?;
+        if usize::from(shown.slot) != slot + 1
+            || !shown.alive()
+            || shown.hidden
+            || recipe.algorithm != 2
+            || recipe.version != 3
+            || !state.belongs_to(shown)
+            || recipe.graph_id != state.graph_id
+            || recipe.graph_iteration != state.graph_iteration
+            || recipe.serialization_iteration != state.serialization_iteration
+        {
+            return None;
+        }
+        self.slot_pose(slot).map(|(_, skeleton)| skeleton)
     }
 
     pub(crate) fn slot_pose(&self, slot: usize) -> Option<(&Ag2Pose, &Ag2Skeleton)> {
@@ -256,8 +311,226 @@ fn evaluate_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::replay_frames;
+    use crate::{ingest::replay_frames, match_state::Frame};
     use std::path::Path;
+
+    fn cached_read(slot: u8) -> PoseRecipe {
+        PoseRecipe {
+            algorithm: 2,
+            version: 3,
+            graph_id: 0xfb5a_3d4f_8f2a_2566, // Kelvin
+            graph_iteration: 1,
+            serialization_iteration: 1,
+            active_slot: 0,
+            // One CachedPoseRead (kind 5), with a 32-bit header and six-bit cache index.
+            topology: Arc::from([0xb1, 0]),
+            dynamic: Box::new([0, 0, 0, 0, slot]),
+            external_graphs: None,
+            external_clips: None,
+        }
+    }
+
+    #[test]
+    fn shown_tick_cache_resets_on_seeks_and_identity_changes() {
+        let recipe = cached_read(0);
+        let retained = |from, to, hero, next: &PoseRecipe| {
+            let mut slot = SlotState::default();
+            let mut player = cached_frame(0).players.pop().unwrap();
+            slot.sync_identity(&player, &recipe, from);
+            slot.cached_poses[63] = Some(Ag2Pose::zero_additive(1));
+            player.hero = hero;
+            slot.sync_identity(&player, next, to);
+            slot.cached_poses[63].is_some()
+        };
+        assert!(retained(1, 1, 12, &recipe));
+        assert!(retained(1, 129, 12, &recipe));
+        assert!(!retained(1, 130, 12, &recipe));
+        assert!(!retained(1, 0, 12, &recipe));
+        assert!(!retained(i32::MIN, i32::MAX, 12, &recipe));
+        assert!(!retained(i32::MAX, i32::MIN, 12, &recipe));
+        assert!(!retained(1, 1, 13, &recipe));
+        let mut next = recipe.clone();
+        next.graph_id += 1;
+        assert!(!retained(1, 1, 12, &next));
+        let mut next = recipe.clone();
+        next.graph_iteration += 1;
+        assert!(!retained(1, 1, 12, &next));
+        let mut next = recipe.clone();
+        next.serialization_iteration += 1;
+        assert!(!retained(1, 1, 12, &next));
+    }
+
+    fn cached_read_runtime() -> Option<(Ag2Runtime, Arc<Ag2Graph>)> {
+        let mut runtime = Ag2Runtime::init();
+        let Some(archive) = runtime.archive.as_mut() else {
+            assert!(
+                std::env::var_os("DM_CAMERA_TEST_ASSETS").is_none(),
+                "need Deadlock VPK"
+            );
+            return None;
+        };
+        let graph = archive.graph(cached_read(0).graph_id, None, None).unwrap();
+        Some((runtime, graph))
+    }
+
+    fn cached_frame(index: u8) -> Frame {
+        Frame {
+            tick: 10 + i32::from(index),
+            players: vec![Player {
+                slot: 1,
+                controller_index: 1,
+                pawn_index: 76,
+                hero: 12,
+                team: 2,
+                name: "test".into(),
+                position: [0.; 3],
+                velocity: [0.; 3],
+                pitch: 0.,
+                yaw: 0.,
+                eye_angles: [0.; 2],
+                body_yaw: 0.,
+                hp: 100,
+                max_hp: 100,
+                hidden: false,
+                scale: 1.,
+                model_override: None,
+                flags: Default::default(),
+                animation: Default::default(),
+                pose_recipe: Some(cached_read(index)),
+                soul_bag: None,
+            }],
+            effects: vec![],
+            objectives: vec![],
+            projectiles: vec![],
+            world_props: vec![],
+            links: vec![],
+            native_particles: vec![],
+            world_effects: vec![],
+            pickups: vec![],
+            urns: vec![],
+            urn_return: None,
+            rifts: vec![],
+            match_time_secs: None,
+        }
+    }
+
+    #[test]
+    fn pose_owner_reuses_name_storage_for_the_same_player() {
+        let player = cached_frame(0).players.pop().unwrap();
+        let mut next = player.clone();
+        next.pawn_index += 1;
+        next.controller_index += 1;
+        next.model_override = Some(42);
+        assert!(player.same_player(&next));
+
+        let mut slot = SlotState::default();
+        let mut recipe = cached_read(0);
+        assert!(!slot.belongs_to(&player));
+        assert!(!slot.sync_identity(&player, &recipe, 10));
+        let name = slot.owner.as_ref().unwrap().name.as_ptr();
+        slot.cached_poses[63] = Some(Ag2Pose::zero_additive(1));
+        assert!(slot.sync_identity(&next, &recipe, 10));
+        assert!(slot.cached_poses[63].is_some());
+        assert_eq!(slot.owner.as_ref().unwrap().name.as_ptr(), name);
+        assert!(!slot.sync_identity(&next, &recipe, 11));
+        assert!(slot.cached_poses[63].is_some());
+        assert_eq!(slot.owner.as_ref().unwrap().name.as_ptr(), name);
+        recipe.graph_iteration += 1;
+        assert!(!slot.sync_identity(&next, &recipe, 12));
+        assert!(slot.cached_poses[63].is_none());
+        assert_eq!(slot.owner.as_ref().unwrap().name.as_ptr(), name);
+    }
+
+    #[test]
+    fn pose_owner_change_drops_cached_reads_and_lookahead_at_the_same_tick() {
+        let Some((mut runtime, graph)) = cached_read_runtime() else {
+            return;
+        };
+        let edits: [fn(&mut Player); 2] = [|p| p.name.make_ascii_uppercase(), |p| p.team += 1];
+        for edit in edits {
+            let mut timeline = Timeline::new((0..2).map(cached_frame).collect());
+            timeline.advance(0., true);
+            let player = timeline.shown[0].as_ref().unwrap();
+            let slot = &mut runtime.slots[0];
+            slot.sync_identity(player, player.pose_recipe.as_ref().unwrap(), 10);
+            let mut marker = Ag2Pose::from_reference(&graph.skeleton);
+            let reference = marker.transforms[0].pos.x;
+            marker.transforms[0].pos.x += 8.;
+            slot.cached_poses[0] = Some(marker);
+            assert!(runtime.update_slot(0, &timeline));
+            assert_eq!(runtime.slot_pose(0).unwrap().0.transforms[0].pos.x, reference + 8.);
+            assert!(runtime.slots[0].next_sample.is_some());
+
+            // Same hero, graph, iterations and clock. Do not return the held blend,
+            // reuse the shown sample, or let CachedPoseRead see the previous player.
+            edit(timeline.shown[0].as_mut().unwrap());
+            assert!(runtime.update_slot(0, &timeline));
+            assert!(runtime.slots[0].cached_poses[0].is_none());
+            assert!(runtime.slots[0].next_sample.is_none());
+            assert_eq!(runtime.slot_pose(0).unwrap().0.transforms[0].pos.x, reference);
+            let shown = timeline.shown[0].as_ref().unwrap();
+            assert!(runtime.slot_skeleton_for(0, shown).is_some());
+        }
+    }
+
+    #[test]
+    fn shown_tick_reuses_lookahead_and_promotes_it_at_the_tick_boundary() {
+        let Some((mut runtime, graph)) = cached_read_runtime() else {
+            return;
+        };
+        let recipe = cached_read(0);
+        let mut timeline = Timeline::new((0..3).map(cached_frame).collect());
+        timeline.advance(0., true);
+        let slot = &mut runtime.slots[0];
+        slot.sync_identity(timeline.shown[0].as_ref().unwrap(), &recipe, 10);
+        for i in 0..3 {
+            let mut pose = Ag2Pose::from_reference(&graph.skeleton);
+            pose.transforms[0].pos.x = i as f32 * 8.;
+            slot.cached_poses[i] = Some(pose);
+        }
+        assert!(runtime.update_slot(0, &timeline));
+        // A fresh read instead of reusing either evaluated sample would now produce -1.
+        for pose in runtime.slots[0].cached_poses[..2].iter_mut().flatten() {
+            pose.transforms[0].pos.x = -1.;
+        }
+        for (clock, blended_at, x) in [
+            (10., 10., 0.),
+            (10.125, 10., 0.),
+            (10.25, 10.25, 2.),
+            (10.5, 10.5, 4.),
+            (10.875, 10.875, 7.),
+            (11., 11., 8.),
+            (11.5, 11.5, 12.),
+            (12., 12., 16.),
+            (12.125, 12., 16.),
+        ] {
+            timeline.advance((clock - timeline.clock) / crate::TICKS_PER_SECOND, true);
+            assert!(runtime.update_slot(0, &timeline));
+            let slot = &runtime.slots[0];
+            assert!(slot.cached_poses[2].is_some(), "cache reset at {clock}");
+            assert_eq!(slot.prev_sample.as_ref().map(|s| s.tick), timeline.last_tick);
+            assert_eq!(
+                slot.next_sample.as_ref().map(|s| s.tick),
+                timeline.next_frame().map(|f| f.tick)
+            );
+            assert_eq!(slot.last_blend_clock, blended_at);
+            assert_eq!(runtime.slot_pose(0).unwrap().0.transforms[0].pos.x, x);
+        }
+
+        // Wrap back to the first tick. A failed decode must hide the old pose and allow retry.
+        timeline.advance(0., true);
+        assert_eq!(timeline.last_tick, Some(10));
+        timeline.shown[0].as_mut().unwrap().pose_recipe = Some(PoseRecipe {
+            dynamic: Box::default(),
+            ..recipe.clone()
+        });
+        assert!(!runtime.update_slot(0, &timeline));
+        assert!(runtime.slot_pose(0).is_none());
+        assert!(runtime.slots[0].cached_poses[2].is_none());
+        timeline.shown[0].as_mut().unwrap().pose_recipe = Some(recipe);
+        assert!(runtime.update_slot(0, &timeline));
+        assert_eq!(runtime.slots[0].prev_sample.as_ref().unwrap().tick, 10);
+    }
 
     #[test]
     fn two_bone_ik_hits_target_and_preserves_bone_lengths() {

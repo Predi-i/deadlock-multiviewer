@@ -46,6 +46,7 @@ struct SpawnedRift {
     zone_mat: Option<Handle<ParticleMaterial>>,
     amber_mesh: Option<Handle<Mesh>>,
     sapphire_mesh: Option<Handle<Mesh>>,
+    last_zone_rgb: Option<[u8; 3]>,
     last_amber: f32,
     last_sapphire: f32,
     seen: bool,
@@ -158,7 +159,9 @@ fn update_rifts(
         entry.seen = true;
 
         if let Ok(mut tf) = transforms.get_mut(entry.root) {
-            tf.translation = world(rift.position);
+            let mut next_tf = *tf;
+            next_tf.translation = world(rift.position);
+            tf.set_if_neq(next_tf);
         }
         if let Some(portal) = entry.portal_child
             && let Ok(mut tf) = transforms.get_mut(portal)
@@ -173,17 +176,20 @@ fn update_rifts(
         } = rift.phase
         {
             let zone_rgb = resolve_zone_color(scoring_team, &teams, elapsed);
-            if let Some(handle) = &entry.cylinder_mat
-                && let Some(mat) = std_mats.get_mut(handle)
-            {
-                mat.base_color = srgb_color(zone_rgb, 0.34);
-                mat.emissive = linear_emissive(zone_rgb, 1.5);
-            }
-            if let Some(handle) = &entry.zone_mat
-                && let Some(mat) = card_mats.get_mut(handle)
-            {
-                mat.base.base_color = srgb_color(zone_rgb, 0.72);
-                mat.base.emissive = linear_emissive(zone_rgb, 1.9);
+            if entry.last_zone_rgb != Some(zone_rgb) {
+                entry.last_zone_rgb = Some(zone_rgb);
+                if let Some(handle) = &entry.cylinder_mat
+                    && let Some(mat) = std_mats.get_mut(handle)
+                {
+                    mat.base_color = srgb_color(zone_rgb, 0.34);
+                    mat.emissive = linear_emissive(zone_rgb, 1.5);
+                }
+                if let Some(handle) = &entry.zone_mat
+                    && let Some(mat) = card_mats.get_mut(handle)
+                {
+                    mat.base.base_color = srgb_color(zone_rgb, 0.72);
+                    mat.base.emissive = linear_emissive(zone_rgb, 1.9);
+                }
             }
 
             let radius_world = rift.radius * SCALE;
@@ -389,6 +395,7 @@ fn spawn_rift(
         zone_mat,
         amber_mesh,
         sapphire_mesh,
+        last_zone_rgb: None,
         last_amber: 0.0,
         last_sapphire: 0.0,
         seen: true,

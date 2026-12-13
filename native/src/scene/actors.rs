@@ -39,6 +39,12 @@ struct HeroMaterials {
     grid: HashMap<AssetId<StandardMaterial>, Handle<GridActorMaterial>>,
 }
 
+/// Marks a hero's grid LOD appearance when a separate Focus model exists, allowing
+/// `Ag2RigBinding` to prune ~240 dead ECS bone entities and strip `SkinnedMesh` so
+/// `TransformPropagate` and `bevy_pbr::skin::extract_skins` skip them completely.
+#[derive(Component)]
+pub(crate) struct GridOnlyRig;
+
 #[derive(Component)]
 pub(crate) struct Actor {
     pub(crate) slot: usize,
@@ -148,6 +154,7 @@ pub(crate) fn update_actors(
     director: Res<Director>,
     assets: Res<AssetServer>,
     art: Res<ActorArt>,
+    overrides: Res<super::world_props::HeroOverrides>,
     glow: Res<TeamGlow>,
     tracks: Res<crate::ziplines::Tracks>,
     mut actors: Query<(Entity, &mut Actor, &mut Transform, &mut Visibility)>,
@@ -156,11 +163,29 @@ pub(crate) fn update_actors(
     motions: Query<&crate::animation::Motion>,
 ) {
     for (entity, mut actor, mut transform, mut visibility) in &mut actors {
-        let Some(p) = &director.timeline.shown[actor.slot] else {
+        let player = director.timeline.shown[actor.slot].as_ref();
+        // Replacement roots start hidden. Commit both sides of the handoff here, after
+        // world prop spawns have flushed, even if the feed was cleared in between.
+        let matching_override = overrides.0[actor.slot].is_some_and(|candidate| {
+            let Ok(mut root) = child_visibility.get_mut(candidate.root) else {
+                return false;
+            };
+            let show = candidate.ready_model.is_some_and(|id| {
+                player.is_some_and(|p| p.alive() && !p.hidden && p.model_override == Some(id))
+            });
+            root.set_if_neq(if show {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+            show
+        });
+        let Some(p) = player else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
         let alive = p.alive();
+        let hide_mesh = alive && (p.hidden || matching_override);
         let corpse = director.timeline.corpse(actor.slot);
         actor.death_age = corpse.map(|(_, age)| age);
         visibility.set_if_neq(if alive || corpse.is_some() {
@@ -177,6 +202,7 @@ pub(crate) fn update_actors(
                 });
             }
         }
+        let focused = director.focus && director.selected == actor.slot;
         if actor.hero != p.hero {
             for old in [actor.grid_appearance.take(), actor.focus_appearance.take()]
                 .into_iter()
@@ -189,17 +215,27 @@ pub(crate) fn update_actors(
             let has_detail = director.assets.join(&detailed).is_file();
             let has_lod = director.assets.join(&lod).is_file();
             let layer = RenderLayers::layer(actor.slot + 1);
+            // A new child cannot be updated through child_visibility until Commands flush.
+            let initial_visibility = if hide_mesh || (focused && has_lod && has_detail) {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
             let appearance = if has_lod || has_detail {
-                spawn_model(
+                let entity = spawn_model(
                     &mut commands,
                     &assets,
                     if has_lod { lod } else { detailed.clone() },
                     p.hero,
                     layer,
-                    Visibility::Inherited,
+                    initial_visibility,
                     has_lod.then(|| fog_range_for(director.preview_distance)),
                     director.preview_distance + 1.5,
-                )
+                );
+                if !director.focus && has_lod && has_detail {
+                    commands.entity(entity).insert(GridOnlyRig);
+                }
+                entity
             } else {
                 commands
                     .spawn((
@@ -210,6 +246,7 @@ pub(crate) fn update_actors(
                             art.blue.clone()
                         }),
                         Transform::from_xyz(0., 0.40, 0.),
+                        initial_visibility,
                         layer,
                     ))
                     .id()
@@ -229,7 +266,6 @@ pub(crate) fn update_actors(
                     }));
             }
         }
-        let focused = director.focus && director.selected == actor.slot;
         if focused && let Some(model) = actor.focus_model.take() {
             let appearance = spawn_model(
                 &mut commands,
@@ -252,19 +288,31 @@ pub(crate) fn update_actors(
                         .get(entity)
                         .is_ok_and(|motion| motion.ready(&assets))
             })
-            .or(actor.grid_appearance);
+            .or_else(|| {
+                // Never fall back to a pruned GridOnlyRig when Focus camera is loading its
+                // dedicated high-detail GLB (GridOnlyRig has SkinnedMesh stripped for GridAtlas).
+                if focused && actor.focus_appearance.is_some() {
+                    None
+                } else {
+                    actor.grid_appearance
+                }
+            });
         if actor.appearance != next {
             if let Some(old) = actor.appearance
                 && let Ok(mut visibility) = child_visibility.get_mut(old)
             {
                 visibility.set_if_neq(Visibility::Hidden);
             }
-            if let Some(new) = next
-                && let Ok(mut visibility) = child_visibility.get_mut(new)
-            {
-                visibility.set_if_neq(Visibility::Inherited);
-            }
             actor.appearance = next;
+        }
+        if let Some(current) = actor.appearance
+            && let Ok(mut visibility) = child_visibility.get_mut(current)
+        {
+            visibility.set_if_neq(if hide_mesh {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
         }
         let actor_pose = if let Some((dead, _)) = corpse {
             Some(Pose {
@@ -292,6 +340,11 @@ pub(crate) fn update_actors(
             let mut actor_transform = *transform;
             actor_transform.translation = pose.position;
             actor_transform.rotation = Quat::from_rotation_y(body_fwd.x.atan2(body_fwd.z));
+            actor_transform.scale = Vec3::splat(if alive {
+                p.scale.clamp(0.1, 4.0)
+            } else {
+                1.0
+            });
             transform.set_if_neq(actor_transform);
             actor.velocity = pose.velocity;
             actor.aim_pitch = eye_pitch;

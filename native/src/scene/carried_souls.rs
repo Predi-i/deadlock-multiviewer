@@ -62,7 +62,9 @@ fn update_bags(
                 && old.appearance == appearance
                 && let Ok(mut transform) = transforms.get_mut(old.entity)
             {
-                transform.scale = scale;
+                let mut next_tf = *transform;
+                next_tf.scale = scale;
+                transform.set_if_neq(next_tf);
                 continue;
             }
             despawn(&mut commands, current);

@@ -304,16 +304,18 @@ fn update_pickups(
         };
         let (position, vacuum_progress) = interpolate_pickup_pos(pickup, next_pickup, timeline, next, blend, socket);
         if let Ok(mut tf) = transforms.get_mut(entry.root) {
-            tf.translation = position;
+            let mut next_tf = *tf;
+            next_tf.translation = position;
             let scale = if soul_bag {
                 next_pickup.map_or(pickup.scale, |next| pickup.scale + (next.scale - pickup.scale) * blend)
             } else {
                 1.0
             };
-            tf.scale = Vec3::splat(scale * (1.0 - vacuum_progress * 0.45));
+            next_tf.scale = Vec3::splat(scale * (1.0 - vacuum_progress * 0.45));
             if matches!(pickup.kind, PickupVisualKind::BridgeSpawner { .. }) {
-                tf.rotation = model_rotation(pickup.rotation);
+                next_tf.rotation = model_rotation(pickup.rotation);
             }
+            tf.set_if_neq(next_tf);
         }
         if let Some(spinner) = entry.spinner_child
             && let Ok(mut tf) = transforms.get_mut(spinner)

@@ -7,6 +7,9 @@ pub(crate) mod watch_log;
 
 pub(crate) use live::{Relay, resolve_relay, run_live};
 pub(crate) use rehearsal::replay_frames;
+pub(crate) use source2::demo_window::{replay_cue_audit_window, replay_demo_window};
+#[cfg(test)]
+pub(crate) use source2::ingest_tests::scan_demo;
 #[cfg(windows)]
 pub(crate) use steam::{find_deadlock, run_lookup_worker};
 

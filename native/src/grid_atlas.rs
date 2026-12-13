@@ -1,20 +1,31 @@
 use crate::{
     SLOT_COUNT,
+    animation::ag2::apply::{Ag2DirectNode, Ag2DirectSkin, Ag2RigBinding},
     cameras::{
         ATLAS_COLS, ATLAS_ROWS, ATLAS_TILE_H, ATLAS_TILE_W, AtlasSlotActive, GridAtlasTarget,
         Preview,
     },
     director::Director,
     grid_material::{GridActorMaterial, GridUnitMaterial, fog_range_for},
-    particles::{archive::BlendMode, material::S2ParticleMaterial},
-    preview_clusters::{ClusterExtractState, ClusterGpuState, compute_pvs_words, cull_material_clusters},
+    match_state::projectiles::ProjectileKey,
+    particles::{
+        NativeParticleEngine, archive::BlendMode, material::S2ParticleMaterial,
+        render::ProjectilePresentation,
+    },
+    perf::{ALL_SLOTS_MASK, PerformanceSettings, TileCadence, dm_profile_enabled},
+    preview_clusters::{
+        ClusterCandidateGpu, ClusterExtractState, ClusterGpuState, ClusterRenderKind,
+        compute_pvs_words,
+        cull_material_clusters, cull_material_clusters_candidates,
+    },
     scene::{map::MidtownReady, particle_material::ParticleMaterial},
+    spatial::{SCALE, world},
 };
 use bevy::{
     asset::{load_internal_asset, uuid_handle},
     camera::{
         Exposure,
-        primitives::{Aabb, Frustum},
+        primitives::{Aabb, Frustum, Sphere},
         visibility::RenderLayers,
     },
     math::Affine3A,
@@ -33,38 +44,52 @@ use bevy::{
         render_resource::{
             AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
             BindGroupLayoutEntries, BlendComponent, BlendFactor, BlendOperation, BlendState,
-            Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId,
-            ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d, Face,
-            FilterMode, FragmentState, IndexFormat, LoadOp, MultisampleState, Operations,
-            PipelineCache, PrimitiveState, RenderPassColorAttachment,
-            RenderPassDepthStencilAttachment, RenderPassDescriptor,
-            RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
-            SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp, Texture,
-            TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-            TextureView, TextureViewDescriptor, VertexAttribute, VertexState, VertexStepMode,
+            Buffer, BufferDescriptor, BufferId, BufferInitDescriptor, BufferUsages,
+            CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+            CompareFunction, ComputePassDescriptor, ComputePipelineDescriptor, DepthStencilState,
+            Extent3d, Face, FilterMode, FragmentState, IndexFormat, LoadOp, MultisampleState,
+            Operations, PipelineCache, PrimitiveState, RenderPassColorAttachment,
+            RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
+            Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedRenderPipeline,
+            SpecializedRenderPipelines, StorageTextureAccess, StoreOp, Texture, TextureDescriptor,
+            TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+            TextureViewDescriptor, VertexAttribute, VertexState, VertexStepMode,
             binding_types::{
-                sampler, storage_buffer_read_only_sized, texture_2d, texture_2d_array,
-                uniform_buffer_sized,
+                sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
+                texture_2d_array, texture_depth_2d, texture_storage_2d, uniform_buffer_sized,
             },
         },
         renderer::{RenderContext, RenderDevice, RenderQueue},
+        settings::WgpuFeatures,
         storage::{GpuShaderStorageBuffer, ShaderStorageBuffer},
         texture::GpuImage,
     },
     shader::Shader,
+    tasks::ComputeTaskPool,
 };
+use bytemuck::{bytes_of, cast_slice};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
+#[path = "grid_atlas_cue_audit.rs"]
+mod cue_audit;
+#[path = "grid_atlas_mesh_audit.rs"]
+mod mesh_audit;
+
 const GRID_ATLAS_SHADER: Handle<Shader> = uuid_handle!("9f2a1010-4b23-4d91-9b10-12a345678901");
-const ATLAS_WIDTH: u32 = ATLAS_TILE_W * ATLAS_COLS;
-const ATLAS_HEIGHT: u32 = ATLAS_TILE_H * ATLAS_ROWS;
+const GRID_HIZ_SHADER: Handle<Shader> = uuid_handle!("9f2a1010-4b23-4d91-9b10-12a345678902");
+const HIZ_TILE_W: u32 = 256;
+const HIZ_TILE_H: u32 = 128;
+const HIZ_MIPS: u32 = 7;
+const HIZ_ATLAS_W: u32 = HIZ_TILE_W * ATLAS_COLS;
+const HIZ_ATLAS_H: u32 = HIZ_TILE_H * ATLAS_ROWS;
+const HIZ_PARAMS_BYTES: usize = 32 + SLOT_COUNT * 64;
 const MODE_STATIC_LIT: u8 = 0;
 const MODE_SKINNED_LIT: u8 = 1;
 const MODE_BAKED_UNIT_LIT: u8 = 2;
@@ -78,6 +103,17 @@ const ALPHA_BLEND: u8 = 2;
 const ALPHA_PREMULT: u8 = 3;
 const ALPHA_ADD: u8 = 4;
 
+fn atlas_hdr_format(render_device: &RenderDevice) -> TextureFormat {
+    if render_device
+        .features()
+        .contains(WgpuFeatures::RG11B10UFLOAT_RENDERABLE)
+    {
+        TextureFormat::Rg11b10Ufloat
+    } else {
+        TextureFormat::Rgba16Float
+    }
+}
+
 #[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
 struct GridAtlasNodeLabel;
 
@@ -90,6 +126,24 @@ impl GridAtlasStats {
     }
 }
 
+/// Counts encoded final atlas updates, not GPU completions or display presents.
+#[derive(Resource, Clone, Default)]
+pub(crate) struct AtlasBenchmarkCounters(Arc<[AtomicU32; SLOT_COUNT]>);
+
+impl AtlasBenchmarkCounters {
+    pub(crate) fn snapshot(&self) -> [u32; SLOT_COUNT] {
+        std::array::from_fn(|slot| self.0[slot].load(Ordering::Relaxed))
+    }
+
+    fn record_encoded(&self, effective_mask: u16) {
+        let mut mask = effective_mask & ALL_SLOTS_MASK;
+        while mask != 0 {
+            self.0[mask.trailing_zeros() as usize].fetch_add(1, Ordering::Relaxed);
+            mask &= mask - 1;
+        }
+    }
+}
+
 pub(crate) struct GridAtlasPlugin;
 
 impl Plugin for GridAtlasPlugin {
@@ -98,6 +152,12 @@ impl Plugin for GridAtlasPlugin {
             app,
             GRID_ATLAS_SHADER,
             "grid_atlas.wgsl",
+            Shader::from_wgsl
+        );
+        load_internal_asset!(
+            app,
+            GRID_HIZ_SHADER,
+            "grid_hiz.wgsl",
             Shader::from_wgsl
         );
         let stats = GridAtlasStats::default();
@@ -133,7 +193,8 @@ impl Plugin for GridAtlasPlugin {
             .init_resource::<AtlasClusterPipeline>()
             .init_resource::<AtlasMeshPipeline>()
             .init_resource::<AtlasSkyPipeline>()
-            .init_resource::<AtlasPostPipelines>();
+            .init_resource::<AtlasPostPipelines>()
+            .init_resource::<AtlasHizPipelines>();
     }
 }
 
@@ -189,11 +250,104 @@ struct ExtractMeshItem {
 struct GridAtlasExtract {
     active: bool,
     atlas_image_id: AssetId<Image>,
+    tile_size: UVec2,
     preview_distance: f32,
+    dirty_mask: u16,
+    projectiles: AtlasProjectiles,
+    cue_audit: cue_audit::CueAudit,
+    mesh_audit: Option<mesh_audit::Frame>,
+    tile_pixel_width: f32,
+    use_bloom: bool,
+    fxaa_allowed: bool,
+    extract_us: u64,
     fog_range: Vec4,
     slots: [ExtractedSlotCam; SLOT_COUNT],
     items: Vec<ExtractMeshItem>,
     hero_bones: Vec<Mat4>,
+}
+
+impl GridAtlasExtract {
+    fn active_mask(&self) -> u16 {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(0u16, |mask, (s, slot)| mask | (u16::from(slot.active) << s))
+    }
+}
+
+struct AtlasProjectile {
+    entity_index: i32,
+    key: ProjectileKey,
+    bounds: Sphere,
+    eligible: u16,
+}
+
+#[derive(Default)]
+struct AtlasProjectiles {
+    clock: f64,
+    samples: Vec<AtlasProjectile>,
+}
+
+impl AtlasProjectiles {
+    fn extract(
+        &mut self,
+        clock: f64,
+        cadence: TileCadence,
+        presented: impl Iterator<Item = (ProjectileKey, ProjectilePresentation)>,
+    ) {
+        self.samples.clear();
+        self.clock = clock;
+        if cadence == TileCadence::Full {
+            return;
+        }
+        // Particle geometry may still be at the previous simulated pose.
+        // The snapshot is source-level bounds, not a claim about a prepared draw.
+        for (key, sample) in presented {
+            let center = world(sample.source_position);
+            // Without a reported extent, test the origin as a point.
+            let radius = sample.source_radius * SCALE;
+            if center.is_finite() && radius.is_finite() {
+                self.samples.push(AtlasProjectile {
+                    entity_index: sample.entity_index,
+                    key,
+                    bounds: Sphere {
+                        center: center.into(),
+                        radius,
+                    },
+                    eligible: 0,
+                });
+            }
+        }
+    }
+}
+
+fn particle_preview_distance(distance: f32, radius: f32) -> f32 {
+    if radius <= 4.0 {
+        distance.min(45.0)
+    } else {
+        distance
+    }
+}
+
+impl AtlasProjectile {
+    fn visible_slots(&self, mut candidates: u16, slots: &[ExtractedSlotCam], distance: f32) -> u16 {
+        let radius = self.bounds.radius;
+        let range = particle_preview_distance(distance, radius) + 1.5 + radius;
+        let mut visible = 0;
+        while candidates != 0 {
+            let i = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let slot = &slots[i];
+            // Native particle batches and models use the default layer.
+            if slot.layers_mask & 1 != 0
+                && slot.pos.distance_squared(self.bounds.center.into()) <= range * range
+                && slot.frustum.intersects_sphere(&self.bounds, false)
+            {
+                visible |= 1 << i;
+            }
+        }
+        visible
+    }
 }
 
 fn layers_to_mask(layers: Option<&RenderLayers>) -> u32 {
@@ -233,6 +387,8 @@ type AtlasExtractMeta = (
     Res<'static, Director>,
     Res<'static, MidtownReady>,
     Option<Res<'static, crate::preview_clusters::PreviewClustersMain>>,
+    Option<Res<'static, PerformanceSettings>>,
+    Option<Res<'static, NativeParticleEngine>>,
 );
 
 type AtlasExtractMats = (
@@ -246,6 +402,7 @@ type AtlasExtractMats = (
 
 type AtlasExtractQueries = (
     Query<'static, 'static, &'static GlobalTransform>,
+    Query<'static, 'static, &'static Ag2RigBinding>,
     Query<
         'static,
         'static,
@@ -264,11 +421,14 @@ type AtlasExtractQueries = (
             &'static GlobalTransform,
             &'static Mesh3d,
             &'static MeshMaterial3d<GridActorMaterial>,
-            &'static SkinnedMesh,
+            Entity,
+            Option<&'static SkinnedMesh>,
+            Option<&'static Ag2DirectSkin>,
             Option<&'static RenderLayers>,
             &'static InheritedVisibility,
             Option<&'static Aabb>,
         ),
+        Or<(With<SkinnedMesh>, With<Ag2DirectSkin>)>,
     >,
     Query<
         'static,
@@ -277,11 +437,12 @@ type AtlasExtractQueries = (
             &'static GlobalTransform,
             &'static Mesh3d,
             &'static MeshMaterial3d<GridActorMaterial>,
+            Option<&'static Ag2DirectNode>,
             Option<&'static RenderLayers>,
             &'static InheritedVisibility,
             Option<&'static Aabb>,
         ),
-        Without<SkinnedMesh>,
+        (Without<SkinnedMesh>, Without<Ag2DirectSkin>),
     >,
     Query<
         'static,
@@ -338,12 +499,25 @@ fn extract_grid_atlas(
     meta: Extract<AtlasExtractMeta>,
     mats: Extract<AtlasExtractMats>,
     queries: Extract<AtlasExtractQueries>,
+    main: Res<bevy::render::MainWorld>,
+    mut last_mesh_tick: Local<Option<i32>>,
 ) {
-    let (grid_atlas, director, map, clusters) = &*meta;
+    let t_extract = std::time::Instant::now();
+    let (grid_atlas, director, map, clusters, perf, native_particles) = &*meta;
     let (actor_mats, unit_mats, std_mats, particle_mats, s2_particle_mats, inv_bindposes) = &*mats;
-    let (global_tfs, previews, actors_skinned, actors_static, units, solids, particles, s2_particles) =
-        &*queries;
+    let (
+        global_tfs,
+        ag2_bindings,
+        previews,
+        actors_skinned,
+        actors_static,
+        units,
+        solids,
+        particles,
+        s2_particles,
+    ) = &*queries;
 
+    state.mesh_audit = None;
     state.items.clear();
     state.hero_bones.clear();
     for s in &mut state.slots {
@@ -355,17 +529,29 @@ fn extract_grid_atlas(
         return;
     };
     state.atlas_image_id = atlas_target.image.id();
+    state.tile_size = atlas_target.tile_size;
     state.active = !director.focus && map.ready() && clusters.is_some();
 
     if !state.active {
         return;
     }
 
-    state.preview_distance = director.preview_distance;
+    let eff_dist = perf.as_ref().map_or(director.preview_distance, |p| {
+        p.effective_preview_distance(director.preview_distance)
+    });
+    state.preview_distance = eff_dist;
+    state.dirty_mask = perf
+        .as_ref()
+        .map_or(ALL_SLOTS_MASK, |p| p.dirty_slot_mask());
+    state.tile_pixel_width = perf.as_ref().map_or(0.0, |p| p.tile_pixel_width);
+    state.use_bloom = perf.as_ref().map_or(true, |p| p.cadence.bloom_enabled());
+    state.fxaa_allowed = perf.as_ref().map_or(true, |p| p.cadence.fxaa_allowed());
     let exposure = Exposure::default().exposure();
-    let fog = fog_range_for(director.preview_distance);
+    let fog = fog_range_for(eff_dist);
     state.fog_range = Vec4::new(fog.x, fog.y, exposure, 0.0);
 
+    let tile_w_f = state.tile_size.x.max(1) as f32;
+    let tile_h_f = state.tile_size.y.max(1) as f32;
     for (preview, slot_active, gt, proj, layers) in previews {
         let Some(slot) = preview.slot else {
             continue;
@@ -380,8 +566,8 @@ fn extract_grid_atlas(
         let sky_params = Vec4::new(
             1.0 / clip_from_view.x_axis.x.max(0.0001),
             1.0 / clip_from_view.y_axis.y.max(0.0001),
-            ATLAS_TILE_W as f32,
-            ATLAS_TILE_H as f32,
+            tile_w_f,
+            tile_h_f,
         );
         state.slots[slot] = ExtractedSlotCam {
             active: true,
@@ -395,61 +581,122 @@ fn extract_grid_atlas(
         };
     }
 
+    state
+        .cue_audit
+        .extract(director.timeline.clock, native_particles.as_deref());
+    state.projectiles.extract(
+        director.timeline.clock,
+        perf.as_ref().map_or(TileCadence::Full, |p| p.cadence),
+        native_particles
+            .iter()
+            .flat_map(|engine| engine.presented_projectiles()),
+    );
     state.hero_bones.push(Mat4::IDENTITY);
-    for (gt, mesh3d, mat_h, skin, layers, vis, aabb) in actors_skinned {
-            if !vis.get() {
-                continue;
-            }
-            let Some(mat) = actor_mats.get(&mat_h.0) else {
-                continue;
-            };
-            let Some(ibp) = inv_bindposes.get(&skin.inverse_bindposes) else {
-                continue;
-            };
-            let skin_base = state.hero_bones.len() as u32;
-            for (j, &joint_e) in skin.joints.iter().enumerate() {
-                let jg = global_tfs
-                    .get(joint_e)
-                    .map_or(Mat4::IDENTITY, |jtf| jtf.to_matrix());
-                state
-                    .hero_bones
-                    .push(jg * ibp.get(j).copied().unwrap_or(Mat4::IDENTITY));
-            }
-            let (alpha, _) = alpha_to_u8(mat.alpha_mode);
-            state.items.push(ExtractMeshItem {
-                mesh_id: mesh3d.0.id(),
-                world_from_local: Mat4::IDENTITY,
-                world_affine: gt.affine(),
-                world_pos: gt.translation(),
-                aabb: aabb.copied(),
-                skin_margin: 1.5,
-                layers_mask: layers_to_mask(layers),
-                base_color: mat.uniforms.base_color.to_array(),
-                emissive_cutoff: mat.uniforms.emissive.to_array(),
-                extra: [f32::from_bits(skin_base), 0.0, 0.0, 0.0],
-                base_tex: mat.base_color_texture.as_ref().map(Handle::id),
-                emissive_tex: mat.emissive_texture.as_ref().map(Handle::id),
-                bone_buf: None,
-                use_hero_bones: true,
-                mode: MODE_SKINNED_LIT,
-                alpha,
-                cull: cull_to_u8(mat.cull_mode),
-            });
-        }
-
-    for (gt, mesh3d, mat_h, layers, vis, aabb) in actors_static {
+    let mut mesh_audit = mesh_audit::Frame::begin(&main, director, &mut last_mesh_tick);
+    for (gt, mesh3d, mat_h, entity, skin, direct_skin, layers, vis, aabb) in actors_skinned {
         if !vis.get() {
             continue;
         }
         let Some(mat) = actor_mats.get(&mat_h.0) else {
             continue;
         };
+        let ibp_handle = direct_skin
+            .map(|d| &d.inverse_bindposes)
+            .or_else(|| skin.map(|s| &s.inverse_bindposes));
+        let Some(ibp) = ibp_handle.and_then(|h| inv_bindposes.get(h)) else {
+            continue;
+        };
+        let skin_base = state.hero_bones.len() as u32;
+        let used_direct = if let Some(direct) = direct_skin
+            && let Ok(binding) = ag2_bindings.get(direct.root)
+            && binding.direct_active
+            && let Ok(root_gt) = global_tfs.get(direct.root)
+        {
+            let root_mat = root_gt.to_matrix();
+            for (j, &node_opt) in direct.joint_nodes.iter().enumerate() {
+                let jg = match node_opt {
+                    Some(node_idx) if node_idx < binding.node_globals.len() => {
+                        root_mat * binding.node_globals[node_idx]
+                    }
+                    _ => skin
+                        .and_then(|s| s.joints.get(j))
+                        .and_then(|&joint_e| global_tfs.get(joint_e).ok())
+                        .map_or(Mat4::IDENTITY, GlobalTransform::to_matrix),
+                };
+                state
+                    .hero_bones
+                    .push(jg * ibp.get(j).copied().unwrap_or(Mat4::IDENTITY));
+            }
+            true
+        } else {
+            false
+        };
+        if !used_direct {
+            let Some(skin) = skin else {
+                continue;
+            };
+            for (j, &joint_e) in skin.joints.iter().enumerate() {
+                let jg = global_tfs
+                    .get(joint_e)
+                    .map_or(Mat4::IDENTITY, GlobalTransform::to_matrix);
+                state
+                    .hero_bones
+                    .push(jg * ibp.get(j).copied().unwrap_or(Mat4::IDENTITY));
+            }
+        }
+        if let Some(frame) = &mut mesh_audit {
+            frame.record(
+                &main, director, entity, mesh3d.0.id(), used_direct, skin_base,
+                &state.hero_bones[skin_base as usize..], ibp.len(),
+            );
+        }
         let (alpha, _) = alpha_to_u8(mat.alpha_mode);
         state.items.push(ExtractMeshItem {
             mesh_id: mesh3d.0.id(),
-            world_from_local: gt.to_matrix(),
+            world_from_local: Mat4::IDENTITY,
             world_affine: gt.affine(),
             world_pos: gt.translation(),
+            aabb: aabb.copied(),
+            skin_margin: 1.5,
+            layers_mask: layers_to_mask(layers),
+            base_color: mat.uniforms.base_color.to_array(),
+            emissive_cutoff: mat.uniforms.emissive.to_array(),
+            extra: [f32::from_bits(skin_base), 0.0, 0.0, 0.0],
+            base_tex: mat.base_color_texture.as_ref().map(Handle::id),
+            emissive_tex: mat.emissive_texture.as_ref().map(Handle::id),
+            bone_buf: None,
+            use_hero_bones: true,
+            mode: MODE_SKINNED_LIT,
+            alpha,
+            cull: cull_to_u8(mat.cull_mode),
+        });
+    }
+
+    state.mesh_audit = mesh_audit;
+    for (gt, mesh3d, mat_h, direct_node, layers, vis, aabb) in actors_static {
+        if !vis.get() {
+            continue;
+        }
+        let Some(mat) = actor_mats.get(&mat_h.0) else {
+            continue;
+        };
+        let (world_from_local, world_affine, world_pos) = if let Some(dn) = direct_node
+            && let Ok(binding) = ag2_bindings.get(dn.root)
+            && binding.direct_active
+            && dn.node_idx < binding.node_globals.len()
+            && let Ok(root_gt) = global_tfs.get(dn.root)
+        {
+            let m = root_gt.to_matrix() * binding.node_globals[dn.node_idx];
+            (m, Affine3A::from_mat4(m), m.w_axis.truncate())
+        } else {
+            (gt.to_matrix(), gt.affine(), gt.translation())
+        };
+        let (alpha, _) = alpha_to_u8(mat.alpha_mode);
+        state.items.push(ExtractMeshItem {
+            mesh_id: mesh3d.0.id(),
+            world_from_local,
+            world_affine,
+            world_pos,
             aabb: aabb.copied(),
             skin_margin: 0.0,
             layers_mask: layers_to_mask(layers),
@@ -594,6 +841,7 @@ fn extract_grid_atlas(
             cull: 0,
         });
     }
+    state.extract_us = t_extract.elapsed().as_micros() as u64;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -601,16 +849,19 @@ struct AtlasClusterKey {
     mask: bool,
     double_sided: bool,
     depth_bias: i32,
+    render_kind: ClusterRenderKind,
 }
 
 #[derive(Resource)]
 struct AtlasClusterPipeline {
     view_layout: BindGroupLayoutDescriptor,
     mat_layout: BindGroupLayoutDescriptor,
+    hdr_format: TextureFormat,
 }
 
 impl FromWorld for AtlasClusterPipeline {
-    fn from_world(_world: &mut World) -> Self {
+    fn from_world(world: &mut World) -> Self {
+        let hdr_format = atlas_hdr_format(world.resource::<RenderDevice>());
         let view_layout = BindGroupLayoutDescriptor::new(
             "atlas_view_layout",
             &BindGroupLayoutEntries::single(
@@ -633,6 +884,7 @@ impl FromWorld for AtlasClusterPipeline {
         Self {
             view_layout,
             mat_layout,
+            hdr_format,
         }
     }
 }
@@ -643,18 +895,21 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
         let mut v_defs = vec!["SCENE_PASS".into(), "CLUSTER_PASS".into()];
         let mut f_defs = vec!["SCENE_PASS".into(), "CLUSTER_PASS".into()];
+        let overlay = key.render_kind.is_overlay();
+        if overlay {
+            f_defs.push("ATLAS_OVERLAY".into());
+        }
         if key.mask {
             f_defs.push("ATLAS_MASK".into());
         }
         let attrs = VertexBufferLayout::from_vertex_formats(
             VertexStepMode::Vertex,
             [
-                bevy::render::render_resource::VertexFormat::Float32x3,
-                bevy::render::render_resource::VertexFormat::Float32x3,
-                bevy::render::render_resource::VertexFormat::Float32x2,
-                bevy::render::render_resource::VertexFormat::Float32x2,
+                bevy::render::render_resource::VertexFormat::Uint32x2,
+                bevy::render::render_resource::VertexFormat::Snorm16x2,
+                bevy::render::render_resource::VertexFormat::Unorm16x2,
                 bevy::render::render_resource::VertexFormat::Unorm8x4,
-                bevy::render::render_resource::VertexFormat::Uint8x4,
+                bevy::render::render_resource::VertexFormat::Uint32,
             ],
         )
         .attributes
@@ -673,7 +928,7 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
                 shader_defs: std::mem::take(&mut v_defs),
                 entry_point: Some("cluster_vertex".into()),
                 buffers: vec![VertexBufferLayout {
-                    array_stride: 48,
+                    array_stride: crate::preview_clusters_format::CLUSTER_VERTEX_BYTES as u64,
                     step_mode: VertexStepMode::Vertex,
                     attributes: attrs,
                 }],
@@ -683,8 +938,8 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
                 shader_defs: f_defs,
                 entry_point: Some("cluster_fragment".into()),
                 targets: vec![Some(ColorTargetState {
-                    format: TextureFormat::Rgba16Float,
-                    blend: None,
+                    format: self.hdr_format,
+                    blend: overlay.then_some(BlendState::ALPHA_BLENDING),
                     write_mask: ColorWrites::ALL,
                 })],
             }),
@@ -698,14 +953,10 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: TextureFormat::Depth32Float,
-                depth_write_enabled: true,
+                depth_write_enabled: key.render_kind.writes_depth(),
                 depth_compare: CompareFunction::GreaterEqual,
                 stencil: default(),
-                bias: bevy::render::render_resource::DepthBiasState {
-                    constant: key.depth_bias,
-                    slope_scale: if key.depth_bias > 0 { 1.5 } else { 0.0 },
-                    clamp: 0.0,
-                },
+                bias: key.render_kind.depth_bias(key.depth_bias),
             }),
             multisample: MultisampleState::default(),
             push_constant_ranges: Vec::new(),
@@ -728,19 +979,22 @@ struct AtlasMeshPipeline {
     view_layout: BindGroupLayoutDescriptor,
     instance_layout: BindGroupLayoutDescriptor,
     res_layout: BindGroupLayoutDescriptor,
+    hdr_format: TextureFormat,
 }
 
 impl FromWorld for AtlasMeshPipeline {
     fn from_world(world: &mut World) -> Self {
-        let view_layout = world
-            .resource::<AtlasClusterPipeline>()
-            .view_layout
-            .clone();
+        let cluster = world.resource::<AtlasClusterPipeline>();
+        let view_layout = cluster.view_layout.clone();
+        let hdr_format = cluster.hdr_format;
         let instance_layout = BindGroupLayoutDescriptor::new(
             "atlas_instance_layout",
-            &BindGroupLayoutEntries::single(
+            &BindGroupLayoutEntries::sequential(
                 ShaderStages::VERTEX_FRAGMENT,
-                storage_buffer_read_only_sized(false, NonZeroU64::new(112)),
+                (
+                    storage_buffer_read_only_sized(false, NonZeroU64::new(112)),
+                    storage_buffer_read_only_sized(false, NonZeroU64::new(4)),
+                ),
             ),
         );
         let res_layout = BindGroupLayoutDescriptor::new(
@@ -760,6 +1014,7 @@ impl FromWorld for AtlasMeshPipeline {
             view_layout,
             instance_layout,
             res_layout,
+            hdr_format,
         }
     }
 }
@@ -861,7 +1116,7 @@ impl SpecializedRenderPipeline for AtlasMeshPipeline {
                 shader_defs,
                 entry_point: Some("mesh_fragment".into()),
                 targets: vec![Some(ColorTargetState {
-                    format: TextureFormat::Rgba16Float,
+                    format: self.hdr_format,
                     blend,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -896,10 +1151,9 @@ struct AtlasSkyPipeline {
 
 impl FromWorld for AtlasSkyPipeline {
     fn from_world(world: &mut World) -> Self {
-        let view_layout = world
-            .resource::<AtlasClusterPipeline>()
-            .view_layout
-            .clone();
+        let cluster = world.resource::<AtlasClusterPipeline>();
+        let view_layout = cluster.view_layout.clone();
+        let hdr_format = cluster.hdr_format;
         let cache = world.resource::<PipelineCache>();
         let pipeline = cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some("atlas_sky_pipeline".into()),
@@ -915,7 +1169,7 @@ impl FromWorld for AtlasSkyPipeline {
                 shader_defs: vec!["SCENE_PASS".into(), "SKY_PASS".into()],
                 entry_point: Some("sky_fragment".into()),
                 targets: vec![Some(ColorTargetState {
-                    format: TextureFormat::Rgba16Float,
+                    format: hdr_format,
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
@@ -944,6 +1198,7 @@ struct AtlasPostPipelines {
     bloom_down: CachedRenderPipelineId,
     bloom_up: CachedRenderPipelineId,
     tonemap_composite: CachedRenderPipelineId,
+    tonemap_direct: CachedRenderPipelineId,
     fxaa: CachedRenderPipelineId,
 }
 
@@ -972,6 +1227,7 @@ impl FromWorld for AtlasPostPipelines {
                 ),
             ),
         );
+        let hdr_format = atlas_hdr_format(world.resource::<RenderDevice>());
         let cache = world.resource::<PipelineCache>();
         let post_desc = |label: &'static str,
                          layout: BindGroupLayoutDescriptor,
@@ -1007,27 +1263,34 @@ impl FromWorld for AtlasPostPipelines {
             single_layout.clone(),
             Vec::new(),
             "bloom_prefilter_fragment",
-            TextureFormat::Rgba16Float,
+            hdr_format,
         ));
         let bloom_down = cache.queue_render_pipeline(post_desc(
             "atlas_bloom_down",
             single_layout.clone(),
             Vec::new(),
             "bloom_down_fragment",
-            TextureFormat::Rgba16Float,
+            hdr_format,
         ));
         let bloom_up = cache.queue_render_pipeline(post_desc(
             "atlas_bloom_up",
             dual_layout.clone(),
             vec!["POST_DUAL".into()],
             "bloom_up_fragment",
-            TextureFormat::Rgba16Float,
+            hdr_format,
         ));
         let tonemap_composite = cache.queue_render_pipeline(post_desc(
             "atlas_tonemap_composite",
             dual_layout.clone(),
             vec!["POST_DUAL".into()],
             "tonemap_composite_fragment",
+            TextureFormat::Rgba8UnormSrgb,
+        ));
+        let tonemap_direct = cache.queue_render_pipeline(post_desc(
+            "atlas_tonemap_direct",
+            single_layout.clone(),
+            Vec::new(),
+            "tonemap_direct_fragment",
             TextureFormat::Rgba8UnormSrgb,
         ));
         let fxaa = cache.queue_render_pipeline(post_desc(
@@ -1044,9 +1307,154 @@ impl FromWorld for AtlasPostPipelines {
             bloom_down,
             bloom_up,
             tonemap_composite,
+            tonemap_direct,
             fxaa,
         }
     }
+}
+
+#[derive(Resource)]
+struct AtlasHizPipelines {
+    pass1_layout: BindGroupLayoutDescriptor,
+    mip0_layout: BindGroupLayoutDescriptor,
+    downsample_layout: BindGroupLayoutDescriptor,
+    pass2_layout: BindGroupLayoutDescriptor,
+    pass1_pipe: CachedComputePipelineId,
+    mip0_pipe: CachedComputePipelineId,
+    downsample_pipe: CachedComputePipelineId,
+    pass2_pipe: CachedComputePipelineId,
+}
+
+impl FromWorld for AtlasHizPipelines {
+    fn from_world(world: &mut World) -> Self {
+        let params_sz = NonZeroU64::new(HIZ_PARAMS_BYTES as u64);
+        let cand_sz = NonZeroU64::new(48);
+        let u32_sz = NonZeroU64::new(4);
+        let ind_sz = NonZeroU64::new(20);
+        let pass1_layout = BindGroupLayoutDescriptor::new(
+            "atlas_hiz_pass1_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    uniform_buffer_sized(false, params_sz),
+                    storage_buffer_read_only_sized(false, cand_sz),
+                    storage_buffer_read_only_sized(false, u32_sz),
+                    storage_buffer_read_only_sized(false, u32_sz),
+                    storage_buffer_sized(false, u32_sz),
+                    storage_buffer_sized(false, ind_sz),
+                ),
+            ),
+        );
+        let mip0_layout = BindGroupLayoutDescriptor::new(
+            "atlas_hiz_mip0_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    uniform_buffer_sized(false, params_sz),
+                    texture_depth_2d(),
+                    texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        );
+        let downsample_layout = BindGroupLayoutDescriptor::new(
+            "atlas_hiz_downsample_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        );
+        let pass2_layout = BindGroupLayoutDescriptor::new(
+            "atlas_hiz_pass2_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    uniform_buffer_sized(false, params_sz),
+                    storage_buffer_read_only_sized(false, cand_sz),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    storage_buffer_sized(false, u32_sz),
+                    storage_buffer_read_only_sized(false, u32_sz),
+                    storage_buffer_sized(false, u32_sz),
+                    storage_buffer_sized(false, ind_sz),
+                ),
+            ),
+        );
+
+        let cache = world.resource::<PipelineCache>();
+        let mk_compute = |label: &'static str,
+                          layout: &BindGroupLayoutDescriptor,
+                          def: &'static str,
+                          entry: &'static str| {
+            cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some(label.into()),
+                layout: vec![layout.clone()],
+                push_constant_ranges: Vec::new(),
+                shader: GRID_HIZ_SHADER.clone(),
+                shader_defs: vec![def.into()],
+                entry_point: Some(entry.into()),
+                zero_initialize_workgroup_memory: false,
+            })
+        };
+        let pass1_pipe = mk_compute(
+            "atlas_hiz_cull_pass1",
+            &pass1_layout,
+            "HIZ_PASS1",
+            "hiz_cull_pass1",
+        );
+        let mip0_pipe = mk_compute(
+            "atlas_hiz_build_mip0",
+            &mip0_layout,
+            "HIZ_MIP0",
+            "hiz_build_mip0",
+        );
+        let downsample_pipe = mk_compute(
+            "atlas_hiz_downsample",
+            &downsample_layout,
+            "HIZ_DOWNSAMPLE",
+            "hiz_downsample",
+        );
+        let pass2_pipe = mk_compute(
+            "atlas_hiz_cull_pass2",
+            &pass2_layout,
+            "HIZ_PASS2",
+            "hiz_cull_pass2",
+        );
+
+        Self {
+            pass1_layout,
+            mip0_layout,
+            downsample_layout,
+            pass2_layout,
+            pass1_pipe,
+            mip0_pipe,
+            downsample_pipe,
+            pass2_pipe,
+        }
+    }
+}
+
+struct HizTargets {
+    _hiz_tex: Texture,
+    full_view: TextureView,
+    mip_views: Vec<TextureView>,
+    mip0_bg: BindGroup,
+    downsample_bgs: Vec<BindGroup>,
+    params_buf: Buffer,
+    vis_buf: Buffer,
+    vis_cluster_count: usize,
+    batch_bases_buf: Buffer,
+    counts_p1_buf: Buffer,
+    counts_p2_buf: Buffer,
+    batch_cap: usize,
+    cand_buf: Option<Buffer>,
+    cand_cap: usize,
+    ind_pass1_buf: Option<Buffer>,
+    ind_pass2_buf: Option<Buffer>,
+    ind_cap: usize,
+    pass1_bg: Option<BindGroup>,
+    pass2_bg: Option<BindGroup>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1085,10 +1493,52 @@ fn cmp_transparent_cmd(a: &AtlasDrawCmd, b: &AtlasDrawCmd) -> std::cmp::Ordering
         .then_with(|| a.instance_idx.cmp(&b.instance_idx))
 }
 
+#[derive(Clone, Copy)]
+struct AtlasDrawRun {
+    pipeline: CachedRenderPipelineId,
+    bg_idx: usize,
+    mesh_id: AssetId<Mesh>,
+    first_draw: u32,
+    draw_count: u32,
+}
+
+fn build_draw_runs(cmds: &[AtlasDrawCmd], draw_indices: &mut Vec<u32>, out: &mut Vec<AtlasDrawRun>) {
+    out.clear();
+    let mut i = 0;
+    while i < cmds.len() {
+        let first_cmd = &cmds[i];
+        let first_draw = draw_indices.len() as u32;
+        draw_indices.push(first_cmd.instance_idx);
+        let mut count = 1u32;
+        i += 1;
+        while i < cmds.len() {
+            let next = &cmds[i];
+            if next.pipeline == first_cmd.pipeline
+                && next.bg_idx == first_cmd.bg_idx
+                && next.mesh_id == first_cmd.mesh_id
+            {
+                draw_indices.push(next.instance_idx);
+                count += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        out.push(AtlasDrawRun {
+            pipeline: first_cmd.pipeline,
+            bg_idx: first_cmd.bg_idx,
+            mesh_id: first_cmd.mesh_id,
+            first_draw,
+            draw_count: count,
+        });
+    }
+}
+
 #[derive(Clone)]
 struct AtlasClusterBatch {
     pipeline: CachedRenderPipelineId,
     mat_idx: usize,
+    batch_id: u32,
     indirect_offset: u64,
     draw_count: u32,
 }
@@ -1096,21 +1546,22 @@ struct AtlasClusterBatch {
 struct PostTarget {
     _tex: Texture,
     view: TextureView,
+    width: u32,
+    height: u32,
 }
 
 struct PostTargets {
     hdr: PostTarget,
-    ldr: PostTarget,
-    bloom_down: [PostTarget; 3],
-    bloom_up: [PostTarget; 2],
-    _sampler: Sampler,
+    ldr: Option<PostTarget>,
+    bloom_down: [PostTarget; 2], // 1/4 and 1/8 atlas resolution
+    bloom_up: PostTarget,        // 1/4 atlas resolution
+    sampler: Sampler,
     prefilter_bg: BindGroup,
     down1_bg: BindGroup,
-    down2_bg: BindGroup,
-    up1_bg: BindGroup,
     up0_bg: BindGroup,
     composite_bg: BindGroup,
-    fxaa_bg: BindGroup,
+    fxaa_bg: Option<BindGroup>,
+    _fxaa_param_buf: Option<Buffer>,
     _param_bufs: Vec<Buffer>,
 }
 
@@ -1141,7 +1592,12 @@ fn create_target_tex(
         view_formats: &[],
     });
     let view = tex.create_view(&TextureViewDescriptor::default());
-    PostTarget { _tex: tex, view }
+    PostTarget {
+        _tex: tex,
+        view,
+        width,
+        height,
+    }
 }
 
 fn make_param_buf(render_device: &RenderDevice, label: &'static str, params: [f32; 4]) -> Buffer {
@@ -1156,13 +1612,74 @@ fn make_param_buf(render_device: &RenderDevice, label: &'static str, params: [f3
     })
 }
 
+#[derive(Clone)]
+struct CachedSlotPvs {
+    valid: bool,
+    cell: [i32; 3],
+    forward: Vec3,
+    has_pvs: bool,
+    words: [u32; 128],
+}
+
+impl Default for CachedSlotPvs {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            cell: [i32::MIN; 3],
+            forward: Vec3::ZERO,
+            has_pvs: false,
+            words: [0u32; 128],
+        }
+    }
+}
+
+/// Empty slots do not change between frames. Keep the last clear until the atlas or its output
+/// configuration changes. Render nodes only have shared access to GPU state.
+#[derive(Default)]
+struct EmptyAtlasOutput(AtomicBool);
+
+impl EmptyAtlasOutput {
+    fn invalidate(&mut self) {
+        *self.0.get_mut() = false;
+    }
+
+    fn should_draw(&mut self, active_mask: u16, output_changed: bool) -> bool {
+        if active_mask != 0 || output_changed {
+            self.invalidate();
+        }
+        !*self.0.get_mut()
+    }
+
+    fn mark_encoded(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Resource, Default)]
 struct GridAtlasGpu {
     ready_to_draw: bool,
+    pending_mask: AtomicU16,
+    empty_output: EmptyAtlasOutput,
+    full_redraw: bool,
+    use_bloom: bool,
+    use_fxaa: bool,
+    prev_active_mask: u16,
+    effective_mask: u16,
+    projectiles: AtlasProjectiles,
     atlas_image_id: AssetId<Image>,
+    tile_size: UVec2,
     depth_view: Option<TextureView>,
     _depth_tex: Option<Texture>,
     post: Option<PostTargets>,
+    hiz: Option<HizTargets>,
+    hiz_candidate_count: u32,
+    hiz_active: bool,
+    prev_slot_pos: [Vec3; SLOT_COUNT],
+    prev_slot_valid: [bool; SLOT_COUNT],
+    cluster_candidates: Vec<ClusterCandidateGpu>,
+    batch_bases_u32: Vec<u32>,
+    zero_counts_bytes: Vec<u8>,
+    hiz_params_bytes: Vec<u8>,
     view_stride: u32,
     view_buf: Option<Buffer>,
     view_bg: Option<BindGroup>,
@@ -1172,110 +1689,248 @@ struct GridAtlasGpu {
     hero_bones_buf: Option<Buffer>,
     hero_bones_cap: usize,
     instance_buf: Option<Buffer>,
+    draw_indices_buf: Option<Buffer>,
     instance_bg: Option<BindGroup>,
     instance_cap: usize,
+    draw_indices_cap: usize,
     cluster_indirect_buf: Option<Buffer>,
     cluster_indirect_cap: usize,
     cluster_cpu_args: Vec<[u32; 5]>,
     cluster_bgs: Vec<BindGroup>,
+    cluster_pipelines_by_mat: Vec<CachedRenderPipelineId>,
     mesh_bg_cache: HashMap<MeshBgKey, usize>,
     mesh_bgs: Vec<BindGroup>,
+    mesh_pipe_cache: HashMap<(AssetId<Mesh>, u8, u8, u8), CachedRenderPipelineId>,
+    slot_pvs: [CachedSlotPvs; SLOT_COUNT],
     slot_active: [bool; SLOT_COUNT],
     slot_clusters: [Vec<AtlasClusterBatch>; SLOT_COUNT],
+    slot_overlay_clusters: [Vec<AtlasClusterBatch>; SLOT_COUNT],
     slot_opaque: [Vec<AtlasDrawCmd>; SLOT_COUNT],
     slot_transparent: [Vec<AtlasDrawCmd>; SLOT_COUNT],
+    slot_opaque_runs: [Vec<AtlasDrawRun>; SLOT_COUNT],
+    slot_transparent_runs: [Vec<AtlasDrawRun>; SLOT_COUNT],
+    draw_indices_u32: Vec<u32>,
+    view_bytes: Vec<u8>,
+    inst_bytes: Vec<u8>,
+    prof_frames: u32,
+    prof_extract_us: u64,
+    prof_cull_us: u64,
+    prof_mesh_us: u64,
+    prof_upload_us: u64,
+    prof_node_us: Arc<std::sync::atomic::AtomicU64>,
 }
 
-fn mat4_to_bytes(m: &Mat4, out: &mut Vec<u8>) {
-    for f in m.to_cols_array() {
-        out.extend_from_slice(&f.to_le_bytes());
+impl GridAtlasGpu {
+    fn mark_encoded(&self) {
+        self.pending_mask.store(0, Ordering::Relaxed);
+        if self.effective_mask == 0 {
+            self.empty_output.mark_encoded();
+        }
+    }
+
+    fn schedule_slots(
+        &mut self,
+        state: &mut GridAtlasExtract,
+        active_mask: u16,
+        target_changed: bool,
+    ) -> u16 {
+        let pending = *self.pending_mask.get_mut();
+        self.full_redraw = active_mask == 0
+            || target_changed
+            || pending == ALL_SLOTS_MASK
+            || active_mask != self.prev_active_mask
+            || state.dirty_mask == ALL_SLOTS_MASK;
+        self.prev_active_mask = active_mask;
+        let mut dirty = if self.full_redraw {
+            active_mask
+        } else {
+            active_mask & (state.dirty_mask | pending)
+        };
+
+        // A short lifetime can fall entirely between two updates of a tile.
+        // Merge in entity order (the same invariant as projectile interpolation).
+        // On rewind, retire the old view even if the same identity is live again.
+        let current = &mut state.projectiles;
+        if !self.full_redraw {
+            let rewind = current.clock < self.projectiles.clock;
+            let mut old = self.projectiles.samples.iter().peekable();
+            for sample in &mut current.samples {
+                while let Some(prev) = old.next_if(|p| p.entity_index < sample.entity_index) {
+                    dirty |= prev.eligible;
+                }
+                if let Some(prev) = old.next_if(|p| p.entity_index == sample.entity_index) {
+                    if !rewind && prev.key == sample.key {
+                        sample.eligible = prev.eligible;
+                        continue;
+                    }
+                    dirty |= prev.eligible;
+                }
+                sample.eligible =
+                    sample.visible_slots(active_mask, &state.slots, state.preview_distance);
+                dirty |= sample.eligible;
+            }
+            for retired in old {
+                dirty |= retired.eligible;
+            }
+        }
+
+        // Motion never schedules extra tiles. Remember tiles that refreshed
+        // mid-flight too, so retirement cleans them even without a current pose.
+        // These are eligible slots, not proof that a GPU draw was submitted.
+        for sample in &mut current.samples {
+            sample.eligible |= sample.visible_slots(
+                dirty & !sample.eligible,
+                &state.slots,
+                state.preview_distance,
+            );
+        }
+        std::mem::swap(&mut self.projectiles, current);
+        self.effective_mask = dirty & active_mask;
+        // A full pass must also clear departed tiles, even if the next Low phase skips them.
+        *self.pending_mask.get_mut() = if self.full_redraw {
+            ALL_SLOTS_MASK
+        } else {
+            self.effective_mask
+        };
+        self.effective_mask
     }
 }
 
+#[inline]
+fn align_up_256(size: usize) -> usize {
+    (size + 255) & !255
+}
+
+fn initial_hiz_visibility(word_count: usize) -> Vec<u32> {
+    let word_size = std::mem::size_of::<u32>();
+    let mut words = vec![1; align_up_256(word_count * word_size) / word_size];
+    words[word_count..].fill(0);
+    words
+}
+
+type AtlasPreparePipelines<'w> = (
+    Option<Res<'w, AtlasClusterPipeline>>,
+    Option<Res<'w, AtlasMeshPipeline>>,
+    Option<Res<'w, AtlasPostPipelines>>,
+    Option<Res<'w, AtlasHizPipelines>>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_grid_atlas(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
-    cluster_pipeline: Option<Res<AtlasClusterPipeline>>,
-    mesh_pipeline: Option<Res<AtlasMeshPipeline>>,
-    post_pipelines: Option<Res<AtlasPostPipelines>>,
+    (cluster_pipeline, mesh_pipeline, post_pipelines, hiz_pipelines): AtlasPreparePipelines,
     mut cluster_pipelines: ResMut<SpecializedRenderPipelines<AtlasClusterPipeline>>,
     mut mesh_pipelines: ResMut<SpecializedRenderPipelines<AtlasMeshPipeline>>,
     render_meshes: Res<RenderAssets<RenderMesh>>,
+    mesh_allocator: Res<MeshAllocator>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     gpu_buffers: Res<RenderAssets<GpuShaderStorageBuffer>>,
     cluster_state: Res<ClusterExtractState>,
     cluster_gpu: Res<ClusterGpuState>,
-    state: Res<GridAtlasExtract>,
+    mut state: ResMut<GridAtlasExtract>,
     stats: Res<GridAtlasStats>,
     mut gpu: ResMut<GridAtlasGpu>,
 ) {
+    let gpu = &mut *gpu;
     gpu.ready_to_draw = false;
-    for s in 0..SLOT_COUNT {
-        gpu.slot_active[s] = false;
-        gpu.slot_clusters[s].clear();
-        gpu.slot_opaque[s].clear();
-        gpu.slot_transparent[s].clear();
-    }
-    gpu.cluster_cpu_args.clear();
-
+    gpu.hiz_active = false;
+    gpu.hiz_candidate_count = 0;
     if !state.active {
+        *gpu.pending_mask.get_mut() = ALL_SLOTS_MASK;
+        gpu.empty_output.invalidate();
+        gpu.prev_slot_valid.fill(false);
         stats.0.store(0, Ordering::Relaxed);
         return;
     }
+
+    let tile_size = if state.tile_size.min_element() > 0 {
+        state.tile_size
+    } else {
+        UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H)
+    };
+    let active_mask = state.active_mask();
+    let use_bloom = state.use_bloom;
+    // Skip separate full-atlas FXAA pass unless Full preset displays tiles near/above native atlas size.
+    let use_fxaa = state.fxaa_allowed && state.tile_pixel_width > (ATLAS_TILE_W as f32 * 0.90);
+    let target_changed = gpu.atlas_image_id != state.atlas_image_id || gpu.tile_size != tile_size;
+    let output_changed = target_changed || gpu.use_bloom != use_bloom || gpu.use_fxaa != use_fxaa;
+    if !gpu.empty_output.should_draw(active_mask, output_changed) {
+        return;
+    }
+    // Keep scheduled work pending across early returns in both prepare and the render node.
+    let effective_mask = gpu.schedule_slots(&mut state, active_mask, target_changed);
+    let state = &*state;
+
+    for s in 0..SLOT_COUNT {
+        gpu.slot_active[s] = state.slots[s].active;
+        gpu.slot_clusters[s].clear();
+        gpu.slot_overlay_clusters[s].clear();
+        gpu.slot_opaque[s].clear();
+        gpu.slot_transparent[s].clear();
+        gpu.slot_opaque_runs[s].clear();
+        gpu.slot_transparent_runs[s].clear();
+    }
+    gpu.cluster_cpu_args.clear();
+    gpu.cluster_candidates.clear();
+    gpu.draw_indices_u32.clear();
+
     let (Some(c_pipe), Some(m_pipe), Some(p_pipe)) =
         (cluster_pipeline, mesh_pipeline, post_pipelines)
     else {
         return;
     };
     gpu.atlas_image_id = state.atlas_image_id;
+    let hdr_format = c_pipe.hdr_format;
+    gpu.use_bloom = use_bloom;
+    gpu.use_fxaa = use_fxaa;
+    let atlas_w = tile_size.x * ATLAS_COLS;
+    let atlas_h = tile_size.y * ATLAS_ROWS;
+    let mut depth_recreated = false;
+    if gpu.tile_size != tile_size {
+        gpu.tile_size = tile_size;
+        gpu.depth_view = None;
+        gpu._depth_tex = None;
+        gpu.post = None;
+        depth_recreated = true;
+    }
 
-    // 1. Ensure depth texture + HDR/bloom/LDR post targets.
+    // 1. Ensure depth texture (with TEXTURE_BINDING for Hi-Z pyramid) + HDR/bloom/(lazy LDR) post targets.
     if gpu.depth_view.is_none() {
         let depth = create_target_tex(
             &render_device,
             "grid_atlas_depth",
-            ATLAS_WIDTH,
-            ATLAS_HEIGHT,
+            atlas_w,
+            atlas_h,
             TextureFormat::Depth32Float,
-            false,
+            true,
         );
         gpu.depth_view = Some(depth.view);
         gpu._depth_tex = Some(depth._tex);
+        depth_recreated = true;
     }
 
     if gpu.post.is_none() {
         let hdr = create_target_tex(
             &render_device,
             "grid_atlas_hdr",
-            ATLAS_WIDTH,
-            ATLAS_HEIGHT,
-            TextureFormat::Rgba16Float,
+            atlas_w,
+            atlas_h,
+            hdr_format,
             true,
         );
-        let ldr = create_target_tex(
-            &render_device,
-            "grid_atlas_ldr",
-            ATLAS_WIDTH,
-            ATLAS_HEIGHT,
-            TextureFormat::Rgba8UnormSrgb,
-            true,
-        );
-        let w2 = (ATLAS_WIDTH / 2).max(1);
-        let h2 = (ATLAS_HEIGHT / 2).max(1);
-        let w4 = (ATLAS_WIDTH / 4).max(1);
-        let h4 = (ATLAS_HEIGHT / 4).max(1);
-        let w8 = (ATLAS_WIDTH / 8).max(1);
-        let h8 = (ATLAS_HEIGHT / 8).max(1);
+        // Start bloom at 1/4 resolution -> 1/8 -> 1/4: 3 passes instead of 5
+        // and 4x fewer pixels, keeping tile borders aligned to exact integer multiples.
+        let w4 = (atlas_w / 4).max(1);
+        let h4 = (atlas_h / 4).max(1);
+        let w8 = (atlas_w / 8).max(1);
+        let h8 = (atlas_h / 8).max(1);
         let bloom_down = [
-            create_target_tex(&render_device, "atlas_bloom_d0", w2, h2, TextureFormat::Rgba16Float, true),
-            create_target_tex(&render_device, "atlas_bloom_d1", w4, h4, TextureFormat::Rgba16Float, true),
-            create_target_tex(&render_device, "atlas_bloom_d2", w8, h8, TextureFormat::Rgba16Float, true),
+            create_target_tex(&render_device, "atlas_bloom_d0", w4, h4, hdr_format, true),
+            create_target_tex(&render_device, "atlas_bloom_d1", w8, h8, hdr_format, true),
         ];
-        let bloom_up = [
-            create_target_tex(&render_device, "atlas_bloom_u0", w2, h2, TextureFormat::Rgba16Float, true),
-            create_target_tex(&render_device, "atlas_bloom_u1", w4, h4, TextureFormat::Rgba16Float, true),
-        ];
+        let bloom_up = create_target_tex(&render_device, "atlas_bloom_u0", w4, h4, hdr_format, true);
         let sampler = render_device.create_sampler(&SamplerDescriptor {
             label: Some("atlas_post_linear_clamp"),
             address_mode_u: AddressMode::ClampToEdge,
@@ -1290,37 +1945,22 @@ fn prepare_grid_atlas(
         let b_pre = make_param_buf(
             &render_device,
             "atlas_post_pre_params",
-            [1.0 / ATLAS_WIDTH as f32, 1.0 / ATLAS_HEIGHT as f32, 0.0, 0.0],
+            [1.5 / atlas_w as f32, 1.5 / atlas_h as f32, 0.0, 0.0],
         );
         let b_d1 = make_param_buf(
             &render_device,
             "atlas_post_d1_params",
-            [1.0 / w2 as f32, 1.0 / h2 as f32, 0.0, 0.0],
-        );
-        let b_d2 = make_param_buf(
-            &render_device,
-            "atlas_post_d2_params",
             [1.0 / w4 as f32, 1.0 / h4 as f32, 0.0, 0.0],
-        );
-        let b_u1 = make_param_buf(
-            &render_device,
-            "atlas_post_u1_params",
-            [1.0 / w8 as f32, 1.0 / h8 as f32, 0.85, 0.0],
         );
         let b_u0 = make_param_buf(
             &render_device,
             "atlas_post_u0_params",
-            [1.0 / w4 as f32, 1.0 / h4 as f32, 0.85, 0.0],
+            [1.0 / w8 as f32, 1.0 / h8 as f32, 0.85, 0.0],
         );
         let b_comp = make_param_buf(
             &render_device,
             "atlas_post_comp_params",
-            [1.0 / w2 as f32, 1.0 / h2 as f32, 0.10, 0.0],
-        );
-        let b_fxaa = make_param_buf(
-            &render_device,
-            "atlas_post_fxaa_params",
-            [1.0 / ATLAS_WIDTH as f32, 1.0 / ATLAS_HEIGHT as f32, 0.0, 0.0],
+            [1.0 / w4 as f32, 1.0 / h4 as f32, 0.10, 0.0],
         );
 
         let prefilter_bg = render_device.create_bind_group(
@@ -1333,26 +1973,11 @@ fn prepare_grid_atlas(
             &single_layout,
             &BindGroupEntries::sequential((&bloom_down[0].view, &sampler, b_d1.as_entire_binding())),
         );
-        let down2_bg = render_device.create_bind_group(
-            "atlas_post_d2_bg",
-            &single_layout,
-            &BindGroupEntries::sequential((&bloom_down[1].view, &sampler, b_d2.as_entire_binding())),
-        );
-        let up1_bg = render_device.create_bind_group(
-            "atlas_post_u1_bg",
-            &dual_layout,
-            &BindGroupEntries::sequential((
-                &bloom_down[2].view,
-                &bloom_down[1].view,
-                &sampler,
-                b_u1.as_entire_binding(),
-            )),
-        );
         let up0_bg = render_device.create_bind_group(
             "atlas_post_u0_bg",
             &dual_layout,
             &BindGroupEntries::sequential((
-                &bloom_up[1].view,
+                &bloom_down[1].view,
                 &bloom_down[0].view,
                 &sampler,
                 b_u0.as_entire_binding(),
@@ -1363,31 +1988,55 @@ fn prepare_grid_atlas(
             &dual_layout,
             &BindGroupEntries::sequential((
                 &hdr.view,
-                &bloom_up[0].view,
+                &bloom_up.view,
                 &sampler,
                 b_comp.as_entire_binding(),
             )),
         );
+        gpu.post = Some(PostTargets {
+            hdr,
+            ldr: None,
+            bloom_down,
+            bloom_up,
+            sampler,
+            prefilter_bg,
+            down1_bg,
+            up0_bg,
+            composite_bg,
+            fxaa_bg: None,
+            _fxaa_param_buf: None,
+            _param_bufs: vec![b_pre, b_d1, b_u0, b_comp],
+        });
+    }
+
+    // Lazily allocate the LDR FXAA intermediate texture only when FXAA is actually enabled
+    // (saves ~12.3 MB VRAM on 1080p/900p/720p displays where bilinear UI downscale supersedes FXAA).
+    if gpu.use_fxaa
+        && let Some(post) = gpu.post.as_mut()
+        && post.ldr.is_none()
+    {
+        let ldr = create_target_tex(
+            &render_device,
+            "grid_atlas_ldr",
+            atlas_w,
+            atlas_h,
+            TextureFormat::Rgba8UnormSrgb,
+            true,
+        );
+        let b_fxaa = make_param_buf(
+            &render_device,
+            "atlas_post_fxaa_params",
+            [1.0 / atlas_w as f32, 1.0 / atlas_h as f32, 0.0, 0.0],
+        );
+        let single_layout = pipeline_cache.get_bind_group_layout(&p_pipe.single_layout);
         let fxaa_bg = render_device.create_bind_group(
             "atlas_post_fxaa_bg",
             &single_layout,
-            &BindGroupEntries::sequential((&ldr.view, &sampler, b_fxaa.as_entire_binding())),
+            &BindGroupEntries::sequential((&ldr.view, &post.sampler, b_fxaa.as_entire_binding())),
         );
-        gpu.post = Some(PostTargets {
-            hdr,
-            ldr,
-            bloom_down,
-            bloom_up,
-            _sampler: sampler,
-            prefilter_bg,
-            down1_bg,
-            down2_bg,
-            up1_bg,
-            up0_bg,
-            composite_bg,
-            fxaa_bg,
-            _param_bufs: vec![b_pre, b_d1, b_d2, b_u1, b_u0, b_comp, b_fxaa],
-        });
+        post.ldr = Some(ldr);
+        post.fxaa_bg = Some(fxaa_bg);
+        post._fxaa_param_buf = Some(b_fxaa);
     }
 
     // 2. Ensure 1x1 white fallback texture + sampler.
@@ -1424,7 +2073,10 @@ fn prepare_grid_atlas(
 
     // 3. Ensure view dynamic uniform buffer + bind group.
     if gpu.view_stride == 0 {
-        let align = render_device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let align = render_device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(256);
         gpu.view_stride = align;
         let buf = render_device.create_buffer(&BufferDescriptor {
             label: Some("grid_atlas_views"),
@@ -1436,57 +2088,52 @@ fn prepare_grid_atlas(
         gpu.view_bg = Some(render_device.create_bind_group(
             "grid_atlas_view_bg",
             &layout,
-                &BindGroupEntries::single(bevy::render::render_resource::BindingResource::Buffer(
-                    bevy::render::render_resource::BufferBinding {
-                        buffer: &buf,
-                        offset: 0,
-                        size: NonZeroU64::new(176),
-                    },
-                )),
+            &BindGroupEntries::single(bevy::render::render_resource::BindingResource::Buffer(
+                bevy::render::render_resource::BufferBinding {
+                    buffer: &buf,
+                    offset: 0,
+                    size: NonZeroU64::new(176),
+                },
+            )),
         ));
         gpu.view_buf = Some(buf);
     }
 
-    // Write all 12 view uniforms cleanly.
+    // Write view uniforms for active slots using a reused scratch buffer.
     if let Some(view_buf) = gpu.view_buf.clone() {
         let stride = gpu.view_stride as usize;
-        let mut bytes = vec![0u8; stride * SLOT_COUNT];
+        let total = stride * SLOT_COUNT;
+        gpu.view_bytes.clear();
+        gpu.view_bytes.resize(total, 0);
         for (s, slot) in state.slots.iter().enumerate() {
-            gpu.slot_active[s] = slot.active;
-            if !slot.active {
+            if (effective_mask & (1u16 << s)) == 0 {
                 continue;
             }
             let base = s * stride;
             let mut off = base;
-            for f in slot.clip_from_world.to_cols_array() {
-                bytes[off..off + 4].copy_from_slice(&f.to_le_bytes());
-                off += 4;
-            }
-            for f in slot.world_from_view.to_cols_array() {
-                bytes[off..off + 4].copy_from_slice(&f.to_le_bytes());
-                off += 4;
-            }
-            for f in [slot.pos.x, slot.pos.y, slot.pos.z, 1.0] {
-                bytes[off..off + 4].copy_from_slice(&f.to_le_bytes());
-                off += 4;
-            }
-            for f in state.fog_range.to_array() {
-                bytes[off..off + 4].copy_from_slice(&f.to_le_bytes());
-                off += 4;
-            }
-            for f in slot.sky_params.to_array() {
-                bytes[off..off + 4].copy_from_slice(&f.to_le_bytes());
-                off += 4;
-            }
+            let write_f32s = |dst: &mut [u8], off: &mut usize, vals: &[f32]| {
+                let raw: &[u8] = cast_slice(vals);
+                dst[*off..*off + raw.len()].copy_from_slice(raw);
+                *off += raw.len();
+            };
+            write_f32s(&mut gpu.view_bytes, &mut off, &slot.clip_from_world.to_cols_array());
+            write_f32s(&mut gpu.view_bytes, &mut off, &slot.world_from_view.to_cols_array());
+            write_f32s(
+                &mut gpu.view_bytes,
+                &mut off,
+                &[slot.pos.x, slot.pos.y, slot.pos.z, 1.0],
+            );
+            write_f32s(&mut gpu.view_bytes, &mut off, &state.fog_range.to_array());
+            write_f32s(&mut gpu.view_bytes, &mut off, &slot.sky_params.to_array());
         }
-        render_queue.write_buffer(&view_buf, 0, &bytes);
+        render_queue.write_buffer(&view_buf, 0, &gpu.view_bytes);
     }
 
     // 4. Upload hero skinning bone buffer.
     let needed_bone_bytes = (state.hero_bones.len() * 64).max(64);
     let mut bones_reallocated = false;
     if needed_bone_bytes > gpu.hero_bones_cap {
-        let cap = (needed_bone_bytes * 3 / 2).max(64 * 1024);
+        let cap = align_up_256((needed_bone_bytes * 3 / 2).max(64 * 1024));
         gpu.hero_bones_buf = Some(render_device.create_buffer(&BufferDescriptor {
             label: Some("grid_atlas_hero_bones"),
             size: cap as u64,
@@ -1497,18 +2144,14 @@ fn prepare_grid_atlas(
         bones_reallocated = true;
     }
     if let Some(buf) = &gpu.hero_bones_buf {
-        let mut bone_bytes = Vec::with_capacity(needed_bone_bytes);
-        for m in &state.hero_bones {
-            mat4_to_bytes(m, &mut bone_bytes);
-        }
-        render_queue.write_buffer(buf, 0, &bone_bytes);
+        render_queue.write_buffer(buf, 0, cast_slice(&state.hero_bones));
     }
     if bones_reallocated {
         gpu.mesh_bg_cache.clear();
         gpu.mesh_bgs.clear();
     }
 
-    // 5. Build Cluster material bindgroups & cull clusters per active slot.
+    // 5. Build Cluster material bindgroups & cull clusters per active dirty slot in parallel.
     let Some(cull) = &cluster_state.cull else {
         return;
     };
@@ -1516,10 +2159,13 @@ fn prepare_grid_atlas(
         return;
     }
     if gpu.cluster_bgs.len() != cull.materials.len() {
-        let Some(lightmap) = gpu_images.get(cull.lightmap_id) else {
+        let (Some(lm_view), Some(lm_sampler)) =
+            (&cluster_gpu.lightmap_view, &cluster_gpu.lightmap_sampler)
+        else {
             return;
         };
         let mut built = Vec::with_capacity(cull.materials.len());
+        let mut pids = Vec::with_capacity(cull.materials.len());
         let layout = pipeline_cache.get_bind_group_layout(&c_pipe.mat_layout);
         for mat in &cull.materials {
             let Some(albedo) = gpu_images.get(mat.page_id) else {
@@ -1531,82 +2177,449 @@ fn prepare_grid_atlas(
                 &BindGroupEntries::sequential((
                     &albedo.texture_view,
                     &albedo.sampler,
-                    &lightmap.texture_view,
-                    &lightmap.sampler,
+                    lm_view,
+                    lm_sampler,
                 )),
             ));
-        }
-        gpu.cluster_bgs = built;
-    }
-
-    let max_dist_sq = (state.preview_distance + 1.5).powi(2);
-    let mut pvs_words = [0u32; 128];
-    let mut total_drawn = 0usize;
-
-    for (s, slot) in state.slots.iter().enumerate() {
-        if !slot.active {
-            continue;
-        }
-        let has_pvs = compute_pvs_words(cull, slot.pos, slot.forward, &mut pvs_words);
-        for (mat_idx, mat) in cull.materials.iter().enumerate() {
-            let (offset, count) = cull_material_clusters(
-                cull,
-                slot.pos,
-                &slot.frustum,
-                max_dist_sq,
-                crate::preview_clusters::LOD1_DIST_SQ,
-                has_pvs,
-                &pvs_words,
-                mat_idx,
-                &mut gpu.cluster_cpu_args,
-            );
-            if count == 0 {
-                continue;
-            }
-            let pid = cluster_pipelines.specialize(
+            pids.push(cluster_pipelines.specialize(
                 &pipeline_cache,
                 &c_pipe,
                 AtlasClusterKey {
                     mask: mat.mask,
                     double_sided: mat.double_sided,
                     depth_bias: mat.depth_bias,
+                    render_kind: mat.render_kind,
                 },
-            );
-            gpu.slot_clusters[s].push(AtlasClusterBatch {
-                pipeline: pid,
-                mat_idx,
-                indirect_offset: offset,
-                draw_count: count,
-            });
-            total_drawn += count as usize;
+            ));
+        }
+        gpu.cluster_bgs = built;
+        gpu.cluster_pipelines_by_mat = pids;
+    }
+
+    let max_dist_sq = (state.preview_distance + 1.5).powi(2);
+    let mut total_drawn = 0usize;
+
+    // Update cached PVS words only when a camera moves to a new 0.5m cell or turns >16 deg.
+    for (s, slot) in state.slots.iter().enumerate() {
+        if (effective_mask & (1u16 << s)) == 0 {
+            continue;
+        }
+        let cell = [
+            (slot.pos.x * 2.0).floor() as i32,
+            (slot.pos.y * 2.0).floor() as i32,
+            (slot.pos.z * 2.0).floor() as i32,
+        ];
+        let cache = &mut gpu.slot_pvs[s];
+        if !cache.valid || cache.cell != cell || cache.forward.dot(slot.forward) < 0.96 {
+            cache.has_pvs = compute_pvs_words(cull, slot.pos, slot.forward, &mut cache.words);
+            cache.cell = cell;
+            cache.forward = slot.forward;
+            cache.valid = true;
         }
     }
 
-    if !gpu.cluster_cpu_args.is_empty() && cluster_gpu.supports_multi_draw {
-        let needed = gpu.cluster_cpu_args.len() * 20;
-        if needed > gpu.cluster_indirect_cap {
-            let cap = (needed * 3 / 2).max(64 * 1024);
-            gpu.cluster_indirect_buf = Some(render_device.create_buffer(&BufferDescriptor {
-                label: Some("atlas_cluster_indirect"),
-                size: cap as u64,
-                usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+    // Cull map clusters across dirty active slots in parallel.
+    let t_cull = std::time::Instant::now();
+    let mat_pids = &gpu.cluster_pipelines_by_mat;
+    let slot_pvs = &gpu.slot_pvs;
+    let hiz_ready = cluster_gpu.supports_multi_draw
+        && hiz_pipelines.as_ref().is_some_and(|hp| {
+            pipeline_cache.get_compute_pipeline(hp.pass1_pipe).is_some()
+                && pipeline_cache.get_compute_pipeline(hp.mip0_pipe).is_some()
+                && pipeline_cache.get_compute_pipeline(hp.downsample_pipe).is_some()
+                && pipeline_cache.get_compute_pipeline(hp.pass2_pipe).is_some()
+        });
+
+    if hiz_ready && let (Some(hp), Some(depth_view)) = (hiz_pipelines.as_ref(), gpu.depth_view.as_ref()) {
+        // Ensure Hi-Z pyramid texture + persistent visibility buffer + batch compaction buffers exist.
+        let num_clusters = cull.clusters.len().max(1);
+        let mat_count = cull.materials.len().max(1);
+        let total_batches = SLOT_COUNT * mat_count;
+        let need_new_hiz = gpu.hiz.as_ref().is_none_or(|h| {
+            h.vis_cluster_count != num_clusters || h.batch_cap < total_batches
+        });
+        if need_new_hiz {
+            let hiz_tex = render_device.create_texture(&TextureDescriptor {
+                label: Some("grid_atlas_hiz"),
+                size: Extent3d {
+                    width: HIZ_ATLAS_W,
+                    height: HIZ_ATLAS_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: HIZ_MIPS,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::R32Float,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            });
+            let full_view = hiz_tex.create_view(&TextureViewDescriptor {
+                label: Some("grid_atlas_hiz_full"),
+                base_mip_level: 0,
+                mip_level_count: Some(HIZ_MIPS),
+                ..default()
+            });
+            let mip_views: Vec<TextureView> = (0..HIZ_MIPS)
+                .map(|m| {
+                    hiz_tex.create_view(&TextureViewDescriptor {
+                        label: Some("grid_atlas_hiz_mip"),
+                        base_mip_level: m,
+                        mip_level_count: Some(1),
+                        ..default()
+                    })
+                })
+                .collect();
+            let params_buf = render_device.create_buffer(&BufferDescriptor {
+                label: Some("grid_atlas_hiz_params"),
+                size: align_up_256(HIZ_PARAMS_BYTES) as u64,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
-            gpu.cluster_indirect_cap = cap;
+            });
+            let vis_init = initial_hiz_visibility(SLOT_COUNT * num_clusters);
+            let vis_buf = render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("grid_atlas_hiz_vis"),
+                contents: cast_slice(&vis_init),
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            });
+            let batch_cap = total_batches.max(64);
+            let batch_bytes = align_up_256(batch_cap * 4) as u64;
+            let batch_bases_buf = render_device.create_buffer(&BufferDescriptor {
+                label: Some("grid_atlas_hiz_batch_bases"),
+                size: batch_bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let counts_p1_buf = render_device.create_buffer(&BufferDescriptor {
+                label: Some("grid_atlas_hiz_counts_p1"),
+                size: batch_bytes,
+                usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let counts_p2_buf = render_device.create_buffer(&BufferDescriptor {
+                label: Some("grid_atlas_hiz_counts_p2"),
+                size: batch_bytes,
+                usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mip0_layout = pipeline_cache.get_bind_group_layout(&hp.mip0_layout);
+            let mip0_bg = render_device.create_bind_group(
+                "atlas_hiz_mip0_bg",
+                &mip0_layout,
+                &BindGroupEntries::sequential((
+                    params_buf.as_entire_binding(),
+                    depth_view,
+                    &mip_views[0],
+                )),
+            );
+            let ds_layout = pipeline_cache.get_bind_group_layout(&hp.downsample_layout);
+            let downsample_bgs: Vec<BindGroup> = (1..HIZ_MIPS as usize)
+                .map(|m| {
+                    render_device.create_bind_group(
+                        "atlas_hiz_downsample_bg",
+                        &ds_layout,
+                        &BindGroupEntries::sequential((&mip_views[m - 1], &mip_views[m])),
+                    )
+                })
+                .collect();
+            gpu.hiz = Some(HizTargets {
+                _hiz_tex: hiz_tex,
+                full_view,
+                mip_views,
+                mip0_bg,
+                downsample_bgs,
+                params_buf,
+                vis_buf,
+                vis_cluster_count: num_clusters,
+                batch_bases_buf,
+                counts_p1_buf,
+                counts_p2_buf,
+                batch_cap,
+                cand_buf: None,
+                cand_cap: 0,
+                ind_pass1_buf: None,
+                ind_pass2_buf: None,
+                ind_cap: 0,
+                pass1_bg: None,
+                pass2_bg: None,
+            });
+            gpu.prev_slot_valid.fill(false);
+        } else if depth_recreated && let Some(hiz) = gpu.hiz.as_mut() {
+            let mip0_layout = pipeline_cache.get_bind_group_layout(&hp.mip0_layout);
+            hiz.mip0_bg = render_device.create_bind_group(
+                "atlas_hiz_mip0_bg",
+                &mip0_layout,
+                &BindGroupEntries::sequential((
+                    hiz.params_buf.as_entire_binding(),
+                    depth_view,
+                    &hiz.mip_views[0],
+                )),
+            );
         }
-        if let Some(buf) = &gpu.cluster_indirect_buf {
-            let mut bytes = Vec::with_capacity(needed);
-            for rec in &gpu.cluster_cpu_args {
-                for w in rec {
-                    bytes.extend_from_slice(&w.to_le_bytes());
+
+        let per_slot_results: Vec<(usize, Vec<AtlasClusterBatch>, Vec<ClusterCandidateGpu>)> =
+            ComputeTaskPool::get().scope(|scope| {
+                for s in 0..SLOT_COUNT {
+                    if (effective_mask & (1u16 << s)) == 0 {
+                        continue;
+                    }
+                    let slot = &state.slots[s];
+                    let pvs = &slot_pvs[s];
+                    scope.spawn(async move {
+                        let mut local_cands: Vec<ClusterCandidateGpu> = Vec::with_capacity(512);
+                        let mut local_batches: Vec<AtlasClusterBatch> =
+                            Vec::with_capacity(cull.materials.len());
+                        let mut visible_macros: Vec<(f32, usize)> = Vec::with_capacity(64);
+                        for (mat_idx, mat) in cull.materials.iter().enumerate() {
+                            // Decals are drawn once after the scene depth is finalized.
+                            // None of them can occlude a candidate in the Hi-Z pyramid.
+                            if mat.render_kind.is_overlay() {
+                                continue;
+                            }
+                            let batch_id = (s * mat_count + mat_idx) as u32;
+                            let (offset, count) = cull_material_clusters_candidates(
+                                cull,
+                                s as u32,
+                                batch_id,
+                                slot.pos,
+                                &slot.frustum,
+                                max_dist_sq,
+                                crate::preview_clusters::LOD1_DIST_SQ,
+                                pvs.has_pvs,
+                                &pvs.words,
+                                mat_idx,
+                                &mut visible_macros,
+                                &mut local_cands,
+                            );
+                            if count == 0 {
+                                continue;
+                            }
+                            local_batches.push(AtlasClusterBatch {
+                                pipeline: mat_pids[mat_idx],
+                                mat_idx,
+                                batch_id,
+                                indirect_offset: offset,
+                                draw_count: count,
+                            });
+                        }
+                        (s, local_batches, local_cands)
+                    });
+                }
+            });
+
+        gpu.batch_bases_u32.clear();
+        gpu.batch_bases_u32.resize(total_batches, 0);
+        for (s, mut batches, local_cands) in per_slot_results {
+            let base_byte_offset = gpu.cluster_candidates.len() as u64 * 20;
+            for b in &mut batches {
+                b.indirect_offset += base_byte_offset;
+                gpu.batch_bases_u32[b.batch_id as usize] = (b.indirect_offset / 20) as u32;
+                total_drawn += b.draw_count as usize;
+            }
+            gpu.slot_clusters[s] = batches;
+            gpu.cluster_candidates.extend_from_slice(&local_cands);
+        }
+
+        let mut reset_mask = 0u32;
+        for (s, slot) in state.slots.iter().enumerate() {
+            if (effective_mask & (1u16 << s)) == 0 {
+                continue;
+            }
+            let jumped = !gpu.prev_slot_valid[s]
+                || slot.pos.distance_squared(gpu.prev_slot_pos[s]) > 64.0;
+            if jumped {
+                reset_mask |= 1u32 << s;
+            }
+            gpu.prev_slot_pos[s] = slot.pos;
+            gpu.prev_slot_valid[s] = true;
+        }
+
+        let cand_count = gpu.cluster_candidates.len();
+        if cand_count > 0 && let Some(hiz) = gpu.hiz.as_mut() {
+            let needed_cand = cand_count * std::mem::size_of::<ClusterCandidateGpu>();
+            let needed_ind = cand_count * 20;
+            let mut rebind = hiz.pass1_bg.is_none() || hiz.pass2_bg.is_none();
+            if needed_cand > hiz.cand_cap {
+                let cap = align_up_256((needed_cand * 3 / 2).max(64 * 1024));
+                hiz.cand_buf = Some(render_device.create_buffer(&BufferDescriptor {
+                    label: Some("atlas_hiz_candidates"),
+                    size: cap as u64,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                hiz.cand_cap = cap;
+                rebind = true;
+            }
+            if needed_ind > hiz.ind_cap {
+                let cap = align_up_256((needed_ind * 3 / 2).max(64 * 1024));
+                hiz.ind_pass1_buf = Some(render_device.create_buffer(&BufferDescriptor {
+                    label: Some("atlas_hiz_indirect_p1"),
+                    size: cap as u64,
+                    usage: BufferUsages::INDIRECT | BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                hiz.ind_pass2_buf = Some(render_device.create_buffer(&BufferDescriptor {
+                    label: Some("atlas_hiz_indirect_p2"),
+                    size: cap as u64,
+                    usage: BufferUsages::INDIRECT | BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }));
+                hiz.ind_cap = cap;
+                rebind = true;
+            }
+            if rebind
+                && let (Some(cb), Some(i1), Some(i2)) =
+                    (&hiz.cand_buf, &hiz.ind_pass1_buf, &hiz.ind_pass2_buf)
+            {
+                let p1_layout = pipeline_cache.get_bind_group_layout(&hp.pass1_layout);
+                hiz.pass1_bg = Some(render_device.create_bind_group(
+                    "atlas_hiz_pass1_bg",
+                    &p1_layout,
+                    &BindGroupEntries::sequential((
+                        hiz.params_buf.as_entire_binding(),
+                        cb.as_entire_binding(),
+                        hiz.vis_buf.as_entire_binding(),
+                        hiz.batch_bases_buf.as_entire_binding(),
+                        hiz.counts_p1_buf.as_entire_binding(),
+                        i1.as_entire_binding(),
+                    )),
+                ));
+                let p2_layout = pipeline_cache.get_bind_group_layout(&hp.pass2_layout);
+                hiz.pass2_bg = Some(render_device.create_bind_group(
+                    "atlas_hiz_pass2_bg",
+                    &p2_layout,
+                    &BindGroupEntries::sequential((
+                        hiz.params_buf.as_entire_binding(),
+                        cb.as_entire_binding(),
+                        &hiz.full_view,
+                        hiz.vis_buf.as_entire_binding(),
+                        hiz.batch_bases_buf.as_entire_binding(),
+                        hiz.counts_p2_buf.as_entire_binding(),
+                        i2.as_entire_binding(),
+                    )),
+                ));
+            }
+
+            // Upload HizParams uniform, batch bases, zeroed atomic counts, and candidates storage buffer.
+            gpu.hiz_params_bytes.clear();
+            gpu.hiz_params_bytes.reserve(HIZ_PARAMS_BYTES);
+            let hdr_u32 = [
+                cand_count as u32,
+                hiz.vis_cluster_count as u32,
+                u32::from(effective_mask),
+                reset_mask,
+                tile_size.x,
+                tile_size.y,
+                0u32,
+                0u32,
+            ];
+            gpu.hiz_params_bytes.extend_from_slice(bytes_of(&hdr_u32));
+            for slot in &state.slots {
+                gpu.hiz_params_bytes.extend_from_slice(bytes_of(&slot.clip_from_world));
+            }
+            render_queue.write_buffer(&hiz.params_buf, 0, &gpu.hiz_params_bytes);
+
+            render_queue.write_buffer(&hiz.batch_bases_buf, 0, cast_slice(&gpu.batch_bases_u32));
+
+            let zero_len = total_batches * 4;
+            if gpu.zero_counts_bytes.len() < zero_len {
+                gpu.zero_counts_bytes.resize(zero_len, 0);
+            }
+            render_queue.write_buffer(&hiz.counts_p1_buf, 0, &gpu.zero_counts_bytes[..zero_len]);
+            render_queue.write_buffer(&hiz.counts_p2_buf, 0, &gpu.zero_counts_bytes[..zero_len]);
+
+            if let Some(cb) = &hiz.cand_buf {
+                render_queue.write_buffer(cb, 0, cast_slice(&gpu.cluster_candidates));
+            }
+            gpu.hiz_candidate_count = cand_count as u32;
+            gpu.hiz_active = true;
+        }
+    }
+    {
+        // The CPU path supplies the late overlay list in both modes. If Hi-Z
+        // is not available it also supplies the standard opaque/masked list.
+        let overlays_only = gpu.hiz_active;
+        let per_slot_results: Vec<(usize, Vec<AtlasClusterBatch>, Vec<[u32; 5]>)> =
+            ComputeTaskPool::get().scope(|scope| {
+                for s in 0..SLOT_COUNT {
+                    if (effective_mask & (1u16 << s)) == 0 {
+                        continue;
+                    }
+                    let slot = &state.slots[s];
+                    let pvs = &slot_pvs[s];
+                    scope.spawn(async move {
+                        let mut local_args: Vec<[u32; 5]> = Vec::with_capacity(256);
+                        let mut local_batches: Vec<AtlasClusterBatch> =
+                            Vec::with_capacity(cull.materials.len());
+                        for (mat_idx, mat) in cull.materials.iter().enumerate() {
+                            if overlays_only && !mat.render_kind.is_overlay() {
+                                continue;
+                            }
+                            let (offset, count) = cull_material_clusters(
+                                cull,
+                                slot.pos,
+                                &slot.frustum,
+                                max_dist_sq,
+                                crate::preview_clusters::LOD1_DIST_SQ,
+                                pvs.has_pvs,
+                                &pvs.words,
+                                mat_idx,
+                                &mut local_args,
+                            );
+                            if count == 0 {
+                                continue;
+                            }
+                            local_batches.push(AtlasClusterBatch {
+                                pipeline: mat_pids[mat_idx],
+                                mat_idx,
+                                batch_id: 0,
+                                indirect_offset: offset,
+                                draw_count: count,
+                            });
+                        }
+                        (s, local_batches, local_args)
+                    });
+                }
+            });
+
+        for (s, mut batches, local_args) in per_slot_results {
+            let base_byte_offset = gpu.cluster_cpu_args.len() as u64 * 20;
+            for mut batch in batches.drain(..) {
+                batch.indirect_offset += base_byte_offset;
+                total_drawn += batch.draw_count as usize;
+                if cull.materials[batch.mat_idx].render_kind.is_overlay() {
+                    gpu.slot_overlay_clusters[s].push(batch);
+                } else {
+                    gpu.slot_clusters[s].push(batch);
                 }
             }
-            render_queue.write_buffer(buf, 0, &bytes);
+            gpu.slot_overlay_clusters[s]
+                .sort_unstable_by_key(|batch| cull.materials[batch.mat_idx].overlay_rank);
+            gpu.cluster_cpu_args.extend_from_slice(&local_args);
+        }
+
+        if !gpu.cluster_cpu_args.is_empty() && cluster_gpu.supports_multi_draw {
+            let needed = gpu.cluster_cpu_args.len() * 20;
+            if needed > gpu.cluster_indirect_cap {
+                let cap = align_up_256((needed * 3 / 2).max(64 * 1024));
+                gpu.cluster_indirect_buf = Some(render_device.create_buffer(&BufferDescriptor {
+                    label: Some("atlas_cluster_indirect"),
+                    size: cap as u64,
+                    usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                gpu.cluster_indirect_cap = cap;
+            }
+            if let Some(buf) = &gpu.cluster_indirect_buf {
+                render_queue.write_buffer(buf, 0, cast_slice(&gpu.cluster_cpu_args));
+            }
         }
     }
+    let cull_us = t_cull.elapsed().as_micros() as u64;
 
     // 6. Cull & collect instances + draw commands for all non-map meshes.
-    let mut inst_bytes: Vec<u8> = Vec::with_capacity(state.items.len() * 2 * 112);
+    let t_mesh = std::time::Instant::now();
+    gpu.inst_bytes.clear();
+    gpu.inst_bytes.reserve(state.items.len() * 112);
     let mut inst_idx: u32 = 0;
 
     let res_layout = pipeline_cache.get_bind_group_layout(&m_pipe.res_layout);
@@ -1618,7 +2631,7 @@ fn prepare_grid_atlas(
         return;
     };
 
-    for item in &state.items {
+    for (item_index, item) in state.items.iter().enumerate() {
         let Some(gpu_mesh) = render_meshes.get(item.mesh_id) else {
             continue;
         };
@@ -1631,8 +2644,6 @@ fn prepare_grid_atlas(
         let bg_idx = if let Some(&idx) = gpu.mesh_bg_cache.get(&bg_key) {
             idx
         } else {
-            // A missing texture slot uses white. A requested image may still be uploading.
-            // Wait for that image so a transient fallback is never cached as its bind group.
             let texture = |id| match id {
                 Some(id) => gpu_images
                     .get(id)
@@ -1670,47 +2681,86 @@ fn prepare_grid_atlas(
             idx
         };
 
-        let pid = mesh_pipelines.specialize(
-            &pipeline_cache,
-            &m_pipe,
-            AtlasMeshKey {
-                layout: gpu_mesh.layout.clone(),
-                topology: gpu_mesh.primitive_topology(),
-                cull: item.cull,
-                alpha: item.alpha,
-                mode: item.mode,
-            },
-        );
+        let pipe_key = (item.mesh_id, item.cull, item.alpha, item.mode);
+        let pid = if let Some(&cached) = gpu.mesh_pipe_cache.get(&pipe_key) {
+            cached
+        } else {
+            let specialized = mesh_pipelines.specialize(
+                &pipeline_cache,
+                &m_pipe,
+                AtlasMeshKey {
+                    layout: gpu_mesh.layout.clone(),
+                    topology: gpu_mesh.primitive_topology(),
+                    cull: item.cull,
+                    alpha: item.alpha,
+                    mode: item.mode,
+                },
+            );
+            gpu.mesh_pipe_cache.insert(pipe_key, specialized);
+            specialized
+        };
+
+        // Precompute world-space bounding sphere and padded OBB once instead of 12x per item!
+        // Keep heroes, big objectives, ziplines, and large effects at full preview_distance (95m),
+        // while culling sub-pixel distant troopers/breakables/small particle batches past ~50m.
+        let bounds_pre = item.aabb.map(|aabb| {
+            let world_center = Vec3::from(item.world_affine.transform_point3a(aabb.center));
+            let radius = (item.world_affine.matrix3.x_axis.abs() * aabb.half_extents.x
+                + item.world_affine.matrix3.y_axis.abs() * aabb.half_extents.y
+                + item.world_affine.matrix3.z_axis.abs() * aabb.half_extents.z)
+                .length()
+                + item.skin_margin;
+            let item_dist = match item.mode {
+                MODE_SKINNED_LIT => state.preview_distance,
+                MODE_BAKED_UNIT_LIT if radius <= 1.6 => state.preview_distance.min(42.0),
+                MODE_STATIC_LIT if radius <= 2.2 => state.preview_distance.min(40.0),
+                MODE_UNLIT | MODE_PARTICLE | MODE_S2_PARTICLE => {
+                    particle_preview_distance(state.preview_distance, radius)
+                }
+                _ => state.preview_distance,
+            };
+            let max_d2 = (item_dist + 1.5 + radius).powi(2);
+            let mut test_aabb = aabb;
+            if item.skin_margin > 0.0 {
+                let min_scale = item
+                    .world_affine
+                    .matrix3
+                    .x_axis
+                    .length()
+                    .min(item.world_affine.matrix3.y_axis.length())
+                    .min(item.world_affine.matrix3.z_axis.length())
+                    .max(0.001);
+                test_aabb.half_extents += Vec3A::splat(item.skin_margin / min_scale);
+            }
+            (world_center, radius, max_d2, test_aabb)
+        });
 
         let mut pushed_instance = false;
         let mut this_inst_idx = 0u32;
 
         for (s, slot) in state.slots.iter().enumerate() {
-            if !slot.active || (slot.layers_mask & item.layers_mask) == 0 {
+            if (effective_mask & (1u16 << s)) == 0 || (slot.layers_mask & item.layers_mask) == 0 {
                 continue;
             }
-            if let Some(aabb) = item.aabb {
-                let world_center = item.world_affine.transform_point3a(aabb.center);
-                let dist_sq = Vec3::from(world_center).distance_squared(slot.pos);
-                let radius = (item.world_affine.matrix3.x_axis.abs() * aabb.half_extents.x
-                    + item.world_affine.matrix3.y_axis.abs() * aabb.half_extents.y
-                    + item.world_affine.matrix3.z_axis.abs() * aabb.half_extents.z)
-                    .length()
-                    + item.skin_margin;
-                if dist_sq > (state.preview_distance + 1.5 + radius).powi(2) {
+            if let Some((world_center, radius, max_d2, test_aabb)) = bounds_pre {
+                if world_center.distance_squared(slot.pos) > max_d2 {
                     continue;
                 }
-                let mut test_aabb = aabb;
-                if item.skin_margin > 0.0 {
-                    let min_scale = item
-                        .world_affine
-                        .matrix3
-                        .x_axis
-                        .length()
-                        .min(item.world_affine.matrix3.y_axis.length())
-                        .min(item.world_affine.matrix3.z_axis.length())
-                        .max(0.001);
-                    test_aabb.half_extents += Vec3A::splat(item.skin_margin / min_scale);
+                // Cheap 5-plane sphere-vs-frustum pre-test rejects ~85% of off-screen items
+                // before invoking the full OBB transform check.
+                let mut sphere_outside = false;
+                let neg_r = -radius;
+                for hs in &slot.frustum.half_spaces[..5] {
+                    let nd = hs.normal_d();
+                    if nd.x * world_center.x + nd.y * world_center.y + nd.z * world_center.z + nd.w
+                        < neg_r
+                    {
+                        sphere_outside = true;
+                        break;
+                    }
+                }
+                if sphere_outside {
+                    continue;
                 }
                 if !slot
                     .frustum
@@ -1721,17 +2771,14 @@ fn prepare_grid_atlas(
             }
 
             if !pushed_instance {
-                mat4_to_bytes(&item.world_from_local, &mut inst_bytes);
-                for f in item.base_color {
-                    inst_bytes.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in item.emissive_cutoff {
-                    inst_bytes.extend_from_slice(&f.to_le_bytes());
-                }
-                for f in item.extra {
-                    inst_bytes.extend_from_slice(&f.to_le_bytes());
-                }
+                gpu.inst_bytes.extend_from_slice(bytes_of(&item.world_from_local));
+                gpu.inst_bytes.extend_from_slice(bytes_of(&item.base_color));
+                gpu.inst_bytes.extend_from_slice(bytes_of(&item.emissive_cutoff));
+                gpu.inst_bytes.extend_from_slice(bytes_of(&item.extra));
                 this_inst_idx = inst_idx;
+                if let Some(frame) = &state.mesh_audit {
+                    frame.prepare(item_index, inst_idx);
+                }
                 inst_idx += 1;
                 pushed_instance = true;
             }
@@ -1755,38 +2802,245 @@ fn prepare_grid_atlas(
         }
     }
 
+    // Sort and collapse consecutive identical (pipeline, bg_idx, mesh_id) draws into instanced runs.
+    let mut draw_indices_u32 = std::mem::take(&mut gpu.draw_indices_u32);
     for s in 0..SLOT_COUNT {
+        if (effective_mask & (1u16 << s)) == 0 {
+            continue;
+        }
         gpu.slot_opaque[s].sort_unstable_by(|a, b| {
             a.pipeline
                 .cmp(&b.pipeline)
                 .then(a.bg_idx.cmp(&b.bg_idx))
                 .then(a.mesh_id.cmp(&b.mesh_id))
+                .then_with(|| a.dist_sq.total_cmp(&b.dist_sq))
         });
         gpu.slot_transparent[s].sort_by(cmp_transparent_cmd);
+        build_draw_runs(
+            &gpu.slot_opaque[s],
+            &mut draw_indices_u32,
+            &mut gpu.slot_opaque_runs[s],
+        );
+        build_draw_runs(
+            &gpu.slot_transparent[s],
+            &mut draw_indices_u32,
+            &mut gpu.slot_transparent_runs[s],
+        );
     }
+    gpu.draw_indices_u32 = draw_indices_u32;
 
-    let needed_inst = inst_bytes.len().max(112);
+    let needed_inst = gpu.inst_bytes.len().max(112);
+    let needed_draw_idx = (gpu.draw_indices_u32.len() * 4).max(4);
+    let mut rebind_inst_bg = gpu.instance_bg.is_none();
     if needed_inst > gpu.instance_cap {
-        let cap = (needed_inst * 3 / 2).max(128 * 1024);
-        let buf = render_device.create_buffer(&BufferDescriptor {
+        let cap = align_up_256((needed_inst * 3 / 2).max(128 * 1024));
+        gpu.instance_buf = Some(render_device.create_buffer(&BufferDescriptor {
             label: Some("grid_atlas_instances"),
             size: cap as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
+        gpu.instance_cap = cap;
+        rebind_inst_bg = true;
+    }
+    if needed_draw_idx > gpu.draw_indices_cap {
+        let cap = align_up_256((needed_draw_idx * 3 / 2).max(16 * 1024));
+        gpu.draw_indices_buf = Some(render_device.create_buffer(&BufferDescriptor {
+            label: Some("grid_atlas_draw_indices"),
+            size: cap as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        gpu.draw_indices_cap = cap;
+        rebind_inst_bg = true;
+    }
+    if rebind_inst_bg
+        && let (Some(inst_buf), Some(draw_buf)) = (&gpu.instance_buf, &gpu.draw_indices_buf)
+    {
         let layout = pipeline_cache.get_bind_group_layout(&m_pipe.instance_layout);
         gpu.instance_bg = Some(render_device.create_bind_group(
             "grid_atlas_instance_bg",
             &layout,
-            &BindGroupEntries::single(buf.as_entire_binding()),
+            &BindGroupEntries::sequential((
+                inst_buf.as_entire_binding(),
+                draw_buf.as_entire_binding(),
+            )),
         ));
-        gpu.instance_buf = Some(buf);
-        gpu.instance_cap = cap;
     }
-    if !inst_bytes.is_empty()
+    let mesh_us = t_mesh.elapsed().as_micros() as u64;
+    let t_up = std::time::Instant::now();
+    if !gpu.inst_bytes.is_empty()
         && let Some(buf) = &gpu.instance_buf
     {
-        render_queue.write_buffer(buf, 0, &inst_bytes);
+        render_queue.write_buffer(buf, 0, &gpu.inst_bytes);
+    }
+    if !gpu.draw_indices_u32.is_empty()
+        && let Some(buf) = &gpu.draw_indices_buf
+    {
+        render_queue.write_buffer(buf, 0, cast_slice(&gpu.draw_indices_u32));
+    }
+    let up_us = t_up.elapsed().as_micros() as u64;
+
+    if dm_profile_enabled() {
+        gpu.prof_frames += 1;
+        gpu.prof_extract_us += state.extract_us;
+        gpu.prof_cull_us += cull_us;
+        gpu.prof_mesh_us += mesh_us;
+        gpu.prof_upload_us += up_us;
+        if gpu.prof_frames >= 120 {
+            let n = gpu.prof_frames as f64;
+            let node_us = gpu.prof_node_us.swap(0, Ordering::Relaxed) as f64;
+            let (cluster_draws, cluster_tris) = if gpu.hiz_active {
+                let tris: u64 = gpu
+                    .cluster_candidates
+                    .iter()
+                    .map(|c| u64::from(c.index_count) / 3)
+                    .chain(gpu.cluster_cpu_args.iter().map(|a| u64::from(a[0]) / 3))
+                    .sum();
+                (gpu.cluster_candidates.len() + gpu.cluster_cpu_args.len(), tris)
+            } else {
+                let tris: u64 = gpu.cluster_cpu_args.iter().map(|a| u64::from(a[0]) / 3).sum();
+                (gpu.cluster_cpu_args.len(), tris)
+            };
+            let op_runs: usize = gpu.slot_opaque_runs.iter().map(Vec::len).sum();
+            let tr_runs: usize = gpu.slot_transparent_runs.iter().map(Vec::len).sum();
+            let mut by_mode = [0usize; 6];
+            for item in &state.items {
+                if let Some(c) = by_mode.get_mut(item.mode as usize) {
+                    *c += 1;
+                }
+            }
+            let mut img_bytes = 0u64;
+            let mut img_count = 0usize;
+            let mut img_gt256 = 0usize;
+            let mut big_list: Vec<(u64, u32, u32, u32, u32, TextureFormat)> = Vec::new();
+            for (_, gi) in gpu_images.iter() {
+                img_count += 1;
+                let w = u64::from(gi.size.width);
+                let h = u64::from(gi.size.height);
+                let layers = u64::from(gi.size.depth_or_array_layers.max(1));
+                let bpp: u64 = match gi.texture_format {
+                    TextureFormat::Bc6hRgbUfloat | TextureFormat::Bc7RgbaUnormSrgb | TextureFormat::Bc7RgbaUnorm => 1,
+                    TextureFormat::Rgba16Float => 8,
+                    _ => 4,
+                };
+                let mips_num = if gi.mip_level_count > 1 { 4 } else { 3 };
+                let sz = (w * h * layers * bpp * mips_num) / 3;
+                img_bytes += sz;
+                if gi.size.depth_or_array_layers == 1 && bpp == 4 && gi.size.width.max(gi.size.height) > 256 {
+                    img_gt256 += 1;
+                    big_list.push((sz, gi.size.width, gi.size.height, gi.mip_level_count, gi.size.depth_or_array_layers, gi.texture_format));
+                }
+            }
+            big_list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let buf_bytes: u64 = gpu_buffers.iter().map(|(_, b)| b.buffer.size()).sum();
+            let cl_bytes: u64 = cluster_gpu.vertex_buffer.as_ref().map_or(0, |b| b.size())
+                + cluster_gpu.index_buffer.as_ref().map_or(0, |b| b.size());
+            img_bytes += cluster_gpu.lightmap_bytes;
+            let mut slab_stats: HashMap<BufferId, (&'static str, u64, u64, u64, usize)> = HashMap::new();
+            for (mesh_id, rm) in render_meshes.iter() {
+                if let Some(vs) = mesh_allocator.mesh_vertex_slice(&mesh_id) {
+                    let stride = rm.layout.0.layout().array_stride;
+                    let used = (vs.range.end - vs.range.start) as u64 * stride;
+                    let e = slab_stats.entry(vs.buffer.id()).or_insert(("vb", stride, vs.buffer.size(), 0, 0));
+                    e.3 += used;
+                    e.4 += 1;
+                }
+                if let Some(is) = mesh_allocator.mesh_index_slice(&mesh_id) {
+                    let idx_bytes: u64 = match &rm.buffer_info {
+                        bevy::render::mesh::RenderMeshBufferInfo::Indexed { index_format, .. } => {
+                            if *index_format == IndexFormat::Uint16 { 2 } else { 4 }
+                        }
+                        _ => 4,
+                    };
+                    let used = (is.range.end - is.range.start) as u64 * idx_bytes;
+                    let e = slab_stats.entry(is.buffer.id()).or_insert(("ib", idx_bytes, is.buffer.size(), 0, 0));
+                    e.3 += used;
+                    e.4 += 1;
+                }
+            }
+            let mesh_slab_bytes: u64 = slab_stats.values().map(|v| v.2).sum();
+            let mut slabs_sorted: Vec<_> = slab_stats
+                .values()
+                .map(|&(k, stride, sz, used, cnt)| {
+                    format!("{k}({stride}B):{:.1}/{:.1}M({cnt})", used as f64 / 1_048_576.0, sz as f64 / 1_048_576.0)
+                })
+                .collect();
+            slabs_sorted.sort();
+            let atlas_buf_bytes: u64 = gpu.instance_buf.as_ref().map_or(0, |b| b.size())
+                + gpu.draw_indices_buf.as_ref().map_or(0, |b| b.size())
+                + gpu.hero_bones_buf.as_ref().map_or(0, |b| b.size())
+                + gpu.cluster_indirect_buf.as_ref().map_or(0, |b| b.size())
+                + gpu.hiz.as_ref().map_or(0, |h| {
+                    h.cand_buf.as_ref().map_or(0, |b| b.size())
+                        + h.ind_pass1_buf.as_ref().map_or(0, |b| b.size())
+                        + h.ind_pass2_buf.as_ref().map_or(0, |b| b.size())
+                });
+            let mut bad_tex: std::collections::HashSet<AssetId<Image>> =
+                std::collections::HashSet::new();
+            for mat in &cull.materials {
+                if gpu_images.get(mat.page_id).is_some_and(|g| !g.had_data) {
+                    bad_tex.insert(mat.page_id);
+                }
+            }
+            for item in &state.items {
+                for id in [item.base_tex, item.emissive_tex].into_iter().flatten() {
+                    if gpu_images.get(id).is_some_and(|g| !g.had_data) {
+                        bad_tex.insert(id);
+                    }
+                }
+            }
+            eprintln!(
+                "[DM_VRAM] clusters={:.1}MiB gpu_images={:.1}MiB (n={}, >256px_2d={}, bad_tex={}) gpu_ssbos={:.1}MiB (n={}) mesh_slabs={:.1}MiB (n_slabs={}, meshes={}, slabs={:?}) atlas_bufs={:.1}MiB top_2d={:?}",
+                cl_bytes as f64 / 1_048_576.0,
+                img_bytes as f64 / 1_048_576.0,
+                img_count,
+                img_gt256,
+                bad_tex.len(),
+                buf_bytes as f64 / 1_048_576.0,
+                gpu_buffers.iter().count(),
+                mesh_slab_bytes as f64 / 1_048_576.0,
+                slab_stats.len(),
+                render_meshes.iter().count(),
+                slabs_sorted,
+                atlas_buf_bytes as f64 / 1_048_576.0,
+                &big_list[..big_list.len().min(6)],
+            );
+            eprintln!(
+                "[DM_PROFILE] mdi={} hiz={} tile={}x{} hdr={:?} bloom={} fxaa={} dist={:.0} | cluster_draws={} cluster_tris={} items={} (st={} sk={} un={} ul={} pt={} s2={}) op_runs={} tr_runs={} draw_insts={} bones={} | extract={:.2}ms cull={:.2}ms mesh={:.2}ms up={:.2}ms node={:.2}ms",
+                cluster_gpu.supports_multi_draw,
+                gpu.hiz_active,
+                tile_size.x,
+                tile_size.y,
+                hdr_format,
+                gpu.use_bloom,
+                gpu.use_fxaa,
+                state.preview_distance,
+                cluster_draws,
+                cluster_tris,
+                state.items.len(),
+                by_mode[0],
+                by_mode[1],
+                by_mode[2],
+                by_mode[3],
+                by_mode[4],
+                by_mode[5],
+                op_runs,
+                tr_runs,
+                gpu.draw_indices_u32.len(),
+                state.hero_bones.len(),
+                gpu.prof_extract_us as f64 / n / 1000.0,
+                gpu.prof_cull_us as f64 / n / 1000.0,
+                gpu.prof_mesh_us as f64 / n / 1000.0,
+                gpu.prof_upload_us as f64 / n / 1000.0,
+                node_us / n / 1000.0,
+            );
+            gpu.prof_frames = 0;
+            gpu.prof_extract_us = 0;
+            gpu.prof_cull_us = 0;
+            gpu.prof_mesh_us = 0;
+            gpu.prof_upload_us = 0;
+        }
     }
 
     stats.0.store(total_drawn, Ordering::Relaxed);
@@ -1794,69 +3048,162 @@ fn prepare_grid_atlas(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_atlas_list<'w>(
+fn draw_atlas_clusters_cpu<'w>(
     pass: &mut bevy::render::render_phase::TrackedRenderPass<'w>,
     pipeline_cache: &'w PipelineCache,
-    render_meshes: &'w RenderAssets<RenderMesh>,
-    mesh_allocator: &'w MeshAllocator,
-    mesh_bgs: &'w [BindGroup],
-    inst_bg: &'w BindGroup,
-    cmds: &[AtlasDrawCmd],
+    cluster_gpu: &'w ClusterGpuState,
+    gpu: &'w GridAtlasGpu,
+    batches: &[AtlasClusterBatch],
 ) {
-    let mut last_pid = None;
-    let mut last_bg = None;
-    let mut bound_inst = false;
-    for cmd in cmds {
-        let Some(pipeline) = pipeline_cache.get_render_pipeline(cmd.pipeline) else {
-            continue;
-        };
-        let Some(gpu_mesh) = render_meshes.get(cmd.mesh_id) else {
-            continue;
-        };
-        let Some(v_slice) = mesh_allocator.mesh_vertex_slice(&cmd.mesh_id) else {
-            continue;
-        };
-        let Some(bg) = mesh_bgs.get(cmd.bg_idx) else {
-            continue;
-        };
-        if last_pid != Some(cmd.pipeline) {
-            pass.set_render_pipeline(pipeline);
-            last_pid = Some(cmd.pipeline);
-            if !bound_inst {
-                pass.set_bind_group(1, inst_bg, &[]);
-                bound_inst = true;
+    if let (Some(vb), Some(ib)) = (&cluster_gpu.vertex_buffer, &cluster_gpu.index_buffer)
+    {
+        let mut bound_cluster_geo = false;
+        let mut last_cluster_pid = None;
+        for batch in batches {
+            let Some(pipeline) = pipeline_cache.get_render_pipeline(batch.pipeline)
+            else {
+                continue;
+            };
+            let Some(bg) = gpu.cluster_bgs.get(batch.mat_idx) else {
+                continue;
+            };
+            if last_cluster_pid != Some(batch.pipeline) {
+                pass.set_render_pipeline(pipeline);
+                last_cluster_pid = Some(batch.pipeline);
             }
-        }
-        if last_bg != Some(cmd.bg_idx) {
-            pass.set_bind_group(2, bg, &[]);
-            last_bg = Some(cmd.bg_idx);
-        }
-        pass.set_vertex_buffer(0, v_slice.buffer.slice(..));
-        match &gpu_mesh.buffer_info {
-            RenderMeshBufferInfo::Indexed {
-                index_format,
-                count,
-            } => {
-                let Some(i_slice) = mesh_allocator.mesh_index_slice(&cmd.mesh_id) else {
-                    continue;
-                };
-                pass.set_index_buffer(i_slice.buffer.slice(..), *index_format);
-                pass.draw_indexed(
-                    i_slice.range.start..(i_slice.range.start + *count),
-                    v_slice.range.start as i32,
-                    cmd.instance_idx..(cmd.instance_idx + 1),
-                );
+            pass.set_bind_group(1, bg, &[]);
+            if !bound_cluster_geo {
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), IndexFormat::Uint16);
+                bound_cluster_geo = true;
             }
-            RenderMeshBufferInfo::NonIndexed => {
-                pass.draw(
-                    v_slice.range.clone(),
-                    cmd.instance_idx..(cmd.instance_idx + 1),
+            if cluster_gpu.supports_multi_draw
+                && let Some(ind) = &gpu.cluster_indirect_buf
+            {
+                pass.multi_draw_indexed_indirect(
+                    ind,
+                    batch.indirect_offset,
+                    batch.draw_count,
                 );
+            } else {
+                let start = (batch.indirect_offset / 20) as usize;
+                let end = start + batch.draw_count as usize;
+                for rec in &gpu.cluster_cpu_args[start..end] {
+                    pass.draw_indexed(rec[2]..rec[2] + rec[0], rec[3] as i32, 0..1);
+                }
             }
         }
     }
 }
 
+type AtlasMeshBindings<'w> = (
+    &'w PipelineCache,
+    &'w RenderAssets<RenderMesh>,
+    &'w MeshAllocator,
+    &'w GridAtlasGpu,
+    Option<&'w mesh_audit::Frame>,
+);
+
+fn draw_slot_meshes<'w>(
+    pass: &mut bevy::render::render_phase::TrackedRenderPass<'w>,
+    bindings: AtlasMeshBindings<'w>,
+    slot: usize,
+    runs: &[AtlasDrawRun],
+    audit: Option<&cue_audit::CueAudit>,
+) {
+    // Choose once per list, not once per draw. The normal callback is a no-op.
+    if audit.is_some() || bindings.4.is_some() {
+        draw_atlas_list(pass, bindings, runs, |run, nonempty| {
+            if let Some(audit) = audit {
+                audit.draw(slot, run, nonempty);
+            }
+            if nonempty && let Some(frame) = bindings.4 {
+                frame.draw(slot, run, &bindings.3.draw_indices_u32);
+            }
+        });
+    } else {
+        draw_atlas_list(pass, bindings, runs, |_, _| {});
+    }
+}
+
+fn draw_atlas_list<'w>(
+    pass: &mut bevy::render::render_phase::TrackedRenderPass<'w>,
+    (pipeline_cache, render_meshes, mesh_allocator, gpu, _): AtlasMeshBindings<'w>,
+    runs: &[AtlasDrawRun],
+    mut encoded: impl FnMut(&AtlasDrawRun, bool),
+) {
+    let Some(inst_bg) = &gpu.instance_bg else {
+        return;
+    };
+    let mesh_bgs = &gpu.mesh_bgs;
+    let mut last_pid = None;
+    let mut last_bg = None;
+    let mut last_vb: Option<BufferId> = None;
+    let mut last_ib: Option<(BufferId, IndexFormat)> = None;
+    let mut bound_inst = false;
+    for run in runs {
+        let Some(pipeline) = pipeline_cache.get_render_pipeline(run.pipeline) else {
+            continue;
+        };
+        let Some(gpu_mesh) = render_meshes.get(run.mesh_id) else {
+            continue;
+        };
+        let Some(v_slice) = mesh_allocator.mesh_vertex_slice(&run.mesh_id) else {
+            continue;
+        };
+        let Some(bg) = mesh_bgs.get(run.bg_idx) else {
+            continue;
+        };
+        if last_pid != Some(run.pipeline) {
+            pass.set_render_pipeline(pipeline);
+            last_pid = Some(run.pipeline);
+            if !bound_inst {
+                pass.set_bind_group(1, inst_bg, &[]);
+                bound_inst = true;
+            }
+        }
+        if last_bg != Some(run.bg_idx) {
+            pass.set_bind_group(2, bg, &[]);
+            last_bg = Some(run.bg_idx);
+        }
+        let vb_id = v_slice.buffer.id();
+        if last_vb != Some(vb_id) {
+            pass.set_vertex_buffer(0, v_slice.buffer.slice(..));
+            last_vb = Some(vb_id);
+        }
+        let instances = run.first_draw..(run.first_draw + run.draw_count);
+        match &gpu_mesh.buffer_info {
+            RenderMeshBufferInfo::Indexed {
+                index_format,
+                count,
+            } => {
+                let Some(i_slice) = mesh_allocator.mesh_index_slice(&run.mesh_id) else {
+                    continue;
+                };
+                let ib_key = (i_slice.buffer.id(), *index_format);
+                if last_ib != Some(ib_key) {
+                    pass.set_index_buffer(i_slice.buffer.slice(..), *index_format);
+                    last_ib = Some(ib_key);
+                }
+                pass.draw_indexed(
+                    i_slice.range.start..(i_slice.range.start + *count),
+                    v_slice.range.start as i32,
+                    instances,
+                );
+                encoded(
+                    run,
+                    *count > 0 && !v_slice.range.is_empty() && !i_slice.range.is_empty(),
+                );
+            }
+            RenderMeshBufferInfo::NonIndexed => {
+                pass.draw(v_slice.range.clone(), instances);
+                encoded(run, !v_slice.range.is_empty());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_post_pass(
     render_context: &mut RenderContext<'_>,
     pipeline_cache: &PipelineCache,
@@ -1864,9 +3211,13 @@ fn run_post_pass(
     pid: CachedRenderPipelineId,
     bg: &BindGroup,
     target: &TextureView,
-) {
+    target_w: u32,
+    target_h: u32,
+    full_redraw: bool,
+    effective_mask: u16,
+) -> bool {
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pid) else {
-        return;
+        return false;
     };
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
@@ -1875,7 +3226,11 @@ fn run_post_pass(
             depth_slice: None,
             resolve_target: None,
             ops: Operations {
-                load: LoadOp::Clear(Default::default()),
+                load: if full_redraw {
+                    LoadOp::Clear(Default::default())
+                } else {
+                    LoadOp::Load
+                },
                 store: StoreOp::Store,
             },
         })],
@@ -1885,7 +3240,22 @@ fn run_post_pass(
     });
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, bg, &[]);
-    pass.draw(0..3, 0..1);
+    if full_redraw {
+        pass.draw(0..3, 0..1);
+    } else {
+        let tile_w = target_w / ATLAS_COLS;
+        let tile_h = target_h / ATLAS_ROWS;
+        for s in 0..SLOT_COUNT {
+            if (effective_mask & (1u16 << s)) == 0 {
+                continue;
+            }
+            let col = s as u32 % ATLAS_COLS;
+            let row = s as u32 / ATLAS_COLS;
+            pass.set_scissor_rect(col * tile_w, row * tile_h, tile_w, tile_h);
+            pass.draw(0..3, 0..1);
+        }
+    }
+    true
 }
 
 struct GridAtlasNode;
@@ -1914,6 +3284,17 @@ impl Node for GridAtlasNode {
         let Some(atlas_img) = gpu_images.get(gpu.atlas_image_id) else {
             return Ok(());
         };
+        let tile_w = gpu.tile_size.x;
+        let tile_h = gpu.tile_size.y;
+        let atlas_w = tile_w * ATLAS_COLS;
+        let atlas_h = tile_h * ATLAS_ROWS;
+        if tile_w == 0
+            || tile_h == 0
+            || atlas_img.size.width != atlas_w
+            || atlas_img.size.height != atlas_h
+        {
+            return Ok(());
+        }
         let pipeline_cache = world.resource::<PipelineCache>();
         let sky_pipeline = world
             .get_resource::<AtlasSkyPipeline>()
@@ -1924,10 +3305,296 @@ impl Node for GridAtlasNode {
         let cluster_gpu = world.resource::<ClusterGpuState>();
         let render_meshes = world.resource::<RenderAssets<RenderMesh>>();
         let mesh_allocator = world.resource::<MeshAllocator>();
+        let state = world.resource::<GridAtlasExtract>();
+        let bindings = (pipeline_cache, render_meshes, mesh_allocator, gpu, state.mesh_audit.as_ref());
+        let audit = state.cue_audit.active();
 
         let diagnostics = render_context.diagnostic_recorder();
+        let full_redraw = gpu.full_redraw;
+        let effective_mask = gpu.effective_mask;
+        if !full_redraw && effective_mask == 0 {
+            return Ok(());
+        }
+        let t_node = std::time::Instant::now();
 
+        let use_two_pass_hiz = gpu.hiz_active
+            && gpu.hiz_candidate_count > 0
+            && cluster_gpu.supports_multi_draw
+            && gpu.hiz.as_ref().is_some_and(|h| {
+                h.pass1_bg.is_some()
+                    && h.pass2_bg.is_some()
+                    && h.ind_pass1_buf.is_some()
+                    && h.ind_pass2_buf.is_some()
+            })
+            && world.get_resource::<AtlasHizPipelines>().is_some_and(|hp| {
+                pipeline_cache.get_compute_pipeline(hp.pass1_pipe).is_some()
+                    && pipeline_cache.get_compute_pipeline(hp.mip0_pipe).is_some()
+                    && pipeline_cache.get_compute_pipeline(hp.downsample_pipe).is_some()
+                    && pipeline_cache.get_compute_pipeline(hp.pass2_pipe).is_some()
+            });
+
+        if use_two_pass_hiz
+            && let (Some(hiz), Some(hp)) =
+                (gpu.hiz.as_ref(), world.get_resource::<AtlasHizPipelines>())
+            && let (
+                Some(p1_pipe),
+                Some(m0_pipe),
+                Some(ds_pipe),
+                Some(p2_pipe),
+                Some(p1_bg),
+                Some(p2_bg),
+                Some(ind_p1),
+                Some(ind_p2),
+            ) = (
+                pipeline_cache.get_compute_pipeline(hp.pass1_pipe),
+                pipeline_cache.get_compute_pipeline(hp.mip0_pipe),
+                pipeline_cache.get_compute_pipeline(hp.downsample_pipe),
+                pipeline_cache.get_compute_pipeline(hp.pass2_pipe),
+                hiz.pass1_bg.as_ref(),
+                hiz.pass2_bg.as_ref(),
+                hiz.ind_pass1_buf.as_ref(),
+                hiz.ind_pass2_buf.as_ref(),
+            )
         {
+            let cand_groups = gpu.hiz_candidate_count.div_ceil(64);
+            // 1. Compute Pass 1: compact indirect draws for clusters visible on previous frame.
+            {
+                let mut cpass =
+                    render_context
+                        .command_encoder()
+                        .begin_compute_pass(&ComputePassDescriptor {
+                            label: Some("grid_atlas_hiz_cull_pass1"),
+                            timestamp_writes: None,
+                        });
+                cpass.set_pipeline(p1_pipe);
+                cpass.set_bind_group(0, p1_bg, &[]);
+                cpass.dispatch_workgroups(cand_groups, 1, 1);
+            }
+
+            // 2. Render Pass 1: draw previously-visible map clusters + opaque actors, storing depth.
+            {
+                let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+                    label: Some("grid_atlas_3d_pass1"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &post.hdr.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: if full_redraw {
+                                LoadOp::Clear(LinearRgba::new(0.025, 0.045, 0.085, 1.0).into())
+                            } else {
+                                LoadOp::Load
+                            },
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(Operations {
+                            load: LoadOp::Clear(0.0),
+                            store: StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let pass_span = diagnostics.pass_span(&mut pass, "grid_atlas_3d_pass1");
+
+                for s in 0..SLOT_COUNT {
+                    if (effective_mask & (1u16 << s)) == 0 {
+                        continue;
+                    }
+                    let col = s as u32 % ATLAS_COLS;
+                    let row = s as u32 / ATLAS_COLS;
+                    let x = col * tile_w;
+                    let y = row * tile_h;
+                    pass.set_viewport(
+                        x as f32,
+                        y as f32,
+                        tile_w as f32,
+                        tile_h as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(x, y, tile_w, tile_h);
+                    pass.set_bind_group(0, view_bg, &[s as u32 * gpu.view_stride]);
+
+                    if let (Some(vb), Some(ib)) =
+                        (&cluster_gpu.vertex_buffer, &cluster_gpu.index_buffer)
+                    {
+                        let mut bound_cluster_geo = false;
+                        let mut last_cluster_pid = None;
+                        for batch in &gpu.slot_clusters[s] {
+                            let Some(pipeline) = pipeline_cache.get_render_pipeline(batch.pipeline)
+                            else {
+                                continue;
+                            };
+                            let Some(bg) = gpu.cluster_bgs.get(batch.mat_idx) else {
+                                continue;
+                            };
+                            if last_cluster_pid != Some(batch.pipeline) {
+                                pass.set_render_pipeline(pipeline);
+                                last_cluster_pid = Some(batch.pipeline);
+                            }
+                            pass.set_bind_group(1, bg, &[]);
+                            if !bound_cluster_geo {
+                                pass.set_vertex_buffer(0, vb.slice(..));
+                                pass.set_index_buffer(ib.slice(..), IndexFormat::Uint16);
+                                bound_cluster_geo = true;
+                            }
+                            pass.multi_draw_indexed_indirect_count(
+                                ind_p1,
+                                batch.indirect_offset,
+                                &hiz.counts_p1_buf,
+                                batch.batch_id as u64 * 4,
+                                batch.draw_count,
+                            );
+                        }
+                    }
+
+                    draw_slot_meshes(&mut pass, bindings, s, &gpu.slot_opaque_runs[s], audit);
+                }
+                pass_span.end(&mut pass);
+            }
+
+            // 3. Build conservative Reverse-Z MIN Hi-Z pyramid (mip 0 from Depth32Float, then mips 1..6).
+            {
+                let mut cpass =
+                    render_context
+                        .command_encoder()
+                        .begin_compute_pass(&ComputePassDescriptor {
+                            label: Some("grid_atlas_hiz_mip0"),
+                            timestamp_writes: None,
+                        });
+                cpass.set_pipeline(m0_pipe);
+                cpass.set_bind_group(0, &hiz.mip0_bg, &[]);
+                cpass.dispatch_workgroups(HIZ_ATLAS_W.div_ceil(8), HIZ_ATLAS_H.div_ceil(8), 1);
+            }
+            for (i, bg) in hiz.downsample_bgs.iter().enumerate() {
+                let mip = (i + 1) as u32;
+                let w = HIZ_ATLAS_W >> mip;
+                let h = HIZ_ATLAS_H >> mip;
+                let mut cpass =
+                    render_context
+                        .command_encoder()
+                        .begin_compute_pass(&ComputePassDescriptor {
+                            label: Some("grid_atlas_hiz_downsample"),
+                            timestamp_writes: None,
+                        });
+                cpass.set_pipeline(ds_pipe);
+                cpass.set_bind_group(0, bg, &[]);
+                cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+
+            // 4. Compute Pass 2: test all candidates against Hi-Z, update persistent vis, compact disoccluded draws.
+            {
+                let mut cpass =
+                    render_context
+                        .command_encoder()
+                        .begin_compute_pass(&ComputePassDescriptor {
+                            label: Some("grid_atlas_hiz_cull_pass2"),
+                            timestamp_writes: None,
+                        });
+                cpass.set_pipeline(p2_pipe);
+                cpass.set_bind_group(0, p2_bg, &[]);
+                cpass.dispatch_workgroups(cand_groups, 1, 1);
+            }
+
+            // 5. Render Pass 2: draw newly disoccluded map clusters + Sky + Transparent, then discard depth.
+            {
+                let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+                    label: Some("grid_atlas_3d_pass2"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &post.hdr.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Load,
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(Operations {
+                            load: LoadOp::Load,
+                            store: StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let pass_span = diagnostics.pass_span(&mut pass, "grid_atlas_3d_pass2");
+
+                for s in 0..SLOT_COUNT {
+                    if (effective_mask & (1u16 << s)) == 0 {
+                        continue;
+                    }
+                    let col = s as u32 % ATLAS_COLS;
+                    let row = s as u32 / ATLAS_COLS;
+                    let x = col * tile_w;
+                    let y = row * tile_h;
+                    pass.set_viewport(
+                        x as f32,
+                        y as f32,
+                        tile_w as f32,
+                        tile_h as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(x, y, tile_w, tile_h);
+                    pass.set_bind_group(0, view_bg, &[s as u32 * gpu.view_stride]);
+
+                    if let (Some(vb), Some(ib)) =
+                        (&cluster_gpu.vertex_buffer, &cluster_gpu.index_buffer)
+                    {
+                        let mut bound_cluster_geo = false;
+                        let mut last_cluster_pid = None;
+                        for batch in &gpu.slot_clusters[s] {
+                            let Some(pipeline) = pipeline_cache.get_render_pipeline(batch.pipeline)
+                            else {
+                                continue;
+                            };
+                            let Some(bg) = gpu.cluster_bgs.get(batch.mat_idx) else {
+                                continue;
+                            };
+                            if last_cluster_pid != Some(batch.pipeline) {
+                                pass.set_render_pipeline(pipeline);
+                                last_cluster_pid = Some(batch.pipeline);
+                            }
+                            pass.set_bind_group(1, bg, &[]);
+                            if !bound_cluster_geo {
+                                pass.set_vertex_buffer(0, vb.slice(..));
+                                pass.set_index_buffer(ib.slice(..), IndexFormat::Uint16);
+                                bound_cluster_geo = true;
+                            }
+                            pass.multi_draw_indexed_indirect_count(
+                                ind_p2,
+                                batch.indirect_offset,
+                                &hiz.counts_p2_buf,
+                                batch.batch_id as u64 * 4,
+                                batch.draw_count,
+                            );
+                        }
+                    }
+
+                    if let Some(sky) = sky_pipeline {
+                        pass.set_render_pipeline(sky);
+                        pass.draw(0..3, 0..1);
+                    }
+                    draw_atlas_clusters_cpu(
+                        &mut pass,
+                        pipeline_cache,
+                        cluster_gpu,
+                        gpu,
+                        &gpu.slot_overlay_clusters[s],
+                    );
+                    draw_slot_meshes(&mut pass, bindings, s, &gpu.slot_transparent_runs[s], audit);
+                }
+                pass_span.end(&mut pass);
+            }
+        } else {
             let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
                 label: Some("grid_atlas_3d"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -1935,7 +3602,11 @@ impl Node for GridAtlasNode {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(LinearRgba::new(0.025, 0.045, 0.085, 1.0).into()),
+                        load: if full_redraw {
+                            LoadOp::Clear(LinearRgba::new(0.025, 0.045, 0.085, 1.0).into())
+                        } else {
+                            LoadOp::Load
+                        },
                         store: StoreOp::Store,
                     },
                 })],
@@ -1943,7 +3614,7 @@ impl Node for GridAtlasNode {
                     view: depth_view,
                     depth_ops: Some(Operations {
                         load: LoadOp::Clear(0.0),
-                        store: StoreOp::Store,
+                        store: StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -1953,148 +3624,172 @@ impl Node for GridAtlasNode {
             let pass_span = diagnostics.pass_span(&mut pass, "grid_atlas_3d");
 
             for s in 0..SLOT_COUNT {
-                if !gpu.slot_active[s] {
+                if (effective_mask & (1u16 << s)) == 0 {
                     continue;
                 }
                 let col = s as u32 % ATLAS_COLS;
                 let row = s as u32 / ATLAS_COLS;
-                let x = col * ATLAS_TILE_W;
-                let y = row * ATLAS_TILE_H;
+                let x = col * tile_w;
+                let y = row * tile_h;
                 pass.set_viewport(
                     x as f32,
                     y as f32,
-                    ATLAS_TILE_W as f32,
-                    ATLAS_TILE_H as f32,
+                    tile_w as f32,
+                    tile_h as f32,
                     0.0,
                     1.0,
                 );
-                pass.set_scissor_rect(x, y, ATLAS_TILE_W, ATLAS_TILE_H);
+                pass.set_scissor_rect(x, y, tile_w, tile_h);
                 pass.set_bind_group(0, view_bg, &[s as u32 * gpu.view_stride]);
 
-                if let (Some(vb), Some(ib)) = (&cluster_gpu.vertex_buffer, &cluster_gpu.index_buffer) {
-                    for batch in &gpu.slot_clusters[s] {
-                        let Some(pipeline) = pipeline_cache.get_render_pipeline(batch.pipeline) else {
-                            continue;
-                        };
-                        let Some(bg) = gpu.cluster_bgs.get(batch.mat_idx) else {
-                            continue;
-                        };
-                        pass.set_render_pipeline(pipeline);
-                        pass.set_bind_group(1, bg, &[]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                        pass.set_index_buffer(ib.slice(..), IndexFormat::Uint32);
-                        if cluster_gpu.supports_multi_draw
-                            && let Some(ind) = &gpu.cluster_indirect_buf
-                        {
-                            pass.multi_draw_indexed_indirect(
-                                ind,
-                                batch.indirect_offset,
-                                batch.draw_count,
-                            );
-                        } else {
-                            let start = (batch.indirect_offset / 20) as usize;
-                            let end = start + batch.draw_count as usize;
-                            for rec in &gpu.cluster_cpu_args[start..end] {
-                                pass.draw_indexed(rec[2]..rec[2] + rec[0], 0, 0..1);
-                            }
-                        }
-                    }
-                }
+                draw_atlas_clusters_cpu(
+                    &mut pass,
+                    pipeline_cache,
+                    cluster_gpu,
+                    gpu,
+                    &gpu.slot_clusters[s],
+                );
 
-                if let Some(inst_bg) = &gpu.instance_bg {
-                    draw_atlas_list(
-                        &mut pass,
-                        pipeline_cache,
-                        render_meshes,
-                        mesh_allocator,
-                        &gpu.mesh_bgs,
-                        inst_bg,
-                        &gpu.slot_opaque[s],
-                    );
-                }
+                draw_slot_meshes(&mut pass, bindings, s, &gpu.slot_opaque_runs[s], audit);
                 if let Some(sky) = sky_pipeline {
                     pass.set_render_pipeline(sky);
                     pass.draw(0..3, 0..1);
                 }
-                if let Some(inst_bg) = &gpu.instance_bg {
-                    draw_atlas_list(
-                        &mut pass,
-                        pipeline_cache,
-                        render_meshes,
-                        mesh_allocator,
-                        &gpu.mesh_bgs,
-                        inst_bg,
-                        &gpu.slot_transparent[s],
-                    );
-                }
+                draw_atlas_clusters_cpu(
+                    &mut pass,
+                    pipeline_cache,
+                    cluster_gpu,
+                    gpu,
+                    &gpu.slot_overlay_clusters[s],
+                );
+                draw_slot_meshes(&mut pass, bindings, s, &gpu.slot_transparent_runs[s], audit);
             }
 
             pass_span.end(&mut pass);
         }
 
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_bloom_prefilter",
-            post_pipelines.bloom_prefilter,
-            &post.prefilter_bg,
-            &post.bloom_down[0].view,
-        );
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_bloom_down_1",
-            post_pipelines.bloom_down,
-            &post.down1_bg,
-            &post.bloom_down[1].view,
-        );
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_bloom_down_2",
-            post_pipelines.bloom_down,
-            &post.down2_bg,
-            &post.bloom_down[2].view,
-        );
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_bloom_up_1",
-            post_pipelines.bloom_up,
-            &post.up1_bg,
-            &post.bloom_up[1].view,
-        );
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_bloom_up_0",
-            post_pipelines.bloom_up,
-            &post.up0_bg,
-            &post.bloom_up[0].view,
-        );
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_tonemap_composite",
-            post_pipelines.tonemap_composite,
-            &post.composite_bg,
-            &post.ldr.view,
-        );
-        run_post_pass(
-            render_context,
-            pipeline_cache,
-            "atlas_fxaa",
-            post_pipelines.fxaa,
-            &post.fxaa_bg,
-            &atlas_img.texture_view,
-        );
+        let mut encoded_inputs = true;
+        let encoded_output = if gpu.use_bloom {
+            encoded_inputs &= run_post_pass(
+                render_context,
+                pipeline_cache,
+                "atlas_bloom_prefilter",
+                post_pipelines.bloom_prefilter,
+                &post.prefilter_bg,
+                &post.bloom_down[0].view,
+                post.bloom_down[0].width,
+                post.bloom_down[0].height,
+                full_redraw,
+                effective_mask,
+            );
+            encoded_inputs &= run_post_pass(
+                render_context,
+                pipeline_cache,
+                "atlas_bloom_down_1",
+                post_pipelines.bloom_down,
+                &post.down1_bg,
+                &post.bloom_down[1].view,
+                post.bloom_down[1].width,
+                post.bloom_down[1].height,
+                full_redraw,
+                effective_mask,
+            );
+            encoded_inputs &= run_post_pass(
+                render_context,
+                pipeline_cache,
+                "atlas_bloom_up_0",
+                post_pipelines.bloom_up,
+                &post.up0_bg,
+                &post.bloom_up.view,
+                post.bloom_up.width,
+                post.bloom_up.height,
+                full_redraw,
+                effective_mask,
+            );
+            if gpu.use_fxaa
+                && let (Some(ldr), Some(fxaa_bg)) = (&post.ldr, &post.fxaa_bg)
+            {
+                encoded_inputs &= run_post_pass(
+                    render_context,
+                    pipeline_cache,
+                    "atlas_tonemap_composite",
+                    post_pipelines.tonemap_composite,
+                    &post.composite_bg,
+                    &ldr.view,
+                    ldr.width,
+                    ldr.height,
+                    full_redraw,
+                    effective_mask,
+                );
+                run_post_pass(
+                    render_context,
+                    pipeline_cache,
+                    "atlas_fxaa",
+                    post_pipelines.fxaa,
+                    fxaa_bg,
+                    &atlas_img.texture_view,
+                    atlas_w,
+                    atlas_h,
+                    full_redraw,
+                    effective_mask,
+                )
+            } else {
+                run_post_pass(
+                    render_context,
+                    pipeline_cache,
+                    "atlas_tonemap_composite",
+                    post_pipelines.tonemap_composite,
+                    &post.composite_bg,
+                    &atlas_img.texture_view,
+                    atlas_w,
+                    atlas_h,
+                    full_redraw,
+                    effective_mask,
+                )
+            }
+        } else {
+            run_post_pass(
+                render_context,
+                pipeline_cache,
+                "atlas_tonemap_direct",
+                post_pipelines.tonemap_direct,
+                &post.prefilter_bg,
+                &atlas_img.texture_view,
+                atlas_w,
+                atlas_h,
+                full_redraw,
+                effective_mask,
+            )
+        };
+        let encoded = encoded_output && encoded_inputs;
+        if let Some(audit) = audit {
+            audit.finish(encoded, effective_mask);
+        }
+        if encoded {
+            gpu.mark_encoded();
+            if effective_mask != 0
+                && let Some(counters) = world.get_resource::<AtlasBenchmarkCounters>()
+            {
+                counters.record_encoded(effective_mask);
+            }
+        }
+        if let Some(frame) = &state.mesh_audit {
+            frame.finish(encoded, effective_mask);
+        }
+        gpu.prof_node_us
+            .fetch_add(t_node.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(())
     }
 }
 
 #[cfg(test)]
+#[path = "grid_atlas_projectile_tests.rs"]
+mod projectile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::camera::CameraProjection;
 
     fn tile_uv_bounds(uv: Vec2, texel: Vec2) -> (Vec2, Vec2) {
         let grid = Vec2::new(ATLAS_COLS as f32, ATLAS_ROWS as f32);
@@ -2106,30 +3801,39 @@ mod tests {
 
     #[test]
     fn atlas_post_tile_clamping_never_crosses_tile_borders() {
-        for div in [1u32, 2, 4, 8] {
-            let w = ATLAS_WIDTH / div;
-            let h = ATLAS_HEIGHT / div;
-            assert_eq!(w % ATLAS_COLS, 0);
-            assert_eq!(h % ATLAS_ROWS, 0);
-            let texel = Vec2::new(1.0 / w as f32, 1.0 / h as f32);
-            let tile_w = w / ATLAS_COLS;
-            let tile_h = h / ATLAS_ROWS;
-            for col in 0..ATLAS_COLS {
-                for row in 0..ATLAS_ROWS {
-                    let tile_min_u = col as f32 / ATLAS_COLS as f32;
-                    let tile_max_u = (col + 1) as f32 / ATLAS_COLS as f32;
-                    let tile_min_v = row as f32 / ATLAS_ROWS as f32;
-                    let tile_max_v = (row + 1) as f32 / ATLAS_ROWS as f32;
-                    for px in [0, tile_w - 1] {
-                        for py in [0, tile_h - 1] {
-                            let u = (col * tile_w + px) as f32 + 0.5;
-                            let v = (row * tile_h + py) as f32 + 0.5;
-                            let uv = Vec2::new(u * texel.x, v * texel.y);
-                            let (tmin, tmax) = tile_uv_bounds(uv, texel);
-                            assert!(tmin.x >= tile_min_u + texel.x * 0.49);
-                            assert!(tmax.x <= tile_max_u - texel.x * 0.49);
-                            assert!(tmin.y >= tile_min_v + texel.y * 0.49);
-                            assert!(tmax.y <= tile_max_v - texel.y * 0.49);
+        for tier in [
+            UVec2::new(384, 240),
+            UVec2::new(448, 280),
+            UVec2::new(512, 320),
+            UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H),
+        ] {
+            let atlas_w = tier.x * ATLAS_COLS;
+            let atlas_h = tier.y * ATLAS_ROWS;
+            for div in [1u32, 2, 4, 8] {
+                let w = atlas_w / div;
+                let h = atlas_h / div;
+                assert_eq!(w % ATLAS_COLS, 0);
+                assert_eq!(h % ATLAS_ROWS, 0);
+                let texel = Vec2::new(1.0 / w as f32, 1.0 / h as f32);
+                let tile_w = w / ATLAS_COLS;
+                let tile_h = h / ATLAS_ROWS;
+                for col in 0..ATLAS_COLS {
+                    for row in 0..ATLAS_ROWS {
+                        let tile_min_u = col as f32 / ATLAS_COLS as f32;
+                        let tile_max_u = (col + 1) as f32 / ATLAS_COLS as f32;
+                        let tile_min_v = row as f32 / ATLAS_ROWS as f32;
+                        let tile_max_v = (row + 1) as f32 / ATLAS_ROWS as f32;
+                        for px in [0, tile_w - 1] {
+                            for py in [0, tile_h - 1] {
+                                let u = (col * tile_w + px) as f32 + 0.5;
+                                let v = (row * tile_h + py) as f32 + 0.5;
+                                let uv = Vec2::new(u * texel.x, v * texel.y);
+                                let (tmin, tmax) = tile_uv_bounds(uv, texel);
+                                assert!(tmin.x >= tile_min_u + texel.x * 0.49);
+                                assert!(tmax.x <= tile_max_u - texel.x * 0.49);
+                                assert!(tmin.y >= tile_min_v + texel.y * 0.49);
+                                assert!(tmax.y <= tile_max_v - texel.y * 0.49);
+                            }
                         }
                     }
                 }
@@ -2161,5 +3865,496 @@ mod tests {
         // World meshes back-to-front (dist 25, then dist 10 with Blend before Add),
         // followed by origin-batched S2 particles in Blend -> Premult -> Add order.
         assert_eq!(order, vec![3, 4, 5, 1, 6, 2]);
+    }
+
+    #[test]
+    fn build_draw_runs_merges_adjacent_matching_meshes_for_instancing() {
+        let m1 = AssetId::from(bevy::asset::uuid::Uuid::from_u128(1));
+        let m2 = AssetId::from(bevy::asset::uuid::Uuid::from_u128(2));
+        let mk = |bg_idx: usize, mesh_id: AssetId<Mesh>, instance_idx: u32| AtlasDrawCmd {
+            pipeline: CachedRenderPipelineId::INVALID,
+            bg_idx,
+            mesh_id,
+            instance_idx,
+            dist_sq: 1.0,
+            sort_group: 0,
+            alpha: ALPHA_OPAQUE,
+        };
+        let cmds = vec![
+            mk(0, m1, 10),
+            mk(0, m1, 11),
+            mk(0, m1, 12),
+            mk(0, m2, 20),
+            mk(1, m2, 30),
+            mk(1, m2, 31),
+        ];
+        let mut indices = Vec::new();
+        let mut runs = Vec::new();
+        build_draw_runs(&cmds, &mut indices, &mut runs);
+        assert_eq!(indices, vec![10, 11, 12, 20, 30, 31]);
+        assert_eq!(runs.len(), 3);
+        assert_eq!((runs[0].first_draw, runs[0].draw_count), (0, 3));
+        assert_eq!((runs[1].first_draw, runs[1].draw_count), (3, 1));
+        assert_eq!((runs[2].first_draw, runs[2].draw_count), (4, 2));
+    }
+
+    #[test]
+    fn align_up_256_keeps_storage_buffer_sizes_valid() {
+        assert_eq!(align_up_256(0), 0);
+        assert_eq!(align_up_256(1), 256);
+        assert_eq!(align_up_256(256), 256);
+        assert_eq!(align_up_256(24666), 24832);
+        assert_eq!(align_up_256(24666) % 4, 0);
+        assert_eq!(align_up_256(24666) % 256, 0);
+    }
+
+    /// Pure-CPU reference matching `grid_hiz.wgsl` mip0/downsample/cull math exactly.
+    fn build_cpu_hiz_tile(depth_640x400: &[f32]) -> Vec<Vec<f32>> {
+        let mut mips = Vec::with_capacity(HIZ_MIPS as usize);
+        let mut m0 = vec![1.0f32; (HIZ_TILE_W * HIZ_TILE_H) as usize];
+        for ty in 0..HIZ_TILE_H {
+            let y0 = (ty * ATLAS_TILE_H) / HIZ_TILE_H;
+            let y1 = (((ty + 1) * ATLAS_TILE_H + HIZ_TILE_H - 1) / HIZ_TILE_H).min(ATLAS_TILE_H);
+            for tx in 0..HIZ_TILE_W {
+                let x0 = (tx * ATLAS_TILE_W) / HIZ_TILE_W;
+                let x1 =
+                    (((tx + 1) * ATLAS_TILE_W + HIZ_TILE_W - 1) / HIZ_TILE_W).min(ATLAS_TILE_W);
+                let mut mn = 1.0f32;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        mn = mn.min(depth_640x400[(y * ATLAS_TILE_W + x) as usize]);
+                    }
+                }
+                m0[(ty * HIZ_TILE_W + tx) as usize] = mn;
+            }
+        }
+        mips.push(m0);
+        for m in 1..HIZ_MIPS {
+            let pw = HIZ_TILE_W >> (m - 1);
+            let w = HIZ_TILE_W >> m;
+            let h = HIZ_TILE_H >> m;
+            let prev = &mips[(m - 1) as usize];
+            let mut cur = vec![1.0f32; (w * h) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = x * 2;
+                    let sy = y * 2;
+                    let d00 = prev[(sy * pw + sx) as usize];
+                    let d10 = prev[(sy * pw + sx + 1) as usize];
+                    let d01 = prev[((sy + 1) * pw + sx) as usize];
+                    let d11 = prev[((sy + 1) * pw + sx + 1) as usize];
+                    cur[(y * w + x) as usize] = d00.min(d10).min(d01).min(d11);
+                }
+            }
+            mips.push(cur);
+        }
+        mips
+    }
+
+    fn hiz_aabb_visible(clip_from_world: Mat4, mips: &[Vec<f32>], min: Vec3, max: Vec3) -> bool {
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut max_z = 0.0f32;
+        for corner in 0..8u32 {
+            let p = Vec3::new(
+                if (corner & 1) != 0 { max.x } else { min.x },
+                if (corner & 2) != 0 { max.y } else { min.y },
+                if (corner & 4) != 0 { max.z } else { min.z },
+            );
+            let clip = clip_from_world * p.extend(1.0);
+            if clip.w <= 0.05 {
+                return true;
+            }
+            let inv_w = 1.0 / clip.w;
+            let u = clip.x * inv_w * 0.5 + 0.5;
+            let v = 0.5 - clip.y * inv_w * 0.5;
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            max_z = max_z.max(clip.z * inv_w);
+        }
+        if max_z >= 1.0 {
+            return true;
+        }
+        if max_u < 0.0 || min_u > 1.0 || max_v < 0.0 || min_v > 1.0 {
+            return false;
+        }
+        let x0 = ((min_u.clamp(0.0, 1.0) * HIZ_TILE_W as f32).floor() as u32).min(HIZ_TILE_W - 1);
+        let x1 = ((max_u.clamp(0.0, 1.0) * HIZ_TILE_W as f32).floor() as u32).min(HIZ_TILE_W - 1);
+        let y0 = ((min_v.clamp(0.0, 1.0) * HIZ_TILE_H as f32).floor() as u32).min(HIZ_TILE_H - 1);
+        let y1 = ((max_v.clamp(0.0, 1.0) * HIZ_TILE_H as f32).floor() as u32).min(HIZ_TILE_H - 1);
+        let (mut mip, mut mx0, mut mx1, mut my0, mut my1) = (0u32, x0, x1, y0, y1);
+        for _ in 0..(HIZ_MIPS - 1) {
+            if (mx1 - mx0) <= 1 && (my1 - my0) <= 1 {
+                break;
+            }
+            mip += 1;
+            mx0 >>= 1;
+            mx1 >>= 1;
+            my0 >>= 1;
+            my1 >>= 1;
+        }
+        let w = HIZ_TILE_W >> mip;
+        let mut hiz_min = 1.0f32;
+        for y in my0..=my1 {
+            for x in mx0..=mx1 {
+                hiz_min = hiz_min.min(mips[mip as usize][(y * w + x) as usize]);
+            }
+        }
+        max_z >= hiz_min - 1e-5
+    }
+
+    #[test]
+    fn hiz_occlusion_culls_hidden_boxes_and_never_false_culls_visible_or_peeking_boxes() {
+        let cam_xf = GlobalTransform::from(
+            Transform::from_xyz(0.0, 2.0, 0.0).looking_at(Vec3::new(0.0, 2.0, -20.0), Vec3::Y),
+        );
+        let proj = PerspectiveProjection {
+            fov: 67.0_f32.to_radians(),
+            aspect_ratio: ATLAS_TILE_W as f32 / ATLAS_TILE_H as f32,
+            near: 0.1,
+            far: 95.0,
+            ..default()
+        };
+        let clip_from_world = proj.get_clip_from_view() * cam_xf.to_matrix().inverse();
+
+        // Fill left half of screen (x < 320) with a solid wall at z = -10m (Reverse-Z depth = near / 10 = 0.01),
+        // and leave right half (x >= 320) as open sky (depth = 0.0).
+        let wall_clip = clip_from_world * Vec4::new(-2.0, 2.0, -10.0, 1.0);
+        let wall_z = wall_clip.z / wall_clip.w;
+        let mut depth = vec![0.0f32; (ATLAS_TILE_W * ATLAS_TILE_H) as usize];
+        for y in 0..ATLAS_TILE_H {
+            for x in 0..320 {
+                depth[(y * ATLAS_TILE_W + x) as usize] = wall_z;
+            }
+        }
+        let mips = build_cpu_hiz_tile(&depth);
+
+        // 1. Box strictly behind the left wall (z in [-30..-22], x in [-6..-2]) -> MUST BE CULLED.
+        assert!(
+            !hiz_aabb_visible(
+                clip_from_world,
+                &mips,
+                Vec3::new(-6.0, 0.0, -30.0),
+                Vec3::new(-2.0, 4.0, -22.0),
+            ),
+            "Box fully behind solid wall must be occluded"
+        );
+
+        // 2. Box IN FRONT of the left wall (z in [-8..-5]) -> MUST BE VISIBLE.
+        assert!(
+            hiz_aabb_visible(
+                clip_from_world,
+                &mips,
+                Vec3::new(-4.0, 1.0, -8.0),
+                Vec3::new(-1.0, 3.0, -5.0),
+            ),
+            "Box in front of wall must never be culled"
+        );
+
+        // 3. Box behind z=-10m that PEEKS across the wall edge (x in [-4..+1]) -> MUST BE VISIBLE (zero holes!).
+        assert!(
+            hiz_aabb_visible(
+                clip_from_world,
+                &mips,
+                Vec3::new(-4.0, 1.0, -25.0),
+                Vec3::new(1.0, 3.0, -20.0),
+            ),
+            "Box peeking past wall edge into open sky must never be culled"
+        );
+
+        // 4. Box straddling camera near plane (z in [-2..+2]) -> MUST BE VISIBLE.
+        assert!(
+            hiz_aabb_visible(
+                clip_from_world,
+                &mips,
+                Vec3::new(-2.0, 0.0, -2.0),
+                Vec3::new(2.0, 4.0, 2.0),
+            ),
+            "Box touching/straddling camera near plane must never be culled"
+        );
+
+        // 5. Verify conservative mip coverage: even a single 1-pixel pinhole in the wall (depth = 0.0)
+        // prevents false culling of a box covering that pixel!
+        depth[(200 * ATLAS_TILE_W + 160) as usize] = 0.0;
+        let mips_pinhole = build_cpu_hiz_tile(&depth);
+        assert!(
+            hiz_aabb_visible(
+                clip_from_world,
+                &mips_pinhole,
+                Vec3::new(-12.0, -2.0, -30.0),
+                Vec3::new(-1.0, 6.0, -22.0),
+            ),
+            "Single open pixel inside covered footprint must conservatively keep box visible"
+        );
+    }
+
+    #[test]
+    fn hiz_upload_preserves_candidate_offsets_and_signed_base_vertex() {
+        let first = ClusterCandidateGpu {
+            min_pos: [-1.25, 2.5, 3.75],
+            slot_id: 4,
+            max_pos: [5.0, 6.0, 7.0],
+            cluster_id: 8,
+            index_count: 9,
+            first_index: 10,
+            base_vertex: -11,
+            batch_id: 12,
+        };
+        let records = [
+            first,
+            ClusterCandidateGpu {
+                slot_id: 1,
+                batch_id: 13,
+                ..first
+            },
+        ];
+        let bytes: &[u8] = cast_slice(&records);
+        assert_eq!(bytes.as_ptr(), records.as_ptr().cast::<u8>());
+        assert_eq!(bytes.len(), 2 * 48);
+        assert_eq!(
+            std::mem::align_of::<ClusterCandidateGpu>(),
+            std::mem::align_of::<u32>()
+        );
+        for (i, c) in records.iter().enumerate() {
+            // Each WGSL vec3 starts at a 16-byte boundary; the id occupies its fourth word.
+            let words = [
+                c.min_pos[0].to_bits(),
+                c.min_pos[1].to_bits(),
+                c.min_pos[2].to_bits(),
+                c.slot_id,
+                c.max_pos[0].to_bits(),
+                c.max_pos[1].to_bits(),
+                c.max_pos[2].to_bits(),
+                c.cluster_id,
+                c.index_count,
+                c.first_index,
+                c.base_vertex as u32,
+                c.batch_id,
+            ];
+            let expected: Vec<_> = words.into_iter().flat_map(u32::to_ne_bytes).collect();
+            assert_eq!(&bytes[i * 48..(i + 1) * 48], expected);
+        }
+    }
+
+    #[test]
+    fn atlas_upload_preserves_column_major_bones_and_indirect_records() {
+        let bones = [
+            Mat4::from_translation(Vec3::new(-1.5, 2.0, 3.0)),
+            Mat4::from_rotation_x(0.75),
+        ];
+        let expected: Vec<_> = bones
+            .iter()
+            .flat_map(|m| m.to_cols_array())
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        assert_eq!(cast_slice::<_, u8>(&bones), expected);
+        assert_eq!(bytes_of(&bones[1]), &expected[64..]);
+
+        let args = [[12, 1, 0x1234_5678, (-7i32) as u32, 0], [3, 1, 4, 5, 0]];
+        let expected: Vec<_> = args
+            .into_iter()
+            .flatten()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        assert_eq!(cast_slice::<_, u8>(&args), expected);
+        assert!(cast_slice::<Mat4, u8>(&[]).is_empty());
+    }
+
+    #[test]
+    fn hiz_upload_initializes_only_live_words_and_zero_pads_to_256_bytes() {
+        for count in [0, 1, 63, 64, 65, SLOT_COUNT * 123] {
+            let words = initial_hiz_visibility(count);
+            let bytes: &[u8] = cast_slice(&words);
+            assert_eq!(bytes.len(), (count * 4).next_multiple_of(256));
+            assert!(words[..count].iter().all(|&word| word == 1));
+            assert!(bytes[count * 4..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn hiz_struct_sizes_match_wgsl_std430() {
+        assert_eq!(std::mem::size_of::<ClusterCandidateGpu>(), 48);
+        assert_eq!(HIZ_PARAMS_BYTES, 32 + SLOT_COUNT * 64);
+        assert_eq!(HIZ_TILE_W * ATLAS_COLS, HIZ_ATLAS_W);
+        assert_eq!(HIZ_TILE_H * ATLAS_ROWS, HIZ_ATLAS_H);
+        assert_eq!(HIZ_TILE_W % (1 << (HIZ_MIPS - 1)), 0);
+        assert_eq!(HIZ_TILE_H % (1 << (HIZ_MIPS - 1)), 0);
+    }
+
+    #[test]
+    fn hiz_wgsl_isolates_entry_point_bindings_with_ifdef_for_dx12() {
+        let src = include_str!("grid_hiz.wgsl");
+        for def in ["HIZ_PASS1", "HIZ_MIP0", "HIZ_DOWNSAMPLE", "HIZ_PASS2"] {
+            assert!(
+                src.contains(&format!("#ifdef {def}")),
+                "grid_hiz.wgsl must guard entry point bindings with #ifdef {def} for DX12 HLSL"
+            );
+        }
+        assert!(
+            src.contains("atomicAdd(&p1_counts[c.batch_id], 1u)"),
+            "Pass 1 must stream-compact surviving draws via atomicAdd"
+        );
+        assert!(
+            src.contains("atomicAdd(&p2_counts[c.batch_id], 1u)"),
+            "Pass 2 must stream-compact disoccluded draws via atomicAdd"
+        );
+    }
+
+    #[test]
+    fn hiz_o1_mip_selection_matches_loop_for_all_256_spans() {
+        let max_mip = HIZ_MIPS - 1;
+        for x0 in 0..HIZ_TILE_W {
+            for x1 in x0..HIZ_TILE_W {
+                // Reference loop
+                let (mut ref_mip, mut r0, mut r1) = (0u32, x0, x1);
+                for _ in 0..max_mip {
+                    if (r1 - r0) <= 1 {
+                        break;
+                    }
+                    ref_mip += 1;
+                    r0 >>= 1;
+                    r1 >>= 1;
+                }
+                // O(1) firstLeadingBit formula from grid_hiz.wgsl
+                let span = x1 - x0;
+                let mut mip = if span > 1 {
+                    (31 - span.leading_zeros()).min(max_mip)
+                } else {
+                    0
+                };
+                let mut mx0 = x0 >> mip;
+                let mut mx1 = x1 >> mip;
+                if (mx1 - mx0) > 1 && mip < max_mip {
+                    mip += 1;
+                    mx0 >>= 1;
+                    mx1 >>= 1;
+                }
+                assert_eq!(
+                    (mip, mx0, mx1),
+                    (ref_mip, r0, r1),
+                    "O(1) mip selection mismatch for span [{x0}, {x1}]"
+                );
+            }
+        }
+    }
+
+    fn low_update(
+        gpu: &mut GridAtlasGpu,
+        active: u16,
+        frame: u64,
+        target_changed: bool,
+        encoded: bool,
+    ) -> (bool, u16) {
+        let mut state = GridAtlasExtract {
+            dirty_mask: TileCadence::Low.dirty_mask_for_frame(frame),
+            ..default()
+        };
+        let mask = gpu.schedule_slots(&mut state, active, target_changed);
+        if encoded {
+            gpu.mark_encoded();
+        }
+        (gpu.full_redraw, mask)
+    }
+
+    #[test]
+    fn atlas_retry_clears_departed_slots_even_in_an_inactive_low_phase() {
+        let mut gpu = GridAtlasGpu::default();
+        assert_eq!(low_update(&mut gpu, 0xfff, 0, false, true), (true, 0xfff));
+        // Slots 8..12 leave. Miss the first clear and its retry on their now-empty phase.
+        for (frame, encoded) in [(1, false), (2, false), (3, true)] {
+            assert_eq!(low_update(&mut gpu, 0x0ff, frame, false, encoded), (true, 0x0ff));
+        }
+        assert_eq!(low_update(&mut gpu, 0x0ff, 4, false, true), (false, 0x0f0));
+        assert_eq!(low_update(&mut gpu, 0x0ff, 5, false, false), (false, 0));
+        assert_eq!(low_update(&mut gpu, 0x0ff, 6, false, true), (false, 0x00f));
+    }
+
+    #[test]
+    fn atlas_retry_first_frame_and_resize_wait_for_output() {
+        let mut gpu = GridAtlasGpu::default();
+        for (frame, resized) in [(0, false), (3, true)] {
+            assert_eq!(low_update(&mut gpu, 0xfff, frame, resized, false), (true, 0xfff));
+            assert_eq!(low_update(&mut gpu, 0xfff, frame + 1, false, true), (true, 0xfff));
+            assert_eq!(low_update(&mut gpu, 0xfff, frame + 2, false, true), (false, 0xf00));
+        }
+    }
+
+    #[test]
+    fn atlas_retry_only_merges_unencoded_low_tiles() {
+        let mut gpu = GridAtlasGpu::default();
+        assert_eq!(low_update(&mut gpu, 0xfff, 0, false, true), (true, 0xfff));
+        assert_eq!(low_update(&mut gpu, 0xfff, 1, false, false), (false, 0x0f0));
+        assert_eq!(low_update(&mut gpu, 0xfff, 2, false, true), (false, 0xff0));
+        assert_eq!(low_update(&mut gpu, 0xfff, 3, false, true), (false, 0x00f));
+    }
+
+    #[test]
+    fn empty_atlas_is_reused_only_after_encode_and_until_invalidated() {
+        let mut output = EmptyAtlasOutput::default();
+        assert!(output.should_draw(0, true));
+        assert!(output.should_draw(0, false)); // Final pipeline not ready.
+        output.mark_encoded();
+        assert!(!output.should_draw(0, false));
+
+        assert!(output.should_draw(0, true)); // Target resized or output mode changed.
+        assert!(output.should_draw(0, false)); // Retry pending clear.
+        output.mark_encoded();
+        assert!(!output.should_draw(0, false));
+
+        assert!(output.should_draw(1 << 5, false)); // First active slot.
+        assert!(output.should_draw(0, false)); // Slot left; old frame must be cleared.
+        output.mark_encoded();
+        output.invalidate(); // Grid deactivated (Focus).
+        assert!(output.should_draw(0, false));
+    }
+
+    #[test]
+    fn benchmark_counts_encoded_tiles_instead_of_all_active_slots() {
+        use crate::perf::TileCadence;
+
+        for (cadence, expected) in [
+            (TileCadence::Full, 6),
+            (TileCadence::Balanced, 3),
+            (TileCadence::Low, 2),
+        ] {
+            let counts = AtlasBenchmarkCounters::default();
+            let active = ALL_SLOTS_MASK & !(1 << 2);
+            for frame in 0..6 {
+                counts.record_encoded(active & cadence.dirty_mask_for_frame(frame));
+            }
+            counts.record_encoded(0);
+            let mut reference = [expected; SLOT_COUNT];
+            reference[2] = 0;
+            assert_eq!(counts.snapshot(), reference);
+        }
+    }
+
+    #[test]
+    fn dynamic_atlas_tiers_are_lossless_and_bloom_aligned() {
+        for &w in &[0.0f32, 240.0, 256.0, 320.0, 384.0, 400.0, 448.0, 460.0, 512.0, 600.0, 960.0] {
+            let tier = crate::cameras::select_atlas_tile_size(w);
+            assert!(tier.x <= ATLAS_TILE_W && tier.y <= ATLAS_TILE_H);
+            if w > 0.0 && w <= ATLAS_TILE_W as f32 {
+                assert!(
+                    tier.x as f32 >= w,
+                    "Tier {} must stay >= on-screen width {w} (lossless 1:1 sharpness)",
+                    tier.x
+                );
+            }
+            assert_eq!((tier.x * ATLAS_COLS) % (8 * ATLAS_COLS), 0);
+            assert_eq!((tier.y * ATLAS_ROWS) % (8 * ATLAS_ROWS), 0);
+        }
+        // Preset caps must clamp large 1080p/1440p monitors cleanly while remaining 64x16 aligned.
+        for cadence in crate::perf::TileCadence::ALL {
+            let max_t = cadence.max_tile_size();
+            let capped = crate::cameras::select_atlas_tile_size_for(640.0, max_t);
+            assert_eq!(capped, max_t);
+            assert_eq!(capped.x % 64, 0);
+            assert_eq!(capped.y % 16, 0);
+        }
     }
 }

@@ -3,18 +3,29 @@ mod carried_souls;
 pub(crate) mod effects;
 mod essence_bomb;
 mod grid_objectives;
-mod hero_bounds;
+pub(crate) mod hero_bounds;
 pub(crate) mod map;
 pub(crate) mod objectives;
 pub(crate) mod particle_material;
-mod pickup_visuals;
+pub(crate) mod pickup_visuals;
 mod pickups;
 mod rift;
 mod urn;
+pub(crate) mod vpk_model_cache;
 pub(crate) mod warmup;
+pub(crate) mod world_props;
 
 use crate::director::Director;
-use bevy::prelude::*;
+use bevy::{
+    asset::{AssetEvent, RenderAssetUsages},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
+};
+
+const GRID_MAX_TEX_DIM: u32 = 128;
+const GRID_SIMPLIFY_MIN_TRIS: usize = 3_000;
+const GRID_SIMPLIFY_FLOOR_TRIS: usize = 1_500;
 
 const AMBER: Color = Color::srgb_u8(240, 178, 100);
 const BLUE: Color = Color::srgb_u8(144, 178, 226);
@@ -26,7 +37,10 @@ pub(crate) struct TeamGlow {
 }
 
 pub(crate) fn register(app: &mut App) {
-    app.add_systems(Startup, setup);
+    app.add_systems(Startup, setup).add_systems(
+        PostUpdate,
+        (shrink_grid_textures, shrink_grid_meshes).after(bevy::asset::AssetEventSystems),
+    );
     hero_bounds::register(app);
     essence_bomb::register(app);
     crate::particles::register(app);
@@ -35,7 +49,295 @@ pub(crate) fn register(app: &mut App) {
     pickups::register(app);
     rift::register(app);
     urn::register(app);
+    world_props::register(app);
     particle_material::register(app);
+}
+
+/// In Grid mode (`384x240`..`512x320` tiles), downscale any newly loaded uncompressed 2D RGBA8
+/// texture larger than 128px (Patrons 1024px, world-models 512px, rangefinder 2048px, VPK models)
+/// before GPU upload and mark it `RENDER_WORLD`-only so CPU RAM is also reclaimed.
+///
+/// CRITICAL: Inspects every asset through immutable `images.get(id)` first and only calls
+/// `images.get_mut(id)` when a texture actually needs downscaling. Calling `get_mut` on skipped
+/// `RENDER_WORLD` textures (such as `albedo-0/1/2` BC7 arrays) emits a spurious
+/// `AssetEvent::Modified` after Bevy has already moved out `img.data`, replacing their GPU
+/// textures with uninitialized black zero textures and causing an infinite re-upload loop.
+fn shrink_grid_textures(
+    director: Res<Director>,
+    font_atlases: Option<Res<bevy::text::FontAtlasSet>>,
+    mut events: MessageReader<AssetEvent<Image>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    if director.focus {
+        events.clear();
+        return;
+    }
+    for ev in events.read() {
+        let AssetEvent::Added { id } = *ev else {
+            continue;
+        };
+        if font_atlases
+            .as_ref()
+            .is_some_and(|set| set.values().any(|list| list.iter().any(|a| a.texture.id() == id)))
+        {
+            continue;
+        }
+        let resized = {
+            let Some(img) = images.get(id) else {
+                continue;
+            };
+            if img
+                .texture_descriptor
+                .usage
+                .contains(TextureUsages::RENDER_ATTACHMENT)
+                || img.texture_descriptor.dimension != TextureDimension::D2
+                || img.texture_descriptor.size.depth_or_array_layers != 1
+                || img.texture_descriptor.mip_level_count != 1
+                || !matches!(
+                    img.texture_descriptor.format,
+                    TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm
+                )
+            {
+                continue;
+            }
+            let w = img.texture_descriptor.size.width;
+            let h = img.texture_descriptor.size.height;
+            if w.max(h) <= GRID_MAX_TEX_DIM {
+                continue;
+            }
+            let Some(raw) = img.data.as_ref() else {
+                continue;
+            };
+            if raw.len() != (w as usize) * (h as usize) * 4 {
+                continue;
+            }
+            let (nw, nh) = if w >= h {
+                let nw = GRID_MAX_TEX_DIM;
+                let nh = ((h as u64 * u64::from(nw)) / u64::from(w)).max(1) as u32;
+                (nw, nh)
+            } else {
+                let nh = GRID_MAX_TEX_DIM;
+                let nw = ((w as u64 * u64::from(nh)) / u64::from(h)).max(1) as u32;
+                (nw, nh)
+            };
+            let Some(buf) = image::RgbaImage::from_raw(w, h, raw.clone()) else {
+                continue;
+            };
+            let out = image::imageops::resize(
+                &buf,
+                nw,
+                nh,
+                image::imageops::FilterType::Triangle,
+            );
+            (nw, nh, out.into_raw())
+        };
+        if let Some(img) = images.get_mut_untracked(id) {
+            img.texture_descriptor.size = Extent3d {
+                width: resized.0,
+                height: resized.1,
+                depth_or_array_layers: 1,
+            };
+            img.data = Some(resized.2);
+            img.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        }
+    }
+}
+
+fn remap_attribute_values(values: &mut VertexAttributeValues, keep: &[usize]) {
+    macro_rules! remap {
+        ($vec:expr) => {{
+            let mut next = Vec::with_capacity(keep.len());
+            for &i in keep {
+                next.push($vec[i]);
+            }
+            *$vec = next;
+        }};
+    }
+    match values {
+        VertexAttributeValues::Float32(v) => remap!(v),
+        VertexAttributeValues::Sint32(v) => remap!(v),
+        VertexAttributeValues::Uint32(v) => remap!(v),
+        VertexAttributeValues::Float32x2(v) => remap!(v),
+        VertexAttributeValues::Sint32x2(v) => remap!(v),
+        VertexAttributeValues::Uint32x2(v) => remap!(v),
+        VertexAttributeValues::Float32x3(v) => remap!(v),
+        VertexAttributeValues::Sint32x3(v) => remap!(v),
+        VertexAttributeValues::Uint32x3(v) => remap!(v),
+        VertexAttributeValues::Float32x4(v) => remap!(v),
+        VertexAttributeValues::Sint32x4(v) => remap!(v),
+        VertexAttributeValues::Uint32x4(v) => remap!(v),
+        VertexAttributeValues::Sint16x2(v) => remap!(v),
+        VertexAttributeValues::Snorm16x2(v) => remap!(v),
+        VertexAttributeValues::Uint16x2(v) => remap!(v),
+        VertexAttributeValues::Unorm16x2(v) => remap!(v),
+        VertexAttributeValues::Sint16x4(v) => remap!(v),
+        VertexAttributeValues::Snorm16x4(v) => remap!(v),
+        VertexAttributeValues::Uint16x4(v) => remap!(v),
+        VertexAttributeValues::Unorm16x4(v) => remap!(v),
+        VertexAttributeValues::Sint8x2(v) => remap!(v),
+        VertexAttributeValues::Snorm8x2(v) => remap!(v),
+        VertexAttributeValues::Uint8x2(v) => remap!(v),
+        VertexAttributeValues::Unorm8x2(v) => remap!(v),
+        VertexAttributeValues::Sint8x4(v) => remap!(v),
+        VertexAttributeValues::Snorm8x4(v) => remap!(v),
+        VertexAttributeValues::Uint8x4(v) => remap!(v),
+        VertexAttributeValues::Unorm8x4(v) => remap!(v),
+    }
+}
+
+fn mesh_needs_grid_compaction(mesh: &Mesh) -> bool {
+    if !mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD)
+        || mesh.primitive_topology() != PrimitiveTopology::TriangleList
+        || mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1)
+        || mesh.try_indices().is_err()
+    {
+        return false;
+    }
+    if mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
+        return true;
+    }
+    let Some(indices) = mesh.indices() else {
+        return false;
+    };
+    let tri_count = indices.len() / 3;
+    if tri_count > GRID_SIMPLIFY_MIN_TRIS && !mesh.has_morph_targets() {
+        return true;
+    }
+    matches!(indices, Indices::U32(_)) && mesh.count_vertices() <= u16::MAX as usize
+}
+
+/// Strips unused `TANGENT` attributes (16 B/vert), simplifies ultra-dense GLB character/trooper/
+/// boss meshes (`> 3000` tris) for Grid tile sizes (`384x240`..`512x320`), compacts unused vertices
+/// across all attributes (preserving skinning joints/weights), and shrinks `U32` indices to `U16`
+/// when `vertex_count <= 65535`. Never touches S2 particle meshes (`ATTRIBUTE_UV_1`).
+pub(crate) fn compact_grid_mesh(mesh: &mut Mesh) -> bool {
+    if !mesh_needs_grid_compaction(mesh) {
+        return false;
+    }
+    let mut changed = false;
+    if mesh.try_remove_attribute(Mesh::ATTRIBUTE_TANGENT).is_ok() {
+        changed = true;
+    }
+
+    let old_vcount = mesh.count_vertices();
+    let idx_u32: Option<Vec<u32>> = mesh.indices().map(|idx| match idx {
+        Indices::U16(v) => v.iter().map(|&i| u32::from(i)).collect(),
+        Indices::U32(v) => v.clone(),
+    });
+
+    if let Some(indices) = idx_u32
+        && indices.len() / 3 > GRID_SIMPLIFY_MIN_TRIS
+        && !mesh.has_morph_targets()
+        && old_vcount > 0
+        && let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        && positions.len() == old_vcount
+    {
+        let tris = indices.len() / 3;
+        let target_tris = (tris * 35 / 100).max(GRID_SIMPLIFY_FLOOR_TRIS);
+        let pos_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                positions.as_ptr().cast::<u8>(),
+                positions.len() * std::mem::size_of::<[f32; 3]>(),
+            )
+        };
+        if let Ok(adapter) = meshopt::VertexDataAdapter::new(pos_bytes, 12, 0) {
+            let simplified = if let Some(VertexAttributeValues::Float32x2(uvs)) =
+                mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+                && uvs.len() == old_vcount
+            {
+                let mut attrs = Vec::with_capacity(old_vcount * 2);
+                for uv in uvs {
+                    attrs.extend_from_slice(uv);
+                }
+                let locks = vec![false; old_vcount];
+                meshopt::simplify_with_attributes_and_locks(
+                    &indices,
+                    &adapter,
+                    &attrs,
+                    &[0.5, 0.5],
+                    8,
+                    &locks,
+                    target_tris * 3,
+                    0.015,
+                    meshopt::SimplifyOptions::LockBorder,
+                    None,
+                )
+            } else {
+                meshopt::simplify(
+                    &indices,
+                    &adapter,
+                    target_tris * 3,
+                    0.015,
+                    meshopt::SimplifyOptions::LockBorder,
+                    None,
+                )
+            };
+            if simplified.len() >= 3 && simplified.len() * 10 < indices.len() * 9 {
+                let mut old_to_new = vec![u32::MAX; old_vcount];
+                let mut keep: Vec<usize> = Vec::with_capacity(old_vcount / 2);
+                let mut remapped: Vec<u32> = Vec::with_capacity(simplified.len());
+                for &old_i in &simplified {
+                    let oi = old_i as usize;
+                    let mapped = if old_to_new[oi] == u32::MAX {
+                        let ni = keep.len() as u32;
+                        old_to_new[oi] = ni;
+                        keep.push(oi);
+                        ni
+                    } else {
+                        old_to_new[oi]
+                    };
+                    remapped.push(mapped);
+                }
+                for (_, values) in mesh.attributes_mut() {
+                    if values.len() == old_vcount {
+                        remap_attribute_values(values, &keep);
+                    }
+                }
+                if keep.len() <= u16::MAX as usize {
+                    mesh.insert_indices(Indices::U16(
+                        remapped.into_iter().map(|i| i as u16).collect(),
+                    ));
+                } else {
+                    mesh.insert_indices(Indices::U32(remapped));
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(Indices::U32(v)) = mesh.indices()
+        && mesh.count_vertices() <= u16::MAX as usize
+    {
+        let compact: Vec<u16> = v.iter().map(|&i| i as u16).collect();
+        mesh.insert_indices(Indices::U16(compact));
+        changed = true;
+    }
+
+    changed
+}
+
+fn shrink_grid_meshes(
+    director: Res<Director>,
+    mut events: MessageReader<AssetEvent<Mesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    if director.focus {
+        events.clear();
+        return;
+    }
+    for ev in events.read() {
+        let AssetEvent::Added { id } = *ev else {
+            continue;
+        };
+        let needs = meshes.get(id).is_some_and(mesh_needs_grid_compaction);
+        if !needs {
+            continue;
+        }
+        if let Some(mesh) = meshes.get_mut_untracked(id) {
+            compact_grid_mesh(mesh);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,7 +374,7 @@ pub(crate) fn setup(
         &mut materials,
         &assets,
         &director,
-        false,
+        true,
     );
     essence_bomb::spawn(
         &mut commands,
@@ -109,4 +411,148 @@ pub(crate) fn setup(
     commands.insert_resource(pickup_catalog);
     commands.insert_resource(pickup_common);
     commands.insert_resource(glow);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrink_grid_textures_never_mutates_skipped_render_world_arrays() {
+        let mut app = App::new();
+        app.add_plugins(bevy::asset::AssetPlugin::default())
+            .init_asset::<Image>()
+            .insert_resource(Director::new(std::path::PathBuf::new(), Vec::new(), None))
+            .add_systems(
+                PostUpdate,
+                shrink_grid_textures.after(bevy::asset::AssetEventSystems),
+            );
+
+        let mut bc7_array = Image::new_uninit(
+            Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 16,
+            },
+            TextureDimension::D2,
+            TextureFormat::Bc7RgbaUnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        bc7_array.texture_descriptor.mip_level_count = 8;
+
+        let big_rgba = Image::new(
+            Extent3d {
+                width: 512,
+                height: 512,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![200u8; 512 * 512 * 4],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+
+        let (bc7_h, rgba_h) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (images.add(bc7_array), images.add(big_rgba))
+        };
+
+        app.update();
+        app.update();
+
+        let images = app.world().resource::<Assets<Image>>();
+        let shrunk = images.get(&rgba_h).unwrap();
+        assert_eq!(shrunk.texture_descriptor.size.width, GRID_MAX_TEX_DIM);
+        assert_eq!(shrunk.texture_descriptor.size.height, GRID_MAX_TEX_DIM);
+
+        let mut modified_bc7 = false;
+        let mut modified_rgba = false;
+        let events = app.world().resource::<Messages<AssetEvent<Image>>>();
+        let mut cursor = events.get_cursor();
+        for ev in cursor.read(events) {
+            if matches!(ev, AssetEvent::Modified { id } if *id == bc7_h.id()) {
+                modified_bc7 = true;
+            }
+            if matches!(ev, AssetEvent::Modified { id } if *id == rgba_h.id()) {
+                modified_rgba = true;
+            }
+        }
+        assert!(
+            !modified_bc7,
+            "shrink_grid_textures must never emit AssetEvent::Modified for skipped RENDER_WORLD array textures"
+        );
+        assert!(
+            !modified_rgba,
+            "shrink_grid_textures must mutate resized RENDER_WORLD textures via get_mut_untracked so Frame N+1 never re-extracts None data"
+        );
+    }
+
+    #[test]
+    fn compact_grid_mesh_strips_tangent_simplifies_skinned_and_preserves_s2_particles() {
+        // 1. S2 particle mesh (has UV_1 + TANGENT) must remain completely untouched.
+        let mut s2 = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        s2.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]; 3]);
+        s2.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0.0, 0.0]; 3]);
+        s2.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; 3]);
+        s2.insert_indices(Indices::U32(vec![0, 1, 2]));
+        assert!(!compact_grid_mesh(&mut s2));
+        assert!(s2.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+
+        // 1b. RENDER_WORLD-only mesh (e.g. BreakableChunks) must be skipped so we never emit
+        //     a post-extract AssetEvent::Modified on already-moved mesh data.
+        let mut rw = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        rw.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]; 3]);
+        rw.insert_indices(Indices::U32(vec![0, 1, 2]));
+        assert!(!compact_grid_mesh(&mut rw));
+
+        // 2. Dense 64x64 planar grid (8192 tris) with TANGENT + skinning joints/weights + U32 indices.
+        let side = 64usize;
+        let mut pos = Vec::with_capacity((side + 1) * (side + 1));
+        let mut norm = Vec::with_capacity(pos.capacity());
+        let mut uv0 = Vec::with_capacity(pos.capacity());
+        let mut tan = Vec::with_capacity(pos.capacity());
+        let mut joints = Vec::with_capacity(pos.capacity());
+        let mut weights = Vec::with_capacity(pos.capacity());
+        for y in 0..=side {
+            for x in 0..=side {
+                let fx = x as f32 / side as f32;
+                let fy = y as f32 / side as f32;
+                pos.push([fx, 0.0, fy]);
+                norm.push([0.0, 1.0, 0.0]);
+                uv0.push([fx, fy]);
+                tan.push([1.0, 0.0, 0.0, 1.0]);
+                joints.push([1u16, 0, 0, 0]);
+                weights.push([1.0f32, 0.0, 0.0, 0.0]);
+            }
+        }
+        let mut idx = Vec::with_capacity(side * side * 6);
+        for y in 0..side {
+            for x in 0..side {
+                let a = (y * (side + 1) + x) as u32;
+                let b = a + 1;
+                let c = a + (side + 1) as u32;
+                let d = c + 1;
+                idx.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let mut skinned = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        skinned.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+        skinned.insert_attribute(Mesh::ATTRIBUTE_NORMAL, norm);
+        skinned.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv0);
+        skinned.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tan);
+        skinned.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(joints));
+        skinned.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
+        skinned.insert_indices(Indices::U32(idx));
+
+        assert!(compact_grid_mesh(&mut skinned));
+        assert!(!skinned.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+        assert!(matches!(skinned.indices(), Some(Indices::U16(_))));
+        let new_v = skinned.count_vertices();
+        assert!(new_v < (side + 1) * (side + 1));
+        assert_eq!(skinned.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).unwrap().len(), new_v);
+        assert_eq!(skinned.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).unwrap().len(), new_v);
+        assert!(skinned.indices().unwrap().len() / 3 < 8192);
+        // Second pass must be a no-op so no spurious Modified event can fire.
+        assert!(!mesh_needs_grid_compaction(&skinned));
+    }
 }

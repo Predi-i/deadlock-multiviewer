@@ -9,7 +9,7 @@ use bevy::{
 /// clip's baked travel, which moves the primitive but leaves the skinned body
 /// near the replay position.
 #[derive(Component)]
-pub(super) struct HeroPoseBounds {
+pub(crate) struct HeroPoseBounds {
     pub(super) pose_root: Entity,
     pub(super) bind: Aabb,
 }

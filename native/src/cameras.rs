@@ -17,6 +17,7 @@ use bevy::{
     },
 };
 
+mod profiles;
 mod shoulder;
 #[cfg(test)]
 mod tests;
@@ -26,9 +27,35 @@ pub(crate) const ATLAS_TILE_H: u32 = 400;
 pub(crate) const ATLAS_COLS: u32 = 4;
 pub(crate) const ATLAS_ROWS: u32 = 3;
 
+/// Picks the smallest lossless 16:10 tile tier (exact multiples of 64x16 so 1/4 & 1/8 bloom
+/// remain tile-border-aligned) that is >= the on-screen tile width, capped by `max_tile`.
+pub(crate) fn select_atlas_tile_size_for(tile_pixel_width: f32, max_tile: UVec2) -> UVec2 {
+    let tier = if tile_pixel_width <= 0.0 {
+        UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H)
+    } else if tile_pixel_width <= 256.0 {
+        UVec2::new(256, 160)
+    } else if tile_pixel_width <= 320.0 {
+        UVec2::new(320, 200)
+    } else if tile_pixel_width <= 384.0 {
+        UVec2::new(384, 240)
+    } else if tile_pixel_width <= 448.0 {
+        UVec2::new(448, 280)
+    } else if tile_pixel_width <= 512.0 {
+        UVec2::new(512, 320)
+    } else {
+        UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H)
+    };
+    if tier.x > max_tile.x { max_tile } else { tier }
+}
+
+pub(crate) fn select_atlas_tile_size(tile_pixel_width: f32) -> UVec2 {
+    select_atlas_tile_size_for(tile_pixel_width, UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H))
+}
+
 #[derive(Resource)]
 pub(crate) struct GridAtlasTarget {
     pub(crate) image: Handle<Image>,
+    pub(crate) tile_size: UVec2,
 }
 
 #[derive(Component, Default)]
@@ -39,13 +66,15 @@ pub(crate) struct Preview {
     pub(crate) slot: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CameraRig {
-    dist: f32,
-    shoulder_sign: f32,
-    shoulder_timer: f32,
+    last_position: Vec3,
+    boom: Option<shoulder::Boom>,
     aim_dir: Vec3,
-    following: Option<usize>,
+    following: Option<(usize, i32, u32)>,
+    owner: Option<(i32, u8, String)>,
+    profile: Option<profiles::Profile>,
+    offsets: profiles::OffsetMotion,
     dead_camera: Option<(DeadView, Transform)>,
 }
 
@@ -58,44 +87,79 @@ enum DeadView {
 impl Default for CameraRig {
     fn default() -> Self {
         Self {
-            dist: 2.0,
-            shoulder_sign: 1.0,
-            shoulder_timer: 0.0,
+            last_position: Vec3::ZERO,
+            boom: None,
             aim_dir: Vec3::Z,
             following: None,
+            owner: None,
+            profile: None,
+            offsets: default(),
             dead_camera: None,
         }
     }
 }
 
-#[derive(Resource)]
-pub(crate) struct CameraRigs([CameraRig; SLOT_COUNT + 1]);
+#[derive(Clone, Copy)]
+struct Presentation {
+    match_id: Option<u64>,
+    source: crate::match_state::Source,
+    focus: bool,
+    clock: f64,
+    tick: Option<i32>,
+}
 
-impl Default for CameraRigs {
-    fn default() -> Self {
-        Self([CameraRig::default(); SLOT_COUNT + 1])
+impl Presentation {
+    fn cuts_from(self, last: Self) -> bool {
+        // Match pose_elapsed's continuous playback window. Sparse snapshots
+        // can span more ticks than a display frame: apply AG2's seek guard to
+        // the latched tick separately. Repeating either value is not a cut.
+        let elapsed = (self.clock - last.clock) / crate::TICKS_PER_SECOND;
+        let seek = match (last.tick, self.tick) {
+            (Some(a), Some(b)) => !(0..=128).contains(&b.saturating_sub(a)),
+            (None, None) => false,
+            _ => true,
+        };
+        self.match_id != last.match_id
+            || self.source != last.source
+            || self.focus != last.focus
+            || !(0. ..=0.25).contains(&elapsed)
+            || seek
     }
 }
+
+#[derive(Resource, Default)]
+pub(crate) struct CameraRigs([CameraRig; SLOT_COUNT + 1], Option<Presentation>);
 
 pub(crate) fn spawn(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     preview_distance: f32,
+    focus_mode: bool,
 ) -> (Handle<Image>, Handle<Image>) {
     commands.insert_resource(CameraRigs::default());
-    let atlas = images.add(Image::new_target_texture(
-        ATLAS_TILE_W * ATLAS_COLS,
-        ATLAS_TILE_H * ATLAS_ROWS,
-        TextureFormat::Rgba8UnormSrgb,
-        None,
-    ));
-    commands.insert_resource(GridAtlasTarget {
-        image: atlas.clone(),
-    });
-    for slot in 0..SLOT_COUNT {
-        create_grid_slot(commands, slot, preview_distance);
-    }
-    let focus = create_focus_camera(commands, images);
+    let atlas = if focus_mode {
+        Handle::default()
+    } else {
+        let img = images.add(Image::new_target_texture(
+            ATLAS_TILE_W * ATLAS_COLS,
+            ATLAS_TILE_H * ATLAS_ROWS,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+        commands.insert_resource(GridAtlasTarget {
+            image: img.clone(),
+            tile_size: UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H),
+        });
+        for slot in 0..SLOT_COUNT {
+            create_grid_slot(commands, slot, preview_distance);
+        }
+        img
+    };
+    let focus = if focus_mode {
+        create_focus_camera(commands, images)
+    } else {
+        Handle::default()
+    };
     (atlas, focus)
 }
 
@@ -111,11 +175,15 @@ fn create_grid_slot(commands: &mut Commands, slot: usize, preview_distance: f32)
             is_active: false,
             ..default()
         },
+        // The atlas renders this inactive camera, not Bevy's primary window.
+        RenderTarget::None {
+            size: UVec2::new(ATLAS_TILE_W, ATLAS_TILE_H),
+        },
         preview_layers(Some(slot), false),
         Projection::Perspective(PerspectiveProjection {
             fov: fov_deg.to_radians(),
             aspect_ratio,
-            near: 0.1,
+            near: shoulder::NEAR,
             far: preview_distance,
             ..default()
         }),
@@ -152,7 +220,7 @@ fn create_focus_camera(commands: &mut Commands, images: &mut Assets<Image>) -> H
         Projection::Perspective(PerspectiveProjection {
             fov: fov_deg.to_radians(),
             aspect_ratio,
-            near: 0.1,
+            near: shoulder::NEAR,
             far: distance,
             ..default()
         }),
@@ -223,8 +291,10 @@ fn death_camera(position: Vec3, yaw: f32, clip: &crate::camera_clip::CameraClip)
     Transform::from_translation(location).looking_at(target, Vec3::Y)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_cameras(
     director: Res<Director>,
+    mut perf: Option<ResMut<crate::perf::PerformanceSettings>>,
     grid_atlas: Option<Res<GridAtlasTarget>>,
     map: Res<MidtownReady>,
     time: Res<Time<Real>>,
@@ -240,28 +310,50 @@ pub(crate) fn update_cameras(
     )>,
 ) {
     let use_atlas = grid_atlas.is_some() && !director.focus;
+    if let Some(perf) = perf.as_deref_mut() {
+        perf.advance_cadence(!use_atlas || !map.ready());
+    }
     if !map.ready() {
+        for rig in &mut rigs.0 {
+            rig.following = None;
+        }
         for (_, mut camera, _, _, atlas_slot) in &mut previews {
-            camera.is_active = false;
-            if let Some(mut s) = atlas_slot {
+            if camera.is_active {
+                camera.is_active = false;
+            }
+            if let Some(mut s) = atlas_slot
+                && s.0
+            {
                 s.0 = false;
             }
         }
         return;
     }
+    let now = Presentation {
+        match_id: director.active_match,
+        source: director.timeline.source,
+        focus: director.focus,
+        clock: director.timeline.clock,
+        tick: director.timeline.last_tick,
+    };
+    if rigs.1.replace(now).is_some_and(|last| now.cuts_from(last)) {
+        rigs.0 = default();
+    }
     let dt = time.delta_secs().clamp(0.0001, 0.1);
     for (preview, mut camera, mut transform, mut layers, atlas_slot) in &mut previews {
         let set_active = |active: bool| {
-            if use_atlas && preview.slot.is_some() {
-                camera.is_active = false;
-                if let Some(mut s) = atlas_slot {
-                    s.0 = active;
-                }
+            let (desired_cam, desired_slot) = if use_atlas && preview.slot.is_some() {
+                (false, active)
             } else {
-                camera.is_active = active;
-                if let Some(mut s) = atlas_slot {
-                    s.0 = false;
-                }
+                (active, false)
+            };
+            if camera.is_active != desired_cam {
+                camera.is_active = desired_cam;
+            }
+            if let Some(mut s) = atlas_slot
+                && s.0 != desired_slot
+            {
+                s.0 = desired_slot;
             }
         };
         let (slot, rig_idx, is_grid) = match preview.slot {
@@ -272,11 +364,12 @@ pub(crate) fn update_cameras(
                 continue;
             }
         };
+        let rig = &mut rigs.0[rig_idx];
         let Some(own_player) = director.timeline.shown[slot].as_ref() else {
+            *rig = CameraRig::default();
             set_active(false);
             continue;
         };
-        let rig = &mut rigs.0[rig_idx];
         if !own_player.alive() {
             rig.following = None;
             set_active(true);
@@ -307,92 +400,87 @@ pub(crate) fn update_cameras(
             ..
         }) = pose(&director.timeline, slot)
         else {
+            rig.following = None;
             set_active(false);
             continue;
         };
         set_active(true);
         let raw_forward = aim(pitch, yaw);
-        if rig.following != Some(slot) {
+        let subject = (slot, own_player.pawn_index, own_player.hero);
+        // A slot and pawn handle can be reused by another player.
+        let changed_owner = rig.owner.as_ref().is_some_and(|(controller, team, name)| {
+            *controller != own_player.controller_index
+                || *team != own_player.team
+                || name != &own_player.name
+        });
+        // Match pose interpolation: a >12 world-unit step cuts the shot.
+        if rig.following != Some(subject)
+            || changed_owner
+            || rig.last_position.distance_squared(position) > 144.
+        {
             *rig = CameraRig::default();
             rig.aim_dir = raw_forward;
-            rig.dist = if is_grid { 2.05 } else { 1.45 };
-            rig.following = Some(slot);
+            rig.following = Some(subject);
+            rig.profile = profiles::for_hero(own_player.hero);
         } else {
             rig.aim_dir = rig
                 .aim_dir
                 .lerp(raw_forward, 1. - (-26. * dt).exp())
                 .normalize_or(raw_forward);
         }
+        rig.owner.get_or_insert_with(|| {
+            (
+                own_player.controller_index,
+                own_player.team,
+                own_player.name.clone(),
+            )
+        });
+        rig.last_position = position;
         let forward = rig.aim_dir;
         let flat_forward = Vec3::new(forward.x, 0., forward.z).normalize_or(Vec3::Z);
         let right = flat_forward.cross(Vec3::Y);
-        let eye = position + Vec3::Y * 0.72;
-        let (back_dist, up_offset, shoulder_offset, look_ahead) = if is_grid {
-            // Elevate the smaller tiles to keep movement and nearby players visible.
-            (1.90, 0.78, 0.19_f32, 3.65)
+        let on_cable = flags.ziplining && tracks.near_cable(position);
+        let (eye, raised, shoulder_offset) = if let Some(profile) = rig.profile {
+            // Blend only the authored dimensions, never the tracked position,
+            // aim or a previously clipped camera. The hull gets a fresh sweep
+            // from the moving pivot even on a held presentation tick.
+            let target = profile.offsets(flags.ducked, own_player.animation.zoomed, on_cable);
+            let offsets = rig.offsets.advance(target, dt);
+            // Height is the full pivot, not an addition to the generic eye. Use
+            // the sampled view axis for the boom: no separate pitch was authored.
+            let eye = position + Vec3::Y * offsets.height;
+            (eye, eye - forward * offsets.back, offsets.right)
         } else {
-            (1.45, 0.38, 0.24, 6.0)
-        };
-        let (up_offset, shoulder_offset) = if flags.ziplining && tracks.near_cable(position) {
-            (up_offset * 0.48, shoulder_offset.max(0.52))
-        } else {
-            (up_offset, shoulder_offset)
-        };
-        let camera_back = flat_forward.lerp(forward, 0.4).normalize() * back_dist;
-        let shoulder = right * (shoulder_offset * rig.shoulder_sign);
-        let raised = eye - camera_back + Vec3::Y * up_offset;
-        let primary = raised + shoulder;
-        let alternate = raised - shoulder;
-        let primary_pos = clip.camera_position(eye, primary);
-        let primary_dist = primary_pos.distance(eye);
-        let mut chosen = primary_pos;
-        if primary_dist < 1.15 {
-            let alt_pos = clip.camera_position(eye, alternate);
-            let alt_dist = alt_pos.distance(eye);
-            if alt_dist > primary_dist + 0.35 {
-                rig.shoulder_timer += dt;
-                if rig.shoulder_timer >= 0.35 {
-                    rig.shoulder_sign = -rig.shoulder_sign;
-                    rig.shoulder_timer = 0.;
-                }
+            // No valid model data: preserve the operator's previous framing.
+            let eye = position + Vec3::Y * 0.72;
+            let (back_dist, up_offset, shoulder_offset) = if is_grid {
+                (1.90, 0.78, 0.19_f32)
             } else {
-                rig.shoulder_timer = (rig.shoulder_timer - dt * 2.0).max(0.);
-            }
-            if alt_dist > primary_dist + 0.45 && primary_dist < 0.85 {
-                chosen = alt_pos;
-            }
-        } else {
-            rig.shoulder_timer = (rig.shoulder_timer - dt * 2.0).max(0.);
-        }
-        let target_dist = chosen.distance(eye);
-        if target_dist < rig.dist {
-            // Pull in immediately on wall collision.
-            rig.dist = target_dist;
-        } else {
-            // Ease back out smoothly so doorways/pillars don't snap.
-            rig.dist += (target_dist - rig.dist) * (1. - (-7.5 * dt).exp());
-        }
-        let dir_to_cam = (chosen - eye).normalize_or(-forward);
-        // Ease all the way to the eye in tight spaces without escaping the collision ray.
-        let near_eye = (rig.dist / 0.85).clamp(0., 1.);
-        chosen = eye + dir_to_cam * (rig.dist * near_eye * near_eye * (3. - 2. * near_eye));
-        let use_eye = rig.dist < 0.55;
-        if use_eye
-            && let Some(location) =
-                shoulder::close_shoulder(&clip, eye, flat_forward, right, rig.shoulder_sign)
-        {
-            let target = eye - Vec3::Y * 0.25 + forward * 0.22;
-            *transform = Transform::from_translation(location).looking_at(target, Vec3::Y);
-            layers.set_if_neq(preview_layers(Some(slot), false));
-            continue;
-        }
-        layers.set_if_neq(preview_layers(Some(slot), use_eye));
-        let look_ahead = look_ahead * flat_forward.dot(forward).max(0.35);
-        let focus_point = if is_grid {
-            eye + forward * look_ahead - Vec3::Y * 0.14
-        } else {
-            eye + forward * look_ahead
+                (1.45, 0.38, 0.24)
+            };
+            let (up_offset, shoulder_offset) = if on_cable {
+                (up_offset * 0.48, shoulder_offset.max(0.52))
+            } else {
+                (up_offset, shoulder_offset)
+            };
+            let camera_back = flat_forward.lerp(forward, 0.4).normalize() * back_dist;
+            (eye, eye - camera_back + Vec3::Y * up_offset, shoulder_offset)
         };
-        *transform = Transform::from_translation(chosen).looking_at(focus_point, Vec3::Y);
+        let primary = raised + right * shoulder_offset;
+        let previous = if clip.is_changed() { None } else { rig.boom };
+        let chest = position + Vec3::Y * 0.52;
+        let boom = shoulder::follow(&clip, previous, eye, primary, chest, dt);
+        rig.boom = Some(boom);
+        let aim = if rig.profile.is_some() {
+            // Looking back toward the pivot would introduce a second yaw offset.
+            forward
+        } else {
+            let look_ahead = if is_grid { 3.65 } else { 6.0 };
+            let look_ahead = look_ahead * flat_forward.dot(forward).max(0.35);
+            let drop = if is_grid { 0.14 } else { 0. };
+            eye + forward * look_ahead - Vec3::Y * drop - boom.resolved
+        };
+        layers.set_if_neq(preview_layers(Some(slot), false));
+        transform.set_if_neq(boom.frame(aim, chest));
     }
 }

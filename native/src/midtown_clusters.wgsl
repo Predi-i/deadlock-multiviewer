@@ -9,13 +9,34 @@
 @group(2) @binding(3) var lightmap_sampler: sampler;
 @group(2) @binding(4) var<uniform> fog_range: vec4<f32>;
 
+fn decode_pos_21(p: vec2<u32>) -> vec3<f32> {
+    let qx = p.x & 0x1FFFFFu;
+    let qy = (p.x >> 21u) | ((p.y & 0x3FFu) << 11u);
+    let qz = (p.y >> 10u) & 0x1FFFFFu;
+    let scale = 768.0 / 2097151.0;
+    return vec3<f32>(f32(qx), f32(qy), f32(qz)) * scale + vec3<f32>(-384.0);
+}
+
+fn decode_oct_snorm8(packed: u32) -> vec3<f32> {
+    let sx = bitcast<i32>(packed << 24u) >> 24;
+    let sy = bitcast<i32>(packed << 16u) >> 24;
+    let ex = clamp(f32(sx) / 127.0, -1.0, 1.0);
+    let ey = clamp(f32(sy) / 127.0, -1.0, 1.0);
+    var n = vec3<f32>(ex, ey, 1.0 - abs(ex) - abs(ey));
+    if n.z < 0.0 {
+        let sx_f = select(-1.0, 1.0, n.x >= 0.0);
+        let sy_f = select(-1.0, 1.0, n.y >= 0.0);
+        n = vec3<f32>((1.0 - abs(n.y)) * sx_f, (1.0 - abs(n.x)) * sy_f, n.z);
+    }
+    return normalize(n);
+}
+
 struct Vertex {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) albedo_uv: vec2<f32>,
-    @location(3) lighting_uv: vec2<f32>,
-    @location(4) tint: vec4<f32>,
-    @location(5) surface: vec4<u32>,
+    @location(0) pos_packed: vec2<u32>,
+    @location(1) albedo_uv: vec2<f32>,
+    @location(2) lighting_uv: vec2<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) norm_surf: u32,
 }
 
 struct Raster {
@@ -31,13 +52,19 @@ struct Raster {
 @vertex
 fn vertex(in: Vertex) -> Raster {
     var out: Raster;
-    out.clip_position = position_world_to_clip(in.position);
-    out.world_position = in.position;
-    out.normal = in.normal;
-    out.albedo_uv = in.albedo_uv;
+    let pos = decode_pos_21(in.pos_packed);
+    out.clip_position = position_world_to_clip(pos);
+    out.world_position = pos;
+    out.normal = decode_oct_snorm8(in.norm_surf);
+    out.albedo_uv = in.albedo_uv * 64.0;
     out.lighting_uv = in.lighting_uv;
     out.tint = in.tint;
-    out.surface = in.surface;
+    out.surface = vec4<u32>(
+        (in.norm_surf >> 16u) & 0xFFu,
+        (in.norm_surf >> 24u) & 0x3Fu,
+        (in.norm_surf >> 30u) & 1u,
+        (in.norm_surf >> 31u) & 1u,
+    );
     return out;
 }
 
@@ -72,8 +99,13 @@ fn deadlock_filmic(hdr: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let source = textureSample(albedo_atlas, albedo_sampler, in.albedo_uv, i32(in.surface.x)) * in.tint;
+#ifdef DIRECTOR_OVERLAY
+    if source.a <= 0.0 {
+        discard;
+    }
+#endif
 #ifdef DIRECTOR_MASK
-    if source.a < (f32(in.surface.y) / 255.0) {
+    if source.a < (f32(in.surface.y) / 63.0) {
         discard;
     }
 #endif
@@ -86,7 +118,7 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
     if in.surface.w != 0u {
         illumination = vec3<f32>(1.15);
     } else if in.surface.z != 0u {
-        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * (3100.0 * view.exposure), vec3<f32>(8.0));
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * ((3100.0 / 1024.0) * view.exposure), vec3<f32>(8.0));
         let sculpt = mix(0.88, 1.10, sun * 0.50 + hemi * 0.50);
         illumination = irradiance * 0.85 * sculpt + sky_fill * 0.14;
     } else {
@@ -99,9 +131,9 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let fog = t * t * (3.0 - 2.0 * t) * 0.82;
     let sky = dusk_fog_color(view_vec);
     let shaded = deadlock_filmic(mix(linear, sky, fog));
-#ifdef DIRECTOR_OPAQUE
-    return vec4<f32>(shaded, 1.0);
+#ifdef DIRECTOR_OVERLAY
+    return vec4<f32>(shaded, source.a);
 #else
-    return vec4<f32>(shaded, source.a * (1.0 - fog));
+    return vec4<f32>(shaded, 1.0);
 #endif
 }

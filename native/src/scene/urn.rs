@@ -224,35 +224,39 @@ fn update_urns(
 
         let (pos, yaw) = interpolate_urn_pose(urn, timeline, next, blend);
         if let Ok(mut tf) = transforms.get_mut(entry.root) {
-            tf.translation = world(pos);
-            tf.rotation = match tag {
+            let mut next_tf = *tf;
+            next_tf.translation = world(pos);
+            next_tf.rotation = match tag {
                 UrnTag::Carried | UrnTag::PickingUp => {
                     Quat::from_rotation_y((yaw - 90.0).to_radians())
                 }
                 UrnTag::Dropping | UrnTag::OnGround => model_rotation(urn.rotation),
             };
+            tf.set_if_neq(next_tf);
         }
 
         if let Some(urn_child) = entry.urn_child
             && let Ok(mut tf) = transforms.get_mut(urn_child)
         {
-            tf.scale = Vec3::splat(MODEL_UNIT_SCALE * urn.scale);
+            let mut next_tf = *tf;
+            next_tf.scale = Vec3::splat(MODEL_UNIT_SCALE * urn.scale);
             match tag {
                 UrnTag::OnGround => {
-                    tf.translation.y = 0.20 + (elapsed * 2.2).sin() * 0.08;
-                    tf.rotation = Quat::from_rotation_y(elapsed * 0.9);
+                    next_tf.translation.y = 0.20 + (elapsed * 2.2).sin() * 0.08;
+                    next_tf.rotation = Quat::from_rotation_y(elapsed * 0.9);
                 }
                 UrnTag::PickingUp => {
                     let progress = interpolate_pick_progress(urn, next, blend);
                     let lift = (progress * std::f32::consts::PI).sin() * 0.32;
-                    tf.translation.y = lift;
-                    tf.rotation = Quat::from_rotation_y(progress * std::f32::consts::TAU);
+                    next_tf.translation.y = lift;
+                    next_tf.rotation = Quat::from_rotation_y(progress * std::f32::consts::TAU);
                 }
                 UrnTag::Dropping => {
-                    tf.rotation = Quat::from_rotation_y(elapsed * 0.7);
+                    next_tf.rotation = Quat::from_rotation_y(elapsed * 0.7);
                 }
                 UrnTag::Carried => {}
             }
+            tf.set_if_neq(next_tf);
         }
 
         if let UrnPhase::Carried { carrier_slot, .. } = urn.phase {

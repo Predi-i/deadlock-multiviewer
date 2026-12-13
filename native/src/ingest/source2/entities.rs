@@ -46,7 +46,16 @@ const MODEL: u64 = fkey_from_path(&[
     "m_modelState",
     "m_hModel",
 ]);
+const MESH_GROUP_MASK: u64 = fkey_from_path(&[
+    "CBodyComponent",
+    "m_skeletonInstance",
+    "m_modelState",
+    "m_MeshGroupMask",
+]);
 const ENTITY_EFFECTS: u64 = fkey_from_path(&["m_fEffects"]);
+const RENDER_MODE: u64 = fkey_from_path(&["m_nRenderMode"]);
+const RENDER_COLOR: u64 = fkey_from_path(&["m_clrRender"]);
+const BOSS_PHASE: u64 = fkey_from_path(&["m_ePhase"]);
 const VEL_X: u64 = fkey_from_path(&["m_vecVelocity", "m_vecX"]);
 const VEL_Y: u64 = fkey_from_path(&["m_vecVelocity", "m_vecY"]);
 const VEL_Z: u64 = fkey_from_path(&["m_vecVelocity", "m_vecZ"]);
@@ -137,6 +146,15 @@ pub(in crate::ingest) fn unsigned(entity: &Entity, key: u64) -> Option<u32> {
         .get_value::<u32>(&key)
         .or_else(|| u32::try_from(entity.get_value::<i32>(&key)?).ok())
         .or_else(|| entity.get_value::<u8>(&key).map(u32::from))
+        .or_else(|| u32::try_from(entity.get_value::<u64>(&key)?).ok())
+}
+
+pub(in crate::ingest) fn unsigned_u64(entity: &Entity, key: u64) -> Option<u64> {
+    entity
+        .get_value::<u64>(&key)
+        .or_else(|| entity.get_value::<u32>(&key).map(u64::from))
+        .or_else(|| u64::try_from(entity.get_value::<i32>(&key)?).ok())
+        .or_else(|| entity.get_value::<u8>(&key).map(u64::from))
 }
 
 pub(in crate::ingest) fn signed(entity: &Entity, key: u64) -> Option<i32> {
@@ -240,11 +258,40 @@ pub(super) fn scene_scale(entity: &Entity) -> Option<f32> {
         .filter(|scale| scale.is_finite() && *scale > 0.)
 }
 
-pub(super) fn world_object_drawn(entity: &Entity) -> bool {
+pub(super) fn scene_mesh_group_mask(entity: &Entity) -> u64 {
+    unsigned_u64(entity, MESH_GROUP_MASK).unwrap_or(u64::MAX)
+}
+
+pub(super) fn boss_phase(entity: &Entity) -> u8 {
+    unsigned_u64(entity, BOSS_PHASE).unwrap_or(0) as u8
+}
+
+/// Source 2 `RenderMode_t`: 0=Normal, 1=TransColor, 2=TransTexture, 4=TransAlpha, 5=TransAdd, 10=None.
+pub(super) fn scene_render_mode(entity: &Entity) -> u8 {
+    unsigned_u64(entity, RENDER_MODE).unwrap_or(0) as u8
+}
+
+pub(super) fn scene_render_color(entity: &Entity) -> [u8; 4] {
+    let raw = unsigned_u64(entity, RENDER_COLOR).unwrap_or(0xffff_ffff) as u32;
+    [
+        (raw & 0xff) as u8,
+        ((raw >> 8) & 0xff) as u8,
+        ((raw >> 16) & 0xff) as u8,
+        ((raw >> 24) & 0xff) as u8,
+    ]
+}
+
+pub(super) fn effects_nodraw(entity: &Entity) -> bool {
     const EF_NODRAW: u32 = 32;
     const EF_NODRAW_BUT_TRANSMIT: u32 = 1024;
     unsigned(entity, ENTITY_EFFECTS)
-        .is_none_or(|effects| effects & (EF_NODRAW | EF_NODRAW_BUT_TRANSMIT) == 0)
+        .is_some_and(|effects| effects & (EF_NODRAW | EF_NODRAW_BUT_TRANSMIT) != 0)
+}
+
+pub(super) fn world_object_drawn(entity: &Entity) -> bool {
+    const RENDER_MODE_NONE: u8 = 10;
+    !effects_nodraw(entity)
+        && scene_render_mode(entity) != RENDER_MODE_NONE
         && unsigned(entity, LIFE_STATE).is_none_or(|life| life == 0)
 }
 
@@ -340,8 +387,13 @@ pub(in crate::ingest) fn player_state(
     let ult_cd_end = controller.get_value::<f32>(&ULT_CD_END).unwrap_or(0.);
     let ult_ready = ult_trained && ult_cd_end <= (tick as f32 / 64.0);
 
+    let hidden = effects_nodraw(pawn);
+    let scale = scene_scale(pawn).unwrap_or(1.0);
+
     Some(Player {
         slot,
+        controller_index: controller.index(),
+        pawn_index: pawn.index(),
         hero,
         team,
         name,
@@ -353,6 +405,9 @@ pub(in crate::ingest) fn player_state(
         body_yaw,
         hp,
         max_hp,
+        hidden,
+        scale,
+        model_override: None,
         animation: Default::default(),
         pose_recipe: None,
         soul_bag: None,

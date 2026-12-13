@@ -1,5 +1,11 @@
-use super::MatchField;
-use crate::{director::Director, ingest::Relay};
+use super::{CadencePreset, FpsField, MatchField, TileFrame};
+use crate::{
+    bridge::DeadlockBridge,
+    director::Director,
+    ingest::Relay,
+    perf::{PerformanceSettings, parse_fps_cap},
+};
+use std::time::Instant;
 use bevy::{
     input::{
         ButtonState,
@@ -18,20 +24,156 @@ pub(super) struct Search {
     pub(super) relay: Option<Relay>,
 }
 
+#[derive(Resource)]
+pub(super) struct FpsInput {
+    pub(super) value: String,
+    pub(super) caret: usize,
+    pub(super) select_all: bool,
+    pub(super) error: Option<&'static str>,
+    pub(super) dirty: bool,
+}
+
+impl Default for FpsInput {
+    fn default() -> Self {
+        Self {
+            value: crate::perf::DEFAULT_FPS_CAP.to_string(),
+            caret: 2,
+            select_all: false,
+            error: None,
+            dirty: false,
+        }
+    }
+}
+
+impl FpsInput {
+    pub(super) fn sync_from_cap(&mut self, cap: Option<u32>) {
+        self.value = cap.map_or_else(|| "0".to_owned(), |c| c.to_string());
+        self.caret = self.value.len();
+        self.select_all = false;
+        self.error = None;
+        self.dirty = false;
+    }
+
+    fn clear_selection(&mut self) {
+        if self.select_all {
+            self.select_all = false;
+            self.value.clear();
+            self.caret = 0;
+        }
+    }
+
+    fn commit(&mut self, perf: &mut PerformanceSettings) -> bool {
+        match parse_fps_cap(&self.value) {
+            Ok(cap) => {
+                perf.fps_cap = cap;
+                self.sync_from_cap(cap);
+                true
+            }
+            Err(err) => {
+                self.error = Some(err);
+                false
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn input(
     mut director: ResMut<Director>,
+    mut perf: Option<ResMut<PerformanceSettings>>,
+    mut bridge: Option<ResMut<DeadlockBridge>>,
     mut search: ResMut<Search>,
+    mut fps_input: Option<ResMut<FpsInput>>,
     mut focus: ResMut<InputFocus>,
-    field: Single<(Entity, &Interaction), With<MatchField>>,
+    match_field: Single<(Entity, &Interaction), With<MatchField>>,
+    fps_field: Query<(Entity, &Interaction), (With<FpsField>, Without<MatchField>)>,
+    presets: Query<
+        (&CadencePreset, &Interaction),
+        (Without<MatchField>, Without<FpsField>, Without<TileFrame>),
+    >,
+    tiles: Query<
+        (&TileFrame, &Interaction),
+        (Without<MatchField>, Without<FpsField>, Without<CadencePreset>),
+    >,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
+    mut last_tile_click: Local<Option<(usize, Instant)>>,
 ) {
-    let (entity, interaction) = *field;
+    let (match_entity, match_interaction) = *match_field;
+    let fps_entry = fps_field.iter().next();
+    let fps_entity = fps_entry.map(|(e, _)| e);
+
     if mouse.just_pressed(MouseButton::Left) {
-        focus.0 = (*interaction == Interaction::Pressed).then_some(entity);
-        search.caret = search.value.len();
-        search.select_all = false;
+        let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
+        let mut clicked_preset = false;
+        if let Some(perf) = perf.as_deref_mut() {
+            for (preset, interaction) in &presets {
+                if *interaction == Interaction::Pressed {
+                    perf.set_cadence(preset.0);
+                    clicked_preset = true;
+                }
+            }
+        }
+
+        let mut clicked_tile = false;
+        if !clicked_preset {
+            for (TileFrame(slot), interaction) in &tiles {
+                if *interaction == Interaction::Pressed {
+                    clicked_tile = true;
+                    let now = Instant::now();
+                    let is_double = last_tile_click.is_some_and(|(prev_slot, prev_at)| {
+                        prev_slot == *slot && now.saturating_duration_since(prev_at).as_millis() <= 380
+                    });
+                    if is_double {
+                        *last_tile_click = None;
+                        if let (Some(player), Some(bridge)) =
+                            (director.timeline.shown[*slot].as_ref(), bridge.as_deref_mut())
+                        {
+                            let target = director.timeline.newest_live_player(*slot)
+                                .filter(|newest| player.same_player(newest))
+                                .unwrap_or(player);
+                            bridge.spectate_player(*slot, target, director.hero_name(target));
+                        }
+                    } else {
+                        *last_tile_click = Some((*slot, now));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if clicked_preset || clicked_tile {
+            focus.0 = None;
+        } else if *match_interaction == Interaction::Pressed {
+            focus.0 = Some(match_entity);
+            search.caret = search.value.len();
+            search.select_all = false;
+        } else if let Some((entity, interaction)) = fps_entry
+            && *interaction == Interaction::Pressed
+        {
+            focus.0 = Some(entity);
+            if let Some(fps) = fps_input.as_deref_mut() {
+                fps.caret = fps.value.len();
+                fps.select_all = !fps.value.is_empty();
+            }
+        } else {
+            focus.0 = None;
+            search.select_all = false;
+        }
+
+        if was_fps
+            && focus.0 != fps_entity
+            && let (Some(fps), Some(perf)) = (fps_input.as_deref_mut(), perf.as_deref_mut())
+        {
+            if fps.dirty {
+                if !fps.commit(perf) {
+                    fps.sync_from_cap(perf.fps_cap);
+                }
+            } else {
+                fps.select_all = false;
+            }
+        }
     }
 
     for message in keyboard.read() {
@@ -39,14 +181,102 @@ pub(super) fn input(
             continue;
         }
         if message.key_code == KeyCode::Tab && !message.repeat {
-            focus.0 = (focus.0 != Some(entity)).then_some(entity);
-            search.select_all = focus.0.is_some() && !search.value.is_empty();
+            if let Some(fps_e) = fps_entity {
+                if focus.0 == Some(fps_e)
+                    && let (Some(fps), Some(perf)) =
+                        (fps_input.as_deref_mut(), perf.as_deref_mut())
+                    && fps.dirty
+                    && !fps.commit(perf)
+                {
+                    fps.sync_from_cap(perf.fps_cap);
+                }
+                focus.0 = match focus.0 {
+                    None => Some(match_entity),
+                    Some(e) if e == match_entity => Some(fps_e),
+                    _ => None,
+                };
+            } else {
+                focus.0 = (focus.0 != Some(match_entity)).then_some(match_entity);
+            }
+            search.select_all = focus.0 == Some(match_entity) && !search.value.is_empty();
+            if let Some(fps) = fps_input.as_deref_mut() {
+                fps.select_all = focus.0 == fps_entity && !fps.value.is_empty();
+            }
             continue;
         }
-        if focus.0 != Some(entity) {
-            continue;
-        }
+
         let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+
+        if fps_entity.is_some() && focus.0 == fps_entity {
+            let Some(fps) = fps_input.as_deref_mut() else {
+                continue;
+            };
+            if ctrl && message.key_code == KeyCode::KeyA {
+                fps.select_all = !fps.value.is_empty();
+                continue;
+            }
+            match &message.logical_key {
+                Key::Enter if !message.repeat => {
+                    if let Some(perf) = perf.as_deref_mut()
+                        && fps.commit(perf)
+                    {
+                        focus.0 = None;
+                    }
+                }
+                Key::Escape => {
+                    if let Some(perf) = perf.as_deref() {
+                        fps.sync_from_cap(perf.fps_cap);
+                    }
+                    focus.0 = None;
+                }
+                Key::ArrowLeft | Key::Home => {
+                    fps.caret = if fps.select_all || message.logical_key == Key::Home {
+                        0
+                    } else {
+                        fps.caret.saturating_sub(1)
+                    };
+                    fps.select_all = false;
+                }
+                Key::ArrowRight | Key::End => {
+                    fps.caret = if fps.select_all || message.logical_key == Key::End {
+                        fps.value.len()
+                    } else {
+                        (fps.caret + 1).min(fps.value.len())
+                    };
+                    fps.select_all = false;
+                }
+                Key::Backspace | Key::Delete => {
+                    if fps.select_all {
+                        fps.clear_selection();
+                    } else if message.logical_key == Key::Backspace && fps.caret > 0 {
+                        fps.caret -= 1;
+                        let caret = fps.caret;
+                        fps.value.remove(caret);
+                    } else if message.logical_key == Key::Delete && fps.caret < fps.value.len() {
+                        let caret = fps.caret;
+                        fps.value.remove(caret);
+                    }
+                    fps.dirty = true;
+                    fps.error = None;
+                }
+                Key::Character(c) if !ctrl && c.bytes().all(|b| b.is_ascii_digit()) => {
+                    fps.clear_selection();
+                    if fps.value.len() + c.len() <= 4 {
+                        let caret = fps.caret;
+                        fps.value.insert_str(caret, c);
+                        fps.caret += c.len();
+                        fps.dirty = true;
+                        fps.error = None;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if focus.0 != Some(match_entity) {
+            continue;
+        }
         if ctrl && message.key_code == KeyCode::KeyA {
             search.select_all = !search.value.is_empty();
             continue;
@@ -57,9 +287,10 @@ pub(super) fn input(
         }
         match &message.logical_key {
             Key::Enter if !message.repeat => {
-                if let Ok(id @ 1..) = search.value.parse::<u64>() {
-                    search.value = id.to_string();
-                    search.caret = search.value.len();
+                if let Ok(id) = search.value.parse::<u64>()
+                    && id > 0
+                {
+                    focus.0 = None;
                     search.select_all = false;
                     search.error = None;
                     if let Some(relay) = search.relay.clone() {

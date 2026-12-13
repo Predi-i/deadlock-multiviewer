@@ -13,7 +13,7 @@ use bevy::{
 use std::collections::{HashMap, HashSet};
 
 pub(super) const BAKED_FRAMES: usize = 16;
-const BREAKABLE_CELL_SIZE: f32 = 16.0;
+const BREAKABLE_CELL_SIZE: f32 = 32.0;
 
 #[derive(Clone)]
 pub(super) struct BakedStaticPart {
@@ -32,18 +32,22 @@ pub(super) enum BakedUnitPart {
     Skinned {
         mesh: Handle<Mesh>,
         idle_frames: Vec<Handle<GridUnitMaterial>>,
+        phase2_frames: Vec<Handle<GridUnitMaterial>>,
         walk_frames: Vec<Handle<GridUnitMaterial>>,
+        mesh_group_mask: u64,
     },
     Static {
         mesh: Handle<Mesh>,
         material: Handle<GridActorMaterial>,
         local: Transform,
+        mesh_group_mask: u64,
     },
 }
 
 pub(super) struct BakedUnitModel {
     pub(super) parts: Vec<BakedUnitPart>,
     pub(super) idle_duration: f32,
+    pub(super) phase2_duration: f32,
     pub(super) walk_duration: f32,
 }
 
@@ -274,6 +278,9 @@ fn extract_static_part(
         None => (0..positions.len() as u32).collect(),
     };
 
+    let (positions, normals, uvs, indices) =
+        simplify_breakable_part(positions, normals, uvs, indices);
+
     Some(BakedStaticPart {
         positions,
         normals,
@@ -283,9 +290,78 @@ fn extract_static_part(
     })
 }
 
+/// Simplifies each breakable prototype (crates, vases, statues) once at bake time before it is
+/// stamped across hundreds of world instances into `BreakableChunks`, cutting `vb(32B)` by ~5-6x
+/// while preserving silhouettes and UV seams on Grid tiles.
+fn simplify_breakable_part(
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>) {
+    const MIN_TRIS: usize = 160;
+    let tris = indices.len() / 3;
+    let vcount = positions.len();
+    if tris <= MIN_TRIS || vcount == 0 || normals.len() != vcount || uvs.len() != vcount {
+        return (positions, normals, uvs, indices);
+    }
+    let target_tris = (tris * 20 / 100).max(120);
+    let pos_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            positions.as_ptr().cast::<u8>(),
+            positions.len() * std::mem::size_of::<[f32; 3]>(),
+        )
+    };
+    let Ok(adapter) = meshopt::VertexDataAdapter::new(pos_bytes, 12, 0) else {
+        return (positions, normals, uvs, indices);
+    };
+    let mut attrs = Vec::with_capacity(vcount * 2);
+    for uv in &uvs {
+        attrs.extend_from_slice(uv);
+    }
+    let locks = vec![false; vcount];
+    let simplified = meshopt::simplify_with_attributes_and_locks(
+        &indices,
+        &adapter,
+        &attrs,
+        &[0.5, 0.5],
+        8,
+        &locks,
+        target_tris * 3,
+        0.025,
+        meshopt::SimplifyOptions::LockBorder,
+        None,
+    );
+    if simplified.len() < 3 || simplified.len() * 10 >= indices.len() * 9 {
+        return (positions, normals, uvs, indices);
+    }
+    let mut old_to_new = vec![u32::MAX; vcount];
+    let mut new_pos = Vec::with_capacity(vcount / 3);
+    let mut new_norm = Vec::with_capacity(vcount / 3);
+    let mut new_uv = Vec::with_capacity(vcount / 3);
+    let mut new_idx = Vec::with_capacity(simplified.len());
+    for &old_i in &simplified {
+        let oi = old_i as usize;
+        let mapped = if old_to_new[oi] == u32::MAX {
+            let ni = new_pos.len() as u32;
+            old_to_new[oi] = ni;
+            new_pos.push(positions[oi]);
+            new_norm.push(normals[oi]);
+            new_uv.push(uvs[oi]);
+            ni
+        } else {
+            old_to_new[oi]
+        };
+        new_idx.push(mapped);
+    }
+    (new_pos, new_norm, new_uv, new_idx)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bake_gltf(
     gltf: &Gltf,
     is_breakable: bool,
+    mesh_group_masks: &HashMap<AssetId<Mesh>, u64>,
     scenes: &Assets<Scene>,
     clips: &Assets<AnimationClip>,
     inv_bindposes: &Assets<SkinnedMeshInverseBindposes>,
@@ -384,6 +460,14 @@ pub(super) fn bake_gltf(
             "chinatown_bell_tower_sign_02_idle",
         ],
     );
+    let phase2_handle = find_clip(
+        gltf,
+        &[
+            "patron_sapphire_phase2_idle",
+            "phase_two_idle",
+            "transformed_idle",
+        ],
+    );
     let walk_handle = find_clip(
         gltf,
         &[
@@ -396,14 +480,24 @@ pub(super) fn bake_gltf(
     );
 
     let idle_clip = idle_handle.as_ref().and_then(|h| clips.get(h));
+    let phase2_clip = phase2_handle
+        .as_ref()
+        .filter(|h| Some(*h) != idle_handle.as_ref())
+        .and_then(|h| clips.get(h));
     let walk_clip = walk_handle
         .as_ref()
         .filter(|h| Some(*h) != idle_handle.as_ref())
         .and_then(|h| clips.get(h));
 
     let idle_dur = idle_clip.map_or(0.0, |c| c.duration());
+    let phase2_dur = phase2_clip.map_or(idle_dur, |c| c.duration());
     let walk_dur = walk_clip.map_or(idle_dur, |c| c.duration());
     let idle_count = if idle_dur > 0.01 { BAKED_FRAMES } else { 1 };
+    let phase2_count = if phase2_clip.is_some() && phase2_dur > 0.01 {
+        BAKED_FRAMES
+    } else {
+        0
+    };
     let walk_count = if walk_clip.is_some() && walk_dur > 0.01 {
         BAKED_FRAMES
     } else {
@@ -411,6 +505,11 @@ pub(super) fn bake_gltf(
     };
 
     let idle_globals = sample_clip_globals(&nodes, idle_clip, idle_count);
+    let phase2_globals = if phase2_count > 0 {
+        sample_clip_globals(&nodes, phase2_clip, phase2_count)
+    } else {
+        Vec::new()
+    };
     let walk_globals = if walk_count > 0 {
         sample_clip_globals(&nodes, walk_clip, walk_count)
     } else {
@@ -422,8 +521,10 @@ pub(super) fn bake_gltf(
         mesh: Handle<Mesh>,
         std_mat: StandardMaterial,
         idle_offset: u32,
+        phase2_offset: Option<u32>,
         walk_offset: Option<u32>,
         joint_count: u32,
+        mesh_group_mask: u64,
     }
     let mut all_mats: Vec<Mat4> = Vec::new();
     let mut pending_skinned = Vec::new();
@@ -439,6 +540,10 @@ pub(super) fn bake_gltf(
         let Some(std_mat) = std_materials.get(&std_handle.0) else {
             continue;
         };
+        let mesh_group_mask = mesh_group_masks
+            .get(&mesh_3d.0.id())
+            .copied()
+            .unwrap_or(u64::MAX);
         if let Some(skin) = er.get::<SkinnedMesh>()
             && let Some(ibp) = inv_bindposes.get(&skin.inverse_bindposes)
             && !skin.joints.is_empty()
@@ -455,6 +560,22 @@ pub(super) fn bake_gltf(
                     all_mats.push(jg * ibp.get(j).copied().unwrap_or(Mat4::IDENTITY));
                 }
             }
+            let phase2_offset = if !phase2_globals.is_empty() {
+                let off = all_mats.len() as u32;
+                for frame in &phase2_globals {
+                    for (j, je) in skin.joints.iter().enumerate() {
+                        let jg = index_by_entity
+                            .get(je)
+                            .and_then(|&idx| frame.get(idx))
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
+                        all_mats.push(jg * ibp.get(j).copied().unwrap_or(Mat4::IDENTITY));
+                    }
+                }
+                Some(off)
+            } else {
+                None
+            };
             let walk_offset = if !walk_globals.is_empty() {
                 let off = all_mats.len() as u32;
                 for frame in &walk_globals {
@@ -475,8 +596,10 @@ pub(super) fn bake_gltf(
                 mesh: mesh_3d.0.clone(),
                 std_mat: std_mat.clone(),
                 idle_offset,
+                phase2_offset,
                 walk_offset,
                 joint_count,
+                mesh_group_mask,
             });
         } else {
             let node_idx = index_by_entity.get(&er.id()).copied().unwrap_or(0);
@@ -491,6 +614,7 @@ pub(super) fn bake_gltf(
                     mesh: mesh_3d.0.clone(),
                     material: mat,
                     local,
+                    mesh_group_mask,
                 });
             }
         }
@@ -513,6 +637,21 @@ pub(super) fn bake_gltf(
                     off,
                 )));
             }
+            let phase2_frames = if let Some(p2_off) = pending.phase2_offset {
+                let mut pf = Vec::with_capacity(phase2_globals.len());
+                for f in 0..phase2_globals.len() {
+                    let off = p2_off + f as u32 * pending.joint_count;
+                    pf.push(unit_materials.add(GridUnitMaterial::from_standard(
+                        &pending.std_mat,
+                        fog_range,
+                        storage_handle.clone(),
+                        off,
+                    )));
+                }
+                pf
+            } else {
+                Vec::new()
+            };
             let walk_frames = if let Some(walk_off) = pending.walk_offset {
                 let mut wf = Vec::with_capacity(walk_globals.len());
                 for f in 0..walk_globals.len() {
@@ -531,7 +670,9 @@ pub(super) fn bake_gltf(
             parts.push(BakedUnitPart::Skinned {
                 mesh: pending.mesh,
                 idle_frames,
+                phase2_frames,
                 walk_frames,
+                mesh_group_mask: pending.mesh_group_mask,
             });
         }
     }
@@ -541,6 +682,7 @@ pub(super) fn bake_gltf(
     Some(BakedGridModel::Unit(BakedUnitModel {
         parts,
         idle_duration: idle_dur,
+        phase2_duration: phase2_dur,
         walk_duration: walk_dur,
     }))
 }
@@ -736,10 +878,17 @@ impl BreakableChunks {
                     PrimitiveTopology::TriangleList,
                     RenderAssetUsages::RENDER_WORLD,
                 );
+                let use_u16 = positions.len() <= u16::MAX as usize;
                 mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
                 mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-                mesh.insert_indices(Indices::U32(indices));
+                if use_u16 {
+                    mesh.insert_indices(Indices::U16(
+                        indices.into_iter().map(|i| i as u16).collect(),
+                    ));
+                } else {
+                    mesh.insert_indices(Indices::U32(indices));
+                }
                 let mut range = VisibilityRange::abrupt(0.0, preview_distance + 12.0);
                 range.use_aabb = true;
                 let e = commands

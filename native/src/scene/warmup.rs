@@ -14,8 +14,15 @@ use std::{
 };
 
 use super::{actors::Actor, map::MidtownReady};
-use crate::{SLOT_COUNT, animation::Motion, cameras, director::Director};
+use crate::{
+    SLOT_COUNT,
+    animation::Motion,
+    app::BoundedDemo,
+    cameras,
+    director::{Director, Source},
+};
 
+pub(crate) const ALL_RIGS: u16 = (1 << SLOT_COUNT) - 1;
 const UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const STABLE_FRAMES: u8 = 4;
 
@@ -126,6 +133,7 @@ pub(crate) fn progress(
     rigs: Query<&Motion>,
     actors: Query<&Actor>,
     time: Res<Time<Real>>,
+    bounded_demo: Option<Res<BoundedDemo>>,
 ) {
     let now = state.launched_at.elapsed().as_secs_f64();
     state.main_at.get_or_insert(now);
@@ -150,10 +158,15 @@ pub(crate) fn progress(
         return;
     }
     state.map_at.get_or_insert(now);
-    // Missing optional hero assets leave placeholders usable after the normal load window.
-    if director.timeline.roster_valid
-        && now - state.map_at.unwrap_or(now) < 12.
-        && ready_rigs(&director, &assets, &actors, &rigs) != SLOT_COUNT
+    // Audits hold the first tick for every recorded rig. Only normal playback
+    // can fall back to placeholders after the usual load window.
+    let audit = bounded_demo
+        .as_deref()
+        .and_then(|demo| demo.cue_audit.as_ref())
+        .filter(|_| director.timeline.source == Source::Demo);
+    let wait_for_full = director.timeline.roster_valid && now - state.map_at.unwrap_or(now) < 12.;
+    if let Some(required) = audit.map(|a| a.slots).or(wait_for_full.then_some(ALL_RIGS))
+        && ready_rig_mask(&director, &assets, &actors, &rigs) & required != required
     {
         return;
     }
@@ -210,12 +223,12 @@ pub(crate) fn progress(
     }
 }
 
-pub(crate) fn ready_rigs(
+pub(crate) fn ready_rig_mask(
     director: &Director,
     assets: &AssetServer,
     actors: &Query<&Actor>,
     rigs: &Query<&Motion>,
-) -> usize {
+) -> u16 {
     actors
         .iter()
         .filter(|actor| {
@@ -226,7 +239,7 @@ pub(crate) fn ready_rigs(
                     .and_then(|entity| rigs.get(entity).ok())
                     .is_some_and(|rig| rig.ready(assets))
         })
-        .count()
+        .fold(0, |mask, actor| mask | (1u16 << actor.slot))
 }
 
 fn render_progress(

@@ -1,4 +1,5 @@
 use crate::source2_resource::resource_id;
+use crate::vpk::{PathScope, ResourcePaths};
 use anyhow::{Context as _, Result, anyhow};
 use bevy::prelude::{Quat, Vec3};
 use source2_model::{
@@ -234,7 +235,7 @@ struct RawGraphInfo {
 
 pub(crate) struct Ag2Archive {
     vpk: Arc<VpkArchive>,
-    by_id: HashMap<u64, String>,
+    paths: Arc<ResourcePaths>,
     raw_graphs: HashMap<String, RawGraphInfo>,
     graphs: HashMap<GraphKey, Option<Arc<Ag2Graph>>>,
     skeletons: HashMap<String, Option<CachedSkeleton>>,
@@ -248,24 +249,20 @@ impl Ag2Archive {
     }
 
     pub(crate) fn from_vpk(vpk: Arc<VpkArchive>) -> Self {
-        let mut by_id = HashMap::new();
-        for entry in vpk.list_entries() {
-            let lower = entry.replace('\\', "/").to_ascii_lowercase();
-            if let Some(canonical) = lower
-                .strip_suffix("_c")
-                .filter(|p| p.ends_with(".vnmgraph") || p.ends_with(".vnmclip"))
-            {
-                by_id.insert(resource_id(canonical), canonical.to_owned());
-            }
-        }
+        let paths = ResourcePaths::for_archive(&vpk, PathScope::Ag2);
         Self {
             vpk,
-            by_id,
+            paths,
             raw_graphs: HashMap::new(),
             graphs: HashMap::new(),
             skeletons: HashMap::new(),
             clips: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_paths(&self) -> &Arc<ResourcePaths> {
+        &self.paths
     }
 
     pub(crate) fn graph(
@@ -300,7 +297,8 @@ impl Ag2Archive {
     #[cfg(test)]
     pub(crate) fn hero_graph_ids(&self) -> Vec<(u64, String)> {
         let mut out: Vec<(u64, String)> = self
-            .by_id
+            .paths
+            .ag2
             .iter()
             .filter(|(_, path)| {
                 path.starts_with("animgraphs/animgraph2/hero/hero.vnmgraph+")
@@ -320,7 +318,8 @@ impl Ag2Archive {
 
     fn build_graph(&mut self, key: &GraphKey) -> Result<Ag2Graph> {
         let primary_path = self
-            .by_id
+            .paths
+            .ag2
             .get(&key.graph_id)
             .cloned()
             .ok_or_else(|| anyhow!("Unknown AG2 graph id {:016x}", key.graph_id))?;
@@ -329,14 +328,14 @@ impl Ag2Archive {
         let mut seen = HashSet::new();
         self.collect_graph_resources(&primary_path, &mut seen, &mut order)?;
         for &ext_id in &key.external_graphs {
-            if let Some(ext_path) = self.by_id.get(&ext_id).cloned() {
+            if let Some(ext_path) = self.paths.ag2.get(&ext_id).cloned() {
                 self.collect_graph_resources(&ext_path, &mut seen, &mut order)?;
             }
         }
 
         let mut table = build_native_resource_table(&order);
         for &clip_id in &key.external_clips {
-            if let Some(clip_path) = self.by_id.get(&clip_id).cloned()
+            if let Some(clip_path) = self.paths.ag2.get(&clip_id).cloned()
                 && seen.insert(clip_path.clone())
             {
                 table.push(clip_path);

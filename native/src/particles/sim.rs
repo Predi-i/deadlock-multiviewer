@@ -9,12 +9,18 @@ use super::{
     },
     expr::{EXTRA_FIELD_COUNT, EvalCtx, Rng, SetMethod, extra_field_slot},
 };
-use crate::match_state::particles::ControlPointSample;
+use crate::match_state::{
+    particles::{ControlPointSample, is_world_particle_system_id},
+    projectiles::{ABILITY_BULLET_INDICES, Projectile},
+};
 
 const MAX_ACTIVE_INSTANCES_FOCUS: usize = 160;
 const MAX_ACTIVE_INSTANCES_GRID: usize = 80;
 const MAX_TOTAL_PARTICLES_FOCUS: usize = 2400;
 const MAX_TOTAL_PARTICLES_GRID: usize = 1024;
+const MAX_INTEGRATION_STEP_SECS: f32 = 0.05;
+const MAX_FRAME_SUBSTEPS: usize = 4;
+const MAX_REPLAY_FRAME_SECS: f32 = MAX_INTEGRATION_STEP_SECS * MAX_FRAME_SUBSTEPS as f32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SimParticle {
@@ -256,6 +262,41 @@ impl SubSystemState {
             particles: Vec::new(),
             rng: Rng::new(seed),
         }
+    }
+
+    fn emitter_allowed(&self, endcap: EndCapState, stopped: bool) -> bool {
+        endcap.is_active(stopped) && (!stopped || self.end_cap || endcap == EndCapState::EndCapOn)
+    }
+
+    fn can_emit_on_stop(&self) -> bool {
+        use super::expr::FloatSource::Literal;
+
+        if self.def.screen_space
+            || self.def.max_particles == 0
+            || (self.def.renderers.is_empty() && !self.def.drives_control_points)
+        {
+            return false;
+        }
+        let mut fired = self.burst_fired.iter().copied();
+        self.def.emitters.iter().any(|entry| {
+            // Advance for every burst, even one disabled on stop, just like step().
+            let pending = match &entry.emitter {
+                EmitterDef::Instantaneous { .. } => !fired.next().unwrap(),
+                EmitterDef::Continuous {
+                    start_time,
+                    duration,
+                    ..
+                } => match (&start_time.source, &duration.source) {
+                    // Use the child's local clock, including any outstanding delay.
+                    // Never sample dynamic (possibly random) inputs to guess expiry.
+                    (Literal(start), Literal(span)) => {
+                        *span <= 0.0 || self.age - self.delay <= (*start).max(0.0) + *span
+                    }
+                    _ => true,
+                },
+            };
+            pending && self.emitter_allowed(entry.endcap, true)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -554,7 +595,7 @@ impl SubSystemState {
         if stopped {
             self.endcap_age += dt;
         }
-        if self.def.renderers.is_empty() {
+        if self.def.renderers.is_empty() && !self.def.drives_control_points {
             return;
         }
 
@@ -589,8 +630,7 @@ impl SubSystemState {
                 cp_speeds,
             };
             for entry in &self.def.emitters {
-                let emitter_allowed = entry.endcap.is_active(stopped)
-                    && (!stopped || self.end_cap || entry.endcap == EndCapState::EndCapOn);
+                let emitter_allowed = self.emitter_allowed(entry.endcap, stopped);
                 let strength = entry
                     .strength
                     .as_ref()
@@ -1282,6 +1322,7 @@ impl SubSystemState {
                             }
                         }
                     }
+                    OpDef::SetChildControlPoints { .. } => {}
                 }
             }
             if stopped
@@ -1295,6 +1336,57 @@ impl SubSystemState {
                 p.alpha = p.alpha.min(p.initial_alpha * fade);
             }
             i += 1;
+        }
+    }
+
+    fn apply_child_control_points(
+        &self,
+        stopped: bool,
+        cp_positions: &mut [Vec3; 64],
+        cp_rotations: &mut [Quat; 64],
+        cp_forwards: &mut [Vec3; 64],
+    ) {
+        if !self.def.drives_control_points || self.particles.is_empty() {
+            return;
+        }
+        for entry in &self.def.operators {
+            if !entry.endcap.is_active(stopped) {
+                continue;
+            }
+            let OpDef::SetChildControlPoints {
+                first_cp,
+                num_cps,
+                set_orientation,
+            } = entry.op
+            else {
+                continue;
+            };
+            let count = (num_cps as usize).min(self.particles.len());
+            for i in 0..count {
+                let target = (first_cp as usize) + i;
+                if target >= 64 {
+                    break;
+                }
+                let p = &self.particles[i];
+                cp_positions[target] = p.pos;
+                if set_orientation {
+                    let q = if p.rotation_3d.length_squared() > 1e-4 {
+                        Quat::from_euler(
+                            bevy::math::EulerRot::ZYX,
+                            p.rotation_3d.y.to_radians(),
+                            p.rotation_3d.x.to_radians(),
+                            p.rotation_3d.z.to_radians(),
+                        )
+                    } else if p.vel.length_squared() > 1e-2 {
+                        let yaw = p.vel.y.atan2(p.vel.x);
+                        Quat::from_rotation_z(yaw)
+                    } else {
+                        cp_rotations[0]
+                    };
+                    cp_rotations[target] = q;
+                    cp_forwards[target] = (q * Vec3::X).normalize_or_zero();
+                }
+            }
         }
     }
 
@@ -1634,6 +1726,21 @@ impl SubSystemState {
                         r.to_degrees() + rotation_offset.z,
                     );
                 }
+                InitDef::Orient2DRelToCp {
+                    cp,
+                    field_output,
+                    rot_offset,
+                } => {
+                    let cp_idx = (*cp).min(63) as usize;
+                    let diff = p.pos - cp_positions[cp_idx];
+                    let yaw_deg = diff.y.atan2(diff.x).to_degrees() + *rot_offset;
+                    if *field_output == 12 {
+                        p.rotation_3d.y = yaw_deg;
+                    } else {
+                        p.rotation_deg = yaw_deg;
+                        p.initial_rotation_deg = yaw_deg;
+                    }
+                }
             }
         }
         if !p.has_explicit_prev_pos {
@@ -1653,6 +1760,10 @@ pub(crate) struct EffectInstance {
     pub(crate) cp_forwards: [Vec3; 64],
     pub(crate) cp_speeds: [f32; 64],
     cp_initialized: [bool; 64],
+    sampled_cps: u64,
+    created_frame: u64,
+    projectile_visible_since: Option<i32>,
+    models_require_sample: bool,
     pub(crate) visible: bool,
     pub(crate) stopped: bool,
     pub(crate) destroy_on_missing: bool,
@@ -1682,6 +1793,10 @@ impl EffectInstance {
             cp_forwards: [Vec3::X; 64],
             cp_speeds: [0.0; 64],
             cp_initialized: [false; 64],
+            sampled_cps: 0,
+            created_frame: frame,
+            projectile_visible_since: None,
+            models_require_sample: false,
             visible: true,
             stopped: false,
             destroy_on_missing: false,
@@ -1692,9 +1807,16 @@ impl EffectInstance {
         }
     }
 
+    fn bind_projectile(&mut self, entity_index: i32, visible_since: i32) {
+        self.projectile_visible_since = Some(visible_since);
+        self.models_require_sample = ABILITY_BULLET_INDICES.contains(&entity_index);
+    }
+
     fn apply_cps(&mut self, cps: &[ControlPointSample]) {
+        self.sampled_cps = 0;
         for cp in cps {
             let idx = cp.index.min(63) as usize;
+            self.sampled_cps |= 1u64 << idx;
             let pos = Vec3::from_array(cp.position);
             self.cp_positions[idx] = pos;
             let q = Quat::from_xyzw(
@@ -1760,10 +1882,68 @@ impl EffectInstance {
                 &self.cp_speeds,
                 budget,
             );
+            sub.apply_child_control_points(
+                self.stopped,
+                &mut self.cp_positions,
+                &mut self.cp_rotations,
+                &mut self.cp_forwards,
+            );
         }
 
         self.prev_cp_positions = self.cp_positions;
         self.prev_cp_rotations = self.cp_rotations;
+    }
+
+    fn step_frame(&mut self, dt: f32, frame: u64, budget: &mut usize) {
+        if self.created_frame == frame {
+            // sync_instance prewarmed against this frame's clock. Keep the existing limit
+            // on the first additional step; only ongoing instances need full catch-up.
+            self.step_instance(dt.min(MAX_INTEGRATION_STEP_SECS), budget);
+            return;
+        }
+        let steps =
+            ((dt / MAX_INTEGRATION_STEP_SECS).ceil() as usize).clamp(1, MAX_FRAME_SUBSTEPS);
+        if steps == 1 {
+            self.step_instance(dt, budget);
+            return;
+        }
+
+        let step_dt = dt / steps as f32;
+        // An external CP should move over the whole interval, not jump on the first
+        // substep and stop on the rest. Leave graph-authored (unsampled) CPs alone.
+        let mask = if self.last_seen_frame == frame {
+            self.sampled_cps
+        } else {
+            0
+        };
+        let start_pos = self.prev_cp_positions;
+        let start_rot = self.prev_cp_rotations;
+        let end_pos = self.cp_positions;
+        let end_rot = self.cp_rotations;
+        for step in 1..=steps {
+            let fraction = step as f32 / steps as f32;
+            let mut remaining = mask;
+            while remaining != 0 {
+                let idx = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                if step == steps {
+                    self.cp_positions[idx] = end_pos[idx];
+                    self.cp_rotations[idx] = end_rot[idx];
+                } else {
+                    self.cp_positions[idx] = start_pos[idx].lerp(end_pos[idx], fraction);
+                    self.cp_rotations[idx] = start_rot[idx].slerp(end_rot[idx], fraction);
+                }
+            }
+            self.step_instance(step_dt, budget);
+        }
+    }
+
+    fn sampled_projectile(&self, frame: u64) -> bool {
+        self.projectile_visible_since.is_some() && self.last_seen_frame == frame
+    }
+
+    fn particle_count(&self) -> usize {
+        self.subsystems.iter().map(|s| s.particles.len()).sum()
     }
 
     fn has_live_particles(&self) -> bool {
@@ -1780,7 +1960,8 @@ fn flatten_subsystems(
 ) {
     let has_pre = !sys.pre_emission.is_empty();
     let has_render = !sys.renderers.is_empty() && !sys.screen_space && sys.max_particles > 0;
-    if has_pre || has_render {
+    let drives_cp = sys.drives_control_points && !sys.screen_space && sys.max_particles > 0;
+    if has_pre || has_render || drives_cp {
         out.push(SubSystemState::new(sys.clone(), delay, end_cap, seed));
     }
     for (idx, child) in sys.children.iter().enumerate() {
@@ -1798,21 +1979,49 @@ fn flatten_subsystems(
 #[derive(Default)]
 pub(crate) struct ParticleSimWorld {
     pub(crate) instances: HashMap<u64, EffectInstance>,
+    // Spent stops evicted for a projectile: id -> (resource, last sampled frame).
+    retired_stops: HashMap<u64, (u64, u64)>,
+    sampled_projectiles: Vec<u64>,
+    // Count once on the first prewarm, then track admissions until step_all.
+    sync_particles: Option<usize>,
     frame_counter: u64,
     last_clock: f64,
 }
 
 impl ParticleSimWorld {
     pub(crate) fn begin_frame(&mut self, clock_seconds: f64) -> f32 {
+        // A missing sample ends continuity, including on paused or skipped steps.
+        self.retired_stops
+            .retain(|_, (_, seen)| *seen == self.frame_counter);
+        self.sync_particles = None;
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let raw_dt = clock_seconds - self.last_clock;
         self.last_clock = clock_seconds;
         if raw_dt < -0.05 || raw_dt > 3.0 {
             // Seek / rewind / jump: reset all instances so they re-prewarm cleanly.
             self.instances.clear();
+            self.retired_stops.clear();
             return 1.0 / 60.0;
         }
-        (raw_dt as f32).clamp(0.0, 0.05)
+        // At the normal 15 Hz Low cadence or 10 FPS cap, a replay interval already
+        // exceeds one integration step. Bound recovery after a hitch, not normal playback.
+        (raw_dt as f32).clamp(0.0, MAX_REPLAY_FRAME_SECS)
+    }
+
+    fn particle_limit(focus: bool) -> usize {
+        if focus {
+            MAX_TOTAL_PARTICLES_FOCUS
+        } else {
+            MAX_TOTAL_PARTICLES_GRID
+        }
+    }
+
+    fn remove_instance(&mut self, id: u64) {
+        if let Some(old) = self.instances.remove(&id)
+            && let Some(total) = &mut self.sync_particles
+        {
+            *total -= old.particle_count();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1829,6 +2038,36 @@ impl ParticleSimWorld {
         archive: &mut VpkParticleArchive,
         focus: bool,
     ) {
+        self.sync_instance_with(
+            id,
+            resource,
+            age_seconds,
+            stopped,
+            visible,
+            tint,
+            scale_override,
+            cps,
+            focus,
+            false,
+            || archive.system_by_id(resource),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_instance_with(
+        &mut self,
+        id: u64,
+        resource: u64,
+        age_seconds: f32,
+        stopped: bool,
+        visible: bool,
+        tint: Option<[u8; 3]>,
+        scale_override: f32,
+        cps: &[ControlPointSample],
+        focus: bool,
+        projectile: bool,
+        load: impl FnOnce() -> Option<Arc<CompiledSystem>>,
+    ) {
         if let Some(inst) = self.instances.get_mut(&id)
             && inst.resource == resource
         {
@@ -1842,20 +2081,48 @@ impl ParticleSimWorld {
             inst.last_seen_frame = self.frame_counter;
             return;
         }
+        // A stopped sample can outlive its graph. Don't prewarm it again once a
+        // slot opens. Refresh before the capacity check, even while still full.
+        if let Some((old_resource, seen)) = self.retired_stops.get_mut(&id) {
+            if stopped && *old_resource == resource {
+                *seen = self.frame_counter;
+                return;
+            }
+            self.retired_stops.remove(&id);
+        }
         let max_instances = if focus {
             MAX_ACTIVE_INSTANCES_FOCUS
         } else {
             MAX_ACTIVE_INSTANCES_GRID
         };
-        if self.instances.len() >= max_instances {
-            return;
-        }
-        let Some(root) = archive.system_by_id(resource) else {
+        let replace = if self.instances.len() >= max_instances {
+            if !projectile {
+                return;
+            }
+            let Some(victim) = self.projectile_slot() else {
+                return;
+            };
+            victim
+        } else {
+            id
+        };
+        let Some(root) = load() else {
             return;
         };
         if !root.has_visuals() {
             return;
         }
+        // Refund an evicted slot or a same-ID resource change only after a valid load.
+        if replace != id
+            && let Some(victim) = self.instances.get(&replace)
+            && victim.stopped
+            && victim.last_seen_frame == self.frame_counter
+            && !is_world_particle_system_id(replace)
+        {
+            self.retired_stops
+                .insert(replace, (victim.resource, self.frame_counter));
+        }
+        self.remove_instance(replace);
         let mut inst = EffectInstance::new(id, resource, root, self.frame_counter);
         inst.apply_cps(cps);
         inst.visible = visible;
@@ -1869,15 +2136,106 @@ impl ParticleSimWorld {
         if prewarm > 0.02 {
             let steps = ((prewarm / 0.05).ceil() as usize).clamp(1, 10);
             let step_dt = prewarm / steps as f32;
-            let mut budget = 256usize;
+            let total = self.sync_particles.get_or_insert_with(|| {
+                self.instances.values().map(EffectInstance::particle_count).sum()
+            });
+            let mut budget = Self::particle_limit(focus).saturating_sub(*total).min(256);
             let saved_stopped = inst.stopped;
             inst.stopped = false;
             for _ in 0..steps {
                 inst.step_instance(step_dt, &mut budget);
             }
             inst.stopped = saved_stopped;
+            *total += inst.particle_count();
         }
         self.instances.insert(id, inst);
+    }
+
+    fn projectile_slot(&self) -> Option<u64> {
+        // Managers and pickups have synced. World ambience and other flights may not have.
+        self.instances
+            .values()
+            .filter(|inst| inst.projectile_visible_since.is_none())
+            .filter_map(|inst| {
+                // Immediate destruction precedes a spent soft stop, then ambience.
+                // Hidden combat can resume even when its graph is currently empty.
+                let missing = inst.last_seen_frame != self.frame_counter;
+                let rank = if is_world_particle_system_id(inst.id) {
+                    2
+                } else if missing && inst.destroy_on_missing {
+                    0
+                } else if inst.visible
+                    && (missing || inst.stopped)
+                    && !inst.has_live_particles()
+                    && !inst.subsystems.iter().any(SubSystemState::can_emit_on_stop)
+                {
+                    1
+                } else {
+                    return None;
+                };
+                Some((rank, inst.id))
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    pub(crate) fn sync_projectile_instance(
+        &mut self,
+        sample: &Projectile,
+        resource: u64,
+        age_seconds: f32,
+        cps: &[ControlPointSample],
+        focus: bool,
+        load: impl FnOnce() -> Option<Arc<CompiledSystem>>,
+    ) {
+        let id = 0x4000_0000_0000_0000u64
+            | ((sample.entity_index as u32 as u64) << 32)
+            | u64::from(sample.serial);
+        // The entity's serial is unchanged when it temporarily leaves the replay's
+        // visibility set. Do not reconnect its new pose to the old lingering trail.
+        self.retire_stale_projectile(id, resource, sample.visible_since);
+        self.sync_instance_with(
+            id,
+            resource,
+            age_seconds,
+            false,
+            true,
+            None,
+            sample.scale.unwrap_or(1.0),
+            cps,
+            focus,
+            true,
+            load,
+        );
+        if let Some(inst) = self.instances.get_mut(&id) {
+            inst.bind_projectile(sample.entity_index, sample.visible_since);
+        }
+    }
+
+    pub(super) fn visible_instances(&self) -> impl Iterator<Item = &EffectInstance> {
+        self.sampled_projectiles
+            .iter()
+            .filter_map(|id| self.instances.get(id))
+            .chain(
+                self.instances
+                    .values()
+                    .filter(|inst| !inst.sampled_projectile(self.frame_counter)),
+            )
+            .filter(|inst| inst.visible)
+    }
+
+    pub(super) fn should_draw_models(&self, inst: &EffectInstance) -> bool {
+        // A projected flight has no pose after its last sample. The rest of the
+        // effect can still fade out. Even a paused rebuild starts a new frame.
+        !inst.models_require_sample || inst.last_seen_frame == self.frame_counter
+    }
+
+    fn retire_stale_projectile(&mut self, id: u64, resource: u64, visible_since: i32) {
+        if self.instances.get(&id).is_some_and(|inst| {
+            inst.resource != resource || inst.projectile_visible_since != Some(visible_since)
+        }) {
+            self.remove_instance(id);
+        }
     }
 
     pub(crate) fn set_destroy_on_missing(&mut self, id: u64, immediate: bool) {
@@ -1888,21 +2246,30 @@ impl ParticleSimWorld {
 
     pub(crate) fn step_all(&mut self, dt: f32, focus: bool) {
         let frame = self.frame_counter;
-        let max_particles = if focus {
-            MAX_TOTAL_PARTICLES_FOCUS
-        } else {
-            MAX_TOTAL_PARTICLES_GRID
-        };
-        let current_total: usize = self
-            .instances
-            .values()
-            .flat_map(|i| i.subsystems.iter())
-            .map(|s| s.particles.len())
-            .sum();
-        let mut budget = max_particles.saturating_sub(current_total);
+        let synced = self.sync_particles.take();
+        // Share one priority order across emission, texture loading and model draws.
+        self.sampled_projectiles.clear();
+        let mut current_total = synced.unwrap_or_default();
+        for inst in self.instances.values() {
+            if inst.sampled_projectile(frame) {
+                self.sampled_projectiles.push(inst.id);
+            }
+            if synced.is_none() {
+                current_total += inst.particle_count();
+            }
+        }
+        self.sampled_projectiles.sort_unstable();
+        let mut budget = Self::particle_limit(focus).saturating_sub(current_total);
 
         if dt > 0.0 {
+            for id in &self.sampled_projectiles {
+                let inst = self.instances.get_mut(id).unwrap();
+                inst.step_frame(dt, frame, &mut budget);
+            }
             for inst in self.instances.values_mut() {
+                if inst.sampled_projectile(frame) {
+                    continue;
+                }
                 if inst.last_seen_frame != frame {
                     if inst.destroy_on_missing {
                         for sub in &mut inst.subsystems {
@@ -1912,7 +2279,7 @@ impl ParticleSimWorld {
                     }
                     inst.stopped = true;
                 }
-                inst.step_instance(dt, &mut budget);
+                inst.step_frame(dt, frame, &mut budget);
             }
         }
 
@@ -1999,4 +2366,603 @@ pub(crate) fn apply_hsv_shift(c: Vec3, shift: Vec3) -> Vec3 {
         (chroma, 0.0, x)
     };
     Vec3::new(r1 + m, g1 + m, b1 + m)
+}
+
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use crate::particles::{
+        archive::{EmitterEntry, RendererDef},
+        expr::{FloatExpr, VecExpr},
+    };
+
+    #[test]
+    fn replay_clock_does_not_lose_time_at_grid_cadence() {
+        for hz in [10, 15, 30, 60, 64] {
+            let mut sim = ParticleSimWorld::default();
+            let start = 1_755.125;
+            sim.begin_frame(start);
+            let elapsed: f32 = (1..=hz)
+                .map(|tick| sim.begin_frame(start + f64::from(tick) / f64::from(hz)))
+                .sum();
+            assert!((elapsed - 1.0).abs() < 1e-5, "{hz} Hz advanced {elapsed}s");
+            assert_eq!(sim.begin_frame(start + 1.0), 0.0);
+            assert_eq!(sim.begin_frame(start + 1.5), MAX_REPLAY_FRAME_SECS);
+            assert_eq!(sim.begin_frame(start + 6.0), 1.0 / 60.0);
+            assert_eq!(sim.begin_frame(start), 1.0 / 60.0);
+        }
+    }
+
+    fn burst_model_system() -> Arc<CompiledSystem> {
+        let burst = |start_time| EmitterEntry {
+            emitter: EmitterDef::Instantaneous {
+                count: FloatExpr::literal(2.0),
+                start_time: FloatExpr::literal(start_time),
+            },
+            endcap: EndCapState::Always,
+            strength: None,
+        };
+        Arc::new(CompiledSystem {
+            path: "test".into(),
+            max_particles: 16,
+            constant_color: Vec3::ONE,
+            constant_normal: Vec3::Z,
+            constant_radius: 1.0,
+            constant_alpha: 1.0,
+            constant_lifespan: 4.0,
+            constant_rotation_deg: 0.0,
+            constant_rot_speed_deg: 0.0,
+            constant_sequence: 0,
+            screen_space: false,
+            has_ropes: false,
+            drives_control_points: false,
+            pre_emission: vec![PreEmissionDef::RemapSpeedtoCP {
+                in_cp: 0,
+                out_cp: 1,
+                field: 0,
+                in_min: 0.0,
+                in_max: 200.0,
+                out_min: 0.0,
+                out_max: 200.0,
+            }],
+            emitters: vec![burst(0.0), burst(0.075)],
+            initializers: Vec::new(),
+            operators: Vec::new(),
+            forces: Vec::new(),
+            renderers: vec![RendererDef::Models {
+                models: vec!["test".into()],
+                scale_multiplier: FloatExpr::literal(1.0),
+                component_scale: VecExpr::Literal(Vec3::ONE),
+                ignore_radius: false,
+                color_blend: Vec3::ONE,
+                alpha_scale: FloatExpr::literal(1.0),
+                override_material: None,
+                alpha_test_field: None,
+            }],
+            children: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn low_cadence_substeps_preserve_cp_speed_and_share_the_particle_budget() {
+        let mut inst = EffectInstance::new(1, 1, burst_model_system(), 1);
+        let sample = |x, rot: Quat| ControlPointSample {
+            index: 0,
+            position: [x, 0.0, 0.0],
+            orientation: rot.to_array(),
+        };
+        inst.apply_cps(&[sample(0.0, Quat::IDENTITY)]);
+        let final_rotation = Quat::from_rotation_z(1.0);
+        inst.apply_cps(&[sample(10.0, final_rotation)]);
+        inst.last_seen_frame = 2;
+
+        let mut budget = 3;
+        inst.step_frame(0.1, 2, &mut budget);
+        let sub = &inst.subsystems[0];
+        assert!((sub.age - 0.1).abs() < 1e-6);
+        assert!((inst.cp_positions[1].x - 100.0).abs() < 1e-4);
+        assert_eq!(inst.cp_positions[0].x, 10.0);
+        assert!(inst.cp_rotations[0].dot(final_rotation) > 0.99999);
+        assert_eq!(sub.particles.len(), 3);
+        assert_eq!(budget, 0);
+        assert_eq!(sub.particles[0].pos.x, 5.0);
+        assert_eq!(sub.particles[2].pos.x, 10.0);
+    }
+
+    fn test_shot(entity_index: i32) -> Projectile {
+        Projectile {
+            entity_index,
+            serial: 7,
+            visible_since: 10,
+            appearance: crate::match_state::projectiles::ProjectileAppearance {
+                model: None,
+                particle: Some(17),
+            },
+            position: [1., 2., 3.],
+            rotation: None,
+            scale: None,
+            radius: None,
+            width: None,
+        }
+    }
+
+    #[test]
+    fn projectile_admission_at_capacity_preserves_combat_and_continuity() {
+        use crate::match_state::particles::WORLD_PARTICLE_SYSTEM_TAG as WORLD;
+        let def = burst_model_system();
+        for (focus, cap, entity_index) in [
+            (false, MAX_ACTIVE_INSTANCES_GRID, ABILITY_BULLET_INDICES.start),
+            (true, MAX_ACTIVE_INSTANCES_FOCUS, 19),
+        ] {
+            let shot = test_shot(entity_index);
+            let mut sim = ParticleSimWorld::default();
+            let dt = sim.begin_frame(0.02);
+            // Equal-resource combat graph, two ambient systems and an older flight.
+            for id in (1..cap as u64 - 1).chain([WORLD + 2, WORLD + 1]) {
+                let mut inst = EffectInstance::new(id, 17, def.clone(), sim.frame_counter);
+                if id == 1 {
+                    inst.bind_projectile(20, 9);
+                }
+                sim.instances.insert(id, inst);
+            }
+            sim.step_all(dt, focus);
+            let dt = sim.begin_frame(0.04);
+            for inst in sim.instances.values_mut() {
+                if inst.id < WORLD {
+                    inst.last_seen_frame = sim.frame_counter;
+                }
+            }
+            // Ordinary effects cannot steal an ambient slot, nor can a failed lookup.
+            sim.sync_instance_with(
+                500, 17, 0., false, true, None, 1., &[], focus, false, || panic!("ordinary"),
+            );
+            sim.sync_projectile_instance(&shot, 17, 0., &[], focus, || None);
+            assert_eq!(sim.instances.len(), cap);
+            sim.sync_projectile_instance(&shot, 17, 0., &[], focus, || Some(def.clone()));
+            assert_eq!(sim.instances.len(), cap);
+            assert!(!sim.instances.contains_key(&(WORLD + 1)), "ambient tie-break");
+            assert!(sim.instances.contains_key(&(WORLD + 2)));
+            sim.step_all(dt, focus);
+            let id = sim
+                .instances
+                .values()
+                .find(|i| i.projectile_visible_since == Some(10))
+                .expect("flight admitted")
+                .id;
+            assert_eq!(sim.instances[&id].subsystems[0].particles.len(), 2);
+            for key in 1..cap as u64 - 1 {
+                let other = &sim.instances[&key];
+                assert_eq!(other.created_frame, 1);
+                assert_eq!(other.subsystems[0].emitted_total, 2);
+                assert!(!other.stopped);
+            }
+            assert_eq!(sim.instances[&1].projectile_visible_since, Some(9));
+            sim.begin_frame(0.06);
+            sim.sync_projectile_instance(&shot, 17, 0.02, &[], focus, || panic!("reload"));
+            assert_eq!(sim.instances[&id].created_frame, 2);
+            assert_eq!(sim.instances.len(), cap);
+        }
+    }
+
+    #[test]
+    fn projectile_admission_protects_unsynced_flights_and_live_endcaps() {
+        let mut sim = ParticleSimWorld::default();
+        let dt = sim.begin_frame(0.02);
+        for id in 1..=2 {
+            let mut inst = EffectInstance::new(id, 17, burst_model_system(), sim.frame_counter);
+            if id == 1 {
+                inst.bind_projectile(19, 9);
+            }
+            sim.instances.insert(id, inst);
+        }
+        sim.step_all(dt, false);
+        sim.begin_frame(0.04);
+        sim.set_destroy_on_missing(1, true);
+        assert_eq!(sim.projectile_slot(), None);
+        sim.set_destroy_on_missing(2, true);
+        assert_eq!(sim.projectile_slot(), Some(2));
+    }
+
+    #[test]
+    fn projectile_admission_preserves_hidden_and_pending_endcaps() {
+        use crate::match_state::particles::WORLD_PARTICLE_SYSTEM_TAG as WORLD;
+        let mut sim = ParticleSimWorld::default();
+        let dt = sim.begin_frame(0.02);
+        let mut ending = burst_model_system();
+        Arc::make_mut(&mut ending).emitters[0].endcap = EndCapState::EndCapOn;
+        for id in [1, 2, 3, WORLD] {
+            let def = match id {
+                2 | 3 => ending.clone(),
+                _ => burst_model_system(),
+            };
+            let inst = EffectInstance::new(id, 17, def, sim.frame_counter);
+            sim.instances.insert(id, inst);
+        }
+        sim.step_all(dt, false);
+        let dt = sim.begin_frame(0.04);
+        // Hidden but still sampled, explicitly stopped, and missing on soft release.
+        for id in [1, 2] {
+            sim.sync_instance_with(
+                id, 17, 0., id == 2, id != 1, None, 1., &[], false, false, || panic!("reload"),
+            );
+        }
+        sim.set_destroy_on_missing(1, true);
+        sim.set_destroy_on_missing(WORLD, true);
+        assert_eq!(sim.projectile_slot(), Some(WORLD));
+        sim.set_destroy_on_missing(3, true);
+        assert_eq!(sim.projectile_slot(), Some(3));
+        sim.set_destroy_on_missing(3, false);
+        sim.instances.remove(&WORLD);
+        assert_eq!(sim.projectile_slot(), None);
+        sim.step_all(dt, false);
+        assert!(!sim.instances[&1].visible && sim.instances[&1].has_live_particles());
+        for id in [2, 3] {
+            assert_eq!(sim.instances[&id].subsystems[0].particles.len(), 2);
+        }
+    }
+
+    #[test]
+    fn projectile_admission_reclaims_empty_soft_stops_not_delayed_endcaps() {
+        use crate::particles::archive::ChildSystemDef;
+
+        // No normal burst before 75 ms. An end-cap child only starts its clock on stop.
+        let normal = burst_model_system();
+        let mut delayed = normal.clone();
+        Arc::make_mut(&mut delayed).emitters.remove(0);
+        let mut ending = delayed.clone();
+        Arc::make_mut(&mut ending).children.push(ChildSystemDef {
+            system: normal.clone(),
+            delay: 0.075,
+            end_cap: true,
+        });
+
+        for missing in [false, true] {
+            let mut sim = ParticleSimWorld::default();
+            let dt = sim.begin_frame(0.02);
+            for id in 1..=MAX_ACTIVE_INSTANCES_GRID as u64 {
+                let def = match id {
+                    1 => &ending,
+                    2..=4 => &delayed,
+                    _ => &normal,
+                };
+                let mut inst = EffectInstance::new(id, 17, def.clone(), sim.frame_counter);
+                if id == 2 {
+                    inst.bind_projectile(19, 9);
+                }
+                sim.instances.insert(id, inst);
+            }
+            sim.step_all(dt, false);
+            let dt = sim.begin_frame(0.04);
+            for inst in sim.instances.values_mut() {
+                if inst.id == 2 || (inst.id == 4 && missing) {
+                    continue;
+                }
+                inst.last_seen_frame = sim.frame_counter;
+                inst.visible = inst.id != 3;
+                inst.stopped = matches!(inst.id, 1 | 4 | 5);
+            }
+            // #1 has a pending child; #2 is an unsynced flight; #3 is hidden but
+            // can resume; #5 still has live particles. Only #4 is dispensable.
+            assert_eq!(sim.projectile_slot(), Some(4));
+            let shot = test_shot(ABILITY_BULLET_INDICES.start);
+            sim.sync_projectile_instance(&shot, 17, 0., &[], false, || Some(normal.clone()));
+            assert_eq!(sim.instances.len(), MAX_ACTIVE_INSTANCES_GRID);
+            assert!(!sim.instances.contains_key(&4));
+            assert_eq!(sim.projectile_slot(), None);
+            sim.step_all(dt, false);
+            assert_eq!(sim.sampled_projectiles.len(), 1);
+            assert_eq!(sim.instances[&sim.sampled_projectiles[0]].particle_count(), 2);
+            assert!(!sim.instances[&1].has_live_particles());
+            assert!(sim.instances[&5].has_live_particles());
+
+            let dt = sim.begin_frame(0.11);
+            for id in [1, 3] {
+                sim.sync_instance_with(
+                    id, 17, 0., id == 1, true, None, 1., &[], false, false, || panic!("reload"),
+                );
+            }
+            sim.step_all(dt, false);
+            assert_eq!(sim.instances[&1].subsystems[1].particles.len(), 2);
+            assert_eq!(sim.instances[&3].subsystems[0].particles.len(), 2);
+        }
+    }
+
+    #[test]
+    fn projectile_admission_waits_for_bursts_and_continuous_endcaps() {
+        let mut def = burst_model_system();
+        let sys = Arc::make_mut(&mut def);
+        // The first (Always) burst stays unfired on stop. The second can still fire.
+        sys.emitters[1].endcap = EndCapState::EndCapOn;
+        sys.emitters.push(EmitterEntry {
+            emitter: EmitterDef::Continuous {
+                rate: FloatExpr::literal(10.0),
+                duration: FloatExpr::literal(0.15),
+                start_time: FloatExpr::literal(0.2),
+            },
+            endcap: EndCapState::EndCapOn,
+            strength: None,
+        });
+        let mut sim = ParticleSimWorld::default();
+        sim.begin_frame(0.02);
+        let mut inst = EffectInstance::new(1, 17, def, sim.frame_counter);
+        inst.stopped = true;
+        sim.instances.insert(1, inst);
+        let advance = |sim: &mut ParticleSimWorld, dt| {
+            let inst = sim.instances.get_mut(&1).unwrap();
+            inst.step_instance(dt, &mut 16);
+            let n = inst.particle_count();
+            inst.subsystems[0].particles.clear();
+            n
+        };
+        assert_eq!(advance(&mut sim, 0.1), 2);
+        assert_eq!(sim.projectile_slot(), None, "continuous endcap still pending");
+        assert_eq!(advance(&mut sim, 0.1), 1);
+        assert_eq!(sim.projectile_slot(), None, "continuous window still open");
+        assert_eq!(advance(&mut sim, 0.2), 0);
+        assert_eq!(sim.projectile_slot(), Some(1), "all endcaps spent");
+    }
+
+    fn evicted_stop(endcap: EndCapState, age: f32) -> (ParticleSimWorld, Arc<CompiledSystem>) {
+        let mut spent = burst_model_system();
+        let sys = Arc::make_mut(&mut spent);
+        sys.emitters.truncate(1);
+        sys.emitters[0].endcap = endcap;
+        let mut sim = ParticleSimWorld::default();
+        let dt = sim.begin_frame(0.02);
+        sim.sync_instance_with(4, 17, age, true, true, None, 1., &[], false, false, || {
+            Some(spent.clone())
+        });
+        sim.step_all(dt, false);
+        let sub = &mut sim.instances.get_mut(&4).unwrap().subsystems[0];
+        assert_eq!(sub.emitted_total, 2);
+        assert!(sub.burst_fired[0]);
+        sub.particles.clear(); // Model decay without resetting the emitter.
+
+        let dt = sim.begin_frame(0.04);
+        sim.sync_instance_with(
+            4, 17, age, true, true, None, 1., &[], false, false, || panic!("reload"),
+        );
+        let normal = burst_model_system();
+        for id in 1..=MAX_ACTIVE_INSTANCES_GRID as u64 {
+            if id != 4 {
+                let inst = EffectInstance::new(id, 17, normal.clone(), sim.frame_counter);
+                sim.instances.insert(id, inst);
+            }
+        }
+        assert_eq!(sim.projectile_slot(), Some(4));
+        let shot = test_shot(ABILITY_BULLET_INDICES.start);
+        sim.sync_projectile_instance(&shot, 17, 0., &[], false, || Some(normal));
+        assert_eq!(sim.instances.len(), MAX_ACTIVE_INSTANCES_GRID);
+        assert!(!sim.instances.contains_key(&4));
+        sim.step_all(dt, false);
+        (sim, spent)
+    }
+
+    #[test]
+    fn projectile_admission_does_not_replay_spent_endcaps_or_prewarm_bursts() {
+        for (endcap, age, release) in [
+            (EndCapState::EndCapOn, 0., 0),
+            (EndCapState::Always, 0.05, 1),
+        ] {
+            let (mut sim, spent) = evicted_stop(endcap, age);
+            // Free a slot immediately or after another full frame, during a pause.
+            for (index, clock) in [0.06, 0.06, 0.08].into_iter().enumerate() {
+                let dt = sim.begin_frame(clock);
+                if index == release {
+                    sim.remove_instance(5);
+                }
+                sim.sync_instance_with(4, 17, age, true, true, None, 1., &[], false, false, || {
+                    panic!("reloaded a spent stop")
+                });
+                sim.step_all(dt, false);
+                assert!(!sim.instances.contains_key(&4));
+            }
+
+            let dt = sim.begin_frame(4.0);
+            sim.sync_instance_with(4, 17, age, true, true, None, 1., &[], false, false, || {
+                Some(spent)
+            });
+            sim.step_all(dt, false);
+            assert_eq!(sim.instances[&4].subsystems[0].emitted_total, 2);
+        }
+    }
+
+    #[test]
+    fn projectile_admission_forgets_spent_stops_on_reuse_or_a_missed_sample() {
+        for (resource, stopped, gap) in [(18, true, false), (17, false, false), (17, true, true)] {
+            let (mut sim, spent) = evicted_stop(EndCapState::EndCapOn, 0.);
+            if gap {
+                let dt = sim.begin_frame(0.04);
+                assert_eq!(dt, 0.);
+                sim.step_all(dt, false);
+            }
+            let dt = sim.begin_frame(0.06);
+            sim.remove_instance(5);
+            sim.sync_instance_with(
+                4, resource, 0., stopped, true, None, 1., &[], false, false, || Some(spent),
+            );
+            sim.step_all(dt, false);
+            assert_eq!(sim.instances[&4].resource, resource);
+            assert_eq!(sim.instances[&4].stopped, stopped);
+        }
+    }
+
+    fn fill_system() -> Arc<CompiledSystem> {
+        let mut fill = burst_model_system();
+        let heavy = Arc::make_mut(&mut fill);
+        heavy.max_particles = MAX_SIM_PARTICLES;
+        heavy.emitters[0].emitter = EmitterDef::Instantaneous {
+            count: FloatExpr::literal(MAX_SIM_PARTICLES as f32),
+            start_time: FloatExpr::literal(0.),
+        };
+        fill
+    }
+
+    #[test]
+    fn projectile_admission_prewarm_spends_only_free_and_replaced_particles() {
+        use crate::match_state::particles::WORLD_PARTICLE_SYSTEM_TAG as WORLD;
+        let total = |sim: &ParticleSimWorld| {
+            sim.instances
+                .values()
+                .flat_map(|i| &i.subsystems)
+                .map(|s| s.particles.len())
+                .sum::<usize>()
+        };
+        let fill = fill_system();
+        for (focus, slots, limit) in [
+            (false, MAX_ACTIVE_INSTANCES_GRID, MAX_TOTAL_PARTICLES_GRID),
+            (true, MAX_ACTIVE_INSTANCES_FOCUS, MAX_TOTAL_PARTICLES_FOCUS),
+        ] {
+            let mut sim = ParticleSimWorld::default();
+            let dt = sim.begin_frame(0.02);
+            let mut remaining = limit - 1;
+            for id in 1..slots as u64 - 2 {
+                let mut inst = EffectInstance::new(id, 17, fill.clone(), sim.frame_counter);
+                inst.step_instance(dt, &mut remaining);
+                sim.instances.insert(id, inst);
+            }
+            // Only the middle victim frees a particle. Neither neighbor can overdraw.
+            for id in WORLD..WORLD + 3 {
+                let mut inst = EffectInstance::new(id, 17, burst_model_system(), sim.frame_counter);
+                if id == WORLD + 1 {
+                    inst.step_instance(dt, &mut 1);
+                }
+                sim.instances.insert(id, inst);
+            }
+            assert_eq!(total(&sim), limit);
+            for (offset, expected) in [(0, 0), (1, 1), (2, 0)] {
+                let mut shot = test_shot(ABILITY_BULLET_INDICES.start + offset);
+                shot.visible_since += offset;
+                sim.sync_projectile_instance(&shot, 17, 0.05, &[], focus, || {
+                    Some(burst_model_system())
+                });
+                assert_eq!(sim.instances.len(), slots);
+                assert_eq!(total(&sim), limit);
+                let flight = sim
+                    .instances
+                    .values()
+                    .find(|i| i.projectile_visible_since == Some(shot.visible_since))
+                    .expect("flight admitted");
+                assert_eq!(flight.subsystems[0].particles.len(), expected);
+            }
+            sim.step_all(dt, focus);
+            assert_eq!(total(&sim), limit);
+        }
+    }
+
+    #[test]
+    fn projectile_admission_shares_the_last_emission_slots_in_draw_order() {
+        use crate::match_state::particles::WORLD_PARTICLE_SYSTEM_TAG as WORLD;
+        let mut sim = ParticleSimWorld::default();
+        let dt = sim.begin_frame(0.02);
+        let fill = fill_system();
+        let mut remaining = MAX_TOTAL_PARTICLES_GRID - 2;
+        for id in 1..=4 {
+            let mut inst = EffectInstance::new(id, 17, fill.clone(), sim.frame_counter);
+            inst.step_instance(dt, &mut remaining);
+            sim.instances.insert(id, inst);
+        }
+        assert_eq!(remaining, 0);
+        for id in [WORLD, 12, 11] {
+            let mut inst = EffectInstance::new(id, 17, burst_model_system(), sim.frame_counter);
+            if id != WORLD {
+                inst.bind_projectile(id as i32, 10);
+            }
+            sim.instances.insert(id, inst);
+        }
+        sim.step_all(dt, false);
+        let mut visible = sim.visible_instances();
+        assert_eq!(visible.next().unwrap().id, 11);
+        assert_eq!(visible.next().unwrap().id, 12);
+        assert_eq!(sim.instances[&11].subsystems[0].particles.len(), 2);
+        assert!(!sim.instances[&12].has_live_particles());
+        assert!(!sim.instances[&WORLD].has_live_particles());
+        let total: usize = sim
+            .visible_instances()
+            .flat_map(|i| &i.subsystems)
+            .map(|s| s.particles.len())
+            .sum();
+        assert_eq!(total, MAX_TOTAL_PARTICLES_GRID);
+    }
+
+    #[test]
+    fn only_projected_bullet_models_retire_with_the_sample_even_when_paused() {
+        let def = burst_model_system();
+        let mut sim = ParticleSimWorld::default();
+        let dt = sim.begin_frame(0.02);
+        // Same model graph on a projected bullet, a network projectile and a native effect.
+        for (id, index) in [
+            (1, Some(ABILITY_BULLET_INDICES.start)),
+            (2, Some(ABILITY_BULLET_INDICES.start - 1)),
+            (3, None),
+        ] {
+            let mut inst = EffectInstance::new(id, 17, def.clone(), sim.frame_counter);
+            if let Some(index) = index {
+                inst.bind_projectile(index, 10);
+            }
+            sim.instances.insert(id, inst);
+        }
+        sim.step_all(dt, false);
+        for inst in sim.instances.values() {
+            assert!(inst.has_live_particles() && sim.should_draw_models(inst));
+        }
+
+        // First rebuild at the same clock, then let all three soft-stop.
+        for clock in [0.02, 0.04] {
+            let dt = sim.begin_frame(clock);
+            sim.step_all(dt, false);
+            for id in 1..=3 {
+                let inst = &sim.instances[&id];
+                assert!(inst.visible && inst.has_live_particles());
+                assert_eq!(inst.stopped, dt > 0.0);
+                assert_eq!(sim.should_draw_models(inst), id != 1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod projectile_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn old_trail_is_not_reused_when_an_entity_reenters_with_same_serial() {
+        let mut sim = ParticleSimWorld::default();
+        let id = 0x4000_0000_0012_3400;
+        let resource = 17;
+        let mut old = EffectInstance::new(
+            id,
+            resource,
+            Arc::new(CompiledSystem {
+                path: "test".into(),
+                max_particles: 1,
+                constant_color: Vec3::ONE,
+                constant_normal: Vec3::Z,
+                constant_radius: 1.0,
+                constant_alpha: 1.0,
+                constant_lifespan: 4.0,
+                constant_rotation_deg: 0.0,
+                constant_rot_speed_deg: 0.0,
+                constant_sequence: 0,
+                screen_space: false,
+                has_ropes: false,
+                drives_control_points: false,
+                pre_emission: Vec::new(),
+                emitters: Vec::new(),
+                initializers: Vec::new(),
+                operators: Vec::new(),
+                forces: Vec::new(),
+                renderers: Vec::new(),
+                children: Vec::new(),
+            }),
+            1,
+        );
+        old.projectile_visible_since = Some(10);
+        sim.instances.insert(id, old);
+        sim.retire_stale_projectile(id, resource, 10);
+        assert!(sim.instances.contains_key(&id));
+        sim.retire_stale_projectile(id, resource, 12);
+        assert!(!sim.instances.contains_key(&id));
+    }
 }

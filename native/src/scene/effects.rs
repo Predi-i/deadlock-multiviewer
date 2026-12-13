@@ -163,11 +163,13 @@ fn trail_material(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_effects(
     mut director: ResMut<Director>,
     clip: Res<crate::camera_clip::CameraClip>,
     actors: Query<&Actor>,
     motions: Query<&crate::animation::Motion>,
+    ag2_bindings: Query<&crate::animation::ag2::apply::Ag2RigBinding>,
     transforms: Query<&GlobalTransform>,
     mut sparks: Query<(&mut Spark, &mut Transform, &mut Visibility)>,
     mut previous_clock: Local<f64>,
@@ -198,7 +200,9 @@ pub(crate) fn update_effects(
     }
     for shot in director.timeline.drain_effects() {
         let tick = f64::from(shot.tick);
-        if shot.kind != EffectKind::Shot || clock - tick > 10. {
+        let is_bullet = shot.kind == EffectKind::Shot
+            || (shot.kind == EffectKind::Ability && shot.shot.shooter.is_some());
+        if !is_bullet || clock - tick > 10. {
             continue;
         }
         let at = world(shot.position);
@@ -223,7 +227,15 @@ pub(crate) fn update_effects(
                 let actor = actors
                     .iter()
                     .find(|actor| actor.slot + 1 == usize::from(slot) && actor.flags.alive)?;
-                let motion = motions.get(actor.appearance?).ok()?;
+                let appearance = actor.appearance?;
+                if let Ok(binding) = ag2_bindings.get(appearance)
+                    && binding.direct_active
+                    && let Ok(root_gt) = transforms.get(appearance)
+                    && let Some(pos) = binding.muzzle_world_pos(root_gt)
+                {
+                    return Some(pos);
+                }
+                let motion = motions.get(appearance).ok()?;
                 Some(transforms.get(motion.muzzle()?).ok()?.translation())
             })
             .filter(|muzzle| muzzle.distance_squared(at) < 1.6);

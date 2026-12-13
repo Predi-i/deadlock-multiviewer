@@ -1,4 +1,7 @@
-use super::entities::classify_objective;
+use super::{
+    entities::{classify_objective, scene_model},
+    world_props::WorldPropClasses,
+};
 use crate::{match_state::ObjectiveKind, source2_projectiles::ProjectileClasses};
 use haste::{demostream::CmdHeader, entities::Entity};
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -7,6 +10,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 pub(super) enum Kind {
     Objective(ObjectiveKind),
     Projectile,
+    WorldProp,
 }
 
 pub(super) struct Instance {
@@ -20,11 +24,13 @@ pub(super) struct Instance {
 pub(super) struct WorldEntities {
     instances: BTreeMap<i32, Instance>,
     projectiles: ProjectileClasses,
+    world_props: WorldPropClasses,
 }
 
 impl WorldEntities {
     pub(super) fn read_command(&mut self, header: &CmdHeader, data: &[u8]) -> anyhow::Result<()> {
         self.projectiles.read_command(header, data)?;
+        self.world_props.read_command(header, data)?;
         Ok(())
     }
 
@@ -35,6 +41,8 @@ impl WorldEntities {
             Kind::Projectile
         } else if let Some(kind) = classify_objective(entity) {
             Kind::Objective(kind)
+        } else if self.world_props.is_candidate(entity, scene_model(entity)) {
+            Kind::WorldProp
         } else {
             self.remove(index);
             return;

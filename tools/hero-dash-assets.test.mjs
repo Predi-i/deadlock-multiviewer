@@ -63,6 +63,8 @@ function checkHero(path) {
                 }
             }
         }
+        return new Set(gltf.animations.filter(animation => animation.channels.some(({ target }) =>
+            target.path !== 'weights')).map(animation => animation.name))
     } finally {
         closeSync(file)
     }
@@ -74,8 +76,11 @@ test('dash and fallback clips preserve the skinned body across the exported rost
     const models = readdirSync(heroes).filter(name => /^\d+\.glb$/.test(name))
     assert.ok(models.length > 0)
     for (const name of models) {
-        checkHero(new URL(name, heroes))
+        const detailed = checkHero(new URL(name, heroes))
         const lod = new URL(`heroes-lod/${name}`, assets)
-        if (existsSync(lod)) checkHero(lod)
+        if (existsSync(lod)) {
+            const grid = checkHero(lod)
+            assert.deepEqual([...detailed].filter(clip => !grid.has(clip)), [], `${name} Grid clips`)
+        }
     }
 })

@@ -13,10 +13,8 @@ struct ParticleUniforms {
     // z: blend_mode (0=Alpha, 1=Add, 2=HalfBlendAdd)
     // w: add_self_amount
     params: vec4<f32>,
-    // x: max_size (viewport fraction < 1.0, or 0.0 if disabled)
-    // y: start_fade_size (viewport fraction, or 0.0 if disabled)
-    // z: end_fade_size (viewport fraction, or 0.0 if disabled)
-    // w: reserved
+    // xyz: max_size, start_fade_size, end_fade_size. Zero cap or empty fade range disables it.
+    // SpriteCard thresholds are radius per unit of camera distance.
     size_params: vec4<f32>,
 }
 
@@ -50,21 +48,27 @@ fn vertex(in: VertexIn) -> VertexOut {
     var half_h = in.tangent.z;
     let extra = in.tangent.w;
 
-    // Source 2 screen-space max_size clamping and start_fade_size / end_fade_size fading.
     var size_fade = 1.0;
     let max_sz = uniforms.size_params.x;
     let fade_start = uniforms.size_params.y;
     let fade_end = uniforms.size_params.z;
     if max_sz > 0.0001 || (fade_end > fade_start && fade_end > 0.0001) {
-        let clip_center = position_world_to_clip(in.position);
-        let clip_w = max(clip_center.w, 0.05);
-        let proj_y = max(abs(view.clip_from_view[1][1]), 0.1);
-        let screen_frac = max(half_w, half_h) * proj_y / clip_w;
-        if fade_end > fade_start && fade_end > 0.0001 {
-            size_fade = 1.0 - clamp((screen_frac - fade_start) / (fade_end - fade_start), 0.0, 1.0);
+        let radius = max(half_w, half_h);
+        var size_ratio = 0.0;
+        if mode >= 1.5 && mode < 2.5 {
+            // Trail ribbons retain projected sizing.
+            let clip_center = position_world_to_clip(in.position);
+            let clip_w = max(clip_center.w, 0.05);
+            let proj_y = max(abs(view.clip_from_view[1][1]), 0.1);
+            size_ratio = radius * proj_y / clip_w;
+        } else {
+            size_ratio = radius / max(distance(in.position, view.world_position), 0.00001);
         }
-        if max_sz > 0.0001 && screen_frac > max_sz {
-            let s = max_sz / screen_frac;
+        if fade_end > fade_start && fade_end > 0.0001 {
+            size_fade = 1.0 - clamp((size_ratio - fade_start) / (fade_end - fade_start), 0.0, 1.0);
+        }
+        if max_sz > 0.0001 && size_ratio > max_sz {
+            let s = max_sz / size_ratio;
             half_w = half_w * s;
             half_h = half_h * s;
         }

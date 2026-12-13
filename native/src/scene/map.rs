@@ -86,7 +86,7 @@ pub(super) fn spawn(
 
     if let Some(payload) = pending {
         ziplines = payload.ziplines;
-        let (lightmap_handle, page_handles) = crate::preview_clusters::load_clusters_from_vpk(
+        let page_handles = crate::preview_clusters::load_clusters_from_vpk(
             commands,
             images,
             payload.clusters,
@@ -94,7 +94,7 @@ pub(super) fn spawn(
             payload.albedo_pages,
             payload.lightmap,
         );
-        map.atlas = Some(lightmap_handle);
+        map.atlas = None;
         map.preview_textures = page_handles;
         map.ready = true;
         commands.spawn((Visibility::Inherited, MapScene));

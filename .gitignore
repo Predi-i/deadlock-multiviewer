@@ -30,3 +30,8 @@ Thumbs.db
 /native/assets/ziplines.json
 /web/data/*.glb
 /web/data/heroes/
+
+# Local Panorama builder state
+/Deadlock-Mod/build_mod/data/build_cache.json
+/Deadlock-Mod/build_mod/data/config.json
+/Deadlock-Mod/build_mod/data/mod_registry.json

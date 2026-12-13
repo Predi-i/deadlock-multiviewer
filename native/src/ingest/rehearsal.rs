@@ -18,6 +18,7 @@ use std::{
 #[serde(rename_all = "camelCase")]
 struct CapturedPlayer {
     slot: u8,
+    controller: Option<i32>,
     hero_id: u32,
     hero: Option<String>,
     pawn: i32,
@@ -266,6 +267,8 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
             .players
             .into_iter()
             .map(|player| Player {
+                controller_index: player.controller.unwrap_or(i32::from(player.slot)),
+                pawn_index: player.pawn,
                 animation: Default::default(),
                 pose_recipe: None,
                 soul_bag: None,
@@ -283,6 +286,9 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                 body_yaw: player.eye_angles[1],
                 hp: player.hp,
                 max_hp: player.max_hp,
+                hidden: false,
+                scale: 1.0,
+                model_override: None,
                 flags: PlayerFlags {
                     alive: player.hp > 0,
                     ..Default::default()
@@ -296,6 +302,7 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
             effects,
             objectives: Vec::new(),
             projectiles: Vec::new(),
+            world_props: Vec::new(),
             links: Vec::new(),
             native_particles: Vec::new(),
             world_effects: Vec::new(),
@@ -303,6 +310,7 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
             urns: Vec::new(),
             urn_return: None,
             rifts: Vec::new(),
+            match_time_secs: None,
         });
     }
     Ok(replay)
@@ -311,6 +319,39 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndjson_replay_preserves_entity_indices_independently_of_player_slots() {
+        let dir = std::env::temp_dir().join(format!("multiviewer-poses-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("player-poses.ndjson");
+        let mut player = serde_json::json!({
+            "slot": 12, "heroId": 6, "team": 3, "pawn": 81,
+            "position": [0, 0, 0], "eyeAngles": [0, 0, 0], "cameraAngles": [0, 0, 0],
+            "hp": 1, "maxHp": 1
+        });
+        let mut legacy = player.clone();
+        legacy["slot"] = 4.into();
+        legacy["pawn"] = 93.into();
+        player["controller"] = 1.into();
+        let mut invalid = player.clone();
+        invalid["slot"] = 2.into();
+        invalid["controller"] = 0.into();
+        invalid["pawn"] = 0.into();
+        let frame = serde_json::json!({"tick": 112135, "players": [player, legacy, invalid]});
+        std::fs::write(&path, frame.to_string()).unwrap();
+        let result = replay_frames(&path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        let frames = result.unwrap();
+        let indices: Vec<_> = frames[0]
+            .players
+            .iter()
+            .map(|p| (p.slot, p.controller_index, p.pawn_index))
+            .collect();
+        assert_eq!(indices, [(2, 0, 0), (4, 4, 93), (12, 1, 81)]);
+    }
 
     #[test]
     fn world_models_follow_recorded_entity_variants_and_scale() {

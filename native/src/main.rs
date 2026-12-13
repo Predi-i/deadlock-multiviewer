@@ -1,7 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod alerts;
 mod animation;
 mod app;
+mod bridge;
 mod camera_clip;
 mod cameras;
 mod content;
@@ -12,6 +14,7 @@ mod map_vpk;
 mod match_state;
 mod operator;
 mod particles;
+mod perf;
 mod grid_atlas;
 mod grid_material;
 mod platform;
@@ -57,7 +60,11 @@ fn main() -> std::process::ExitCode {
         Ok(_) => std::process::ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error:#}");
-            if !std::env::args().any(|arg| arg == "--benchmark") {
+            let no_focus = std::env::var("DM_NO_FOCUS").ok();
+            if !std::env::args()
+                .skip(1)
+                .any(|arg| app::skip_startup_dialog(&arg, no_focus.as_deref()))
+            {
                 platform::startup_error(&error.to_string());
             }
             std::process::ExitCode::FAILURE

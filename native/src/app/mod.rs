@@ -1,19 +1,58 @@
 mod options;
 
 use crate::{
-    animation, camera_clip, cameras, diagnostics,
+    alerts::{self, AlertDirector},
+    animation,
+    bridge::{self, DeadlockBridge},
+    camera_clip, cameras, diagnostics,
     director::{Director, read_feed},
-    ingest, map_vpk, operator,
+    ingest, map_vpk, operator, perf, platform,
     scene::{self, actors, effects, map, objectives},
 };
 use bevy::{
-    app::AppExit,
+    app::{AppExit, TaskPoolThreadAssignmentPolicy},
     asset::AssetPlugin,
     prelude::*,
     window::{PresentMode, WindowResolution},
 };
 
+#[derive(Resource)]
+pub(crate) struct BoundedDemo {
+    pub(crate) cue_audit: Option<CueAudit>,
+}
+
+pub(crate) struct CueAudit {
+    pub(crate) slots: u16,
+    pub(crate) focus_slot: Option<usize>,
+    pub(crate) end_tick: i32,
+}
+
+fn no_focus_requested(eligible: bool, flag: Option<&str>) -> bool {
+    eligible && flag == Some("1")
+}
+
+// Startup may fail before Options::parse returns.
+pub(crate) fn skip_startup_dialog(arg: &str, flag: Option<&str>) -> bool {
+    arg == "--benchmark"
+        || no_focus_requested(matches!(arg, "--follow-watch" | "--replay-file"), flag)
+}
+
+fn configure_startup_window(
+    window: &mut Window,
+    eligible: bool,
+    flag: Option<&str>,
+    maximize: bool,
+) {
+    if no_focus_requested(eligible, flag) {
+        // A separate maximize request can activate a window even after an unfocused show.
+        window.focused = false;
+    } else if maximize {
+        window.set_maximized(true);
+    }
+}
+
 pub(crate) fn run() -> anyhow::Result<AppExit> {
+    platform::lower_process_priority();
     let launched_at = std::time::Instant::now();
     let options::Options {
         assets,
@@ -26,9 +65,14 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         replay_file,
         preview_distance,
         uncapped,
+        fps_cap_override,
+        cadence,
         focus_slot,
         seconds,
     } = options::Options::parse()?;
+    let explicit_replay = replay_file.is_some() && live.is_none() && relay.is_none();
+    let allow_no_focus = follow_watch || explicit_replay || report.is_some();
+    let no_focus = std::env::var("DM_NO_FOCUS").ok();
     let default_replay = {
         let broadcast = assets.join("demo/broadcast.bin");
         if broadcast.is_file() {
@@ -38,21 +82,51 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         }
     };
     // Recorded input is opt-in. The regular app opens with an empty camera grid.
+    let demo_window = std::env::var_os("DM_DEMO_WINDOW");
     let replay_path = if live.is_some() || relay.is_some() || follow_watch {
         None
+    } else if demo_window.is_some() {
+        replay_file
     } else {
         replay_file.or_else(|| {
             (report.is_some() || screenshot.is_some() || focus_slot.is_some())
                 .then_some(default_replay)
         })
     };
-    let (replay, replay_error) = replay_path.map_or_else(
-        || (Vec::new(), None),
-        |path| match ingest::replay_frames(&path) {
-            Ok(frames) => (frames, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
-        },
-    );
+    let mut cue_audit = None;
+    let (replay, replay_error) = if let Some(window) = &demo_window {
+        let Some(path) = replay_path.as_deref().filter(|_| report.is_some()) else {
+            anyhow::bail!(
+                "DM_DEMO_WINDOW requires --benchmark and --replay-file <file.dem> without live input"
+            );
+        };
+        let spec = window
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("DM_DEMO_WINDOW requires START:END"))?;
+        if crate::particles::render::cue_audit_model().is_some() {
+            anyhow::ensure!(
+                screenshot.is_none() && capture_tick.is_none(),
+                "A bounded cue audit cannot be combined with a screenshot"
+            );
+            let (frames, slots) = ingest::replay_cue_audit_window(path, spec, focus_slot)?;
+            cue_audit = Some(CueAudit {
+                slots,
+                focus_slot,
+                end_tick: frames.last().expect("validated nonempty demo window").tick,
+            });
+            (frames, None)
+        } else {
+            (ingest::replay_demo_window(path, spec)?, None)
+        }
+    } else {
+        replay_path.map_or_else(
+            || (Vec::new(), None),
+            |path| match ingest::replay_frames(&path) {
+                Ok(frames) => (frames, None),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
+        )
+    };
     if let Some(tick) = capture_tick {
         anyhow::ensure!(
             report.is_some()
@@ -91,12 +165,19 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         director.open_match(match_id);
     }
 
+    let initial_fps_cap = if let Some(explicit) = fps_cap_override {
+        explicit
+    } else if uncapped || report.is_some() {
+        None
+    } else {
+        Some(perf::DEFAULT_FPS_CAP)
+    };
     let mut window = Window {
         title: crate::APP_NAME.into(),
-        present_mode: if uncapped {
-            PresentMode::AutoNoVsync
-        } else {
+        present_mode: if report.is_some() && !uncapped && fps_cap_override.is_none() {
             PresentMode::Fifo
+        } else {
+            PresentMode::AutoNoVsync
         },
         resolution: WindowResolution::new(1440, 900),
         resize_constraints: bevy::window::WindowResizeConstraints {
@@ -106,13 +187,69 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         },
         ..default()
     };
-    if report.is_none() && screenshot.is_none() && focus_slot.is_none() {
-        window.set_maximized(true);
-    }
+    configure_startup_window(
+        &mut window,
+        allow_no_focus,
+        no_focus.as_deref(),
+        report.is_none() && screenshot.is_none() && focus_slot.is_none(),
+    );
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let compute_threads = (cores / 4).clamp(2, 4);
 
     let mut app = App::new();
+    if demo_window.is_some() {
+        app.insert_resource(BoundedDemo { cue_audit });
+    }
     app.add_plugins(
         DefaultPlugins
+            .set(bevy::render::RenderPlugin {
+                render_creation: bevy::render::settings::RenderCreation::Automatic(
+                    bevy::render::settings::WgpuSettings {
+                        // Disable `VALIDATION_INDIRECT_CALL` in release: all indirect buffers are
+                        // generated internally by our bounded Hi-Z compute shader, saving 2 GPU
+                        // validation compute passes + CPU draw validation loops every frame.
+                        instance_flags: if cfg!(debug_assertions) {
+                            bevy::render::settings::InstanceFlags::debugging().with_env()
+                        } else {
+                            bevy::render::settings::InstanceFlags::empty().with_env()
+                        },
+                        // Prefer minimal VRAM heap retention so Deadlock keeps maximum VRAM on 8 GB GPUs.
+                        memory_hints: bevy::render::settings::MemoryHints::MemoryUsage,
+                        ..default()
+                    },
+                ),
+                ..default()
+            })
+            .set(TaskPoolPlugin {
+                task_pool_options: TaskPoolOptions {
+                    min_total_threads: 2,
+                    max_total_threads: compute_threads + 2,
+                    io: TaskPoolThreadAssignmentPolicy {
+                        min_threads: 1,
+                        max_threads: 1,
+                        percent: 0.15,
+                        on_thread_spawn: None,
+                        on_thread_destroy: None,
+                    },
+                    async_compute: TaskPoolThreadAssignmentPolicy {
+                        min_threads: 1,
+                        max_threads: 1,
+                        percent: 0.15,
+                        on_thread_spawn: None,
+                        on_thread_destroy: None,
+                    },
+                    compute: TaskPoolThreadAssignmentPolicy {
+                        min_threads: 2,
+                        max_threads: compute_threads,
+                        percent: 0.70,
+                        on_thread_spawn: None,
+                        on_thread_destroy: None,
+                    },
+                },
+            })
             .set(AssetPlugin {
                 file_path: assets.to_string_lossy().into(),
                 ..default()
@@ -132,10 +269,14 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     .insert_resource(pending_map)
     .insert_resource(hero_stances)
     .insert_resource(director)
+    .init_resource::<AlertDirector>()
+    .insert_resource(DeadlockBridge::start())
     .add_systems(
         Update,
         (
             read_feed,
+            alerts::update_alerts,
+            bridge::poll_bridge,
             actors::update_actors,
             cameras::update_cameras,
             effects::update_effects,
@@ -144,6 +285,15 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         )
             .chain(),
     );
+    perf::register(&mut app, initial_fps_cap, cadence);
+    if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+        render_app.insert_resource(bevy::render::mesh::allocator::MeshAllocatorSettings {
+            min_slab_size: 256 * 1024,
+            max_slab_size: 128 * 1024 * 1024,
+            large_threshold: 8 * 1024 * 1024,
+            growth_factor: 1.15,
+        });
+    }
     scene::register(&mut app);
     scene::warmup::register(&mut app, launched_at, report.is_some());
     animation::register(&mut app);
@@ -153,4 +303,47 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     }
     diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);
     Ok(app.run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_opted_in_test_windows_skip_focus_and_maximization() {
+        let startup = |eligible, flag: Option<&str>, maximize| {
+            let mut window = Window::default();
+            configure_startup_window(&mut window, eligible, flag, maximize);
+            assert!(window.visible);
+            (window.focused, window.internal.take_maximize_request())
+        };
+
+        // Watch and replay normally maximize; a benchmark never does.
+        assert_eq!(startup(true, None, true), (true, Some(true)));
+        assert_eq!(startup(true, Some("0"), true), (true, Some(true)));
+        assert_eq!(startup(true, Some("1"), true), (false, None));
+        assert_eq!(startup(true, None, false), (true, None));
+        assert_eq!(startup(true, Some("1"), false), (false, None));
+        assert_eq!(startup(false, Some("1"), true), (true, Some(true)));
+        assert_eq!(startup(false, Some("1"), false), (true, None));
+    }
+
+    #[test]
+    fn startup_errors_stay_nonmodal_only_for_benchmarks_or_opted_in_sources() {
+        assert!(skip_startup_dialog("--benchmark", None));
+        for arg in ["--follow-watch", "--replay-file"] {
+            assert!(skip_startup_dialog(arg, Some("1")));
+            assert!(!skip_startup_dialog(arg, None));
+            assert!(!skip_startup_dialog(arg, Some("true")));
+        }
+        for arg in [
+            "--focus",
+            "--assets",
+            "--screenshot",
+            "--match",
+            "--broadcast-url",
+        ] {
+            assert!(!skip_startup_dialog(arg, Some("1")));
+        }
+    }
 }

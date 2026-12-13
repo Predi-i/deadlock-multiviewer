@@ -3,6 +3,8 @@ pub(crate) mod expr;
 pub(crate) mod material;
 pub(crate) mod render;
 pub(crate) mod sim;
+#[cfg(test)]
+mod ability_tests;
 
 use bevy::prelude::*;
 

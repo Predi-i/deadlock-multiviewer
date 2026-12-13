@@ -1,4 +1,4 @@
-use crate::{SLOT_COUNT, ingest::Relay};
+use crate::{SLOT_COUNT, ingest::Relay, perf::TileCadence};
 use std::path::PathBuf;
 
 pub(super) struct Options {
@@ -12,6 +12,8 @@ pub(super) struct Options {
     pub(super) replay_file: Option<PathBuf>,
     pub(super) preview_distance: f32,
     pub(super) uncapped: bool,
+    pub(super) fps_cap_override: Option<Option<u32>>,
+    pub(super) cadence: TileCadence,
     pub(super) focus_slot: Option<usize>,
     pub(super) seconds: f32,
 }
@@ -36,6 +38,8 @@ impl Options {
         let mut replay_file = None;
         let mut preview_distance = 95.;
         let mut uncapped = false;
+        let mut fps_cap_override = None;
+        let mut cadence = TileCadence::Full;
         let mut focus_slot = None;
         let mut seconds = 18.;
         let mut arguments = std::env::args().skip(1);
@@ -89,6 +93,22 @@ impl Options {
                     ))
                 }
                 "--uncapped" => uncapped = true,
+                "--fps-cap" => {
+                    let raw = arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("Missing FPS cap value"))?;
+                    let parsed = crate::perf::parse_fps_cap(&raw)
+                        .map_err(|msg| anyhow::anyhow!("Invalid --fps-cap: {msg}"))?;
+                    fps_cap_override = Some(parsed);
+                }
+                "--cadence" => {
+                    let raw = arguments
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("Missing cadence preset"))?;
+                    cadence = TileCadence::parse_cli(&raw).ok_or_else(|| {
+                        anyhow::anyhow!("Cadence must be full, balanced, or low")
+                    })?;
+                }
                 "--preview-distance" => {
                     preview_distance = arguments
                         .next()
@@ -142,6 +162,8 @@ impl Options {
             replay_file,
             preview_distance,
             uncapped,
+            fps_cap_override,
+            cadence,
             focus_slot,
             seconds,
         })

@@ -12,4 +12,6 @@ After Steam supplies a SourceTV address, retries for the selected match reuse th
 
 When Deadlock launches with `-condebug`, Multiviewer can reuse the SourceTV address the game logged for the entered match ID. To follow the current Watch match automatically, launch `DeadlockMultiviewer.exe --follow-watch` and open a match in Deadlock's Watch menu with your usual Steam account. To open another stream manually, paste its Valve SourceTV link into Multiviewer or launch with `--broadcast-url "<url>"`. These paths require an available SourceTV stream.
 
+For the camera cue, run the Multiviewer Panorama bridge in the Deadlock spectator client and watch the same live match in both apps. The blue **LIVE** badge is the current Deadlock camera. A single amber bar counts down to the recommended switch; when the frame turns red, double-click that tile to switch. The cue goes away once the window passes or the camera is confirmed live. Without matching live clocks, there is no countdown. Local rehearsal does not simulate a live cue.
+
 See [Build and release](../docs/build-and-release.md) for diagnostic replay and benchmark options.

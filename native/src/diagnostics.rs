@@ -1,12 +1,15 @@
 mod dash_audit;
+mod focus_cue;
 mod live;
 
 pub(crate) use live::run_live_command;
 
 use crate::{
     SLOT_COUNT, animation,
+    app::BoundedDemo,
     cameras::Preview,
     director::{Director, Source},
+    grid_atlas::AtlasBenchmarkCounters,
     scene::{
         actors::Actor,
         map::MidtownReady,
@@ -14,7 +17,7 @@ use crate::{
     },
     ziplines,
 };
-use bevy::{app::AppExit, prelude::*};
+use bevy::{app::AppExit, prelude::*, render::RenderApp};
 use std::path::PathBuf;
 
 pub(crate) fn register(
@@ -25,13 +28,18 @@ pub(crate) fn register(
     seconds: f32,
 ) {
     dash_audit::register(app);
+    focus_cue::register(app);
     if let Some(path) = report {
+        let counters = AtlasBenchmarkCounters::default();
+        app.insert_resource(counters.clone());
+        app.sub_app_mut(RenderApp).insert_resource(counters);
         app.insert_resource(Benchmark {
             seconds,
             path,
             elapsed: 0.,
             frames: Vec::new(),
             first_tick: None,
+            audit_last_sampled_tick: None,
             screenshot,
             capture_tick,
             captured_tick: None,
@@ -41,6 +49,7 @@ pub(crate) fn register(
             sample_start: None,
             steady_seconds: 0.,
             rendered_slots: [0; SLOT_COUNT],
+            last_atlas_counts: [0; SLOT_COUNT],
             focused_frames: 0,
             selected_zipline_frames: 0,
             previous_pose: [[None; 4]; SLOT_COUNT],
@@ -64,6 +73,7 @@ struct Benchmark {
     elapsed: f32,
     frames: Vec<f32>,
     first_tick: Option<i32>,
+    audit_last_sampled_tick: Option<i32>,
     screenshot: Option<PathBuf>,
     capture_tick: Option<i32>,
     captured_tick: Option<i32>,
@@ -73,6 +83,7 @@ struct Benchmark {
     sample_start: Option<f32>,
     steady_seconds: f32,
     rendered_slots: [u32; SLOT_COUNT],
+    last_atlas_counts: [u32; SLOT_COUNT],
     focused_frames: u32,
     selected_zipline_frames: u32,
     previous_pose: [[Option<(Entity, Quat)>; 4]; SLOT_COUNT],
@@ -127,7 +138,7 @@ fn capture_when_ready(
     if capture.saved
         || !map.ready_for_capture(&director)
         || !warmup.capture_ready(&director)
-        || warmup::ready_rigs(&director, &assets, &actors, &rigs) != SLOT_COUNT
+        || warmup::ready_rig_mask(&director, &assets, &actors, &rigs) != warmup::ALL_RIGS
     {
         return;
     }
@@ -156,15 +167,30 @@ fn benchmark(
     ziplines: Query<&ziplines::Zipline>,
     map: Res<MidtownReady>,
     warmup: Res<SceneWarmup>,
-    cameras: Query<(&Preview, &Camera, Option<&crate::cameras::AtlasSlotActive>)>,
+    cameras: Query<(&Preview, &Camera)>,
+    atlas_counts: Res<AtlasBenchmarkCounters>,
+    bounded_demo: Option<Res<BoundedDemo>>,
 ) {
+    // The main world samples the render world's cumulative encode counts. Snapshot during
+    // warm-up too, so no warm-up updates can inflate the measured preview rate.
+    let encoded = atlas_counts.snapshot();
+    let previous = std::mem::replace(&mut benchmark.last_atlas_counts, encoded);
     benchmark.elapsed += time.delta_secs();
-    let rigs_ready = warmup::ready_rigs(&director, &assets, &actors, &rigs);
-    if director.timeline.last_tick.is_some()
+    let audit = bounded_demo
+        .as_deref()
+        .and_then(|demo| demo.cue_audit.as_ref());
+    let required = audit.map_or(warmup::ALL_RIGS, |a| a.slots);
+    let ready_mask = warmup::ready_rig_mask(&director, &assets, &actors, &rigs) & required;
+    let ready = director.timeline.last_tick.is_some()
         && map.ready_for_capture(&director)
         && warmup.capture_ready(&director)
-        && rigs_ready == SLOT_COUNT
-    {
+        && ready_mask == required;
+    let audit_frame = audit.is_some_and(|a| {
+        ready
+            && director.timeline.source == Source::Demo
+            && director.focus.then_some(director.selected) == a.focus_slot
+    });
+    if ready && (audit.is_none() || audit_frame) {
         let elapsed = benchmark.elapsed;
         let ready_at = *benchmark.ready_at.get_or_insert(elapsed);
         if !benchmark.snapshot_taken
@@ -179,14 +205,23 @@ fn benchmark(
             benchmark.snapshot_taken = true;
             capture_benchmark(&mut commands, path);
         }
-        if benchmark.sample_start.is_none() {
+        if audit_frame {
+            // Sample from the first ready tick, not after a steady-state delay:
+            // the cue may already be over by then. Demo playback loops.
+            benchmark.sample_start.get_or_insert(elapsed);
+            benchmark.audit_last_sampled_tick = benchmark
+                .audit_last_sampled_tick
+                .max(director.timeline.last_tick);
+        } else if benchmark.sample_start.is_none() {
             benchmark.steady_seconds = steady_elapsed(benchmark.steady_seconds, time.delta_secs());
             if benchmark.steady_seconds >= 2.5 {
                 benchmark.sample_start = Some(elapsed);
             }
         }
     }
-    if let Some(start) = benchmark.sample_start {
+    if let Some(start) = benchmark.sample_start
+        && (audit.is_none() || audit_frame)
+    {
         let selected_riding = director.focus
             && actors
                 .iter()
@@ -230,13 +265,19 @@ fn benchmark(
             }
             benchmark.previous_pose[actor.slot] = pose;
         }
-        for (preview, camera, atlas) in &cameras {
-            if camera.is_active || atlas.is_some_and(|s| s.0) {
-                if let Some(slot) = preview.slot {
-                    benchmark.rendered_slots[slot] += 1;
-                } else {
+        if director.focus {
+            for (preview, camera) in &cameras {
+                if preview.slot.is_none() && camera.is_active {
                     benchmark.focused_frames += 1;
                 }
+            }
+        } else {
+            for (total, (current, before)) in benchmark
+                .rendered_slots
+                .iter_mut()
+                .zip(encoded.into_iter().zip(previous))
+            {
+                *total += current.wrapping_sub(before);
             }
         }
         if !benchmark.snapshot_taken
@@ -255,7 +296,12 @@ fn benchmark(
         .sample_start
         .map_or(180., |start| start + benchmark.seconds);
     let awaiting_capture = benchmark.screenshot.is_some() && !benchmark.capture_complete;
-    if benchmark.elapsed < finish || (awaiting_capture && benchmark.elapsed < 180.) {
+    // Audit playback advances by at most one tick per frame. A slow machine
+    // may need longer than --seconds to cover the full validated window.
+    let awaiting_end = audit.is_some_and(|a| benchmark.audit_last_sampled_tick != Some(a.end_tick));
+    if benchmark.elapsed < finish
+        || ((awaiting_capture || awaiting_end) && benchmark.elapsed < 180.)
+    {
         return;
     }
     benchmark.frames.sort_by(f32::total_cmp);
@@ -280,11 +326,7 @@ fn benchmark(
     } else if director.focus {
         vec![benchmark.focused_frames as f32 / seconds]
     } else {
-        benchmark
-            .rendered_slots
-            .iter()
-            .map(|count| *count as f32 / seconds)
-            .collect()
+        grid_preview_hz(&benchmark.rendered_slots, required, seconds)
     };
     let active_live = director.timeline.source == Source::Demo
         || director.signal_ok()
@@ -292,15 +334,20 @@ fn benchmark(
                 .first_tick
                 .zip(director.timeline.last_tick)
                 .is_some_and(|(first, last)| last > first + 32);
-    let passed = sample.len() >= 10
+    let previews_ready = sample.len() >= 10
+        && !preview_hz.is_empty()
         && preview_hz.iter().all(|hz| *hz >= 0.5)
-        && director.timeline.roster_valid
         && ziplines.iter().count() > 0
-        && active_live
         && map.ready_for_capture(&director)
-        && rigs_ready == SLOT_COUNT
         && !awaiting_capture;
-    let report = serde_json::json!({
+    let passed = audit.is_none()
+        && previews_ready
+        && director.timeline.roster_valid
+        && active_live
+        && ready_mask == warmup::ALL_RIGS;
+    // Readiness is neither a 12-player performance result nor a draw receipt.
+    let audit_ready = audit_frame && previews_ready && !awaiting_end;
+    let mut report = serde_json::json!({
         "fps": fps,
         "p50FrameMs": p50,
         "p95FrameMs": p95,
@@ -311,7 +358,7 @@ fn benchmark(
         "firstTick": benchmark.first_tick,
         "latestTick": director.timeline.last_tick,
         "matchId": director.active_match,
-        "animatedRigs": rigs_ready,
+        "animatedRigs": ready_mask.count_ones(),
         "ziplineRoutes": ziplines.iter().count(),
         "animatedPoseFrames": benchmark.animated_pose_frames,
         "mapReady": map.ready_for_capture(&director),
@@ -325,14 +372,46 @@ fn benchmark(
         "status": director.status,
         "startup": warmup.report(),
     });
+    if let Some(audit) = audit {
+        report["auditReady"] = audit_ready.into();
+        report["auditSlotMask"] = audit.slots.into();
+        report["auditLastSampledTick"] = benchmark.audit_last_sampled_tick.into();
+    }
     if let Err(error) = std::fs::write(&benchmark.path, format!("{report:#}\n")) {
         error!("{error}");
         exit.write(AppExit::error());
     } else {
-        exit.write(if passed {
+        exit.write(if passed || audit_ready {
             AppExit::Success
         } else {
             AppExit::error()
         });
+    }
+}
+
+fn grid_preview_hz(counts: &[u32; SLOT_COUNT], slots: u16, seconds: f32) -> Vec<f32> {
+    counts
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| slots & (1u16 << index) != 0)
+        .map(|(_, count)| *count as f32 / seconds)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_preview_rates_include_each_required_slot_even_when_silent() {
+        let mut counts = [0; SLOT_COUNT];
+        counts[0] = 90;
+        counts[1] = 40;
+        counts[11] = 60;
+        assert_eq!(grid_preview_hz(&counts, 0x806, 2.), [20., 0., 30.]);
+        assert_eq!(
+            grid_preview_hz(&counts, warmup::ALL_RIGS, 2.).len(),
+            SLOT_COUNT
+        );
     }
 }

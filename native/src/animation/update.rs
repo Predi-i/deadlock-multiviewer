@@ -1,19 +1,88 @@
 use super::{
     Motion,
-    ag2::{Ag2Runtime, apply::Ag2RigBinding},
+    ag2::{Ag2Runtime, apply::Ag2RigBinding, archive::Ag2Skeleton},
     blend::{Pose, Sample},
     clips::{AnimationSet, HeroStances},
     gait::{Gait, air_dash_gait, directional_gait, wall_gait},
     layers::{find_aim_bones, parents_to_root},
     playback, stride,
 };
-use crate::{SLOT_COUNT, TICKS_PER_SECOND, director::Director, scene::actors::Actor, ziplines::Tracks};
+use crate::{
+    SLOT_COUNT, TICKS_PER_SECOND,
+    director::Director,
+    grid_material::GridActorMaterial,
+    match_state::Player,
+    scene::{
+        actors::{Actor, GridOnlyRig},
+        pickup_visuals::PickupVisual,
+    },
+    ziplines::Tracks,
+};
 use bevy::{
     animation::{AnimationPlayer, graph::AnimationGraphHandle},
+    ecs::system::SystemParam,
     gltf::Gltf,
+    mesh::skinning::SkinnedMesh,
     prelude::*,
 };
 use std::collections::HashMap;
+
+#[derive(SystemParam)]
+pub(super) struct RigHierarchy<'w, 's> {
+    children: Query<'w, 's, &'static Children>,
+    names: Query<'w, 's, &'static Name>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    node_transforms: Query<'w, 's, &'static Transform, (Without<Motion>, Without<Actor>)>,
+    skinned_meshes: Query<
+        'w,
+        's,
+        (
+            Option<&'static SkinnedMesh>,
+            Has<Mesh3d>,
+            Has<MeshMaterial3d<GridActorMaterial>>,
+            Has<PickupVisual>,
+        ),
+    >,
+}
+
+pub(super) fn base_rig_skeleton<'a>(
+    ag2: &'a Ag2Runtime,
+    slot: usize,
+    shown: Option<&Player>,
+    existing: Option<&Ag2RigBinding>,
+) -> Option<&'a Ag2Skeleton> {
+    base_rig_skeleton_with(ag2, slot, shown, existing, |hero| {
+        crate::content::hero_models::for_hero(hero)?.skeleton.as_deref()
+    })
+}
+
+pub(super) fn base_rig_skeleton_with<'a>(
+    ag2: &'a Ag2Runtime,
+    slot: usize,
+    shown: Option<&Player>,
+    existing: Option<&Ag2RigBinding>,
+    expected: impl FnOnce(u32) -> Option<&'static str>,
+) -> Option<&'a Ag2Skeleton> {
+    let shown = shown?;
+    let skeleton = ag2.slot_skeleton_for(slot, shown)?;
+    // A pruned rig cannot rebuild its flat indices from the surviving nodes.
+    // The usual held-pose path needs no catalog lookup.
+    if let Some(binding) = existing {
+        if binding.matches_skeleton(skeleton) {
+            return Some(skeleton);
+        }
+        if binding.pruned {
+            return None;
+        }
+    }
+    // Ingest treats the first observed model as base. A cold alternate form
+    // can therefore have no override and the true base can have one. Prefer
+    // the model's unique explicit reference, otherwise keep the old fallback.
+    match expected(shown.hero) {
+        Some(path) => (path == skeleton.path).then_some(skeleton),
+        None => shown.model_override.is_none().then_some(skeleton),
+    }
+}
 
 fn angle_diff_deg(target: f32, current: f32) -> f32 {
     (target - current + 180.).rem_euclid(360.) - 180.
@@ -24,13 +93,16 @@ fn pose_elapsed(previous: Option<f64>, clock: f64) -> Option<f32> {
     (0. ..=0.25).contains(&seconds).then_some(seconds as f32)
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn animate(
     mut commands: Commands,
     director: Res<Director>,
+    perf: Option<Res<crate::perf::PerformanceSettings>>,
     tracks: Res<Tracks>,
     stances: Res<HeroStances>,
     time: Res<Time>,
     mut ag2: ResMut<Ag2Runtime>,
+    mut ag2_slot_state: Local<([f64; SLOT_COUNT], [bool; SLOT_COUNT])>,
     mut instances: Query<(
         Entity,
         &ChildOf,
@@ -38,28 +110,62 @@ pub(super) fn animate(
         &mut Transform,
         &Visibility,
         Has<SceneRoot>,
+        Has<GridOnlyRig>,
         Option<&Ag2RigBinding>,
     )>,
     actors: Query<(&Actor, &Transform, &Visibility), Without<Motion>>,
-    children: Query<&Children>,
-    names: Query<&Name>,
-    parents: Query<&ChildOf>,
+    hierarchy: RigHierarchy,
     models: Res<Assets<Gltf>>,
     mut clips: ResMut<Assets<AnimationClip>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
+    let RigHierarchy {
+        children,
+        names,
+        parents,
+        node_transforms,
+        skinned_meshes,
+    } = hierarchy;
     let mut ag2_active = [false; SLOT_COUNT];
     if ag2.available() {
+        let clock_sec = director.timeline.clock / TICKS_PER_SECOND;
+        let (dirty_mask, anim_min_step) = if director.focus {
+            (crate::perf::ALL_SLOTS_MASK, 0.0)
+        } else {
+            perf.as_ref().map_or((crate::perf::ALL_SLOTS_MASK, 0.0), |p| {
+                (p.dirty_slot_mask(), p.anim_min_step())
+            })
+        };
+        let (last_clocks, slot_ready) = &mut *ag2_slot_state;
         for (slot, active) in ag2_active.iter_mut().enumerate() {
-            *active = ag2.update_slot(slot, &director.timeline);
+            let slot_dirty = (dirty_mask & (1u16 << slot)) != 0;
+            let due = anim_min_step <= 0.0 || (clock_sec - last_clocks[slot]).abs() >= anim_min_step;
+            if slot_ready[slot] && (!slot_dirty || !due) && ag2.slot_pose(slot).is_some() {
+                *active = true;
+                continue;
+            }
+            let updated = ag2.update_slot(slot, &director.timeline);
+            *active = updated;
+            slot_ready[slot] = updated;
+            if updated {
+                last_clocks[slot] = clock_sec;
+            }
         }
     }
 
     let mut targets = Vec::with_capacity(5);
-    for (root, parent, mut motion, mut root_transform, visibility, has_scene, existing_binding) in
-        &mut instances
+    for (
+        root,
+        parent,
+        mut motion,
+        mut root_transform,
+        visibility,
+        has_scene,
+        is_grid_only,
+        existing_binding,
+    ) in &mut instances
     {
         motion.cable_blend = 0.;
         let Ok((actor, actor_transform, actor_vis)) = actors.get(parent.parent()) else {
@@ -170,9 +276,16 @@ pub(super) fn animate(
             continue;
         }
         if ag2_active.get(actor.slot).copied().unwrap_or(false)
-            && let Some((_, skeleton)) = ag2.slot_pose(actor.slot)
+            && let Some(skeleton) = base_rig_skeleton(
+                &ag2,
+                actor.slot,
+                director.timeline.shown[actor.slot].as_ref(),
+                existing_binding,
+            )
         {
-            player.stop_all();
+            if !motion.ag2_driven {
+                player.stop_all();
+            }
             motion.ag2_driven = true;
             motion.aim_weight = 0.;
             motion.cable_grip = None;
@@ -187,11 +300,20 @@ pub(super) fn animate(
             } else {
                 Gait::Idle
             };
-            root_transform.translation = Vec3::ZERO;
-            root_transform.rotation = Quat::IDENTITY;
-            root_transform.scale = motion.base_scale;
+            root_transform.set_if_neq(Transform::from_scale(motion.base_scale));
             if existing_binding.is_none_or(|binding| !binding.matches_skeleton(skeleton)) {
-                let binding = Ag2RigBinding::build(root, skeleton, &children, &names, &parents);
+                let binding = Ag2RigBinding::build(
+                    &mut commands,
+                    root,
+                    entity,
+                    is_grid_only && !director.focus,
+                    skeleton,
+                    &children,
+                    &names,
+                    &parents,
+                    &node_transforms,
+                    &skinned_meshes,
+                );
                 commands.entity(root).insert(binding);
             }
             continue;
@@ -497,18 +619,45 @@ pub(super) fn animate(
 }
 
 pub(super) fn apply_ag2_poses(
+    director: Res<Director>,
+    perf: Option<Res<crate::perf::PerformanceSettings>>,
     ag2: Res<Ag2Runtime>,
     mut rigs: Query<(&Motion, &Visibility, &mut Ag2RigBinding)>,
     mut transforms: Query<&mut Transform>,
 ) {
+    let clock = director.timeline.clock;
+    let use_direct = !director.focus;
+    let dirty_mask = if use_direct {
+        perf.as_ref()
+            .map_or(crate::perf::ALL_SLOTS_MASK, |p| p.dirty_slot_mask())
+    } else {
+        crate::perf::ALL_SLOTS_MASK
+    };
     for (motion, visibility, mut binding) in &mut rigs {
         if *visibility == Visibility::Hidden || !motion.ag2_driven {
+            // Pruned GridOnlyRig meshes have `SkinnedMesh` removed and rely on `Ag2DirectSkin`;
+            // keep `direct_active = true` with their last valid `node_globals` so dead hero
+            // corpses or non-AG2 fallback states stay visible instead of vanishing.
+            if !binding.pruned {
+                binding.direct_active = false;
+            }
+            continue;
+        }
+        // In Grid mode under Balanced/Low cadence, skip bone matrix updates for slots not rendered this frame.
+        if use_direct
+            && motion.ag2_slot < 16
+            && (dirty_mask & (1u16 << motion.ag2_slot)) == 0
+        {
             continue;
         }
         if let Some((pose, skeleton)) = ag2.slot_pose(motion.ag2_slot)
             && binding.matches_skeleton(skeleton)
         {
-            binding.apply(pose, skeleton, &mut transforms);
+            if use_direct || binding.pruned {
+                binding.apply_direct(pose, skeleton, clock, &mut transforms);
+            } else {
+                binding.apply_ecs(pose, skeleton, clock, &mut transforms);
+            }
         }
     }
 }

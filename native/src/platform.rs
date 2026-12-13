@@ -51,3 +51,105 @@ pub fn startup_error(message: &str) {
 
 #[cfg(not(windows))]
 pub fn startup_error(_: &str) {}
+
+/// Lower process CPU priority so a simultaneously running Deadlock client always wins P-cores.
+#[cfg(windows)]
+pub fn lower_process_priority() {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn lower_process_priority() {}
+
+/// Low-CPU, sub-millisecond accurate sleeper backed by Windows High-Resolution Waitable Timer.
+pub struct HighResSleeper {
+    #[cfg(windows)]
+    timer: isize,
+}
+
+impl Default for HighResSleeper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HighResSleeper {
+    #[cfg(windows)]
+    pub fn new() -> Self {
+        use std::ptr;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+        };
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            timer: handle as isize,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    pub fn sleep_until(&self, deadline: std::time::Instant) {
+        use std::time::Instant;
+
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let sleep_for = deadline.saturating_duration_since(now);
+        // Sleep directly on the high-resolution waitable timer with zero CPU busy-spin
+        // so we never burn a core spinning while Deadlock is running in the foreground.
+        #[cfg(windows)]
+        if self.timer != 0 {
+            use std::ptr;
+            use windows_sys::Win32::System::Threading::{
+                INFINITE, SetWaitableTimer, WaitForSingleObject,
+            };
+            // Negative value = relative interval in 100-nanosecond ticks.
+            let due_100ns = -((sleep_for.as_nanos() / 100).max(1) as i64);
+            let ok = unsafe {
+                SetWaitableTimer(
+                    self.timer as _,
+                    &due_100ns,
+                    0,
+                    None,
+                    ptr::null(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    WaitForSingleObject(self.timer as _, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(sleep_for);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResSleeper {
+    fn drop(&mut self) {
+        if self.timer != 0 {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.timer as _);
+            }
+        }
+    }
+}
