@@ -220,7 +220,11 @@ pub(crate) fn update_effects(
             let offset = target - at;
             (offset.normalize(), offset.length())
         });
-        let distance = clip.cast_ray(at, direction, limit);
+        // A static proxy can bound a visual tracer, not establish a hit or
+        // supply a victim. Keep the packet endpoint on a miss.
+        let distance = clip
+            .static_contact(at, at + direction * limit)
+            .map_or(limit, |contact| contact.distance);
         let muzzle = shot
             .slot
             .and_then(|slot| {

@@ -17,6 +17,18 @@ pub(super) struct CameraClip {
     nodes: Vec<BvhNode>,
 }
 
+/// A geometric sample of the mounted static proxy, in scene coordinates
+/// (Y up). Neither a confirmed hit nor evidence of gameplay collision masks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StaticContact {
+    pub(crate) position: Vec3,
+    /// Two-sided geometric normal, opposed to the incoming segment.
+    pub(crate) normal: Vec3,
+    pub(crate) distance: f32,
+    /// DLC2 stores triangles only: no reliable material ID is available.
+    pub(crate) surface: Option<u32>,
+}
+
 #[inline]
 fn tri_bounds([a, b, c]: [Vec3; 3]) -> (Vec3A, Vec3A, Vec3A) {
     let a = Vec3A::from(a);
@@ -103,6 +115,24 @@ impl CameraClip {
             .map_or(limit, |contact| contact.distance)
     }
 
+    /// Nearest intersection of a finite, nonempty closed segment with the
+    /// static mesh. Unlike camera clearance, an exact start contact counts.
+    pub(crate) fn static_contact(&self, start: Vec3, end: Vec3) -> Option<StaticContact> {
+        let delta = end - start;
+        let length = delta.length();
+        if !length.is_finite() || length <= 0. {
+            return None;
+        }
+        let direction = delta / length;
+        let hit = self.trace_inner::<true>(start, direction, length, 0.)?;
+        Some(StaticContact {
+            position: start + direction * hit.distance,
+            normal: hit.normal,
+            distance: hit.distance,
+            surface: None,
+        })
+    }
+
     // A recorded body point may penetrate map trim. Require a common
     // outward face at the endpoint, not a wall somewhere along either ray.
     #[cfg(test)]
@@ -131,6 +161,16 @@ impl CameraClip {
     }
 
     fn trace(&self, origin: Vec3, direction: Vec3, limit: f32, radius: f32) -> Option<Contact> {
+        self.trace_inner::<false>(origin, direction, limit, radius)
+    }
+
+    fn trace_inner<const STATIC: bool>(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        limit: f32,
+        radius: f32,
+    ) -> Option<Contact> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -141,9 +181,29 @@ impl CameraClip {
             safe_recip(direction.z),
         );
         let pad = Vec3A::splat(radius);
-        let interval = |idx: usize, end| {
+        let interval = |idx: usize, end: f32| {
             let node = self.nodes[idx];
-            ray_aabb(orig, inv_dir, node.min - pad, node.max + pad, end)
+            if STATIC {
+                // A zero direction does not constrain the interval when the
+                // ray lies on a slab. Finite reciprocal stand-ins miss edges.
+                let mut first = 0.0_f32;
+                let mut last = end;
+                for axis in 0..3 {
+                    if direction[axis] == 0. {
+                        if orig[axis] < node.min[axis] || orig[axis] > node.max[axis] {
+                            return None;
+                        }
+                    } else {
+                        let a = (node.min[axis] - orig[axis]) / direction[axis];
+                        let b = (node.max[axis] - orig[axis]) / direction[axis];
+                        first = first.max(a.min(b));
+                        last = last.min(a.max(b));
+                    }
+                }
+                (first <= last).then_some(first)
+            } else {
+                ray_aabb(orig, inv_dir, node.min - pad, node.max + pad, end)
+            }
         };
         interval(0, limit)?;
         let mut nearest = limit;
@@ -158,7 +218,22 @@ impl CameraClip {
                 let start = node.left_or_first as usize;
                 let end = start + node.count as usize;
                 for &tri in &self.triangles[start..end] {
-                    let contact = if radius == 0. {
+                    let contact = if STATIC {
+                        hit_from(tri, origin, direction, 0., nearest).and_then(|distance| {
+                            let [a, b, c] = tri;
+                            let normal = (b - a).cross(c - a).try_normalize()?;
+                            let normal = if normal.dot(direction) > 0. {
+                                -normal
+                            } else {
+                                normal
+                            };
+                            Some(Contact {
+                                distance,
+                                normal,
+                                ..default()
+                            })
+                        })
+                    } else if radius == 0. {
                         hit(tri, origin, direction, nearest).map(|distance| Contact {
                             distance,
                             ..default()
@@ -380,7 +455,17 @@ fn build_bvh(triangles: &mut [[Vec3; 3]], base: usize, nodes: &mut Vec<BvhNode>)
     node_idx
 }
 
-fn hit([a, b, c]: [Vec3; 3], origin: Vec3, direction: Vec3, limit: f32) -> Option<f32> {
+fn hit(tri: [Vec3; 3], origin: Vec3, direction: Vec3, limit: f32) -> Option<f32> {
+    hit_from(tri, origin, direction, 0.005, limit)
+}
+
+fn hit_from(
+    [a, b, c]: [Vec3; 3],
+    origin: Vec3,
+    direction: Vec3,
+    near: f32,
+    limit: f32,
+) -> Option<f32> {
     let ab = b - a;
     let ac = c - a;
     let p = direction.cross(ac);
@@ -400,12 +485,64 @@ fn hit([a, b, c]: [Vec3; 3], origin: Vec3, direction: Vec3, limit: f32) -> Optio
         return None;
     }
     let distance = ac.dot(q) * inverse;
-    (distance >= 0.005 && distance <= limit).then_some(distance)
+    (distance >= near && distance <= limit).then_some(distance)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_contact_selects_nearest_floor_and_orients_wall_or_ramp() {
+        let floor = |y| {
+            [
+                Vec3::new(-1., y, -1.),
+                Vec3::new(1., y, -1.),
+                Vec3::new(0., y, 1.),
+            ]
+        };
+        let clip = CameraClip::from_triangles((0..40).map(|i| floor(i as f32)).collect());
+        for (start, end, expected, normal) in
+            [(25.5, 0., 25., Vec3::Y), (25.5, 39., 26., Vec3::NEG_Y)]
+        {
+            let c = clip.static_contact(Vec3::Y * start, Vec3::Y * end).unwrap();
+            assert_eq!(c.position, Vec3::Y * expected);
+            assert_eq!(c.distance, 0.5);
+            assert_eq!(c.normal, normal);
+            assert_eq!(c.surface, None);
+        }
+        for normal in [Vec3::X, (Vec3::Y + Vec3::X).normalize()] {
+            let side = Vec3::Z.cross(normal);
+            let surface = [-Vec3::Z - side, Vec3::Z - side, side];
+            for tri in [surface, [surface[0], surface[2], surface[1]]] {
+                let clip = CameraClip::from_triangles(vec![tri]);
+                let c = clip.static_contact(normal, -normal).unwrap();
+                assert!(c.position.abs_diff_eq(Vec3::ZERO, 1e-5));
+                assert!(c.normal.abs_diff_eq(normal, 1e-5));
+            }
+        }
+    }
+
+    #[test]
+    fn static_contact_includes_edge_and_trim_without_changing_camera_ray() {
+        let clip = CameraClip::from_triangles(vec![[Vec3::ZERO, Vec3::X, Vec3::Z]]);
+        let edge = Vec3::X * 0.5 + Vec3::Z * 0.5;
+        let trim = Vec3::Y * 0.001;
+        let up = Vec3::Y;
+        assert_eq!(clip.static_contact(edge + up, edge).unwrap().position, edge);
+        assert_eq!(clip.static_contact(trim, -up).unwrap().distance, 0.001);
+        assert_eq!(clip.static_contact(Vec3::ZERO, up).unwrap().distance, 0.);
+        assert_eq!(clip.cast_ray(trim, -up, 1.), 1.);
+        for (start, end) in [
+            (edge, edge),
+            (edge, Vec3::X),
+            (up, trim),
+            (Vec3::NAN, up),
+            (up, Vec3::splat(f32::INFINITY)),
+        ] {
+            assert!(clip.static_contact(start, end).is_none());
+        }
+    }
 
     #[test]
     fn shared_endpoint_contact_rejects_an_intervening_wall() {
