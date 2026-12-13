@@ -41,6 +41,8 @@ User report, not yet reproduced: in Grid LOD Haze's two legs can collapse into a
 - Add an automated failure for the left and right leg vertex groups collapsing together or to near-zero extent when the paired Full/reference pose has finite, nonzero extent and separation. Match anatomy using verified joint/skin lineage, not vertex count or raw indices across LODs. A valid crouch/leg-crossing pose and legitimate simplification without collapse must pass; missing reference or lineage remains unqualified.
 - After fixing the shared path, run the same check across the remaining prepared hero LODs. Do not disable LOD or introduce a Haze-only workaround.
 
+Bounded preflight: exact 20-byte GLB headers for hero 13 confirm valid v2 JSON chunk declarations and alignment, with Full JSON 4,903,692 bytes and Grid JSON 4,902,364 bytes (a0d2afb8). Neither fits the 2 MiB metadata gate. No JSON or BIN body was read, so this is not evidence that the files, weights, or pose are defective. Before a paired test, obtain a provenance-bound palette/accessor sidecar or previously verified exact range index without widening the read cap.
+
 ## Findings
 
 | ID | Wave | State | Implementation | Required evidence | Record |
