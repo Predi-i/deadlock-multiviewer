@@ -6,6 +6,7 @@ use crate::{
     alerts::{AlertDirector, TakeCueState, TakePhase, takeable_pov},
     bridge::DeadlockBridge,
     director::{Director, Source},
+    dlns::{Desk, Mode},
     perf::PerformanceSettings,
     scene::map::MidtownReady,
 };
@@ -306,6 +307,7 @@ pub(super) fn refresh_tiles(
     director: Res<Director>,
     alerts: Option<Res<AlertDirector>>,
     bridge: Option<Res<DeadlockBridge>>,
+    desk: Option<Res<Desk>>,
     mut cue_state: Local<TakeCueState>,
     mut tiles: Query<
         (&TileFrame, &mut Node, &mut BorderColor),
@@ -361,28 +363,40 @@ pub(super) fn refresh_tiles(
                 timeline.newest_live_player(slot),
             )
     });
-    let cues = alerts
-        .as_deref()
-        .map_or([None; crate::SLOT_COUNT], |alerts| {
-            cue_state.update_for_display(
-                alerts,
-                director.active_match,
-                (client_tick, timeline.clock),
-                confirmed_pov,
-                &available,
-                time.elapsed_secs_f64(),
-            )
-        });
-
-    let on_air = cue_state.live_label(
-        confirmed_pov,
-        director.active_match,
-        client_tick,
-        timeline.clock,
-    );
+    let desk = desk.as_deref().filter(|d| rehearsal::active(&director, d));
+    let suggestion = desk.and_then(|d| rehearsal::suggestion(&director, d));
+    let (cues, on_air) = if let Some(desk) = desk {
+        let cues = if desk.mode() == Mode::Alerts {
+            desk.legacy()
+        } else {
+            [None; crate::SLOT_COUNT]
+        };
+        (cues, desk.program())
+    } else {
+        let cues = alerts
+            .as_deref()
+            .map_or([None; crate::SLOT_COUNT], |alerts| {
+                cue_state.update_for_display(
+                    alerts,
+                    director.active_match,
+                    (client_tick, timeline.clock),
+                    confirmed_pov,
+                    &available,
+                    time.elapsed_secs_f64(),
+                )
+            });
+        let live = cue_state.live_label(
+            confirmed_pov,
+            director.active_match,
+            client_tick,
+            timeline.clock,
+        );
+        (cues, live)
+    };
     for (TileFrame(slot), mut node, mut border) in &mut tiles {
         let (width, color) = match cues.get(*slot).copied().flatten() {
             _ if on_air == Some(*slot) => (2.0, ON_AIR_BLUE),
+            _ if suggestion.is_some_and(|cue| cue.slot == *slot) => (4.0, TAKE_AMBER),
             Some(TakePhase::Now { flash: true }) => (4.0, TAKE_FLASH),
             Some(TakePhase::Now { flash: false }) => (4.0, TAKE_RED),
             _ => (1.0, EDGE),
@@ -395,7 +409,13 @@ pub(super) fn refresh_tiles(
     }
 
     for (TileTimerBar(slot), mut visibility, mut node) in &mut timer_bars {
-        if let Some(TakePhase::Countdown(progress)) = cues.get(*slot).copied().flatten() {
+        let progress = match (suggestion, cues.get(*slot).copied().flatten()) {
+            // Remaining response window, not a countdown to the outcome.
+            (Some(cue), _) if cue.slot == *slot => Some((cue.seconds / 2.).min(1.)),
+            (_, Some(TakePhase::Countdown(progress))) => Some(progress),
+            _ => None,
+        };
+        if let Some(progress) = progress {
             visibility.set_if_neq(Visibility::Inherited);
             let width = percent(100.0 * progress.max(0.03));
             if node.width != width {

@@ -10,6 +10,7 @@ pub(super) struct Options {
     pub(super) screenshot: Option<PathBuf>,
     pub(super) capture_tick: Option<i32>,
     pub(super) replay_file: Option<PathBuf>,
+    pub(super) rehearsal: crate::dlns::Options,
     pub(super) preview_distance: f32,
     pub(super) uncapped: bool,
     pub(super) fps_cap_override: Option<Option<u32>>,
@@ -36,6 +37,7 @@ impl Options {
         let mut screenshot = None;
         let mut capture_tick = None;
         let mut replay_file = None;
+        let mut rehearsal = crate::dlns::Options::default();
         let mut preview_distance = 95.;
         let mut uncapped = false;
         let mut fps_cap_override = None;
@@ -93,6 +95,7 @@ impl Options {
                     ))
                 }
                 "--uncapped" => uncapped = true,
+                flag if flag.starts_with("--dlns-") => rehearsal.parse(flag, arguments.next())?,
                 "--fps-cap" => {
                     let raw = arguments
                         .next()
@@ -160,6 +163,7 @@ impl Options {
             screenshot,
             capture_tick,
             replay_file,
+            rehearsal,
             preview_distance,
             uncapped,
             fps_cap_override,

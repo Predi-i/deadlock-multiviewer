@@ -1,6 +1,7 @@
 mod hud;
 mod input;
 mod layout;
+mod rehearsal;
 mod watch;
 
 pub(crate) use watch::register as register_watch;
@@ -32,13 +33,17 @@ pub(crate) fn register(app: &mut App) {
         .add_systems(Startup, layout::setup.after(scene::setup))
         .add_systems(
             Update,
-            input::input.after(read_feed).before(crate::scene::actors::update_actors),
+            input::input
+                .after(read_feed)
+                .before(crate::dlns::update)
+                .before(crate::scene::actors::update_actors),
         )
         .add_systems(
             Update,
-            (hud::refresh, hud::refresh_tiles)
+            (hud::refresh, hud::refresh_tiles, rehearsal::refresh)
                 .chain()
                 .after(input::input)
+                .after(crate::dlns::update)
                 .after(bridge::poll_bridge)
                 .after(warmup::progress),
         )
@@ -104,5 +109,7 @@ mod tests {
         s4.initialize(&mut world);
         let mut s5 = bevy::ecs::system::IntoSystem::into_system(hud::refresh_tiles);
         s5.initialize(&mut world);
+        let mut s6 = bevy::ecs::system::IntoSystem::into_system(rehearsal::refresh);
+        s6.initialize(&mut world);
     }
 }

@@ -1,7 +1,8 @@
-use super::{CadencePreset, FpsField, MatchField, TileFrame};
+use super::{CadencePreset, FpsField, MatchField, TileFrame, rehearsal};
 use crate::{
     bridge::DeadlockBridge,
-    director::Director,
+    director::{Director, Source},
+    dlns::Desk,
     ingest::Relay,
     perf::{PerformanceSettings, parse_fps_cap},
 };
@@ -98,7 +99,9 @@ pub(super) fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
-    mut last_tile_click: Local<Option<(usize, Instant)>>,
+    mut last_tile_click: Local<Option<(usize, Source, Instant)>>,
+    mut desk: Option<ResMut<Desk>>,
+    controls: Query<(&rehearsal::Control, &Interaction)>,
 ) {
     let (match_entity, match_interaction) = *match_field;
     let fps_entry = fps_field.iter().next();
@@ -107,6 +110,34 @@ pub(super) fn input(
     if mouse.just_pressed(MouseButton::Left) {
         let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
         let mut clicked_preset = false;
+        let mut rehearsal_tick = None;
+        if let Some(desk) = desk
+            .as_deref_mut()
+            .filter(|d| rehearsal::active(&director, d))
+        {
+            // read_feed has already advanced; expire stale cues before recording any input.
+            let timeline = &director.timeline;
+            rehearsal_tick = timeline
+                .last_tick
+                .filter(|&t| timeline.roster_valid && (timeline.clock - t as f64).abs() <= 2.);
+            desk.sync_input(rehearsal_tick);
+            for (control, interaction) in &controls {
+                if *interaction != Interaction::Pressed {
+                    continue;
+                }
+                match *control {
+                    rehearsal::Control::Mode(mode) if mode != desk.mode() => desk.set_mode(mode),
+                    rehearsal::Control::Skip
+                        if rehearsal_tick.is_some() && rehearsal::suggestion(&director, desk).is_some() =>
+                    {
+                        desk.dismiss()
+                    }
+                    _ => {}
+                }
+                clicked_preset = true;
+                break;
+            }
+        }
         if let Some(perf) = perf.as_deref_mut() {
             for (preset, interaction) in &presets {
                 if *interaction == Interaction::Pressed {
@@ -122,27 +153,44 @@ pub(super) fn input(
                 if *interaction == Interaction::Pressed {
                     clicked_tile = true;
                     let now = Instant::now();
-                    let is_double = last_tile_click.is_some_and(|(prev_slot, prev_at)| {
-                        prev_slot == *slot && now.saturating_duration_since(prev_at).as_millis() <= 380
-                    });
+                    let source = director.timeline.source;
+                    let is_double =
+                        last_tile_click.is_some_and(|(prev_slot, prev_source, prev_at)| {
+                            prev_slot == *slot
+                                && prev_source == source
+                                && now.saturating_duration_since(prev_at).as_millis() <= 380
+                        });
                     if is_double {
                         *last_tile_click = None;
-                        if let (Some(player), Some(bridge)) =
-                            (director.timeline.shown[*slot].as_ref(), bridge.as_deref_mut())
-                        {
-                            let target = director.timeline.newest_live_player(*slot)
+                        if let Some(desk) = desk.as_deref_mut().filter(|_| source == Source::Demo) {
+                            // Never send a rehearsal click to a connected game, even during teardown.
+                            if rehearsal_tick.is_some()
+                                && rehearsal::target(&director, *slot).is_some()
+                            {
+                                desk.take(*slot);
+                            }
+                        } else if let (Some(player), Some(bridge)) = (
+                            director.timeline.shown[*slot].as_ref(),
+                            bridge.as_deref_mut(),
+                        ) {
+                            let target = director
+                                .timeline
+                                .newest_live_player(*slot)
                                 .filter(|newest| player.same_player(newest))
                                 .unwrap_or(player);
                             bridge.spectate_player(*slot, target, director.hero_name(target));
                         }
                     } else {
-                        *last_tile_click = Some((*slot, now));
+                        *last_tile_click = Some((*slot, source, now));
                     }
                     break;
                 }
             }
         }
 
+        if !clicked_tile || (desk.is_some() && director.timeline.source == Source::Demo && rehearsal_tick.is_none()) {
+            *last_tile_click = None;
+        }
         if clicked_preset || clicked_tile {
             focus.0 = None;
         } else if *match_interaction == Interaction::Pressed {

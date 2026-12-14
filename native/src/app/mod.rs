@@ -63,6 +63,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         screenshot,
         capture_tick,
         replay_file,
+        rehearsal,
         preview_distance,
         uncapped,
         fps_cap_override,
@@ -94,7 +95,16 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         })
     };
     let mut cue_audit = None;
-    let (replay, replay_error) = if let Some(window) = &demo_window {
+    let mut trial = None;
+    let (replay, replay_error) = if rehearsal.requested() {
+        anyhow::ensure!(
+            explicit_replay && !follow_watch && demo_window.is_none() && focus_slot.is_none(),
+            "DLNS requires a Grid --replay-file <match-id.dem> without live input or DM_DEMO_WINDOW"
+        );
+        let (frames, config) = rehearsal.load(replay_path.as_deref())?;
+        trial = Some(config);
+        (frames, None)
+    } else if let Some(window) = &demo_window {
         let Some(path) = replay_path.as_deref().filter(|_| report.is_some()) else {
             anyhow::bail!(
                 "DM_DEMO_WINDOW requires --benchmark and --replay-file <file.dem> without live input"
@@ -148,6 +158,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     }
     let loaded_map = map_vpk::load_or_build_map(&assets)?;
     let camera_clip = camera_clip::CameraClip::from_triangles(loaded_map.collision_tris);
+    let desk = trial.map(|config| crate::dlns::Desk::new(config, &replay, &camera_clip)).transpose()?;
     let pending_map = map::PendingMapData(Some(map::PendingMapPayload {
         clusters: loaded_map.clusters,
         vis: loaded_map.vis,
@@ -202,6 +213,10 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     let compute_threads = (cores / 4).clamp(2, 4);
 
     let mut app = App::new();
+    if let Some(desk) = desk {
+        app.insert_resource(desk)
+            .add_systems(Update, crate::dlns::update.after(bridge::poll_bridge));
+    }
     if demo_window.is_some() {
         app.insert_resource(BoundedDemo { cue_audit });
     }

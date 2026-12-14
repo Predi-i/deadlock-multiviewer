@@ -9,6 +9,7 @@ use bevy::{a11y::AccessibilityNode, render::render_resource::Extent3d, ui::Focus
 pub(crate) fn setup(
     mut commands: Commands,
     director: Res<Director>,
+    desk: Option<Res<crate::dlns::Desk>>,
     perf: Res<PerformanceSettings>,
     mut search: ResMut<input::Search>,
     mut fps_input: ResMut<input::FpsInput>,
@@ -59,9 +60,13 @@ pub(crate) fn setup(
                 title.set_level(1);
                 title.set_label(crate::APP_NAME);
                 header.spawn((
+                    rehearsal::Control::Title,
                     text(crate::APP_NAME, &semibold, 26., TEXT),
                     AccessibilityNode(title),
                 ));
+                if desk.is_some() && !director.focus {
+                    rehearsal::controls(header, &semibold);
+                }
                 header
                     .spawn(Node {
                         align_items: AlignItems::FlexStart,
@@ -394,7 +399,11 @@ fn camera_tile(
                 BackgroundColor(ON_AIR_BLUE),
             ))
             .with_children(|tag| {
-                tag.spawn((FocusPolicy::Pass, text("LIVE", font, 12., FEED)));
+                tag.spawn((
+                    FocusPolicy::Pass,
+                    rehearsal::Label::Program,
+                    text("LIVE", font, 12., FEED),
+                ));
             });
         frame
             .spawn((
@@ -551,7 +560,7 @@ pub(super) fn fit_targets(
     }
 }
 
-fn text(value: &str, font: &TextFont, size: f32, color: Color) -> impl Bundle {
+pub(super) fn text(value: &str, font: &TextFont, size: f32, color: Color) -> impl Bundle {
     (
         Text::new(value),
         font.clone().with_font_size(size),
@@ -559,6 +568,9 @@ fn text(value: &str, font: &TextFont, size: f32, color: Color) -> impl Bundle {
         TextLayout::new_with_no_wrap(),
     )
 }
+
+#[cfg(test)]
+mod replay_grid;
 
 #[cfg(test)]
 mod preview_aspect {
