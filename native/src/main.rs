@@ -9,6 +9,7 @@ mod cameras;
 mod content;
 mod diagnostics;
 mod director;
+mod dlns;
 mod ingest;
 mod map_vpk;
 mod match_state;

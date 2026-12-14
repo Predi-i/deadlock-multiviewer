@@ -1,0 +1,165 @@
+//! Direct, time-local observations for the planner. No post-match metadata,
+//! recorded camera path, or screen-space damage effects enter this module.
+use super::planner::{Hit, Kill};
+use crate::{
+    SLOT_COUNT,
+    ingest::{CombatKind, CombatPacket, PawnId, scan_combat_window},
+    match_state::{Frame, Objective, ObjectiveKind, Player, pickups::UrnPhase},
+    spatial::world,
+};
+use anyhow::Result;
+use std::{collections::HashMap, path::Path};
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(super) fn check_apac(events: &Events) {
+    tests::check_apac(events);
+}
+
+#[derive(Default)]
+pub(crate) struct Events {
+    pub hits: Vec<Hit>,
+    pub kills: Vec<Kill>,
+    /// Sparse, undilated 4 Hz objective pulses. Apply +/-8 only within the
+    /// caller's measured ingress horizon, never over the entire recording.
+    pub objectives: Vec<(i32, [bool; SLOT_COUNT])>,
+    /// Diagnostic only. Do not assign a ranking weight or impute missing values.
+    pub net_worth: Vec<(i32, [Option<i32>; SLOT_COUNT])>,
+}
+
+pub(crate) fn load(path: &Path, start: i32, end: i32) -> Result<(Vec<Frame>, Events)> {
+    let window = scan_combat_window(path, start, end)?;
+    let mut events = Events {
+        net_worth: window.net_worth,
+        ..Default::default()
+    };
+    for packet in window.packets {
+        events.record(&window.frames, packet);
+    }
+    let mut history = ObjectiveHistory::default();
+    for objective in &window.prior_objectives {
+        history.damaged(objective);
+    }
+    for frame in window.frames.iter().step_by(16) {
+        let mask = history.sample(frame);
+        if mask.iter().any(|&active| active) {
+            events.objectives.push((frame.tick, mask));
+        }
+    }
+    Ok((window.frames, events))
+}
+
+fn owner(frame: &Frame, id: PawnId) -> Option<&Player> {
+    let mut matches = frame.players.iter().filter(|p| p.pawn_index == id.index);
+    let p = matches.next()?;
+    (matches.next().is_none()
+        && p.pawn_serial == Some(id.serial)
+        && (1..=SLOT_COUNT as u8).contains(&p.slot)
+        && frame.players.iter().filter(|q| q.slot == p.slot).count() == 1
+        && matches!(p.team, 2 | 3))
+    .then_some(p)
+}
+
+impl Events {
+    fn record(&mut self, frames: &[Frame], packet: CombatPacket) {
+        // dlns_views.py and dlns_rank.py resolve entity IDs against the last
+        // 1 + 16k sample, not the next sample. Also reject an intervening
+        // transfer, leave or entity reuse at the packet's actual sealed tick.
+        let Some(first) = frames.first() else { return };
+        let Some(i) = packet
+            .tick
+            .checked_sub(first.tick)
+            .and_then(|i| usize::try_from(i).ok())
+        else {
+            return;
+        };
+        let Some(at) = frames.get(i).filter(|f| f.tick == packet.tick) else {
+            return;
+        };
+        let sample = &frames[i / 16 * 16];
+        let resolve = |pawn| {
+            let p = owner(sample, pawn)?;
+            let current = owner(at, pawn)?;
+            (p.same_pawn(current) && p.controller_index == current.controller_index)
+                .then_some((usize::from(p.slot - 1), p.team))
+        };
+        let (Some((attacker, a)), Some((victim, b))) =
+            (resolve(packet.attacker), resolve(packet.victim))
+        else {
+            return;
+        };
+        if a == b || attacker == victim {
+            return;
+        }
+        let tick = packet.tick;
+        match packet.kind {
+            CombatKind::Damage { damage, max_hp } => {
+                self.hits.push(Hit {
+                    tick,
+                    attacker,
+                    victim,
+                    damage,
+                    max_hp,
+                });
+            }
+            CombatKind::Kill => self.kills.push(Kill {
+                tick,
+                killer: attacker,
+                victim,
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ObjectiveHistory(HashMap<i32, (u32, ObjectiveKind, i32)>);
+
+impl ObjectiveHistory {
+    fn damaged(&mut self, o: &Objective) -> bool {
+        if !matches!(
+            o.kind,
+            ObjectiveKind::Walker | ObjectiveKind::MidBoss | ObjectiveKind::Patron
+        ) {
+            return false;
+        }
+        self.0
+            .insert(o.entity_index, (o.serial, o.kind, o.hp))
+            .is_some_and(|(serial, kind, before)| {
+                o.serial == serial && o.kind == kind && o.hp >= 0 && o.hp < before
+            })
+    }
+
+    fn sample(&mut self, frame: &Frame) -> [bool; SLOT_COUNT] {
+        let mut mask = [false; SLOT_COUNT];
+        let mut mark = |position, metres| {
+            let point = world(position);
+            for player in &frame.players {
+                if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
+                    && slot < SLOT_COUNT
+                    && world(player.position).distance(point) <= metres
+                {
+                    mask[slot] = true;
+                }
+            }
+        };
+        for objective in &frame.objectives {
+            if self.damaged(objective) {
+                mark(objective.position, 20.);
+            }
+        }
+        for urn in &frame.urns {
+            let handle = match urn.phase {
+                UrnPhase::Carried { carrier_handle } => Some(carrier_handle),
+                UrnPhase::PickingUp { picker_handle, .. } => Some(picker_handle),
+                _ => None,
+            };
+            let point = handle
+                .and_then(|h| frame.players.iter().find(|p| p.pawn_handle == Some(h)))
+                .map_or(urn.position, |p| p.position);
+            mark(point, 12.);
+        }
+        mask
+    }
+}
