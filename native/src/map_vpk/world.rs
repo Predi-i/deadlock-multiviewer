@@ -1216,11 +1216,6 @@ fn parse_material_groups(data_kv: &KvValue) -> HashMap<String, HashMap<String, S
     else {
         return skins;
     };
-    let defaults: Vec<String> = default_mats
-        .iter()
-        .filter_map(|v| v.as_string().map(normalize_resource_path))
-        .collect();
-
     for group in groups.iter().skip(1) {
         let Some(name) = kv_str(group, "m_name") else {
             continue;
@@ -1229,9 +1224,13 @@ fn parse_material_groups(data_kv: &KvValue) -> HashMap<String, HashMap<String, S
             continue;
         };
         let mut map = HashMap::new();
-        for (def, alt) in defaults.iter().zip(mats.iter()) {
-            if let Some(alt_str) = alt.as_string() {
-                map.insert(def.clone(), alt_str.to_string());
+        // Slots correspond by index. Filtering holes out of just one side
+        // shifts every later material (including its alpha/depth settings).
+        for (def, alt) in default_mats.iter().zip(mats) {
+            if let Some(base) = def.as_string().filter(|s| !s.trim().is_empty())
+                && let Some(skin) = alt.as_string().filter(|s| !s.trim().is_empty())
+            {
+                map.insert(normalize_resource_path(base), skin.to_owned());
             }
         }
         skins.insert(name.to_ascii_lowercase(), map);
@@ -2475,6 +2474,46 @@ mod tests {
             }
         }
         assert_eq!(leaked, 0, "template-local shop props leaked into the world");
+    }
+
+    #[test]
+    fn material_groups_preserve_holes_and_fall_back_per_slot() {
+        let group = |name: &str, slots| {
+            KvValue::Object(BTreeMap::from([
+                ("m_name".into(), KvValue::String(name.into())),
+                ("m_materials".into(), KvValue::Array(slots)),
+            ]))
+        };
+        let path = |s: &str| KvValue::String(s.into());
+        let base = group(
+            "base",
+            vec![
+                path("wall.vmat"),
+                KvValue::Null,
+                path("Glass.VMAT"),
+                path("trim.vmat"),
+                path("door.vmat"),
+                path("roof.vmat"),
+            ],
+        );
+        let skin = group(
+            "Alt",
+            vec![
+                path("dark.vmat"),
+                path("unrelated.vmat"),
+                path("window.vmat"),
+                path(""),
+                KvValue::Null,
+            ],
+        );
+        let data = KvValue::Object(BTreeMap::from([(
+            "m_materialGroups".into(),
+            KvValue::Array(vec![base, skin]),
+        )]));
+        let skins = parse_material_groups(&data);
+        assert_eq!(skins["alt"].len(), 2);
+        assert_eq!(skins["alt"]["wall.vmat_c"], "dark.vmat");
+        assert_eq!(skins["alt"]["glass.vmat_c"], "window.vmat");
     }
 
     #[test]

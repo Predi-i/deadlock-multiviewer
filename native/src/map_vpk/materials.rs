@@ -669,9 +669,10 @@ impl MaterialAtlasBuilder {
             }
         }
 
-        let mut best_tex: Option<String> = None;
+        let mut best_tex: Option<(String, &str)> = None;
         let mut best_score = i32::MIN;
-        if let Some(tparams) = kv.get("m_textureParams").and_then(KvValue::as_array) {
+        let params = kv.get("m_textureParams").and_then(KvValue::as_array);
+        if let Some(tparams) = params {
             for p in tparams {
                 let name = p
                     .get("m_name")
@@ -707,13 +708,17 @@ impl MaterialAtlasBuilder {
                 }
                 if score > best_score && score > 0 {
                     best_score = score;
-                    best_tex = Some(val.to_string());
+                    best_tex = Some((name, val));
                 }
             }
         }
 
         let (is_bc7, kind_page, layer) = match best_tex {
-            Some(tex) => self.resolve_texture(&tex, pak_vpk, map_vpk),
+            Some((name, tex)) => {
+                resolve_color_slot(&name, tex, params.unwrap_or_default(), |path| {
+                    self.resolve_texture(path, pak_vpk, map_vpk)
+                })
+            }
             None => (false, 0, 0),
         };
         // Encode BC7 pages with high bit set so we can remap cleanly in finalize().
@@ -814,6 +819,41 @@ impl MaterialAtlasBuilder {
     }
 }
 
+/// The first ranked texture can reference a missing or unsupported VTEX.
+/// Retry only the same channel, never an adjacent layer, mask or normal.
+/// A compressed page's first layer is real; only RGBA (0,0) is fallback.
+fn resolve_color_slot(
+    name: &str,
+    primary: &str,
+    params: &[KvValue],
+    mut lookup: impl FnMut(&str) -> (bool, usize, u8),
+) -> (bool, usize, u8) {
+    const WHITE: (bool, usize, u8) = (false, 0, 0);
+    let first = lookup(primary);
+    if first != WHITE {
+        return first;
+    }
+    let base = |s: &str| matches!(s, "g_tcolor" | "g_talbedo" | "g_tbasecolor");
+    for param in params {
+        let (Some(key), Some(path)) = (
+            param.get("m_name").and_then(KvValue::as_string),
+            param.get("m_pValue").and_then(KvValue::as_string),
+        ) else {
+            continue;
+        };
+        if path.is_empty() || path.eq_ignore_ascii_case(primary) {
+            continue;
+        }
+        if key.eq_ignore_ascii_case(name) || (base(name) && base(&key.to_ascii_lowercase())) {
+            let slot = lookup(path);
+            if slot != WHITE {
+                return slot;
+            }
+        }
+    }
+    WHITE
+}
+
 fn vmat_alpha_cutoff(
     shader: &str,
     alpha_test: bool,
@@ -844,6 +884,34 @@ fn apply_vmat_rgb_tint(tint: &mut [f32; 4], values: &[KvValue]) {
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_albedo_retries_aliases_without_borrowing_a_mask_or_another_layer() {
+    let param = |name: &str, path: &str| KvValue::Object(std::collections::BTreeMap::from([
+        ("m_name".into(), KvValue::String(name.into())),
+        ("m_pValue".into(), KvValue::String(path.into())),
+    ]));
+    let params = [
+        param("g_tColor", "missing"),
+        param("g_tColorMask", "mask"),
+        param("g_tColor1", "other"),
+        param("g_tAlbedo", "base"),
+        param("g_tBaseColor", "unnecessary"),
+    ];
+    let mut queried = Vec::new();
+    let slot = resolve_color_slot("g_tcolor", "missing", &params, |path| {
+        queried.push(path.to_owned());
+        (path == "base", 0, 0)
+    });
+    assert_eq!(queried, ["missing", "base"]);
+    assert_eq!(slot, (true, 0, 0));
+    let slot = resolve_color_slot("g_tcolor1", "other", &params, |path| {
+        assert_eq!(path, "other");
+        (false, 0, 0)
+    });
+    assert_eq!(slot, (false, 0, 0));
 }
 
 #[cfg(test)]

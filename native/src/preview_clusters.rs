@@ -925,7 +925,9 @@ pub(crate) fn cull_material_clusters(
     };
     let arg_start = args_out.len() as u32;
     let macros = &cull.macro_blocks[mat.macro_start..mat.macro_start + mat.macro_count];
-    // Collect surviving macro blocks and draw roughly front-to-back for GPU Early-Z rejection.
+    // Opaque surfaces can use front-to-back Early-Z. Within an overlay batch,
+    // keep the archive tie-break: equal-depth alpha-over is not commutative.
+    // Camera-distance sorting swaps overlapping decals across macro boundaries.
     let mut visible_macros: Vec<(f32, &ClusterMacroBlock)> = Vec::new();
     for mb in macros {
         let mb_d2 = dist_sq_aabb(cam_pos, mb.min, mb.max);
@@ -944,7 +946,7 @@ pub(crate) fn cull_material_clusters(
         }
         visible_macros.push((mb_d2, mb));
     }
-    if visible_macros.len() > 1 {
+    if !mat.render_kind.is_overlay() && visible_macros.len() > 1 {
         visible_macros.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     }
     let backface_cull = !mat.double_sided;
@@ -1450,6 +1452,93 @@ mod tests {
         assert_eq!(sample(overlay, 0.5, 0.25, 1.0, 0.3, 0.5), (0.75, 0.25));
         assert_eq!(sample(flagged, 0.5, 0.25, 1.0, 0.3, 0.5), (0.75, 0.3));
         assert_eq!(sample(overlay, 0.5, 0.45, 1.0, 0.3, 0.5), (0.5, 0.45));
+    }
+
+    #[test]
+    fn crossing_two_overlapping_macros_keeps_overlay_order_but_not_opaque_order() {
+        let mut cull = ClusterCullData {
+            materials: vec![ClusterMaterialCpu {
+                page_id: AssetId::default(),
+                mask: false,
+                double_sided: true,
+                depth_bias: 64,
+                render_kind: ClusterRenderKind::Surface,
+                overlay_rank: 0,
+                macro_start: 0,
+                macro_count: 2,
+            }],
+            macro_blocks: Vec::new(),
+            clusters: Vec::new(),
+            vis_masks: Vec::new(),
+            vis: VoxelVisibility::from_parts(
+                0,
+                0,
+                [0.0; 3],
+                [0.0; 3],
+                64.0,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ),
+        };
+        // Same z and material, different texture layers. The two spans overlap at x=0.
+        for (i, x) in [(0, -3.0), (1, -0.5)] {
+            let min = [x, -1.0, -10.0];
+            let max = [x + 3.5, 1.0, -10.0];
+            cull.macro_blocks.push(ClusterMacroBlock {
+                min,
+                max,
+                cluster_start: i,
+                cluster_count: 1,
+                vis_start: 0,
+                vis_count: 0,
+            });
+            cull.clusters.push(ClusterEntry {
+                min,
+                max,
+                lod0_first: i * 6,
+                lod0_count: 3,
+                lod1_first: 12 + i * 6,
+                lod1_count: 3,
+                vis_start: 0,
+                vis_count: 0,
+                base_vertex: 0,
+                normal_cone: [0, 0, 0, 127],
+            });
+        }
+        let order = |data: &ClusterCullData, x, lod| {
+            let pos = Vec3::new(x, 0.0, 0.0);
+            let cam = GlobalTransform::from(Transform::from_translation(pos));
+            let frustum = PerspectiveProjection::default().compute_frustum(&cam);
+            let mut args = Vec::new();
+            cull_material_clusters(
+                data,
+                pos,
+                &frustum,
+                95.0 * 95.0,
+                lod,
+                false,
+                &[0; 128],
+                0,
+                &mut args,
+            );
+            args.iter().map(|arg| arg[2]).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&cull, -2.0, LOD1_DIST_SQ), [0, 6]);
+        assert_eq!(order(&cull, 2.0, LOD1_DIST_SQ), [6, 0]);
+        for kind in [
+            ClusterRenderKind::Overlay,
+            ClusterRenderKind::OverlayWritesOcclusion,
+        ] {
+            cull.materials[0].render_kind = kind;
+            for x in [-2.0, 0.0, 2.0] {
+                assert_eq!(order(&cull, x, LOD1_DIST_SQ), [0, 6]);
+                assert_eq!(order(&cull, x, 0.0), [12, 18]);
+            }
+        }
     }
 
     #[test]

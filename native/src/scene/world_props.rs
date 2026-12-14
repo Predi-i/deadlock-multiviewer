@@ -122,6 +122,7 @@ pub(super) fn material_for_vpk_part(
         base_color: Color::srgba(r, g, b, effective_alpha),
         base_color_texture: part.base_tex.clone(),
         emissive,
+        emissive_texture: part.emissive_tex.clone(),
         alpha_mode,
         cull_mode: if matches!(alpha_mode, AlphaMode::Blend) {
             None

@@ -43,6 +43,7 @@ pub(crate) struct VmdlMeta {
 pub(crate) struct DecodedVpkPart {
     pub(crate) mesh: Handle<Mesh>,
     pub(crate) base_tex: Option<Handle<Image>>,
+    pub(crate) emissive_tex: Option<Handle<Image>>,
     pub(crate) base_color_factor: [f32; 4],
     pub(crate) emissive_factor: Option<[f32; 3]>,
     pub(crate) alpha_mode: AlphaMode,
@@ -330,7 +331,7 @@ fn build_decoded_model(
     images: &mut Assets<Image>,
 ) -> Option<DecodedVpkModel> {
     let mut parts = Vec::new();
-    let mut tex_cache: HashMap<usize, Option<Handle<Image>>> = HashMap::new();
+    let mut tex_cache = HashMap::new();
 
     for prim in &render_model.primitives {
         if prim.positions.len() < 9 || prim.indices.len() < 3 {
@@ -370,20 +371,37 @@ fn build_decoded_model(
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
         mesh.insert_indices(Indices::U32(prim.indices.clone()));
 
-        let base_tex = tex_cache
+        let fallback_solid = mat_info.is_some_and(|mat| {
+            let name = mat.name.rsplit(['/', '\\']).next().unwrap_or(&mat.name).to_ascii_lowercase();
+            let base = name.strip_suffix(".vmat_c").or_else(|| name.strip_suffix(".vmat")).unwrap_or(&name);
+            meta.alpha_test_materials.contains(base) && !matches!(mat.alpha_mode, MaterialAlphaMode::Mask)
+        });
+        // The decoder already bakes the mask's red channel with the authored
+        // albedo factor. Use its RGB result, not a second copy of the albedo
+        // or a uniform white fallback that makes the entire model glow.
+        let (base_tex, emissive_tex) = tex_cache
             .entry(prim.material)
             .or_insert_with(|| {
-                let png = mat_info?.base_color_png.as_deref()?;
-                let mut img = Image::from_buffer(
-                    png,
-                    bevy::image::ImageType::Extension("png"),
-                    bevy::image::CompressedImageFormats::NONE,
-                    true,
-                    ImageSampler::default(),
-                    RenderAssetUsages::RENDER_WORLD,
-                )
-                .ok()?;
-                if let Some(data) = img.data.as_mut()
+                let decode = |png: &[u8]| {
+                    Image::from_buffer(
+                        png,
+                        bevy::image::ImageType::Extension("png"),
+                        bevy::image::CompressedImageFormats::NONE,
+                        true,
+                        ImageSampler::default(),
+                        RenderAssetUsages::RENDER_WORLD,
+                    )
+                    .ok()
+                };
+                let Some(mat) = mat_info else {
+                    return (None, None);
+                };
+                let mut base = mat.base_color_png.as_deref().and_then(decode);
+                // Only solid materials may store non-opacity data here.
+                // An authored cutout or translucent layer with low coverage
+                // must not be promoted to a full rectangle.
+                if (fallback_solid || matches!(mat.alpha_mode, MaterialAlphaMode::Opaque))
+                    && let Some(data) = base.as_mut().and_then(|img| img.data.as_mut())
                     && data.len() >= 4
                     && data.chunks_exact(4).all(|px| px[3] <= 5)
                 {
@@ -391,27 +409,27 @@ fn build_decoded_model(
                         px[3] = 255;
                     }
                 }
-                Some(images.add(img))
+                let emissive = mat
+                    .emissive_factor
+                    .filter(|rgb| rgb.iter().any(|&v| v.is_finite() && v > 0.0))
+                    .and(mat.emissive_png.as_deref())
+                    .and_then(decode);
+                (
+                    base.map(|img| images.add(img)),
+                    emissive.map(|img| images.add(img)),
+                )
             })
             .clone();
 
         let (base_color_factor, emissive_factor, alpha_mode) = match mat_info {
             Some(m) => {
-                let mat_base = m
-                    .name
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&m.name)
-                    .trim_end_matches(".vmat")
-                    .to_ascii_lowercase();
-                let mode = if meta.alpha_test_materials.contains(&mat_base) {
-                    AlphaMode::Mask(0.3)
-                } else {
-                    match m.alpha_mode {
-                        MaterialAlphaMode::Opaque => AlphaMode::Opaque,
-                        MaterialAlphaMode::Mask => AlphaMode::Mask(m.alpha_cutoff),
-                        MaterialAlphaMode::Blend => AlphaMode::Blend,
-                    }
+                let mode = match m.alpha_mode {
+                    // A decoded VMAT cutoff takes precedence over the fallback
+                    // for otherwise unmasked solid NPR models.
+                    MaterialAlphaMode::Mask => AlphaMode::Mask(m.alpha_cutoff),
+                    _ if fallback_solid => AlphaMode::Mask(0.3),
+                    MaterialAlphaMode::Opaque => AlphaMode::Opaque,
+                    MaterialAlphaMode::Blend => AlphaMode::Blend,
                 };
                 (m.base_color_factor, m.emissive_factor, mode)
             }
@@ -421,6 +439,7 @@ fn build_decoded_model(
         parts.push(DecodedVpkPart {
             mesh: meshes.add(mesh),
             base_tex,
+            emissive_tex,
             base_color_factor,
             emissive_factor,
             alpha_mode,
@@ -616,6 +635,82 @@ mod hero_override_tests {
                 ..default()
             },
         }
+    }
+
+    #[test]
+    fn vpk_parts_keep_explicit_cutoffs_and_share_baked_self_illum_maps() {
+        use ::image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+        let DecodeResult::Loaded {
+            mut render_model,
+            mut meta,
+            ..
+        } = decoded(41, 1)
+        else {
+            unreachable!()
+        };
+        let pixels = [0, 0, 0, 255, 17, 127, 245, 255];
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 2, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        let lit = source2_model::RenderMaterial {
+            name: "test.vmat".into(),
+            base_color_png: None,
+            normal_png: None,
+            orm_png: None,
+            emissive_png: Some(png),
+            base_color_factor: [1.0; 4],
+            alpha_mode: MaterialAlphaMode::Mask,
+            alpha_cutoff: 0.7,
+            emissive_factor: Some([0.75; 3]),
+        };
+        meta.alpha_test_materials.insert("test".into());
+        let mut dark = lit.clone();
+        dark.emissive_factor = Some([0.0; 3]);
+        dark.alpha_mode = MaterialAlphaMode::Blend;
+        let empty = [33, 70, 91, 0, 60, 2, 70, 4];
+        let mut transparent = Vec::new();
+        PngEncoder::new(&mut transparent)
+            .write_image(&empty, 2, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        dark.base_color_png = Some(transparent);
+        dark.name = "TEST.VMAT_C".into();
+        let mut glass = dark.clone();
+        glass.name = "clear.vmat".into();
+        let mut cutout = glass.clone();
+        cutout.alpha_mode = MaterialAlphaMode::Mask;
+        render_model.materials = vec![lit, dark, glass, cutout];
+        let mut part = render_model.primitives[0].clone();
+        render_model.primitives.push(part.clone());
+        for material in 1..=3 {
+            part.material = material;
+            render_model.primitives.push(part.clone());
+        }
+
+        let mut images = Assets::<Image>::default();
+        let parts = build_decoded_model(&render_model, &meta, &mut Assets::default(), &mut images)
+            .unwrap()
+            .parts;
+        assert_eq!(images.len(), 4);
+        assert_eq!(parts[0].emissive_tex, parts[1].emissive_tex);
+        assert!(parts[2].emissive_tex.is_none());
+        assert_eq!(parts[2].alpha_mode, AlphaMode::Mask(0.3));
+        assert_eq!(parts[3].alpha_mode, AlphaMode::Blend);
+        assert_eq!(parts[4].alpha_mode, AlphaMode::Mask(0.7));
+        for part in &parts[3..5] {
+            let image = images.get(part.base_tex.as_ref().unwrap()).unwrap();
+            assert_eq!(image.data.as_deref(), Some(empty.as_slice()));
+        }
+        let solid = images.get(parts[2].base_tex.as_ref().unwrap()).unwrap();
+        assert_eq!(solid.data.as_deref().unwrap()[3], 255);
+        let mut materials = Assets::<StandardMaterial>::default();
+        let handle = world_props::material_for_vpk_part(&parts[0], [255; 4], false, &mut materials);
+        let mat = materials.get(&handle).unwrap();
+        assert_eq!(mat.alpha_mode, AlphaMode::Mask(0.7));
+        assert!(mat.base_color_texture.is_none());
+        let image = images.get(mat.emissive_texture.as_ref().unwrap()).unwrap();
+        assert_eq!(image.data.as_deref(), Some(pixels.as_slice()));
     }
 
     // Count visible base and replacement meshes separately, excluding the HP layers.
