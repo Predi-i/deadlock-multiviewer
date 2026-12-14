@@ -7,7 +7,12 @@ pub(crate) mod watch_log;
 
 pub(crate) use live::{Relay, resolve_relay, run_live};
 pub(crate) use rehearsal::replay_frames;
-pub(crate) use source2::demo_window::{replay_cue_audit_window, replay_demo_window};
+#[cfg(test)]
+pub(crate) use source2::demo_window::tests::sparse_frame as sparse_demo_frame;
+pub(crate) use source2::demo_window::{
+    CombatKind, CombatPacket, PawnId, replay_cue_audit_window, replay_demo_window,
+    scan_combat_window,
+};
 #[cfg(test)]
 pub(crate) use source2::{
     demo_window::recorded_kelvin_cue_window,

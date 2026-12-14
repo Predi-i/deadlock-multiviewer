@@ -1,12 +1,27 @@
-//! Opt-in benchmark input. Decode from the beginning so transient packet state
+//! Opt-in demo windows. Decode from the beginning so transient packet state
 //! survives into the retained frames; Haste's run_to_tick skips intervening packets.
-use super::{FrameSink, MatchVisitor, match_parser};
-use crate::{SLOT_COUNT, match_state::Frame};
+use super::{
+    FrameSink, MatchVisitor,
+    entities::{PAWN, signed},
+    events::{DAMAGE_MSG, HERO_KILLED_MSG},
+    match_parser,
+};
+use crate::{
+    SLOT_COUNT,
+    match_state::{Frame, Objective},
+};
 use anyhow::{Context as _, Result, bail, ensure};
-use haste::{demofile::DemoFile, demostream::DemoStream};
+use haste::{
+    demofile::DemoFile,
+    demostream::DemoStream,
+    entities::fkey_from_path,
+    parser::Context,
+    valveprotos::deadlock::{CCitadelUserMessageDamage, CCitadelUserMsgHeroKilled},
+};
+use prost::Message as _;
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::BufReader,
     path::Path,
@@ -32,18 +47,30 @@ pub(super) fn scan_stream(
     through: i32,
     inspect: impl FnMut(&Frame) -> bool + Send + 'static,
 ) -> Result<()> {
-    let visitor = RefCell::new(MatchVisitor::new(FrameSink::Inspect {
-        through,
-        inspect: Box::new(inspect),
-    }));
+    scan_with_sink(
+        path,
+        stream,
+        FrameSink::Inspect {
+            through,
+            inspect: Box::new(inspect),
+        },
+    )
+    .map(|_| ())
+}
+
+fn scan_with_sink(path: &Path, stream: impl DemoStream, sink: FrameSink) -> Result<FrameSink> {
+    let visitor = RefCell::new(MatchVisitor::new(sink));
     let mut parser = match_parser(stream, &visitor)
         .with_context(|| format!("Creating parser for {}", path.display()))?;
-    let result = parser.run_to_end()
+    let result = parser
+        .run_to_end()
         .and_then(|()| visitor.borrow_mut().seal_pending(parser.context()));
+    drop(parser);
     match result {
         Err(err) if err.is::<InspectionComplete>() => Ok(()),
         result => result.with_context(|| format!("Scanning {}", path.display())),
-    }
+    }?;
+    Ok(visitor.into_inner().sink)
 }
 
 pub(super) fn scan_demo(
@@ -51,10 +78,168 @@ pub(super) fn scan_demo(
     through: i32,
     inspect: impl FnMut(&Frame) -> bool + Send + 'static,
 ) -> Result<()> {
+    scan_stream(path, open_demo(path)?, through, inspect)
+}
+
+fn open_demo(path: &Path) -> Result<DemoFile<BufReader<File>>> {
     let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
-    let stream = DemoFile::start_reading(BufReader::new(file))
-        .with_context(|| format!("Reading demo header for {}", path.display()))?;
-    scan_stream(path, stream, through, inspect)
+    DemoFile::start_reading(BufReader::new(file))
+        .with_context(|| format!("Reading demo header for {}", path.display()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PawnId {
+    pub index: i32,
+    pub serial: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CombatKind {
+    Damage { damage: i32, max_hp: i32 },
+    Kill,
+}
+
+pub(crate) struct CombatPacket {
+    pub tick: i32,
+    pub attacker: PawnId,
+    pub victim: PawnId,
+    pub kind: CombatKind,
+}
+
+// Keep the packets separate from the renderer. Neither Frame nor the
+// recorded/live wire format needs to acquire any planner-specific fields.
+pub(crate) struct CombatWindow {
+    start: i32,
+    pub frames: Vec<Frame>,
+    pub packets: Vec<CombatPacket>,
+    pub prior_objectives: Vec<Objective>,
+    pub net_worth: Vec<(i32, [Option<i32>; SLOT_COUNT])>,
+}
+
+fn combat_fields(kind: u32, data: &[u8]) -> Result<Option<(i32, i32, CombatKind)>> {
+    let (a, v, event) = match kind {
+        DAMAGE_MSG => {
+            let msg = CCitadelUserMessageDamage::decode(data)?;
+            // Field 11 is the victim's maximum at impact. A frame's older
+            // maximum or an arbitrary default must never stand in for it.
+            let (Some(damage), Some(max_hp)) = (msg.damage, msg.victim_health_max) else {
+                return Ok(None);
+            };
+            if damage <= 0 || max_hp <= 0 {
+                return Ok(None);
+            }
+            (
+                msg.entindex_attacker(),
+                msg.entindex_victim(),
+                CombatKind::Damage { damage, max_hp },
+            )
+        }
+        HERO_KILLED_MSG => {
+            let msg = CCitadelUserMsgHeroKilled::decode(data)?;
+            (
+                msg.entindex_attacker(),
+                msg.entindex_victim(),
+                CombatKind::Kill,
+            )
+        }
+        _ => return Ok(None),
+    };
+    // These are entity indices, not handles. Never mask off high bits.
+    Ok((a != v && (1..16383).contains(&a) && (1..16383).contains(&v)).then_some((a, v, event)))
+}
+
+impl CombatWindow {
+    pub(super) fn packet(
+        &mut self,
+        ctx: &Context,
+        kind: u32,
+        data: &[u8],
+        visible: &HashSet<i32>,
+    ) -> Result<()> {
+        if ctx.tick() < self.start {
+            return Ok(());
+        }
+        let Some((a, v, kind)) = combat_fields(kind, data)? else {
+            return Ok(());
+        };
+        let pawn = |index| {
+            let entity = ctx.entities()?.get(&index)?;
+            (visible.contains(&index) && entity.serializer_name_heq(PAWN)).then_some(PawnId {
+                index,
+                serial: entity.serial(),
+            })
+        };
+        if let (Some(attacker), Some(victim)) = (pawn(a), pawn(v)) {
+            self.packets.push(CombatPacket {
+                tick: ctx.tick(),
+                attacker,
+                victim,
+                kind,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, frame: Frame, ctx: &Context) {
+        const WORTH: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_iGoldNetWorth"]);
+        if frame.tick < self.start {
+            if frame.tick == self.start - 16 {
+                self.prior_objectives = frame.objectives;
+            }
+            return;
+        }
+        if frame.tick % 16 == 1 {
+            let mut values = [None; SLOT_COUNT];
+            for player in &frame.players {
+                if let Some(ctrl) = ctx.entities().and_then(|e| e.get(&player.controller_index))
+                    && let Some(i) = player.slot.checked_sub(1).map(usize::from)
+                    && let Some(value) = values.get_mut(i)
+                {
+                    *value = signed(ctrl, WORTH);
+                }
+            }
+            self.net_worth.push((frame.tick, values));
+        }
+        self.frames.push(frame);
+    }
+}
+
+/// Separate opt-in budget. Existing DM_DEMO_WINDOW limits still apply to benchmarks.
+pub(crate) fn scan_combat_window(path: &Path, start: i32, end: i32) -> Result<CombatWindow> {
+    ensure!(
+        start > 0 && start % 16 == 1 && start <= end && end - start < 120 * 64,
+        "Expected an inclusive 1+16k demo window of at most 120 seconds"
+    );
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dem")),
+        "Expected a .dem recording"
+    );
+    let window = Box::new(CombatWindow {
+        start,
+        frames: Vec::with_capacity((end - start + 1) as usize),
+        packets: Vec::new(),
+        prior_objectives: Vec::new(),
+        net_worth: Vec::new(),
+    });
+    let sink = FrameSink::Combat {
+        through: end,
+        window,
+    };
+    let FrameSink::Combat { window, .. } = scan_with_sink(path, open_demo(path)?, sink)? else {
+        unreachable!("the parser does not replace its sink");
+    };
+    ensure!(
+        complete_ticks(&window.frames, start, end),
+        "{}: incomplete combat window {start}:{end} ({} frames)",
+        path.display(),
+        window.frames.len()
+    );
+    ensure!(
+        window.packets.windows(2).all(|p| p[0].tick <= p[1].tick),
+        "Non-monotonic event stream in demo window {start}:{end}"
+    );
+    Ok(*window)
 }
 
 fn parse_window(spec: &str) -> Result<(i32, i32)> {
@@ -229,7 +414,7 @@ fn audit_slots(frames: &[Frame], focus_slot: Option<usize>) -> Result<u16> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -244,7 +429,57 @@ mod tests {
         }
     }
 
-    fn sparse_frame(tick: i32) -> Frame {
+    #[test]
+    fn combat_reads_message_hp_without_requiring_effect_origin() {
+        // Literal message 300: damage 27, victim 88, attacker 77, HP max 1500.
+        let hit = [8, 27, 48, 88, 64, 77, 88, 220, 11];
+        assert_eq!(
+            combat_fields(300, &hit).unwrap(),
+            Some((
+                77,
+                88,
+                CombatKind::Damage {
+                    damage: 27,
+                    max_hp: 1500
+                }
+            ))
+        );
+        assert_eq!(combat_fields(300, &hit[..6]).unwrap(), None);
+        assert_eq!(
+            combat_fields(300, &[8, 27, 48, 88, 64, 77, 88, 0]).unwrap(),
+            None
+        );
+        assert_eq!(
+            combat_fields(300, &[8, 0, 48, 88, 64, 77, 88, 99]).unwrap(),
+            None
+        );
+        assert!(combat_fields(300, &hit[..8]).is_err());
+    }
+
+    #[test]
+    fn combat_requires_direct_distinct_indices_not_inflictors_or_handles() {
+        assert_eq!(
+            combat_fields(319, &[8, 88, 16, 11, 24, 77]).unwrap(),
+            Some((77, 88, CombatKind::Kill))
+        );
+        assert_eq!(combat_fields(319, &[8, 88, 16, 77]).unwrap(), None);
+        assert_eq!(combat_fields(319, &[8, 88, 24, 88]).unwrap(), None);
+        assert_eq!(combat_fields(319, &[8, 88, 24, 205, 128, 1]).unwrap(), None);
+    }
+
+    #[test]
+    fn combat_bounds_are_distinct_from_benchmark_bounds() {
+        let path = Path::new("fixtures/no-such-demo.dem");
+        for (start, end) in [(0, 1), (2, 5), (17, 16), (1, 7681)] {
+            let err = scan_combat_window(path, start, end).err().unwrap();
+            assert!(err.to_string().contains("120 seconds"));
+        }
+        let err = scan_combat_window(path, 16385, 24064).err().unwrap();
+        assert!(err.to_string().contains("Opening"));
+        assert!(parse_window("16385:24064").is_err());
+    }
+
+    pub(crate) fn sparse_frame(tick: i32) -> Frame {
         let players = [2u8, 12]
             .into_iter()
             .map(|slot| crate::match_state::Player {

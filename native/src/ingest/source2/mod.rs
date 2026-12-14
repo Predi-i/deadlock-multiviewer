@@ -68,17 +68,21 @@ pub(super) enum FrameSink {
         through: i32,
         inspect: Box<dyn FnMut(&Frame) -> bool + Send>,
     },
+    Combat {
+        through: i32,
+        window: Box<demo_window::CombatWindow>,
+    },
 }
 
 impl FrameSink {
     fn stopped(&self) -> bool {
         match self {
             Self::Channel { stop, .. } => stop.load(Ordering::Relaxed),
-            Self::Collect(_) | Self::Inspect { .. } => false,
+            Self::Collect(_) | Self::Inspect { .. } | Self::Combat { .. } => false,
         }
     }
 
-    fn push(&mut self, frame: Frame) -> bool {
+    fn push(&mut self, frame: Frame, ctx: &Context) -> bool {
         match self {
             Self::Channel { tx, stop } => send(tx, stop, Message::Frame(frame)),
             Self::Collect(frames) => {
@@ -86,6 +90,10 @@ impl FrameSink {
                 true
             }
             Self::Inspect { inspect, .. } => inspect(&frame),
+            Self::Combat { window, .. } => {
+                window.push(frame, ctx);
+                true
+            }
         }
     }
 }
@@ -153,7 +161,7 @@ impl Visitor for MatchVisitor {
             self.complete_tick(ctx, tick)?;
         }
         // Bound inspection even when no entities have produced a frame yet.
-        if let FrameSink::Inspect { through, .. } = &self.sink
+        if let FrameSink::Inspect { through, .. } | FrameSink::Combat { through, .. } = &self.sink
             && header.tick > *through
         {
             return Err(anyhow::Error::msg(demo_window::InspectionComplete));
@@ -281,6 +289,13 @@ impl Visitor for MatchVisitor {
                 );
             }
             return Ok(());
+        }
+        // The visual effects below require a renderable position, discard the
+        // damage denominator and can still see the previous tick's slot map.
+        if let FrameSink::Combat { window, .. } = &mut self.sink
+            && matches!(kind, DAMAGE_MSG | HERO_KILLED_MSG)
+        {
+            window.packet(ctx, kind, data, &self.visible_pawns)?;
         }
         let effect = match kind {
             FIRE_BULLETS => self.bullet_travel.fire(
@@ -645,7 +660,7 @@ impl MatchVisitor {
             rifts,
             match_time_secs,
         };
-        if !self.sink.push(frame) {
+        if !self.sink.push(frame, ctx) {
             if matches!(&self.sink, FrameSink::Inspect { .. }) {
                 return Err(anyhow::Error::msg(demo_window::InspectionComplete));
             }

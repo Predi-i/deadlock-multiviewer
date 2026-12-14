@@ -50,6 +50,10 @@ fn ray_aabb(origin: Vec3A, inv_dir: Vec3A, min: Vec3A, max: Vec3A, limit: f32) -
 }
 
 impl CameraClip {
+    pub(crate) fn has_geometry(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
     pub(super) fn from_triangles(mut triangles: Vec<[Vec3; 3]>) -> Self {
         if triangles.is_empty() {
             return Self::default();

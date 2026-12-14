@@ -22,6 +22,27 @@ mod shoulder;
 #[cfg(test)]
 mod tests;
 
+/// One independent 4 Hz observation, as in the DLNS native probe. Never feed
+/// the render rig's history (or the operator's current POV) into the forecast.
+pub(crate) fn dlns_pose(
+    player: &crate::match_state::Player,
+    clip: &crate::camera_clip::CameraClip,
+) -> Option<(Vec3, Vec3)> {
+    let offsets = profiles::for_hero(player.hero)?.offsets(
+        player.flags.ducked,
+        player.animation.zoomed,
+        player.flags.ziplining,
+    );
+    let forward = aim(player.pitch, player.yaw);
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let base = world(player.position);
+    let eye = base + Vec3::Y * offsets.height;
+    let target = eye - forward * offsets.back + right * offsets.right;
+    let chest = base + Vec3::Y * 0.52;
+    let pose = shoulder::follow(clip, None, eye, target, chest, 0.25).frame(forward, chest);
+    Some((pose.translation, *pose.forward()))
+}
+
 pub(crate) const ATLAS_TILE_W: u32 = 640;
 pub(crate) const ATLAS_TILE_H: u32 = 400;
 pub(crate) const ATLAS_COLS: u32 = 4;

@@ -81,6 +81,10 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    pub(crate) fn rehearsal_frames(&self) -> &[Frame] {
+        &self.replay
+    }
+
     pub(crate) fn new(replay: Vec<Frame>) -> Self {
         Self {
             particle_epoch: next_presentation_epoch(),
