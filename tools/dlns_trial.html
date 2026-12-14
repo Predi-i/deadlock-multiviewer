@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>DLNS · Пульт</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #0d1416;
+      color: #edf1e9;
+      font:
+        16px/1.45 system-ui,
+        sans-serif;
+      margin: 0 auto;
+      max-width: 1220px;
+      padding: 24px;
+    }
+    button {
+      background: #1c2a2e;
+      color: inherit;
+      border: 1px solid #40565b;
+      border-radius: 7px;
+      cursor: pointer;
+      font: inherit;
+      font-weight: 600;
+      padding: 11px 20px;
+    }
+    button:hover,
+    button:focus-visible {
+      border-color: #86e5ce;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .primary {
+      background: #a2efcb;
+      color: #10271e;
+      border-color: transparent;
+    }
+    p,
+    small {
+      color: #b4c6c5;
+      max-width: 740px;
+    }
+    h1 {
+      font-size: clamp(28px, 4.6vw, 52px);
+      letter-spacing: -0.04em;
+      line-height: 1.04;
+      margin: 16px 0;
+    }
+    h2 {
+      font-size: 22px;
+      margin: 10px 0;
+    }
+    a,
+    strong,
+    .mint {
+      color: #a2efcb;
+    }
+    header,
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      font-weight: 650;
+      font-size: 13px;
+      letter-spacing: 1.3px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid #304248;
+    }
+    header button {
+      padding: 5px 12px;
+      font-size: 14px;
+    }
+    .options {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      margin: 32px 0;
+    }
+    .box {
+      padding: 24px;
+      background: #162125;
+      border: 1px solid #2d4144;
+      border-radius: 12px;
+    }
+    .box p {
+      min-height: 70px;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 16px;
+      margin: 18px 0;
+    }
+    canvas {
+      width: 100%;
+      display: block;
+      background: #142329;
+      border-radius: 8px;
+    }
+    aside {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 14px;
+    }
+    #slots {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
+      margin: 16px 0;
+    }
+    #slots button {
+      padding: 10px 4px;
+      font-size: 18px;
+      font-variant-numeric: tabular-nums;
+    }
+    #slots small {
+      font-size: 13px;
+      font-weight: 400;
+      display: block;
+    }
+    .amber {
+      color: #ffbb70;
+    }
+    .blue {
+      color: #89bdff;
+    }
+    .on {
+      box-shadow: inset 0 0 0 2px #edf1e9;
+    }
+    .next {
+      box-shadow: inset 0 0 0 2px #8df0bf;
+      background: #1a493b;
+    }
+    #cue {
+      font-size: clamp(20px, 3vw, 34px);
+      font-weight: 660;
+      letter-spacing: -0.025em;
+      line-height: 1.1;
+    }
+    progress {
+      width: 100%;
+      height: 8px;
+      accent-color: #9aeec4;
+    }
+    #log {
+      margin-top: 22px;
+    }
+    #log div {
+      padding: 8px 0;
+      border-bottom: 1px solid #304248;
+    }
+    #feedback {
+      margin: 12px 0;
+    }
+    button[hidden],
+    [hidden] {
+      display: none !important;
+    }
+    .sub {
+      color: #acc0c0;
+      font-size: 14px;
+    }
+    .left {
+      justify-content: flex-start;
+    }
+    #stage {
+      max-width: 1100px;
+      margin: auto;
+    }
+    #home {
+      margin-top: 6vh;
+    }
+    a {
+      text-underline-offset: 4px;
+    }
+    @media (max-width: 720px) {
+      body {
+        padding: 12px;
+      }
+      .options,
+      main {
+        grid-template-columns: 1fr;
+      }
+      .box {
+        padding: 16px;
+      }
+      #slots {
+        gap: 4px;
+      }
+      #slots small {
+        font-size: 11px;
+      }
+      aside {
+        gap: 8px;
+      }
+      .box p {
+        min-height: 0;
+      }
+    }
+  </style>
+  <header>
+    <span>DLNS　<span class="mint">APAC 04 / 05</span>　·　ПРОБА КАМЕР</span
+    ><button id="reset" hidden>В начало</button>
+  </header>
+  <section id="home">
+    <h1>Успеешь поймать момент?</h1>
+    <p>
+      Пять турнирных карт. На схеме отмечены игроки, попавшие в поле зрения
+      выбранной камеры по расчёту из реплея. Фон условный. Стены, эффекты и
+      картинка OBS здесь не показаны.
+    </p>
+    <div class="options">
+      <div class="box">
+        <strong>01　/　8 эпизодов</strong>
+        <h2>За пультом</h2>
+        <p>
+          Две секунды на подсказку. Пробел принимает её, Esc оставляет камеру.
+          Можно выбрать любой доступный слот мышью.
+        </p>
+        <button id="operate" class="primary">Начать смену</button>
+      </div>
+      <div class="box">
+        <strong>02　/　15 эпизодов</strong>
+        <h2>Угадаешь килл?</h2>
+        <p>
+          После смены ракурса реши, сделает ли выбранный игрок килл в следующие
+          6 секунд. Смешаны эфир и два алгоритма.
+        </p>
+        <button id="predict">Проверить предсказуемость</button>
+      </div>
+    </div>
+    <small
+      >Оранжевые слоты 1–6, синие 7–12. Числа рядом с маркерами обозначают
+      расстояние до камеры в метрах. Пропущенные или недоступные слоты
+      отключены. Ответы остаются на устройстве. После серии их можно
+      сохранить.</small
+    >
+  </section>
+  <section id="stage" hidden>
+    <main>
+      <div>
+        <div class="row">
+          <strong id="live"></strong><span id="counter"></span>
+        </div>
+        <canvas
+          id="view"
+          width="960"
+          height="540"
+          aria-label="Проекция видимых игроков"
+        ></canvas>
+      </div>
+      <aside class="box">
+        <span class="sub" id="status"></span>
+        <div id="cue"></div>
+        <progress id="progress" max="1" value="0"></progress>
+        <button id="accept" class="primary">Взять · Пробел</button
+        ><button id="decline">Оставить · Esc</button>
+        <button id="yes" class="primary">Сделает килл</button
+        ><button id="no">Без килла</button>
+        <button id="next" class="primary">Дальше →</button>
+      </aside>
+    </main>
+    <div id="slots"></div>
+    <div class="sub" id="hint"></div>
+    <div id="feedback"></div>
+  </section>
+  <section id="done" hidden>
+    <h1>Разбор смены</h1>
+    <p id="totals"></p>
+    <div class="row left">
+      <button id="save" class="primary">Сохранить ответы JSON</button
+      ><button id="again">Выбрать другой режим</button>
+    </div>
+    <div id="log"></div>
+  </section>
+  <script>
+    const data = /*DATA*/ null,
+      $ = (id) => document.getElementById(id);
+    const names = {
+      window: "Запас на реакцию",
+      muted: "Меньше подсказок на автора килла",
+      recorded: "Камера DLNS",
+    };
+    const video = { 4: "6PygN2WuKaE", 5: "AYquYyLH0lc" };
+    const color = (k) => (k < 6 ? "#ffbb70" : "#89bdff"),
+      num = (k) => String(k + 1).padStart(2, "0");
+    let mode,
+      index,
+      c,
+      start,
+      frame,
+      selected,
+      decided,
+      answer,
+      elapsed,
+      rail,
+      logs = [],
+      anim,
+      phase = "home",
+      pauseAt;
+    const canvas = $("view"),
+      g = canvas.getContext("2d");
+    const slotButtons = Array.from({ length: 12 }, (_, k) => {
+      const b = document.createElement("button");
+      b.className = k < 6 ? "amber" : "blue";
+      b.onclick = () => take(k);
+      $("slots").append(b);
+      return b;
+    });
+    function draw(i, k) {
+      const w = 960,
+        h = 540;
+      g.fillStyle = "#132429";
+      g.fillRect(0, 0, w, h);
+      g.lineWidth = 1;
+      g.strokeStyle = "#263a3f";
+      g.beginPath();
+      for (let x = 0; x < w; x += 60) {
+        g.moveTo(x, 0);
+        g.lineTo(x, h);
+      }
+      for (let y = 0; y < h; y += 60) {
+        g.moveTo(0, y);
+        g.lineTo(w, y);
+      }
+      g.stroke();
+      g.strokeStyle = "#7b9599";
+      g.strokeRect(465, 270, 30, 1);
+      g.strokeRect(480, 255, 1, 30);
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.font = "600 25px system-ui";
+      const off = c.hp[i][k] < 0;
+      if (off || !c.points[i][k].length) {
+        g.fillStyle = "#93abad";
+        g.fillText(
+          off ? "Ракурс недоступен" : "Других игроков в кадре нет",
+          480,
+          355,
+        );
+      }
+      for (const [a, u, v, d] of c.points[i][k]) {
+        const x = 35 + 0.89 * u,
+          y = 36 + 0.45 * v,
+          r = Math.max(18, 34 - d * 0.62);
+        g.fillStyle = color(a);
+        g.beginPath();
+        g.arc(x, y, r, 0, Math.PI * 2);
+        g.fill();
+        g.fillStyle = "#0b171c";
+        g.font = "bold 22px system-ui";
+        g.fillText(num(a), x, y);
+        g.font = "18px system-ui";
+        g.fillStyle = "#f0f2eb";
+        g.fillText(d + " м", x, y + r + 14);
+      }
+      $("live").style.color = color(k);
+      $("live").textContent =
+        "КАМЕРА " +
+        num(k) +
+        (off ? " · недоступна" : " · " + c.hp[i][k] + " HP");
+      if (mode === "operate")
+        slotButtons.forEach((b, a) => {
+          b.disabled =
+            c.hp[i][a] < 0 || phase !== "run" || decided || i < 8 || i >= 16;
+          b.className =
+            (a < 6 ? "amber" : "blue") +
+            (a === k ? " on" : "") +
+            (phase === "run" && a === c.target && !decided && i >= 8 && i < 16
+              ? " next"
+              : "");
+          b.innerHTML =
+            num(a) +
+            "<small>" +
+            (c.hp[i][a] < 0 ? "—" : c.hp[i][a] + " HP") +
+            "</small>";
+        });
+    }
+    function controls(...show) {
+      for (const id of ["accept", "decline", "yes", "no", "next"])
+        $(id).hidden = !show.includes(id);
+    }
+    function page(id) {
+      for (const key of ["stage", "done", "home"]) $(key).hidden = key !== id;
+      $("reset").hidden = id === "home";
+    }
+    function home() {
+      cancelAnimationFrame(anim);
+      phase = "home";
+      page("home");
+    }
+    function begin(key) {
+      mode = key;
+      index = 0;
+      logs = [];
+      page("stage");
+      launch();
+    }
+    function launch() {
+      c = data[mode][index];
+      phase = "run";
+      frame = -1;
+      selected = c.old;
+      decided = false;
+      answer = "";
+      elapsed = null;
+      rail = [];
+      pauseAt = null;
+      $("counter").textContent = index + 1 + " / " + data[mode].length;
+      $("feedback").textContent = "";
+      $("progress").value = 0;
+      $("status").textContent =
+        mode === "operate" ? "НАБЛЮДЕНИЕ" : "СМЕНА КАМЕРЫ";
+      $("slots").hidden = mode !== "operate";
+      $("hint").textContent =
+        mode === "operate"
+          ? "Белая рамка — твой ракурс. Зелёная — предложение. Цель — удержать в кадре обоих участников обмена уроном."
+          : "Угадай исход по ракурсу. Никаких переключений с твоей стороны.";
+      controls();
+      $("cue").textContent =
+        mode === "operate" ? "Следи за кадром" : "Смотри на игрока";
+      start = performance.now();
+      tick();
+    }
+    function tick() {
+      if (phase !== "run" || pauseAt != null) return;
+      const t = (performance.now() - start) / 1000,
+        i = Math.min(35, Math.floor(t * 4));
+      if (mode === "predict") {
+        draw(12, c.target);
+        $("progress").value = 1;
+        phase = "guess";
+        $("cue").textContent =
+          "Слот " + num(c.target) + " сделает килл за 6 с?";
+        controls("yes", "no");
+        return;
+      }
+      if (!decided && t >= 4) {
+        decided = true;
+        answer = "timeout";
+        controls();
+        $("cue").textContent = "Время вышло";
+      }
+      if (!decided && t >= 2) {
+        $("status").textContent = "ВОЗМОЖНА СТЫЧКА";
+        $("cue").textContent = "Камера " + num(c.target);
+        controls("accept", "decline");
+      }
+      $("progress").value = decided ? t / 9 : t < 2 ? t / 2 : 1 - (t - 2) / 2;
+      if (i !== frame) {
+        for (let j = frame + 1; j <= i; j++) rail[j] = selected;
+        frame = i;
+        draw(i, selected);
+      }
+      if (t >= 9) {
+        finish();
+        return;
+      }
+      anim = requestAnimationFrame(tick);
+    }
+    function take(k) {
+      const ms = performance.now() - start - 2000;
+      if (
+        phase !== "run" ||
+        mode !== "operate" ||
+        decided ||
+        ms < 0 ||
+        ms >= 2000 ||
+        pauseAt != null
+      )
+        return;
+      if (k !== c.old && c.hp[frame][k] < 0) return;
+      selected = k;
+      elapsed = Math.round(ms);
+      decided = true;
+      answer = k === c.old ? "hold" : k === c.target ? "accept" : "custom";
+      controls();
+      $("status").textContent = "ВЫБОР ПОДТВЕРЖДЁН";
+      $("cue").textContent = "Камера " + num(k);
+      draw(frame, k);
+    }
+    function guess(v) {
+      if (phase !== "guess") return;
+      answer = v;
+      elapsed = Math.round(performance.now() - start);
+      finish();
+    }
+    function score(pick) {
+      return c.contact.reduce(
+        (s, row, i) => s + (i >= 8 && row[pick(i)] ? 0.25 : 0),
+        0,
+      );
+    }
+    function finish() {
+      phase = "review";
+      controls("next");
+      $("progress").value = 1;
+      $("status").textContent = names[c.mode];
+      const log = {
+        match: c.match,
+        vod: c.at,
+        mode: c.mode,
+        initial: c.old + 1,
+        target: c.target + 1,
+        answer,
+        ms: elapsed,
+      };
+      if (mode === "operate") {
+        draw(35, selected);
+        log.slot = selected + 1;
+        log.seconds = score((i) => rail[i]);
+        log.stay = score(() => c.old);
+        $("cue").textContent = log.seconds + " с контакта";
+        $("feedback").textContent =
+          "Если оставить исходный ракурс, было бы " +
+          log.stay +
+          " с. " +
+          (elapsed == null ? "Без ответа." : "Реакция " + elapsed + " мс.") +
+          " Контакт считается по видимости пары вблизи нанесённого урона.";
+      } else {
+        log.correct = answer === c.win;
+        log.scored = c.win;
+        $("cue").textContent = log.correct ? "Верно" : "Мимо";
+        $("feedback").textContent = c.win
+          ? "Игрок сделал килл."
+          : "В ближайшие 6 секунд этот игрок килл не сделал.";
+      }
+      logs.push(log);
+      $("next").textContent =
+        index === data[mode].length - 1 ? "Итоги" : "Дальше →";
+    }
+    function next() {
+      if (phase !== "review") return;
+      if (++index < data[mode].length) {
+        launch();
+        return;
+      }
+      phase = "done";
+      page("done");
+      const sum = (field) => logs.reduce((s, x) => s + x[field], 0);
+      $("totals").textContent =
+        mode === "operate"
+          ? "Контакт в кадре " +
+            sum("seconds") +
+            " с. При сохранении исходной камеры " +
+            sum("stay") +
+            " с. Принято " +
+            logs.filter((x) => x.answer === "accept").length +
+            " из 8 подсказок."
+          : "Верных ответов " +
+            sum("correct") +
+            " из 15. Если всегда отвечать «без килла», было бы " +
+            (15 - sum("scored")) +
+            " из 15. В каждой группе всего пять решений.";
+      $("log").innerHTML = logs
+        .map(
+          (x, i) =>
+            '<div class="row"><span>' +
+            (i + 1) +
+            " · " +
+            names[x.mode] +
+            " · " +
+            (mode === "operate"
+              ? x.seconds + " с / " + (x.ms == null ? "пропуск" : x.ms + " мс")
+              : x.correct
+                ? "верно"
+                : "мимо") +
+            '</span><a target="_blank" rel="noopener" href="https://www.youtube.com/watch?v=' +
+            video[data[mode][i].edition] +
+            "&t=" +
+            Math.floor(x.vod - 5) +
+            's">Эфир ↗</a></div>',
+        )
+        .join("");
+    }
+    $("operate").onclick = () => begin("operate");
+    $("predict").onclick = () => begin("predict");
+    $("accept").onclick = () => take(c.target);
+    $("decline").onclick = () => take(c.old);
+    $("yes").onclick = () => guess(true);
+    $("no").onclick = () => guess(false);
+    $("next").onclick = next;
+    $("again").onclick = $("reset").onclick = home;
+    document.addEventListener("keydown", (e) => {
+      if (
+        phase === "run" &&
+        mode === "operate" &&
+        ["Space", "Escape"].includes(e.code)
+      ) {
+        e.preventDefault();
+        if (!e.repeat) take(e.code === "Space" ? c.target : c.old);
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (phase !== "run") return;
+      if (document.hidden) {
+        pauseAt = performance.now();
+        cancelAnimationFrame(anim);
+      } else if (pauseAt != null) {
+        start += performance.now() - pauseAt;
+        pauseAt = null;
+        tick();
+      }
+    });
+    $("save").onclick = () => {
+      const a = document.createElement("a");
+      a.download = "dlns-" + mode + ".json";
+      a.href = URL.createObjectURL(
+        new Blob([JSON.stringify(logs, null, 2)], { type: "application/json" }),
+      );
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+  </script>
+</html>
