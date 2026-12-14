@@ -55,6 +55,24 @@ struct Raster {
     @location(5) @interpolate(flat) surface: vec4<u32>,
 }
 
+#ifdef DIRECTOR_OVERLAY
+// Independently triangulated decals and receivers can quantize to opposite
+// sides of a sloping plane. Bound the depth-only correction by two half-cells
+// projected onto the normal. Axis-aligned faces share one quantized coordinate.
+fn overlay_clip_z(clip: vec4<f32>, n: vec3<f32>, ray: vec3<f32>) -> f32 {
+    let a = abs(n);
+    let dominant = max(a.x, max(a.y, a.z));
+    if dominant >= 0.99999 || clip.w <= clip.z || clip.z <= 0.0 {
+        return clip.z;
+    }
+    let radius = (768.0 / 2097151.0) * (a.x + a.y + a.z);
+    let incidence = abs(dot(n, ray)) * inverseSqrt(max(1e-8, dot(ray, ray)));
+    let shift = min(0.002, radius / max(0.1, incidence));
+    // Infinite reversed Z: clip.z is near, clip.w is forward distance.
+    return min(clip.w, clip.z + clip.z * shift / max(clip.w - shift, clip.z));
+}
+#endif
+
 @vertex
 fn vertex(in: Vertex) -> Raster {
     var out: Raster;
@@ -62,6 +80,9 @@ fn vertex(in: Vertex) -> Raster {
     out.clip_position = position_world_to_clip(pos);
     out.world_position = pos;
     out.normal = decode_oct_snorm8(in.norm_surf);
+#ifdef DIRECTOR_OVERLAY
+    out.clip_position.z = overlay_clip_z(out.clip_position, out.normal, pos - view.world_position.xyz);
+#endif
     out.albedo_uv = in.albedo_uv * 64.0;
     out.lighting_uv = in.lighting_uv;
     out.tint = in.tint;

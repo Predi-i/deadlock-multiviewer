@@ -915,6 +915,7 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
         let mut f_defs = vec!["SCENE_PASS".into(), "CLUSTER_PASS".into()];
         let overlay = key.render_kind.is_overlay();
         if overlay {
+            v_defs.push("ATLAS_OVERLAY".into());
             f_defs.push("ATLAS_OVERLAY".into());
         }
         if key.mask {

@@ -128,8 +128,8 @@ impl ClusterRenderKind {
 
     pub(crate) fn depth_bias(self, authored: i32) -> DepthBiasState {
         if self.is_overlay() {
-            // Depth32Float reversed-Z: a small positive, constant ULP bias
-            // puts coplanar decals in front without an unbounded slope shift.
+            // Handle exact ties. The vertex shader separately accounts for
+            // bounded positional quantization on non-axial projected decals.
             DepthBiasState {
                 constant: 8,
                 slope_scale: 0.0,
@@ -407,7 +407,11 @@ impl SpecializedRenderPipeline for ClusterPipeline {
             ],
             vertex: VertexState {
                 shader: CLUSTERS_SHADER.clone(),
-                shader_defs: Vec::new(),
+                shader_defs: if overlay {
+                    vec!["DIRECTOR_OVERLAY".into()]
+                } else {
+                    Vec::new()
+                },
                 entry_point: Some("vertex".into()),
                 buffers: vec![vertex_layout],
             },

@@ -17,6 +17,8 @@ use std::{
     sync::Arc,
 };
 
+mod layers;
+
 const BC7_PAGE_SIZE: u32 = 128;
 const BC7_MIPS: u32 = 8; // 128..=1 (16x smaller VRAM vs 512px, extracted directly from Source 2 BC7 mips)
 const RGBA_PAGE_SIZE: u32 = 128;
@@ -332,6 +334,10 @@ fn try_extract_bc7_512_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn build_rgba8_256_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
+    Some(rgba_mip_chain(decode_tile(hdr, data)?, RGBA_PAGE_SIZE))
+}
+
+fn decode_tile(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
     let decoded = hdr.decode_preview(data, RGBA_PAGE_SIZE).ok()?;
     let current = if decoded.width == RGBA_PAGE_SIZE && decoded.height == RGBA_PAGE_SIZE {
         decoded.rgba
@@ -342,7 +348,7 @@ fn build_rgba8_256_chain(hdr: &VtexHeader, data: &[u8]) -> Option<Vec<u8>> {
             .into_raw()
     };
 
-    Some(rgba_mip_chain(current, RGBA_PAGE_SIZE))
+    Some(current)
 }
 
 fn rgba_mip_chain(mut current: Vec<u8>, mut dim: u32) -> Vec<u8> {
@@ -417,6 +423,7 @@ fn solid_white_rgba_chain() -> Vec<u8> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedMaterial {
+    recipe: Option<Arc<layers::Recipe>>,
     pub(crate) skip: bool,
     pub(crate) page_idx: usize,
     pub(crate) layer: u8,
@@ -438,6 +445,7 @@ pub(crate) struct MaterialAtlasBuilder {
     rgba_pages: Vec<Vec<Vec<u8>>>,
     tex_to_slot: HashMap<String, (bool, usize, u8)>, // (is_bc7, kind_page_idx, layer)
     mat_cache: HashMap<String, ResolvedMaterial>,
+    layers: layers::TileCache,
 }
 
 impl MaterialAtlasBuilder {
@@ -449,6 +457,7 @@ impl MaterialAtlasBuilder {
             rgba_pages: vec![vec![solid_white_rgba_chain()]],
             tex_to_slot: HashMap::new(),
             mat_cache: HashMap::new(),
+            layers: layers::TileCache::default(),
         }
     }
 
@@ -502,6 +511,7 @@ impl MaterialAtlasBuilder {
         tex_path: &str,
         pak_vpk: &VpkArchive,
         map_vpk: &VpkArchive,
+        cache_input: bool,
     ) -> (bool, usize, u8) {
         let mut norm = tex_path.replace('\\', "/").to_ascii_lowercase();
         if !norm.ends_with("_c") && norm.ends_with(".vtex") {
@@ -514,6 +524,9 @@ impl MaterialAtlasBuilder {
             let bytes = self.extract_material_asset(&norm, pak_vpk, map_vpk).ok()?;
             let res = Resource::parse(bytes).ok()?;
             let hdr = VtexHeader::parse(&res).ok()?;
+            if cache_input {
+                self.layers.prime(&norm, &hdr, &res.data);
+            }
             if let Some(chain) = try_extract_bc7_512_chain(&hdr, &res.data) {
                 return Some(self.push_bc7(chain));
             }
@@ -554,6 +567,7 @@ impl MaterialAtlasBuilder {
         map_vpk: &VpkArchive,
     ) -> ResolvedMaterial {
         let fallback = ResolvedMaterial {
+            recipe: None,
             skip: false,
             page_idx: 0, // RGBA page 0 (tagged with high bit 0)
             layer: 0,
@@ -713,10 +727,14 @@ impl MaterialAtlasBuilder {
             }
         }
 
+        let alpha_test = int_param("F_ALPHA_TEST") != 0;
+        let translucent = int_param("F_TRANSLUCENT") != 0;
+        let mask = alpha_test || translucent;
+        let recipe = layers::Recipe::parse(norm, &shader, &kv, mask).map(Arc::new);
         let (is_bc7, kind_page, layer) = match best_tex {
             Some((name, tex)) => {
                 resolve_color_slot(&name, tex, params.unwrap_or_default(), |path| {
-                    self.resolve_texture(path, pak_vpk, map_vpk)
+                    self.resolve_texture(path, pak_vpk, map_vpk, recipe.is_some())
                 })
             }
             None => (false, 0, 0),
@@ -728,9 +746,6 @@ impl MaterialAtlasBuilder {
             kind_page
         };
 
-        let alpha_test = int_param("F_ALPHA_TEST") != 0;
-        let translucent = int_param("F_TRANSLUCENT") != 0;
-        let mask = alpha_test || translucent;
         let alpha_cutoff_u8 = vmat_alpha_cutoff(&shader, alpha_test, translucent, float_param);
         let double_sided = int_param("F_RENDER_BACKFACES") != 0
             || int_param("F_TWO_SIDED") != 0
@@ -738,6 +753,9 @@ impl MaterialAtlasBuilder {
             || mask;
         let overlay_writes_occlusion =
             (shader == "citadel_overlay.vfx").then(|| int_param("F_WRITE_OCCLUSION") != 0);
+        if overlay_writes_occlusion == Some(false) && !mask {
+            tint[3] = layers::overlay_alpha(&kv).unwrap_or(1.0);
+        }
         let depth_bias = if overlay_writes_occlusion.is_some()
             || int_param("F_DEPTHBIAS") != 0
             || int_param("F_DEPTH_BIAS") != 0
@@ -750,14 +768,15 @@ impl MaterialAtlasBuilder {
             || int_param("F_SELF_ILLUM") != 0
             || shader.contains("unlit")
             || shader.contains("selfillum");
-        // In Source 2 environment_blend shaders, COLOR[0] stores multi-layer blend weights
-        // (often [0,0,0] for layer 0), NOT an albedo tint! Never multiply blend weights into color.
+        // Environment layer paint is TEXCOORD4, independent of COLOR0.
+        // Do not turn on generic vertex tint for masked environment materials.
         let use_vertex_color = !shader.contains("blend")
             && !shader.starts_with("environment_")
             && (int_param("F_VERTEX_COLOR") != 0 || int_param("F_PAINT_VERTEX_COLORS") != 0);
         let vertex_color_strength = float_param("g_fVertexColorStrength1").unwrap_or(1.0);
 
         ResolvedMaterial {
+            recipe,
             skip: false,
             page_idx: tagged_page,
             layer,
@@ -1200,6 +1219,7 @@ fn midtown_preserves_the_authored_overlay_shader_and_occlusion_flag() {
 
     let regular = atlas.resolve_material("materials/overlays/sigil_markings_01.vmat", &pak, &map);
     assert_eq!(regular.overlay_writes_occlusion, Some(false));
+    assert_eq!((regular.tint[3] * 255.).round(), 85.);
     assert_ne!((regular.page_idx, regular.layer), (0, 0));
 
     let writes = atlas.resolve_material("materials/overlays/drip_a.vmat", &pak, &map);
@@ -1207,6 +1227,37 @@ fn midtown_preserves_the_authored_overlay_shader_and_occlusion_flag() {
 
     let plain = atlas.resolve_material("materials/models/solids/black.vmat", &pak, &map);
     assert_eq!(plain.overlay_writes_occlusion, None);
+}
+
+#[cfg(test)]
+#[test]
+fn midtown_uniform_coat_uses_real_secondary_vtex_and_reuses_the_atlas_tile() {
+    let Ok((map_path, pak_path)) = crate::map_vpk::midtown_vpk_paths() else {
+        return;
+    };
+    let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+    let pak = VpkArchive::open(&pak_path).expect("open Citadel VPK");
+    let mut atlas = MaterialAtlasBuilder::new();
+    let path = "materials/marble/museum/museum_marble_floor_01_white.vmat";
+    let base = atlas.resolve_material(path, &pak, &map);
+    let resolve = |atlas: &mut MaterialAtlasBuilder, paint| {
+        let mat = atlas.resolve_draw(base.clone(), paint, &pak, &map);
+        (mat.page_idx, mat.layer)
+    };
+    let original = (base.page_idx, base.layer);
+    assert_ne!(original, (0, 0));
+    assert_eq!(resolve(&mut atlas, None), original);
+    assert_eq!(resolve(&mut atlas, Some([0, 0])), original);
+    let slot = resolve(&mut atlas, Some([255, 0]));
+    assert_ne!(slot, (0, 0));
+    assert_ne!(slot, original);
+    assert_eq!(resolve(&mut atlas, Some([255, 0])), slot);
+    let bytes = &atlas.rgba_pages[slot.0][usize::from(slot.1)];
+    let red = bytes[..128 * 128 * 4].iter().step_by(4).copied();
+    assert!(red.clone().max().unwrap() > red.min().unwrap());
+    // This VMAT has mask scale 0.233. It cannot share a unit-period bake.
+    let mansion = atlas.resolve_material("materials/stone/stone_tile_01/stone_tile_01_mansion_01.vmat", &pak, &map);
+    assert!(mansion.recipe.is_none());
 }
 
 #[cfg(test)]

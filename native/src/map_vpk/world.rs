@@ -55,6 +55,8 @@ struct DecodedDrawCall {
     uv0: Option<Vec<[f32; 2]>>,
     uv_lightmap: Option<Vec<[f32; 2]>>,
     colors: Option<Vec<[u8; 4]>>,
+    // INSG VertexPaintBlendParams lives on the draw-bound TEXCOORD4, not COLOR0.
+    constant_paint: Option<[u8; 2]>,
     indices_lod0: Vec<u32>,
     indices_lod1: Vec<u32>,
     extent_in: f32,
@@ -484,6 +486,40 @@ fn read_colors(buf: &RawBuffer, f: &LayoutField) -> Option<Vec<[u8; 4]>> {
         out.push([b[0], b[1], b[2], b[3]]);
     }
     Some(out)
+}
+
+// VertexPaintBlendParams is a separate stream. A different VB with a matching
+// vertex count is not evidence that it is bound to this draw.
+fn uniform_draw_paint(
+    bound: &[&RawBuffer],
+    vcount: usize,
+    ids: &[u32],
+) -> Option<[u8; 2]> {
+    let mut bindings = bound.iter().flat_map(|b| {
+        b.fields.iter().filter_map(move |f| {
+            (f.semantic_name == "TEXCOORD" && f.semantic_index == 4).then_some((*b, f))
+        })
+    });
+    let (b, f) = bindings.next()?;
+    if bindings.next().is_some()
+        || b.element_count != vcount
+        || f.format != FMT_R8G8B8A8_UNORM
+        || f.offset.checked_add(4)? > b.element_size
+    {
+        return None;
+    }
+    let paint = |i: u32| {
+        let ix = i as usize;
+        if ix >= vcount {
+            return None;
+        }
+        let start = ix.checked_mul(b.element_size)?.checked_add(f.offset)?;
+        let raw = b.data.get(start..start.checked_add(4)?)?;
+        Some([raw[0], raw[1]])
+    };
+    let (&first, rest) = ids.split_first()?;
+    let value = paint(first)?;
+    rest.iter().all(|&id| paint(id) == Some(value)).then_some(value)
 }
 
 struct DisjointSet(Vec<u32>);
@@ -1009,6 +1045,7 @@ fn decode_mesh_drawcalls(vbib: &RawVbib, mesh_data: &KvValue) -> Vec<Option<Deco
                     .drain(..)
                     .filter_map(|i| vbib.vertex_buffers.get(i))
                     .collect();
+                let bound_count = candidates.len();
                 for vb in &vbib.vertex_buffers {
                     if !candidates.iter().any(|c| std::ptr::eq(*c, vb)) {
                         candidates.push(vb);
@@ -1062,6 +1099,8 @@ fn decode_mesh_drawcalls(vbib: &RawVbib, mesh_data: &KvValue) -> Vec<Option<Deco
                     src_indices.push(v as u32);
                 }
 
+                let constant_paint =
+                    uniform_draw_paint(&candidates[..bound_count], vcount, &src_indices);
                 // Compact vertices referenced by this drawcall so instancing stays lean.
                 let mut remap: HashMap<u32, u32> = HashMap::new();
                 let mut c_pos = Vec::new();
@@ -1193,6 +1232,7 @@ fn decode_mesh_drawcalls(vbib: &RawVbib, mesh_data: &KvValue) -> Vec<Option<Deco
                     uv0: f_uv0,
                     uv_lightmap: f_uv_lm,
                     colors: f_col,
+                    constant_paint,
                     indices_lod0,
                     indices_lod1,
                     extent_in: extent,
@@ -1632,6 +1672,12 @@ pub(crate) fn build_world_clusters(
         if mat.skip {
             return;
         }
+        let paint = if scene_overlay.declared {
+            None
+        } else {
+            dc.uv0.as_ref().and(dc.constant_paint)
+        };
+        let mat = atlas.resolve_draw(mat, paint, pak_vpk, map_vpk);
         let det = xf[0] * (xf[5] * xf[10] - xf[6] * xf[9])
             - xf[1] * (xf[4] * xf[10] - xf[6] * xf[8])
             + xf[2] * (xf[4] * xf[9] - xf[5] * xf[8]);
@@ -2386,6 +2432,93 @@ mod cluster_audit;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_paint_requires_unique_bound_stream_and_referenced_values() {
+        let mut b = RawBuffer {
+            element_count: 3,
+            element_size: 4,
+            fields: vec![LayoutField {
+                semantic_name: "TEXCOORD".into(),
+                semantic_index: 4,
+                format: FMT_R8G8B8A8_UNORM,
+                offset: 0,
+            }],
+            data: vec![128, 0, 0, 0, 128, 0, 36, 255, 0, 0, 0, 0],
+        };
+        let ids = [1, 0, 1];
+        assert_eq!(uniform_draw_paint(&[&b], 3, &ids), Some([128, 0]));
+        assert_eq!(uniform_draw_paint(&[&b], 3, &[0, 1, 2]), None);
+        assert_eq!(uniform_draw_paint(&[&b], 3, &[3]), None);
+        assert_eq!(uniform_draw_paint(&[&b, &b], 3, &ids), None);
+        assert_eq!(uniform_draw_paint(&[], 3, &ids), None);
+        b.fields[0].offset = 1;
+        assert_eq!(uniform_draw_paint(&[&b], 3, &ids), None);
+        b.fields[0].offset = 0;
+        b.fields[0].semantic_name = "COLOR".into();
+        assert_eq!(uniform_draw_paint(&[&b], 3, &ids), None);
+    }
+
+    #[test]
+    fn park_wall_drip_stays_above_receiver_but_behind_foreground_in_both_passes() {
+        use crate::preview_clusters_format::decode_pos_21;
+        // n0_lr0_agg_overlay_drip_a_0 projected onto n0_lr0_agg_merge_park_wall_01_2.
+        // Match a point inside both original triangles (not a shared vertex).
+        let decal = [
+            [30.284529, 1.2699902, 4.29953],
+            [30.398354, 1.2757223, 4.441641],
+            [30.412497, 1.2699848, 4.4275007],
+        ];
+        let wall = [
+            [30.37929, 1.2912854, 4.499299],
+            [30.313904, 1.2586808, 4.2731376],
+            [30.229216, 1.2912854, 4.3492255],
+        ];
+        let normals = [
+            [0.042198863, 0.9283755, -0.36924022],
+            [0.2805447, 0.9495359, -0.14027227],
+            [0.3182677, 0.94419414, -0.084871344],
+        ].map(bevy::prelude::Vec3::from_array);
+        let point = |[a,b,c]: [bevy::prelude::Vec3;3]| 0.9*a + 0.05*b + 0.05*c;
+        let delta = |[a,b,c]: [bevy::prelude::Vec3;3], p: bevy::prelude::Vec3| {
+            (p-a).dot((b-a).cross(c-a).normalize())
+        };
+        let raw = bevy::prelude::Vec3::from_array;
+        assert!(delta(wall.map(raw), point(decal.map(raw))).abs() < 0.00001);
+        let quantized = |p| raw(decode_pos_21(encode_pos_21(p)));
+        let projected = delta(wall.map(quantized), point(decal.map(quantized)));
+        assert!(projected < -0.00025, "missing the original depth reversal");
+        let lift = |n: bevy::prelude::Vec3, w: f32, incidence: f32| {
+            if n.abs().max_element() >= 0.99999 || w <= 0.1 {
+                return 0.;
+            }
+            let radius = (768. / 2097151.) * n.abs().element_sum();
+            let shift = (radius / incidence.max(0.1)).min(0.002);
+            (0.1 * shift / (w-shift).max(0.1)).min(w-0.1)
+        };
+        for w in [1.0_f32, 2., 5., 12.] {
+            for n in normals {
+                let old = 0.1/w;
+                let tie = f32::from_bits(old.to_bits()+8);
+                assert!(tie < 0.1/(w+projected));
+                assert!((0.1+lift(n,w,1.))/w > 0.1/(w+projected));
+                assert!((0.1+lift(n,w,0.))/w < 0.1/(w-0.003));
+            }
+            assert_eq!(lift(bevy::prelude::Vec3::X,w,0.25),0.);
+        }
+        let grid = include_str!("../grid_atlas.wgsl");
+        let focus = include_str!("../midtown_clusters.wgsl");
+        let body = |s: &'static str| s.split_once("fn overlay_clip_z(").unwrap().1
+            .split_once("#endif").unwrap().0;
+        assert_eq!(body(grid),body(focus));
+        assert!(body(grid).contains("768.0 / 2097151.0"));
+        for (src, pass) in [(grid,"ATLAS_OVERLAY"),(focus,"DIRECTOR_OVERLAY")] {
+            assert_eq!(src.matches("out.clip_position.z =").count(), 1);
+            let mut lines = src.lines().map(str::trim).rev();
+            assert!(lines.any(|line| line.starts_with("out.clip_position.z = overlay_clip_z(")));
+            assert_eq!(lines.next().unwrap(), format!("#ifdef {pass}"));
+        }
+    }
 
     #[test]
     fn template_lump_marker_rejects_zero_and_nonzero_but_keeps_same_unmarked_prop() {
