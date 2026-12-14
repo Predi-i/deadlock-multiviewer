@@ -2067,6 +2067,15 @@ impl SubSystemState {
     }
 }
 
+/// Only an exact handoff can retain a flight's emission order. This does
+/// not change manager lifetime, control points, rendering or model slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FlightHandoff {
+    fallback_id: u64,
+    visible_since: i32,
+    start_tick: i32,
+}
+
 pub(crate) struct EffectInstance {
     pub(crate) id: u64,
     pub(crate) resource: u64,
@@ -2084,6 +2093,7 @@ pub(crate) struct EffectInstance {
     simulated_pin_stop: bool,
     created_frame: u64,
     projectile_visible_since: Option<i32>,
+    emission_handoff: Option<FlightHandoff>,
     models_require_sample: bool,
     pub(crate) visible: bool,
     pub(crate) stopped: bool,
@@ -2143,6 +2153,7 @@ impl EffectInstance {
             simulated_pin_stop: false,
             created_frame: frame,
             projectile_visible_since: None,
+            emission_handoff: None,
             models_require_sample: false,
             visible: true,
             stopped: false,
@@ -2400,6 +2411,14 @@ impl EffectInstance {
             })
     }
 
+    fn inherited_emission_order(&self, frame: u64) -> Option<u64> {
+        self.emission_handoff
+            // Use the sync-time decision for both passes: a pre-emission
+            // operator can stop the instance while it is being stepped.
+            .filter(|_| self.last_seen_frame == frame)
+            .map(|link| link.fallback_id)
+    }
+
     fn sampled_projectile(&self, frame: u64) -> bool {
         self.projectile_visible_since.is_some() && self.last_seen_frame == frame
     }
@@ -2604,6 +2623,7 @@ pub(crate) struct ParticleSimWorld {
     // Spent stops evicted for a projectile: id -> (resource, last sampled frame).
     retired_stops: HashMap<u64, (u64, u64)>,
     sampled_projectiles: Vec<u64>,
+    emission_order: Vec<u64>,
     // Transient reservations against the existing global budget, never extra capacity.
     model_birth_slots: Vec<ModelBirthSlot>,
     deferred_prewarms: Vec<DeferredPrewarm>,
@@ -2625,6 +2645,7 @@ impl ParticleSimWorld {
         self.instances.clear();
         self.retired_stops.clear();
         self.sampled_projectiles.clear();
+        self.emission_order.clear();
         self.model_birth_slots.clear();
         self.deferred_prewarms.clear();
         self.sync_particles = None;
@@ -2842,6 +2863,22 @@ impl ParticleSimWorld {
                     && inst.projectile_visible_since == Some(sample.visible_since)
             }))
         .then_some(fallback_id);
+        let link = FlightHandoff {
+            fallback_id,
+            visible_since: sample.visible_since,
+            start_tick: native.start_tick,
+        };
+        let active = |inst: &EffectInstance| {
+            inst.visible && !inst.stopped && self.frame_counter.wrapping_sub(inst.last_seen_frame) <= 1
+        };
+        // At seek-in, an unpaired manager must not jump the queue. Renew only
+        // an uninterrupted claim, and never through a conflicting fallback.
+        let inherit = match self.instances.get(&fallback_id) {
+            Some(inst) => fallback.is_some() && active(inst),
+            None => self.instances.get(&native.id).is_some_and(|inst| {
+                active(inst) && inst.resource == native.resource && inst.emission_handoff == Some(link)
+            }),
+        };
         #[cfg(test)]
         let before_slots = self.instances.len();
         self.sync_instance_replacing(
@@ -2855,6 +2892,9 @@ impl ParticleSimWorld {
                 && !inst.stopped
                 && inst.projectile_visible_since.is_none()
         });
+        if accepted && inherit {
+            self.instances.get_mut(&native.id).unwrap().emission_handoff = Some(link);
+        }
         #[cfg(test)]
         if let Some(trace) = self.emission_budget_trace.as_mut().filter(|t| t.target == native.id) {
             trace.native_claim = Some((
@@ -2892,6 +2932,8 @@ impl ParticleSimWorld {
                 inst.tint = Vec3::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
             }
             inst.last_seen_frame = self.frame_counter;
+            // A plain sync (including an ambiguous or released claim) ends ownership.
+            inst.emission_handoff = None;
             if let Some(fallback) = replacement {
                 self.remove_instance(fallback);
             }
@@ -3125,6 +3167,7 @@ impl ParticleSimWorld {
         let synced = self.sync_particles.take();
         // Share one priority order across emission, texture loading and model draws.
         self.sampled_projectiles.clear();
+        self.emission_order.clear();
         let mut current_total = synced.unwrap_or_default();
         let mut retired_particles = 0;
         // Producers have all run. Before deferred prewarm/stepping, release
@@ -3137,6 +3180,8 @@ impl ParticleSimWorld {
             }
             if inst.sampled_projectile(frame) {
                 self.sampled_projectiles.push(inst.id);
+            } else if dt > 0.0 && inst.inherited_emission_order(frame).is_some() {
+                self.emission_order.push(inst.id);
             }
             if synced.is_none() {
                 current_total += inst.particle_count();
@@ -3175,7 +3220,20 @@ impl ParticleSimWorld {
         }
 
         if dt > 0.0 {
-            for id in &self.sampled_projectiles {
+            // Merge only for simulation. A manager keeps its predecessor's
+            // queue key, never its smaller native ID. Existing model birth
+            // reservations and the original draw/texture order are untouched.
+            let order = if self.emission_order.is_empty() {
+                &self.sampled_projectiles
+            } else {
+                self.emission_order.extend_from_slice(&self.sampled_projectiles);
+                let instances = &self.instances;
+                self.emission_order.sort_unstable_by_key(|&id| {
+                    (instances[&id].inherited_emission_order(frame).unwrap_or(id), id)
+                });
+                &self.emission_order
+            };
+            for id in order {
                 let reserved = self.model_birth_slots.binary_search_by_key(id, |slot| slot.id)
                     .ok().map(|index| self.model_birth_slots[index].subsystem);
                 let inst = self.instances.get_mut(id).unwrap();
@@ -3197,7 +3255,7 @@ impl ParticleSimWorld {
             #[cfg(test)]
             let mut ordinary_idx = 0usize;
             for inst in self.instances.values_mut() {
-                if inst.sampled_projectile(frame) {
+                if inst.sampled_projectile(frame) || inst.inherited_emission_order(frame).is_some() {
                     continue;
                 }
                 if inst.last_seen_frame != frame {
@@ -5075,6 +5133,120 @@ mod timing_tests {
             inst.step_instance(0.02, &mut left);
             sim.instances.insert(id, inst);
             id += 1;
+        }
+    }
+
+    fn manager_for(shot: &mut Projectile, id: u64) -> NativeParticleInstance {
+        shot.appearance.particle = ProjectileParticle::Native(id);
+        NativeParticleInstance {
+            id,
+            resource: 17,
+            start_tick: shot.visible_since + 4,
+            stop_tick: None,
+            released: false,
+            visible: true,
+            tint: None,
+            points: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn exact_handoff_keeps_emission_under_adversarial_ordinary_order() {
+        for focus in [false, true] {
+            for (transfer, left) in [(false, 1), (true, 1), (true, 0)] {
+                let mut sim = ParticleSimWorld::default();
+                let mut shot = test_shot(41);
+                let graph = burst_model_system();
+                let dt = sim.begin_frame(0.02);
+                if transfer {
+                    sim.sync_projectile_instance(&shot, 17, 0., &[], focus, || Some(graph.clone()));
+                }
+                sim.step_all(dt, focus);
+                let dt = sim.begin_frame(0.04);
+                let cap = ParticleSimWorld::particle_limit(focus);
+                fill_to(&mut sim, cap - left);
+                for id in [230, 509] {
+                    sim.sync_instance_with(id, 17, 0., false, true, None, 1., &[], focus, false,
+                        || Some(graph.clone()));
+                }
+                // Choose the LAST of two identical contenders in the actual table.
+                // No fixed seed, repeated attempts or assumed iteration order.
+                let competitors = |sim: &ParticleSimWorld| sim.instances.keys().copied()
+                    .filter(|&id| id == 230 || id == 509).collect::<Vec<_>>();
+                let pair = competitors(&sim);
+                let native = manager_for(&mut shot, pair[1]);
+                sim.watch_emission_budget(Some(native.id));
+                assert!(sim.sync_claimed_native(&native, &shot, 0., focus, || unreachable!()));
+                assert_eq!(competitors(&sim), pair);
+                sim.step_all(dt, focus);
+                let trace = sim.emission_budget_trace().unwrap();
+                assert_eq!((trace.opening, trace.reserved), (left, 0));
+                assert_eq!(sim.instances[&pair[1]].particle_count(), if transfer { left } else { 0 });
+                assert_eq!(sim.instances[&pair[0]].particle_count(), if transfer { 0 } else { left });
+                if transfer {
+                    assert_eq!(trace.flights, [(native.id, left, 0)]);
+                    assert!(trace.ordinary_step.is_none());
+                } else {
+                    assert!(trace.flights.is_empty());
+                    assert!(matches!(trace.ordinary_step, Some((_, 0, 0))));
+                }
+                assert_eq!(sim.instances.values().map(EffectInstance::particle_count).sum::<usize>(), cap);
+                assert_eq!(sim.visible_instances().filter(|x| x.id == native.id).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn transferred_order_follows_the_original_flight_and_expires_on_claim_gaps() {
+        for case in 0..12 {
+            let mut sim = ParticleSimWorld::default();
+            let graph = burst_model_system();
+            let mut shot = test_shot(51);
+            let earlier = test_shot(42);
+            let later = test_shot(69);
+            let key = ParticleSimWorld::projectile_instance_id;
+            let dt = sim.begin_frame(0.02);
+            sim.sync_projectile_instance(&shot, 17, 0., &[], false, || Some(graph.clone()));
+            sim.step_all(dt, false);
+            let dt = sim.begin_frame(0.04);
+            let mut native = manager_for(&mut shot, 251);
+            if case == 1 { sim.instances.get_mut(&key(&shot)).unwrap().stopped = true; }
+            if case == 2 { sim.instances.get_mut(&key(&shot)).unwrap().visible = false; }
+            if case == 3 { sim.begin_frame(0.06); }
+            if case == 4 { shot.serial += 1; }
+            if case == 5 { shot.visible_since += 1; }
+            if case == 6 { native.resource += 1; }
+            assert!(sim.sync_claimed_native(&native, &shot, 0., false, || Some(graph.clone())));
+            if (1..=6).contains(&case) {
+                assert!(sim.instances[&native.id].emission_handoff.is_none());
+                continue;
+            }
+            for sample in [&later, &earlier] {
+                sim.sync_projectile_instance(sample, 17, 0., &[], false, || Some(graph.clone()));
+            }
+            sim.watch_emission_budget(Some(native.id));
+            sim.step_all(dt, false);
+            let trace = sim.emission_budget_trace().unwrap();
+            let order: Vec<_> = trace.flights.iter().map(|x| x.0).collect();
+            assert_eq!(order, [key(&earlier), native.id, key(&later)]);
+            assert_eq!(sim.sampled_projectiles, [key(&earlier), key(&later)]);
+            assert!(sim.instances[&native.id].projectile_visible_since.is_none());
+            sim.begin_frame(0.06);
+            match case {
+                7 => shot.serial += 1,
+                8 => shot.visible_since += 1,
+                9 => native.start_tick += 1,
+                10 => { sim.begin_frame(0.08); }
+                11 => {
+                    sim.sync_instance_with(native.id, 17, 0., false, true, None, 1., &[], false,
+                        false, || unreachable!());
+                    sim.begin_frame(0.08);
+                }
+                _ => {}
+            }
+            assert!(sim.sync_claimed_native(&native, &shot, 0., false, || unreachable!()));
+            let inst = &sim.instances[&native.id];
+            assert_eq!(inst.inherited_emission_order(sim.frame_counter), (case == 0).then(|| key(&shot)));
         }
     }
 
