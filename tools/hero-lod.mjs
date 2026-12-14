@@ -36,32 +36,60 @@ export function simplifySkin(simplifier, indices, positions, influence, target) 
   if (typeof simplifier.simplifyWithAttributes !== 'function') {
     throw new Error('Hero LOD requires meshoptimizer with simplifyWithAttributes');
   }
-  let best;
+  let best, stalled;
   const kept = new Uint8Array(locks.length);
-  for (const error of [0.025, 0.05]) {
-    const reduce = held => {
-      const [result] = simplifier.simplifyWithAttributes(
-        indices, positions, 3, new Float32Array(0), 0, [], held, target, error, ['LockBorder'],
-      );
-      kept.fill(0);
-      for (const i of result) kept[i] = 1;
-      return result;
-    };
-    const missing = i => locks[i] && !kept[i];
-    let result = reduce(locks);
-    if (locks.some((_, i) => missing(i))) {
-      const ring = locks.slice();
-      for (let t = 0; t < indices.length; t += 3) {
-        if (missing(indices[t]) || missing(indices[t + 1]) || missing(indices[t + 2])) {
-          for (let k = 0; k < 3; k++) ring[indices[t + k]] = 1;
+  const reduce = (held, error) => {
+    const [result] = simplifier.simplifyWithAttributes(
+      indices, positions, 3, new Float32Array(0), 0, [], held, target, error, ['LockBorder'],
+    );
+    kept.fill(0);
+    for (const i of result) kept[i] = 1;
+    return result;
+  };
+  const missing = i => locks[i] && !kept[i];
+  const grow = ring => {
+    let changed = false;
+    for (let t = 0; t < indices.length; t += 3) {
+      if (!missing(indices[t]) && !missing(indices[t + 1]) && !missing(indices[t + 2])) continue;
+      for (let k = 0; k < 3; k++) {
+        const row = indices[t + k];
+        if (!ring[row]) {
+          ring[row] = 1;
+          changed = true;
         }
       }
-      result = reduce(ring);
     }
-    if (!result.length || locks.some((_, i) => missing(i))) continue;
+    return changed;
+  };
+  for (const error of [0.025, 0.05]) {
+    let result = reduce(locks, error);
+    if (locks.some((_, i) => missing(i))) {
+      const ring = locks.slice();
+      grow(ring);
+      result = reduce(ring, error);
+      const lost = locks.reduce((n, _, i) => n + (missing(i) ? 1 : 0), 0);
+      if (lost) {
+        if (!stalled || lost < stalled.lost) stalled = { lost, ring, error, kept: kept.slice() };
+        continue;
+      }
+    }
+    if (!result.length) continue;
     if (!best || result.length < best.length) best = result;
     if (best.length <= target * 1.35) break;
   }
-  if (!best) throw new Error('LOD simplification removed indexed skin support');
-  return best;
+  if (best) return best;
+
+  // A protected seam can move the last missing support to another face.
+  // Resume only after BOTH original passes failed. Keep the error and all
+  // previous pins; retry at most twice in total, never on a stationary set.
+  if (stalled) {
+    kept.set(stalled.kept);
+    for (let retry = 0; retry < 2 && grow(stalled.ring); retry++) {
+      const result = reduce(stalled.ring, stalled.error);
+      if (!locks.some((_, i) => missing(i)) && result.length && result.length <= target * 1.35) {
+        return result;
+      }
+    }
+  }
+  throw new Error('LOD simplification removed indexed skin support');
 }

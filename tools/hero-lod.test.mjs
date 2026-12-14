@@ -123,3 +123,72 @@ test('offline meshopt keeps limb extrema, chart edges, open borders, coverage an
   }
   assert.equal(covered, area * 2);
 });
+
+// Each raised patch has a different dominant joint, and two local neighbors
+// which are not themselves extrema of the surrounding base.
+function migratingSupport(patches, mock) {
+  const pos = [-10,-10,-1, 10,-10,1, 0,10,0];
+  const influence = [[[0,1]], [[0,1]], [[0,1]]];
+  for (let k = 1; k <= patches; k++) {
+    pos.push(k,1,0, k,.5,0, k+.25,.5,0);
+    influence.push([[k,1]], [[0,1]], [[0,1]]);
+  }
+  // One extra face made redundant by reduction.
+  pos.push(-1,1,0, -1,0,0, 0,0,0);
+  influence.push([[0,1]], [[0,1]], [[0,1]]);
+  const input = Uint32Array.from(influence, (_, i) => i);
+  const target = 3 * (patches + 1);
+  const complete = input.slice(0, target);
+  const log = [];
+  const simplifier = {
+    simplifyWithAttributes(i, p, s, a, b, w, held, limit, error, flags) {
+      assert.equal(limit, target);
+      assert.deepEqual(flags, ['LockBorder']);
+      const free = [];
+      for (let k = 1; k <= patches; k++) {
+        assert.equal(held[k*3], 1);
+        assert.equal(held[k*3+1], held[k*3+2]);
+        if (!held[k*3+1]) free.push(k);
+      }
+      log.push([error, free.join(',')]);
+      const omit = mock(free[0], error);
+      if (omit === 'oversized') return [Uint32Array.from([...complete, ...complete])];
+      if (!omit) return [complete];
+      return [complete.filter(i => Math.floor(i / 3) !== omit)];
+    },
+  };
+  return { log, complete, run: () => simplifySkin(simplifier, input, Float32Array.from(pos), influence, target) };
+}
+
+test('migrating loss grows only the newly missing local fan after both normal passes fail', () => {
+  const two = migratingSupport(2, free => free);
+  assert.strictEqual(two.run(), two.complete);
+  assert.deepEqual(two.log, [
+    [.025, '1,2'], [.025, '2'], [.05, '1,2'], [.05, '2'], [.025, ''],
+  ]);
+  const three = migratingSupport(3, free => free);
+  assert.strictEqual(three.run(), three.complete);
+  assert.equal(three.log.length, 6);
+  assert.deepEqual(three.log.slice(-2), [[.025, '3'], [.025, '']]);
+});
+
+test('a valid original reduction wins byte-for-byte, even after a stalled tighter pass', () => {
+  const first = migratingSupport(2, () => 0);
+  assert.strictEqual(first.run(), first.complete);
+  assert.deepEqual(first.log, [[.025, '1,2']]);
+  const second = migratingSupport(2, (free, error) => error === .05 ? 0 : free);
+  assert.strictEqual(second.run(), second.complete);
+  assert.deepEqual(second.log, [[.025, '1,2'], [.025, '2'], [.05, '1,2']]);
+});
+
+test('stationary, over-budget and unresolved migrating losses remain hard failures', () => {
+  const stuck = migratingSupport(2, () => 1);
+  assert.throws(stuck.run, /removed indexed skin support/);
+  assert.equal(stuck.log.length, 4);
+  const many = migratingSupport(4, free => free);
+  assert.throws(many.run, /removed indexed skin support/);
+  assert.equal(many.log.length, 6);
+  const large = migratingSupport(2, free => free || 'oversized');
+  assert.throws(large.run, /removed indexed skin support/);
+  assert.equal(large.log.length, 5);
+});
