@@ -247,7 +247,7 @@ def recommend(rating, ok, path, penalty, wait=WAIT):
     return starts
 
 
-def prepare(root, cache, mid):
+def prepare(root, cache, mid, *, context=None):
     def read(name):
         s = pd.read_csv(root / "rerun" / (name + ".csv"))
         return s[s.match == mid].reset_index(drop=True)
@@ -344,9 +344,27 @@ def prepare(root, cache, mid):
     for row in d.itertuples():
         soon[(tick < row.tick) & (tick >= row.tick - 384), row.killer - 1] = True
     zero = float(s.vod_s.iloc[0])
+    if context is not None:
+        context.update(
+            path=path,
+            active=active,
+            obj=obj,
+            contact=contact,
+            zero=zero,
+            tick=tick,
+            hits=hits,
+            framed=framed,
+            times=times[direct],
+            pair=pair[direct],
+            last=last[direct],
+            final=final[direct],
+            killer=d.killer.to_numpy()[direct] - 1,
+            victim=d.victim.to_numpy()[direct] - 1,
+            audit_inputs=(d, full, times, pair, last, final, need, dist, direct),
+        )
 
-    def evaluate(offers, delay=DELAY, hold=HOLD, details=None):
-        lane = delayed(path, offers, active, delay, hold)
+    def evaluate(offers, delay=DELAY, hold=HOLD, details=None, *, route=None):
+        lane = delayed(path, offers, active, delay, hold) if route is None else route
         intro = count(times, pair, lane) >= 4
         end, held = close_view(final, lane, last)
         action = contact[ii, lane]
