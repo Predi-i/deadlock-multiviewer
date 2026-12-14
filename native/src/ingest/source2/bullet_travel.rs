@@ -1,17 +1,22 @@
 //! Single-tracer ability bullets have no projectile entity. Feed their launch
 //! samples through the normal projectile path, never manufacture a hit or burst.
 
+mod npc;
+
+#[cfg(test)]
+mod recorded_remove_census;
+
 use super::{
     abilities_vdata::{AbilityBulletTravel, BulletTracer},
     entities::entity_index,
-    events::{BulletCandidate, decode_shot, show_shot},
+    events::{BulletCandidate, decode_fire, show_shot},
     particles::ParticleMessage,
 };
 use crate::{
     TICKS_PER_SECOND,
     match_state::{
         Effect,
-        projectiles::{ABILITY_BULLET_INDICES, Projectile, ProjectileAppearance},
+        projectiles::{ABILITY_BULLET_INDICES, Projectile, ProjectileAppearance, ProjectileParticle},
     },
 };
 use bevy::math::Vec3;
@@ -61,6 +66,7 @@ impl Flight {
 #[derive(Default)]
 pub(super) struct BulletTravel {
     flights: Vec<Flight>,
+    npcs: npc::Pending,
     creates: Vec<(u32, u64)>,
     creates_overflow: bool,
     removals: Vec<(i32, u32)>,
@@ -78,6 +84,7 @@ impl BulletTravel {
         } else {
             self.finish_tick();
         }
+        self.npcs.clear();
         self.tick = Some(tick);
         self.flights.retain(|f| f.age(tick) < f.duration_ticks);
     }
@@ -107,11 +114,14 @@ impl BulletTravel {
         tick_interval: f32,
         lookup: impl FnOnce(u32, BulletTracer) -> Option<AbilityBulletTravel>,
     ) -> Option<Effect> {
-        let (mut shot, ability, candidate) = decode_shot(tick, data, pawn_slots)?;
+        let (mut shot, ability, candidate) = decode_fire(tick, data, pawn_slots)?;
         if !show_shot(&shot, ability, pawn_slots) {
+            self.advance(tick);
+            self.npcs.observe_shot(shot, candidate);
             return None;
         }
-        if let Some(candidate) = candidate
+        if ability
+            && let Some(candidate) = candidate
             && let Some(authored) = lookup(candidate.weapon_subclass_id, candidate.tracer)
         {
             self.launch(&mut shot, candidate, authored, pawn_handles, tick_interval);
@@ -142,13 +152,24 @@ impl BulletTravel {
         if owner_slot != slot {
             return;
         }
+        self.insert_flight(shot, candidate, authored, owner, tick_interval);
+    }
+
+    fn insert_flight(
+        &mut self,
+        shot: &mut Effect,
+        candidate: BulletCandidate,
+        authored: AbilityBulletTravel,
+        owner: u32,
+        tick_interval: f32,
+    ) {
         if candidate.shot_id.is_some()
             && self.flights.iter().any(|f| {
                 f.launch.visible_since == shot.tick
                     && f.owner == owner
                     && f.shot_id == candidate.shot_id
                     && f.ability_entity == candidate.ability_entity
-                    && f.launch.appearance.particle == Some(authored.particle)
+                    && f.launch.appearance.particle.fallback() == Some(authored.particle)
             })
         {
             shot.shot.shooter = None;
@@ -210,7 +231,7 @@ impl BulletTravel {
             visible_since: shot.tick,
             appearance: ProjectileAppearance {
                 model: None,
-                particle: Some(authored.particle),
+                particle: ProjectileParticle::Fallback(authored.particle),
             },
             position: shot.position,
             rotation: Some([pitch, yaw, 0.0]),
@@ -249,10 +270,14 @@ impl BulletTravel {
         packet: &ParticleMessage,
         pawn_handles: &HashMap<u32, u8>,
     ) {
-        if packet.kind != 0 || packet.index.is_none() {
+        if !matches!(packet.kind, 0 | 5 | 7 | 9) || packet.index.is_none() {
             return;
         }
         self.advance(tick);
+        self.npcs.observe_packet(packet);
+        if packet.kind != 0 {
+            return;
+        }
         if let Some(create) = &packet.create
             && let Some(owner) = create.owner
             && (pawn_handles.contains_key(&owner) || self.flights.iter().any(|f| f.owner == owner))
@@ -266,22 +291,34 @@ impl BulletTravel {
         }
     }
 
-    fn finish_tick(&mut self) {
+    // At a visibility boundary, settle this owner's signals against the old
+    // flights only. At tick close, settle all remaining owners together.
+    fn resolve_ends(&mut self, departing: Option<i32>) {
         // CREATE and RemoveBullet can precede FireBullets within the tick.
         // A flight ended by another signal still participates in determining
         // ambiguity; two signals must not terminate two casts by elimination.
-        for (shooter, id) in self.removals.drain(..) {
+        for (shooter, id) in self
+            .removals
+            .extract_if(.., |(shooter, _)| departing.is_none_or(|i| i == *shooter))
+        {
             Self::mark_unique(&mut self.flights, |f| {
                 entity_index(f.owner) == Some(shooter) && f.shot_id == Some(id)
             });
         }
-        for (owner, resource) in self.creates.drain(..) {
+        for (owner, resource) in self
+            .creates
+            .extract_if(.., |(owner, _)| departing.is_none() || entity_index(*owner) == departing)
+        {
             Self::mark_unique(&mut self.flights, |f| {
                 owner == f.owner
                     && (f.explode == Some(resource)
-                        || f.launch.appearance.particle == Some(resource))
+                        || f.launch.appearance.particle.fallback() == Some(resource))
             });
         }
+    }
+
+    fn finish_tick(&mut self) {
+        self.resolve_ends(None);
         if std::mem::take(&mut self.creates_overflow) {
             // An unbuffered native CREATE could duplicate a prediction.
             // Native particles still render; only predictions are lost.
@@ -298,7 +335,7 @@ impl BulletTravel {
         let (Some(shooter), Some(id)) = (removal.shooter, removal.shot_id) else {
             return;
         };
-        if removal.bullet_index.unwrap_or(0) != 0
+        if removal.bullet_index != Some(0)
             || shooter <= 0
             || entity_index(shooter as u32) != Some(shooter)
         {
@@ -409,7 +446,7 @@ mod tests {
         assert_eq!(launch.position, event.position);
         assert_eq!(launch.rotation, Some([40.0625, 23.59375, 0.]));
         assert_eq!(launch.visible_since, 3761);
-        assert_eq!(launch.appearance.particle, Some(WEAPON.particle));
+        assert_eq!(launch.appearance.particle.fallback(), Some(WEAPON.particle));
         assert!(launch.entity_index > 0x3fff);
         particle(&mut travel, 3762, &create(EXPLODE, None));
         particle(&mut travel, 3762, &create(EXPLODE, Some(OWNER + (1 << 14))));
@@ -470,6 +507,39 @@ mod tests {
                 "remove_first={remove_first}"
             );
             assert!(samples(&mut travel, 2).is_empty());
+        }
+    }
+
+    #[test]
+    fn same_shot_id_on_two_owners_retires_only_the_explicit_shooter() {
+        let removal = remove(76, 106_672, 0);
+        // Independent pawn index and wire serial, same recorded shot_id.
+        let other_owner = OWNER + (1 << 14) + 1;
+        let owners = HashMap::from([(OWNER, 2), (other_owner, 4)]);
+        let slots = HashMap::from([(76, (2, 3)), (77, (4, 3))]);
+        let other = [SHOT, &b"\x28\x4d"[..]].concat();
+        for remove_first in [false, true] {
+            let mut travel = BulletTravel::default();
+            if remove_first {
+                travel.remove_bullet(1, &removal);
+            }
+            for bytes in [SHOT, &other] {
+                let effect = travel
+                    .fire(1, bytes, &slots, &owners, 1. / 64., |_, _| Some(WEAPON))
+                    .unwrap();
+                assert!(effect.shot.shooter.is_none());
+            }
+            assert_eq!(travel.flights.len(), 2);
+            assert_eq!((travel.flights[0].owner, travel.flights[1].owner), (OWNER, other_owner));
+            assert!(travel.flights.iter().all(|f| f.shot_id == Some(106_672)));
+            let other_identity = travel.flights[1].launch.identity();
+            if !remove_first {
+                travel.remove_bullet(1, &removal);
+            }
+            let surviving = samples(&mut travel, 1);
+            assert_eq!(surviving.len(), 1);
+            assert_eq!(surviving[0].identity(), other_identity);
+            assert_eq!(travel.flights[0].owner, other_owner);
         }
     }
 
@@ -603,7 +673,7 @@ mod tests {
         assert_eq!(shot.shot.target, Some([50., 0., 0.]));
         particle(&mut travel, 2, &create(EXPLODE, Some(OWNER)));
         let projectile = samples(&mut travel, 2)[0];
-        assert_eq!(projectile.appearance.particle, Some(chrono.particle));
+        assert_eq!(projectile.appearance.particle.fallback(), Some(chrono.particle));
         assert_eq!(projectile.position, [25., 0., 0.]);
         assert!(samples(&mut travel, 3).is_empty());
     }
@@ -636,7 +706,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(launch(&mut travel, 2).shot.shooter, None);
-        assert_eq!(samples(&mut travel, 2)[0].appearance.particle, Some(123));
+        assert_eq!(samples(&mut travel, 2)[0].appearance.particle.fallback(), Some(123));
         particle(&mut travel, 3, &create(EXPLODE, Some(OWNER)));
         assert_eq!(samples(&mut travel, 3).len(), 1);
         particle(&mut travel, 4, &create(456, Some(OWNER)));
@@ -685,5 +755,46 @@ mod tests {
         fire_with_owners(&mut travel, 2, SHOT, 2, &owners);
         travel.particle(2, &create(EXPLODE, Some(OWNER)), &owners);
         assert_eq!(samples(&mut travel, 2).len(), 1);
+    }
+
+    #[test]
+    fn recorded_removal_retains_shooter_shot_and_pellet_not_a_hit() {
+        // 90433228.dem t1571 (450) and t1597 (466), no impact fields.
+        let launch = b"\x0a\x0f\x0d\x93\x93\x63\xc2\x15\x9b\xde\xfb\x42\x1d\xf2\x78\x3a\x44\x12\
+            \x0f\x0d\x00\x00\x5a\x41\x15\x00\xd8\x90\x43\x1d\x00\x00\x00\x00\x20\xb4\
+            \xe2\x81\x9a\x03\x28\x5f\x38\x86\x15\x4d\x00\x00\x00\x00\x72\x0f\x0d\x00\
+            \x00\x00\x00\x15\x00\x00\x00\x00\x1d\x00\x00\x00\x00\x78\xad\xb3\xb2\x97\
+            \x07\x80\x01\x00\x95\x01\x47\xa3\x93\x44\x98\x01\xf0\xc9\x02\xa0\x01\x00\
+            \xc8\x01\x01";
+        let removal = b"\x08\x5f\x10\xf0\xc9\x02\x18\x00";
+        let shot = super::super::events::decode_shot(1571, launch, &HashMap::from([(95, (2, 3))]))
+            .unwrap();
+        let candidate = shot.2.unwrap();
+        let m = RemoveBullet::decode(&removal[..]).unwrap();
+        assert_eq!(
+            (shot.0.shot.shooter, candidate.shot_id),
+            (m.shooter, m.shot_id)
+        );
+        assert_eq!(
+            (m.shooter, m.shot_id, m.bullet_index),
+            (Some(95), Some(42224), Some(0))
+        );
+        let mut b = BulletTravel::default();
+        // A truncated optional field is invalid, and an absent field is not
+        // evidence for pellet zero. Both must leave the pending list empty.
+        for suffix in [1, 2] {
+            b.remove_bullet(1597, &removal[..removal.len() - suffix]);
+            assert!(b.removals.is_empty());
+        }
+        assert_eq!(
+            RemoveBullet::decode(&removal[..removal.len() - 2])
+                .unwrap()
+                .bullet_index,
+            None
+        );
+        b.remove_bullet(1597, removal);
+        assert_eq!(b.removals, [(95, 42224)]);
+        b.end_tick(1597);
+        assert!(b.removals.is_empty());
     }
 }

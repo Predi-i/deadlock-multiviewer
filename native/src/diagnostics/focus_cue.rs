@@ -10,7 +10,7 @@ use bevy::{
     pbr::{DrawMaterial, RenderMeshInstances},
     prelude::*,
     render::{
-        Extract, ExtractSchedule, RenderApp,
+        Extract, ExtractSchedule, MainWorld, RenderApp,
         mesh::{RenderMesh, RenderMeshBufferInfo},
         render_asset::RenderAssets,
         render_phase::{
@@ -29,6 +29,8 @@ struct FocusAudit {
     slots: u16,
     tick: i32,
     parts: Vec<AssetId<Mesh>>,
+    particles: super::particle_cue::ParticleAudit,
+    models: super::model_cue::ModelCueAudit,
     lines: AtomicU32,
 }
 
@@ -39,9 +41,10 @@ impl FocusAudit {
 }
 
 pub(super) fn register(app: &mut App) {
-    let Some(model) = cue_audit_model() else {
+    let model = cue_audit_model().unwrap_or_default();
+    if model.is_empty() && !crate::particles::render::cue_audit_particles() {
         return;
-    };
+    }
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
@@ -59,18 +62,29 @@ fn extract(
     director: Extract<Res<Director>>,
     engine: Extract<Res<NativeParticleEngine>>,
     cameras: Extract<Query<(&Preview, &Camera, &RenderEntity)>>,
+    main: Res<MainWorld>,
 ) {
     let audit = &mut *audit;
     audit.parts.clear();
+    audit.models.clear();
     audit.view = cameras.iter().find_map(|(preview, camera, entity)| {
         (director.focus && preview.slot.is_none() && camera.is_active).then_some(entity.id())
     });
     if audit.view.is_some() {
         audit.slots = 1 << director.selected;
         audit.tick = director.timeline.clock.floor() as i32;
-        audit
-            .parts
-            .extend(engine.cached_model_mesh_ids(audit.model));
+        audit.particles.extract(
+            audit.tick,
+            engine.batch_matches(&director.timeline).then_some(&engine),
+        );
+        audit.models.extract(engine.model_owner_frame(&director.timeline), &main);
+        if !audit.model.is_empty() {
+            audit
+                .parts
+                .extend(engine.cached_model_mesh_ids(audit.model));
+        }
+    } else {
+        audit.particles.extract(0, None);
     }
 }
 
@@ -103,14 +117,22 @@ impl<P: PhaseItem> RenderCommand<P> for RecordHit {
         (audit, instances, meshes): SystemParamItem<'w, '_, Self::Param>,
         _: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        if !audit.parts.is_empty()
+        if audit.view == Some(view)
+            && (!audit.parts.is_empty() || audit.particles.active() || audit.models.key().is_some())
             && let Some(mesh) = instances.mesh_asset_id(item.main_entity())
-            && audit.targets(view, mesh)
             && let Some(gpu) = meshes.get(mesh)
             && let Some(count) =
                 direct_indices(&gpu.buffer_info, item.extra_index(), item.batch_range())
-            && audit.lines.fetch_add(1, Ordering::Relaxed) < 1024
         {
+            if item.batch_range().len() == 1 {
+                if audit.particles.active() {
+                    audit.particles.focus(mesh, count, audit.slots);
+                }
+                audit.models.focus(item.main_entity().id(), mesh, count, audit.slots);
+            }
+            if !audit.targets(view, mesh) || audit.lines.fetch_add(1, Ordering::Relaxed) >= 1024 {
+                return RenderCommandResult::Success;
+            }
             eprintln!(
                 "[DM_CUE_AUDIT] view=Focus tick={} slots=0x{:03x} model={} mesh={mesh:?} encoded=1 indices={count} instances={}",
                 audit.tick,

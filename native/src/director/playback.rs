@@ -4,7 +4,7 @@ use crate::{
     app::BoundedDemo,
     bridge::DeadlockBridge,
     ingest::Message,
-    particles::render::cue_audit_model,
+    particles::render::{cue_audit_model, cue_audit_particles},
     scene::{map::MidtownReady, warmup::SceneWarmup},
 };
 use bevy::prelude::*;
@@ -77,7 +77,8 @@ pub(crate) fn read_feed(
             bridge.client_match_time(d.active_match, Instant::now()),
         );
     } else {
-        let auditing = bounded_demo.is_some() && cue_audit_model().is_some();
+        let auditing = bounded_demo.is_some()
+            && (cue_audit_model().is_some() || cue_audit_particles());
         let delta = rehearsal_delta(delta, map_ready, d.capture_tick, auditing);
         d.timeline.advance(delta, map_ready);
     }

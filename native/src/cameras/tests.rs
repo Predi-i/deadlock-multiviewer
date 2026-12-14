@@ -1,10 +1,83 @@
 use super::*;
+
+fn assert_shot_frustum_clearance(
+    get: impl Fn(&crate::camera_clip::CameraClip) -> Transform,
+    expected: Vec3,
+    target: Vec3,
+    tilt: f32,
+) {
+    use crate::camera_clip::CameraClip;
+
+    let clear = get(&CameraClip::default());
+    assert!(clear.translation.abs_diff_eq(expected, 1e-5));
+    let right = clear.rotation * Vec3::X;
+    let up = clear.rotation * Vec3::Y;
+    let direction = clear.rotation * Vec3::NEG_Z;
+    let normal = (right * 0.85 + up * 0.53 + direction * tilt).normalize();
+    // The old camera sphere (0.10m) clears this wall at the desired centre;
+    // a corner of the actual near rectangle passes through it in both views.
+    let origin = clear.translation - normal * 0.112;
+    let a = normal.cross(Vec3::Y).normalize() * 8.;
+    let b = normal.cross(a).normalize() * 8.;
+    let wall = CameraClip::from_triangles(vec![
+        [origin - a - b, origin + a - b, origin + a + b],
+        [origin - a - b, origin + a + b, origin - a + b],
+    ]);
+    // The former 0.10m sweep really keeps the unclipped centre here.
+    assert!(
+        wall.camera_position(target, clear.translation)
+            .abs_diff_eq(clear.translation, 1e-5)
+    );
+    let constrained = get(&wall);
+    assert!(constrained.translation.distance(target) > shoulder::NEAR);
+    assert!(constrained.translation.distance(clear.translation) > 0.01);
+
+    let min_clearance = |pose: Transform, fov: f32, aspect: f32| {
+        let half_h = shoulder::NEAR * (fov.to_radians() * 0.5).tan();
+        let mut min = f32::INFINITY;
+        for x in [-1., 1.] {
+            for y in [-1., 1.] {
+                let v = Vec3::new(x * half_h * aspect, y * half_h, -shoulder::NEAR);
+                let corner = pose.translation + pose.rotation * v;
+                min = min.min((corner - origin).dot(normal));
+            }
+        }
+        min
+    };
+    for (fov, aspect) in [(67., 1.6), (63., 1280. / 720.)] {
+        assert!(min_clearance(clear, fov, aspect) < -0.003);
+        assert!(min_clearance(constrained, fov, aspect) > 0.02);
+    }
+}
+
+#[test]
+fn death_shot_near_plane_clears_an_oblique_wall_in_both_modes() {
+    let target = Vec3::Y * 0.27;
+    assert_shot_frustum_clearance(
+        |clip| death_camera(Vec3::ZERO, 0., clip).expect("framed corpse"),
+        target + Vec3::new(-2.25, 1.35, 0.9),
+        target,
+        0.036,
+    );
+}
+
+#[test]
+fn respawn_shot_near_plane_clears_an_oblique_wall_in_both_modes() {
+    let target = world([-1280., -10016., 1230.73]) + Vec3::Y * 0.32;
+    assert_shot_frustum_clearance(
+        |clip| respawn_camera(2, clip),
+        target + Vec3::new(0., 2.35, 3.8),
+        target,
+        0.08,
+    );
+}
 use crate::{
     ingest::replay_frames,
     match_state::{Frame, Player},
 };
 use std::{path::Path, time::Duration};
 
+mod death_overlap;
 mod watch_motion;
 
 fn camera_app(assets: &Path) -> App {
@@ -243,6 +316,9 @@ fn open_field(focus: bool) -> App {
         max_hp: 100,
         hidden: false,
         scale: 1.,
+        pawn_handle: None,
+        pawn_serial: None,
+        scene_model: None,
         model_override: None,
         flags: Default::default(),
         animation: Default::default(),
@@ -267,6 +343,93 @@ fn sample_camera(app: &mut App, change: impl FnOnce(&mut Player)) -> Transform {
     assert_eq!((camera.is_active, slot.0), (focus, !focus));
     assert!(layers.intersects(&RenderLayers::layer(1)));
     *transform
+}
+
+#[test]
+fn recycled_pawn_serial_clears_camera_history_in_grid_and_focus() {
+    fn sample(
+        focus: bool,
+        old: (Option<u32>, Option<u32>),
+        next: (Option<u32>, Option<u32>),
+        warm: bool,
+    ) -> Transform {
+        let mut app = open_field(focus);
+        if warm {
+            sample_camera(&mut app, |p| {
+                p.hero = u32::MAX; // No catalog or VPK-backed profile.
+                (p.pawn_handle, p.pawn_serial) = old;
+            });
+        }
+        sample_camera(&mut app, |p| {
+            p.hero = u32::MAX;
+            (p.pawn_handle, p.pawn_serial) = next;
+            p.yaw = 75.;
+            p.pitch = 23.;
+        })
+    }
+
+    for focus in [false, true] {
+        let recycled = (Some(17 | (24 << 14)), Some(24));
+        let current = (Some(17 | (23 << 14)), Some(23));
+        let alias = (recycled.0, Some(24 + (1 << 10)));
+        let legacy_identity = (None, None);
+        let fresh = sample(focus, legacy_identity, recycled, false);
+        let same = sample(focus, recycled, recycled, true);
+        assert!(same.translation.distance(fresh.translation) > 0.1);
+        assert!(same.rotation.dot(fresh.rotation).abs() < 0.99);
+        for old in [legacy_identity, current, alias] {
+            let replaced = sample(focus, old, recycled, true);
+            assert!(replaced.translation.abs_diff_eq(fresh.translation, 1e-5));
+            assert!(replaced.rotation.dot(fresh.rotation).abs() > 0.99999);
+        }
+        let legacy = sample(focus, legacy_identity, legacy_identity, true);
+        assert!(legacy.translation.abs_diff_eq(same.translation, 1e-5));
+        assert!(legacy.rotation.dot(same.rotation).abs() > 0.99999);
+    }
+}
+
+#[test]
+fn same_clock_replacement_source_cuts_camera_without_changing_normal_turns() {
+    fn sample(focus: bool, warm: bool, replace: bool) -> Transform {
+        let mut app = open_field(focus);
+        let tag = |p: &mut Player| {
+            p.hero = u32::MAX; // Hold operator fallback and avoid profile variance.
+            p.pawn_handle = Some(17 | (24 << 14));
+            p.pawn_serial = Some(24);
+        };
+        {
+            let mut d=app.world_mut().resource_mut::<Director>();
+            d.timeline.clock=6400.;
+            d.timeline.last_tick=Some(6400);
+        }
+        if warm {
+            sample_camera(&mut app, tag);
+        }
+        if replace {
+            let mut d=app.world_mut().resource_mut::<Director>();
+            let shown=d.timeline.shown[0].clone();
+            let mut timeline=crate::match_state::Timeline::new(Vec::new());
+            timeline.shown[0]=shown;
+            timeline.clock=d.timeline.clock;
+            timeline.last_tick=d.timeline.last_tick;
+            d.timeline=timeline;
+        }
+        sample_camera(&mut app, |p|{
+            tag(p);
+            p.yaw=75.;
+            p.pitch=23.;
+        })
+    }
+
+    for focus in [false,true] {
+        let fresh=sample(focus,false,false);
+        let held=sample(focus,true,false);
+        let cut=sample(focus,true,true);
+        assert!(held.translation.distance(fresh.translation)>0.1);
+        assert!(held.rotation.dot(fresh.rotation).abs()<0.99);
+        assert!(cut.translation.abs_diff_eq(fresh.translation,1e-5));
+        assert!(cut.rotation.dot(fresh.rotation).abs()>0.99999);
+    }
 }
 
 fn assert_view(t: Transform, offset: Vec3, forward: Vec3) {
@@ -518,7 +681,7 @@ fn mounted_recorded_camera_window_grid_low_and_focus() {
         eprintln!("SKIP recorded camera window: need 115804130.dem and mounted build 6912/6913");
         return;
     };
-    let (frames, slots) = crate::ingest::replay_cue_audit_window(&demo, "3740:4232", None)
+    let (frames, slots) = crate::ingest::recorded_kelvin_cue_window(&demo, None)
         .expect("decode recorded eight-camera window");
     assert_eq!(slots, 0xff);
     assert!(frames.iter().map(|f| f.tick).eq(3740..=4232));
@@ -586,7 +749,7 @@ fn mounted_recorded_camera_window_grid_low_and_focus() {
             director.timeline = crate::match_state::Timeline::new(Vec::new());
         }
         let mut tracks = [Track::default(); 8];
-        for snapshot in &frames {
+        for snapshot in frames {
             frame(&mut app, snapshot);
             let tick = snapshot.tick;
             let state = app.world();
@@ -617,7 +780,10 @@ fn mounted_recorded_camera_window_grid_low_and_focus() {
                 assert_eq!((p.hero, p.pawn_index), ROSTER[index]);
                 assert!(p.alive() && !p.hidden);
                 let rig = &state.resource::<CameraRigs>().0[if focus { SLOT_COUNT } else { index }];
-                assert_eq!(rig.following, Some((index, p.pawn_index, p.hero)));
+                assert_eq!(
+                    rig.following,
+                    Some((index, p.pawn_index, p.hero, p.pawn_handle, p.pawn_serial))
+                );
                 assert!(rig.profile.is_some());
                 assert_eq!(
                     (camera.is_active, atlas.0),

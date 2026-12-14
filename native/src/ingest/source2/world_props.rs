@@ -7,7 +7,6 @@
 //! rats/diorama, Nurse leeches, Solomon chess pieces), Patron effigies (`CBaseAnimGraph`),
 //! and interactive gameplay props (Bridge Troll, Hideout Ball, etc.).
 
-use crate::source2_projectiles::NULL_MODEL;
 use haste::{
     demostream::CmdHeader,
     entities::Entity,
@@ -46,19 +45,8 @@ impl WorldPropClasses {
         Ok(())
     }
 
-    pub(super) fn is_candidate(&self, entity: &Entity, model_id: Option<u64>) -> bool {
-        let Some(model) = model_id else {
-            return false;
-        };
-        if model == 0 || model == u64::MAX || model == NULL_MODEL {
-            return false;
-        }
-        if !self.initialized {
-            return false;
-        }
-        !self
-            .excluded
-            .contains(&entity.serializer().serializer_name.hash)
+    pub(super) fn accepts_class(&self, entity: &Entity) -> bool {
+        self.initialized && !self.excluded.contains(&entity.serializer().serializer_name.hash)
     }
 }
 

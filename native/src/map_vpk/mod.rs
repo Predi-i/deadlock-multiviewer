@@ -4,6 +4,9 @@ pub(crate) mod vis;
 pub(crate) mod world;
 pub(crate) mod ziplines;
 
+#[cfg(test)]
+mod volume_audit;
+
 use crate::{
     preview_clusters_format::{PreviewClustersArchive, PreviewClustersRaw},
     voxel_vis::VoxelVisibility,

@@ -90,6 +90,12 @@ impl CarriedSouls {
         }
     }
 
+    /// Query immediately after apply. The model path owns only CREATEs that
+    /// actually acquired a carrier. Index reuse removes the preceding owner.
+    pub(super) fn owns_create(&self, packet: &ParticleMessage) -> bool {
+        packet.kind == 0 && packet.index.is_some_and(|id| self.0.contains_key(&id))
+    }
+
     pub(super) fn remove_pawn(&mut self, index: i32) {
         self.0
             .retain(|_, entry| entity_index(entry.owner) != Some(index));
@@ -112,6 +118,41 @@ impl CarriedSouls {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn only_a_claimed_create_uses_the_dedicated_model() {
+        use super::{CarriedSouls, ParticleMessage, SOUL_BAG};
+        use super::super::particles::Create;
+
+        let mut tracker = CarriedSouls::default();
+        for (index, owner) in [(7, 9), (8, 41)] {
+            let mut packet = ParticleMessage {
+                kind: 0,
+                index: Some(index),
+                create: Some(Create {
+                    resource: SOUL_BAG,
+                    owner: Some(owner),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            tracker.apply(5, &packet);
+            assert!(tracker.owns_create(&packet));
+            packet.kind = 5;
+            tracker.apply(5, &packet);
+            assert!(!tracker.owns_create(&packet));
+            packet.kind = 0;
+            packet.create.as_mut().unwrap().owner = Some(u32::MAX);
+            tracker.apply(6, &packet);
+            assert!(!tracker.owns_create(&packet));
+            packet.create.as_mut().unwrap().owner = Some(owner);
+            tracker.apply(7, &packet);
+            assert!(tracker.owns_create(&packet));
+            packet.create.as_mut().unwrap().resource ^= 1;
+            tracker.apply(7, &packet);
+            assert!(!tracker.owns_create(&packet));
+        }
+    }
 
     #[test]
     fn carried_bag_updates_consume_only_their_own_typed_payload() {

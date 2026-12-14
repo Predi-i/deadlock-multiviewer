@@ -71,7 +71,7 @@ struct CameraRig {
     last_position: Vec3,
     boom: Option<shoulder::Boom>,
     aim_dir: Vec3,
-    following: Option<(usize, i32, u32)>,
+    following: Option<(usize, i32, u32, Option<u32>, Option<u32>)>,
     owner: Option<(i32, u8, String)>,
     profile: Option<profiles::Profile>,
     offsets: profiles::OffsetMotion,
@@ -80,7 +80,8 @@ struct CameraRig {
 
 #[derive(Clone, Copy, PartialEq)]
 enum DeadView {
-    Body { position: Vec3, yaw: f32 },
+    // A fully enclosed body falls back to the selected team's base.
+    Body { position: Vec3, yaw: f32, team: u8 },
     Base(u8),
 }
 
@@ -101,6 +102,7 @@ impl Default for CameraRig {
 
 #[derive(Clone, Copy)]
 struct Presentation {
+    epoch: u64,
     match_id: Option<u64>,
     source: crate::match_state::Source,
     focus: bool,
@@ -119,7 +121,8 @@ impl Presentation {
             (None, None) => false,
             _ => true,
         };
-        self.match_id != last.match_id
+        self.epoch != last.epoch
+            || self.match_id != last.match_id
             || self.source != last.source
             || self.focus != last.focus
             || !(0. ..=0.25).contains(&elapsed)
@@ -272,23 +275,69 @@ fn respawn_camera(team: u8, clip: &crate::camera_clip::CameraClip) -> Transform 
     };
     let target = world(position) + Vec3::Y * 0.32;
     let forward = aim(0., yaw);
-    let location = clip.camera_position(target, target - forward * 3.8 + Vec3::Y * 2.35);
+    let location = clip.stop(target, target - forward * 3.8 + Vec3::Y * 2.35, shoulder::HULL);
     Transform::from_translation(location).looking_at(target + forward, Vec3::Y)
 }
 
-fn death_camera(position: Vec3, yaw: f32, clip: &crate::camera_clip::CameraClip) -> Transform {
+fn death_camera(
+    position: Vec3,
+    yaw: f32,
+    clip: &crate::camera_clip::CameraClip,
+) -> Option<Transform> {
     let target = position + Vec3::Y * 0.27;
     let forward = aim(0., yaw);
+    if !target.is_finite() || !forward.is_finite() {
+        return None;
+    }
     let back = -forward * 2.25 + Vec3::Y * 1.35;
     let side = forward.cross(Vec3::Y) * 0.9;
-    let first = clip.camera_position(target, target + back + side);
-    let second = clip.camera_position(target, target + back - side);
-    let location = if first.distance_squared(target) >= second.distance_squared(target) {
+    let shoulders = [target + back + side, target + back - side];
+    let [first, second] = shoulders.map(|desired| clip.stop(target, desired, shoulder::HULL));
+    let preferred = if first.distance_squared(target) >= second.distance_squared(target) {
         first
     } else {
         second
     };
-    Transform::from_translation(location).looking_at(target, Vec3::Y)
+    let min_distance_sq = shoulder::NEAR * shoulder::NEAR;
+    let location = if preferred.distance_squared(target) > min_distance_sq {
+        preferred
+    } else {
+        // Both straight shoulders can collapse when the corpse target starts
+        // inside the clearance padding. Recover a part of the authored arm
+        // along the contact rather than shrinking the near-plane hull.
+        let mut best: Option<(Vec3, f32)> = None;
+        for desired in shoulders {
+            let alternative = clip.slide(target, desired, shoulder::HULL);
+            let d2 = alternative.distance_squared(target);
+            let bound = desired.distance(target) + shoulder::HULL;
+            if d2 > min_distance_sq
+                && d2 <= bound * bound
+                && best.is_none_or(|(_, previous)| d2 > previous)
+                && clip.has_camera_clearance(alternative, shoulder::HULL)
+            {
+                best = Some((alternative, d2));
+            }
+        }
+        best?.0
+    };
+    Some(Transform::from_translation(location).looking_at(target, Vec3::Y))
+}
+
+fn dead_view_camera(view: DeadView, clip: &crate::camera_clip::CameraClip) -> Option<Transform> {
+    let pose = match view {
+        DeadView::Base(team) => respawn_camera(team, clip),
+        DeadView::Body { position, yaw, team } => match death_camera(position, yaw, clip) {
+            Some(pose) => pose,
+            None => {
+                let base = respawn_camera(team, clip);
+                if !clip.has_camera_clearance(base.translation, shoulder::HULL) {
+                    return None;
+                }
+                base
+            }
+        },
+    };
+    (pose.translation.is_finite() && pose.rotation.is_finite()).then_some(pose)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,6 +379,7 @@ pub(crate) fn update_cameras(
         return;
     }
     let now = Presentation {
+        epoch: director.timeline.particle_stamp().epoch,
         match_id: director.active_match,
         source: director.timeline.source,
         focus: director.focus,
@@ -372,22 +422,24 @@ pub(crate) fn update_cameras(
         };
         if !own_player.alive() {
             rig.following = None;
-            set_active(true);
-            layers.set_if_neq(preview_layers(Some(slot), false));
             let view = director.timeline.corpse(slot).map_or(
                 DeadView::Base(own_player.team),
                 |(dead, _)| DeadView::Body {
                     position: world(dead.position),
                     yaw: dead.yaw,
+                    team: own_player.team,
                 },
             );
             let camera_pose = match rig.dead_camera {
-                Some((previous, pose)) if previous == view => pose,
-                _ => match view {
-                    DeadView::Base(team) => respawn_camera(team, &clip),
-                    DeadView::Body { position, yaw } => death_camera(position, yaw, &clip),
-                },
+                Some((previous, pose)) if previous == view => Some(pose),
+                _ => dead_view_camera(view, &clip),
             };
+            let Some(camera_pose) = camera_pose else {
+                set_active(false);
+                continue;
+            };
+            set_active(true);
+            layers.set_if_neq(preview_layers(Some(slot), false));
             rig.dead_camera = Some((view, camera_pose));
             transform.set_if_neq(camera_pose);
             continue;
@@ -406,8 +458,15 @@ pub(crate) fn update_cameras(
         };
         set_active(true);
         let raw_forward = aim(pitch, yaw);
-        let subject = (slot, own_player.pawn_index, own_player.hero);
-        // A slot and pawn handle can be reused by another player.
+        let subject = (
+            slot,
+            own_player.pawn_index,
+            own_player.hero,
+            own_player.pawn_handle,
+            own_player.pawn_serial,
+        );
+        // Full handles cut the shot on a recycled pawn index. Also check the
+        // player identity for recordings that do not carry the full handle.
         let changed_owner = rig.owner.as_ref().is_some_and(|(controller, team, name)| {
             *controller != own_player.controller_index
                 || *team != own_player.team

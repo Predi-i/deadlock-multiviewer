@@ -6,22 +6,7 @@ const widths = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
 const sizes = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
 const readers = { 5120: 'readInt8', 5121: 'readUInt8', 5122: 'readInt16LE', 5123: 'readUInt16LE', 5125: 'readUInt32LE', 5126: 'readFloatLE' };
 
-const IDLE_CLIPS = [
-  'primary_idle_no_target',
-  'idle_no_target',
-  'primary_idle',
-  'boss_tier1_stand_idle',
-  'unshielded_idle',
-  'patron_sapphire_phase1_idle',
-  'turret_idle',
-  'idle',
-  'idle_01',
-  'stand_idle',
-  'bookmoth_idle',
-  'underhand_hover_idle',
-  'chinatown_bell_tower_sign_02_idle',
-];
-const WALK_CLIPS = ['no_target_run_n', 'run_n', 'has_target_run_n', 'primary_run_n', 'walk_n'];
+import { classifyWorldClips, previewClips } from './world-clips.mjs';
 
 export function stripGridMaps(doc) {
   for (const material of doc.materials ?? []) {
@@ -38,22 +23,9 @@ export function pruneWorldAnimations(doc, { breakable = false } = {}) {
     doc.animations = [];
     return;
   }
-  const pickClip = (names) => {
-    for (const candidate of names) {
-      const exact = animations.find((a) => a.name === candidate);
-      if (exact) return exact;
-      const suffix = animations
-        .filter((a) => a.name && a.name.split('/').pop() === candidate)
-        .sort((a, b) => a.name.localeCompare(b.name))[0];
-      if (suffix) return suffix;
-    }
-    return null;
-  };
-  const idle = pickClip(IDLE_CLIPS);
-  const walk = pickClip(WALK_CLIPS);
-  const kept = [];
-  if (idle) kept.push(idle);
-  if (walk && walk !== idle) kept.push(walk);
+  const roles = classifyWorldClips(animations);
+  if (['idle', 'move', 'phase2'].some((key) => roles[key].length > 1)) return;
+  const kept = previewClips(animations, roles);
   if (kept.length) doc.animations = kept;
 }
 

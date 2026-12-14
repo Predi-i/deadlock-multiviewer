@@ -15,7 +15,7 @@ fn fixture(focus: bool, hz: u32) -> App {
     let mut d = app.world_mut().resource_mut::<Director>();
     let p = d.timeline.shown[0].as_mut().unwrap();
     p.position = [0.; 3];
-    let subject = (0, p.pawn_index, p.hero);
+    let subject = (0, p.pawn_index, p.hero, p.pawn_handle, p.pawn_serial);
     // Preseed the same active subject so update_cameras never mounts a catalog.
     // Measured standing/crouch/aim dimensions with a nonzero synthetic cable delta.
     let rig = if focus { SLOT_COUNT } else { 0 };
@@ -143,6 +143,7 @@ fn presentation_cut_guard_distinguishes_holds_and_discontinuities() {
     // Exercise the guard directly: a cut through update_cameras would fetch
     // the new hero's profile from the mounted game.
     let last = Presentation {
+        epoch: 11,
         match_id: Some(1),
         source: Source::Live,
         focus: false,
@@ -166,6 +167,7 @@ fn presentation_cut_guard_distinguishes_holds_and_discontinuities() {
         ("latched jump", Presentation { tick: Some(6529), ..last }),
         ("lost tick", Presentation { tick: None, ..last }),
         ("focus switch", Presentation { focus: true, ..last }),
+        ("new feed at the same clock", Presentation { epoch: 12, ..last }),
         ("match switch", Presentation { match_id: Some(2), ..last }),
         ("source switch", Presentation { source: Source::Demo, ..last }),
     ] {

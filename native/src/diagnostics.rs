@@ -1,5 +1,7 @@
 mod dash_audit;
 mod focus_cue;
+pub(crate) mod model_cue;
+pub(crate) mod particle_cue;
 mod live;
 
 pub(crate) use live::run_live_command;

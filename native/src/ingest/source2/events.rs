@@ -1,11 +1,11 @@
+#[cfg(test)]
+mod contact;
+
 use super::{
     abilities_vdata::BulletTracer,
     entities::{CAMERA_ANGLES, EYE_ANGLES, WorldOrigin, entity_index, pawn_angles},
 };
-use crate::{
-    ingest::is_ultimate_name,
-    match_state::{Effect, EffectKind, ShotDetails},
-};
+use crate::match_state::{Effect, EffectKind, ShotDetails};
 use haste::{
     parser::Context,
     valveprotos::{
@@ -114,10 +114,27 @@ impl FireBullets {
     }
 
     fn candidate(&self) -> Option<BulletCandidate> {
+        self.ability_as_bullet
+            .then(|| self.single_tracer())
+            .flatten()
+    }
+
+    fn npc_candidate(&self) -> Option<BulletCandidate> {
+        if self.ability_as_bullet
+            || self.fired_from_gun == Some(false)
+            || self.shot_id.is_none()
+            || self.ability_entity.is_some_and(|id| id != -1)
+            || !self.tracer_replacement.is_empty()
+        {
+            return None;
+        }
+        self.single_tracer()
+    }
+
+    fn single_tracer(&self) -> Option<BulletCandidate> {
         let weapon_subclass_id = self.weapon_subclass_id?;
         // A single default tracer cannot stand in for per-pellet assignments.
-        if !self.ability_as_bullet
-            || matches!(weapon_subclass_id, 0 | u32::MAX)
+        if matches!(weapon_subclass_id, 0 | u32::MAX)
             || self.bullets_override.is_some_and(|count| count > 1)
             || !self.tracer_additional.is_empty()
         {
@@ -164,6 +181,15 @@ pub(in crate::ingest) struct ImportantAbilityUsed {
 struct MeleeHitMsg {
     #[prost(int32, optional, tag = "1", default = "-1")]
     hit_entindex: Option<i32>,
+    #[prost(bool, optional, tag = "2")]
+    heavy: Option<bool>,
+}
+
+impl MeleeHitMsg {
+    fn victim_index(&self) -> Option<i32> {
+        // The wire field is CEntityIndex, never a serial-bearing CEHandle.
+        self.hit_entindex.filter(|index| (1..0x4000).contains(index))
+    }
 }
 
 pub(in crate::ingest) fn shot_effect(
@@ -188,9 +214,20 @@ pub(super) fn decode_shot(
     data: &[u8],
     pawn_slots: &HashMap<i32, (u8, u8)>,
 ) -> Option<(Effect, bool, Option<BulletCandidate>)> {
+    let (shot, ability, candidate) = decode_fire(tick, data, pawn_slots)?;
+    Some((shot, ability, candidate.filter(|_| ability)))
+}
+
+// The ordinary fallback remains unchanged. Only the live visitor can validate
+// an NPC candidate against its entity lifetime and original muzzle commands.
+pub(super) fn decode_fire(
+    tick: i32,
+    data: &[u8],
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+) -> Option<(Effect, bool, Option<BulletCandidate>)> {
     let (shot, candidate) = match FireBullets::decode(data) {
         Ok(shot) => {
-            let candidate = shot.candidate();
+            let candidate = shot.candidate().or_else(|| shot.npc_candidate());
             (shot, candidate)
         }
         Err(_) => (FireBullets::decode_generic_only(data)?, None),
@@ -202,7 +239,9 @@ pub(super) fn decode_shot(
     if !position.into_iter().chain(angles).all(f32::is_finite) {
         return None;
     }
-    let shooter_idx = shot.shooter.and_then(|s| entity_index(s as u32));
+    // FireBullets carries an edict index, not an ehandle. A malformed high
+    // word must not turn into a different shooter's valid low 14 bits.
+    let shooter_idx = shot.shooter.filter(|&s| (1..0x4000).contains(&s));
     let (slot, team) = shooter_idx
         .and_then(|idx| pawn_slots.get(&idx).copied())
         .map_or((None, 0), |(s, t)| (Some(s), t));
@@ -246,45 +285,56 @@ pub(in crate::ingest) fn ability_effect(
     tick: i32,
     data: &[u8],
     pawn_slots: &HashMap<i32, (u8, u8)>,
+    pawn_handles: &HashMap<u32, u8>,
     world: WorldOrigin,
+    is_visible: impl Fn(i32) -> bool,
+) -> Option<Effect> {
+    ability_effect_with(
+        ctx, tick, data, pawn_slots, pawn_handles, world,
+        |entities, pawn, handle, name| {
+            super::animation::ability_use(entities, pawn, handle, name, is_visible)
+        },
+    )
+}
+
+pub(super) fn ability_effect_with(
+    ctx: &Context,
+    tick: i32,
+    data: &[u8],
+    pawn_slots: &HashMap<i32, (u8, u8)>,
+    pawn_handles: &HashMap<u32, u8>,
+    world: WorldOrigin,
+    classify: impl FnOnce(
+        &haste::entities::EntityContainer,
+        &haste::entities::Entity,
+        u32,
+        Option<&str>,
+    ) -> Option<EffectKind>,
 ) -> Option<Effect> {
     let ability = ImportantAbilityUsed::decode(data).ok()?;
     let entities = ctx.entities()?;
-    let is_ult = ability
-        .ability_name
-        .as_deref()
-        .is_some_and(is_ultimate_name);
-    for handle in [ability.caster, ability.player].into_iter().flatten() {
-        if let Some(idx) = entity_index(handle)
-            && let Some(pawn) = entities.get(&idx)
-            && let Some(position) = world.position(pawn)
-        {
-            let (slot, team) = pawn_slots
-                .get(&idx)
-                .copied()
-                .map_or((None, 0), |(s, t)| (Some(s), t));
-            if slot.is_none() {
-                continue;
-            }
-            return Some(Effect {
-                tick,
-                kind: if is_ult {
-                    EffectKind::Ultimate
-                } else {
-                    EffectKind::Ability
-                },
-                team,
-                slot,
-                target_slot: None,
-                amount: 0,
-                position,
-                angles: pawn_angles(pawn, EYE_ANGLES, CAMERA_ANGLES),
-                ability_name: ability.ability_name.map(Arc::from),
-                shot: ShotDetails::default(),
-            });
-        }
+    let handle = ability.caster.filter(|&h| entity_index(h).is_some()).or(ability.player)?;
+    let idx = entity_index(handle)?;
+    let pawn = entities.get(&idx)?;
+    // The slot map is from the last tick. Index reuse cannot transfer a cast
+    // to the old slot before the next controller snapshot is processed.
+    let &(slot, team) = pawn_slots.get(&idx)?;
+    if pawn_handles.get(&handle) != Some(&slot) {
+        return None;
     }
-    None
+    let kind = classify(entities, pawn, handle, ability.ability_name.as_deref())?;
+    Some(Effect {
+        tick,
+        kind,
+        team,
+        slot: Some(slot),
+        target_slot: None,
+        amount: 0,
+        position: world.position(pawn)?,
+        angles: pawn_angles(pawn, EYE_ANGLES, CAMERA_ANGLES),
+        ability_name: ability.ability_name.map(Arc::from),
+        shot: ShotDetails::default(),
+    })
 }
 
 pub(in crate::ingest) fn damage_effect(
@@ -367,7 +417,7 @@ pub(in crate::ingest) fn melee_effect(
     world: WorldOrigin,
 ) -> Option<Effect> {
     let hit = MeleeHitMsg::decode(data).ok()?;
-    let victim_idx = hit.hit_entindex.and_then(|v| entity_index(v as u32))?;
+    let victim_idx = hit.victim_index()?;
     let entities = ctx.entities()?;
     let pawn = entities.get(&victim_idx)?;
     let position = world.position(pawn)?;
@@ -455,6 +505,60 @@ mod tests {
             assert_eq!(effect.kind, EffectKind::Ability);
             assert!(candidate.is_none());
         }
+    }
+
+    #[test]
+    fn recorded_additional_tracer_is_not_a_pellet_mask_or_replacement() {
+        use super::{CMsgQAngle, CMsgVector, decode_fire};
+        use prost::bytes::Bytes;
+
+        #[derive(prost::Message)]
+        struct Assignment {
+            #[prost(uint64, optional, tag = "1")]
+            resource: Option<u64>,
+            #[prost(uint32, optional, tag = "2")]
+            mask: Option<u32>,
+        }
+        // Bundled t111975, wire packet 43/order 23. The nested tag 13
+        // has exactly one ID and no mask. The ordinary shot is reconstructed
+        // below from the trace's shared fields, not claimed as a full packet.
+        let nested = &b"\x08\xb9\x82\xe3\xa7\xaa\x82\xf0\xe3\xca\x01"[..];
+        let assignment = Assignment::decode(nested).unwrap();
+        assert_eq!(
+            assignment.resource,
+            Some(crate::source2_resource::resource_id(
+                "particles/weapon_fx/emp_bullets_tracer.vpcf"
+            )),
+        );
+        assert_eq!(assignment.mask, None);
+        let shot = FireBullets {
+            origin: Some(CMsgVector {
+                x: Some(7839.6396484375), y: Some(3523.28515625), z: Some(492.47711181640625),
+                ..Default::default()
+            }),
+            angles: Some(CMsgQAngle {
+                x: Some(7.34375), y: Some(129.625), z: Some(0.),
+                ..Default::default()
+            }),
+            shooter: Some(77), ability_entity: Some(2846), fired_from_gun: Some(true),
+            weapon_subclass_id: Some(816395058), shot_id: Some(1791616),
+            tracer_additional: vec![Bytes::copy_from_slice(nested)],
+            ..Default::default()
+        };
+        let (effect, ability, selected) = decode_fire(111975,&shot.encode_to_vec(), &HashMap::from([(77,(1,2))])).unwrap();
+        assert_eq!(effect.kind, EffectKind::Shot);
+        assert!(super::show_shot(&effect,ability,&HashMap::from([(77,(1,2))])));
+        assert_eq!(effect.shot.shooter,Some(77));
+        assert!(!ability && selected.is_none());
+
+        // Re-use the exact nested bytes with the independent ability fixture:
+        // even an unmasked additional graph never acts as a replacement.
+        let mut ability_packet = FireBullets::decode(ABILITY_SHOT).unwrap();
+        ability_packet.tracer_additional = shot.tracer_additional;
+        let (effect, ability, selected) = decode(&ability_packet.encode_to_vec());
+        assert_eq!(effect.kind, EffectKind::Ability);
+        assert_eq!(effect.shot.shooter, Some(76));
+        assert!(ability && selected.is_none());
     }
 
     #[test]

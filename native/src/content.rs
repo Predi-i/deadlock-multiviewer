@@ -1,6 +1,5 @@
 use std::{collections::HashMap, path::Path};
 
-pub(crate) mod essence_bomb;
 pub(crate) mod hero_models;
 pub(crate) mod pickups;
 

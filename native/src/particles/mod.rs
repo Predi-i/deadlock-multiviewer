@@ -30,6 +30,7 @@ mod tests {
         };
         let mut sim = ParticleSimWorld::default();
         let cp0 = [ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [100.0, 200.0, 50.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -108,7 +109,7 @@ mod tests {
 
     #[test]
     fn broadcast_native_particles_capture_and_resolve_in_vpk() {
-        let Some(archive) = VpkParticleArchive::open_default() else {
+        let Some(mut archive) = VpkParticleArchive::open_default() else {
             return;
         };
         let recording =
@@ -117,6 +118,7 @@ mod tests {
             return;
         }
         let frames = crate::ingest::replay_frames(&recording).expect("parse broadcast.bin");
+        super::ability_tests::check_broadcast_moving_path(&frames, &mut archive);
         let mut unique = std::collections::HashSet::new();
         for f in &frames {
             for p in &f.native_particles {
@@ -386,7 +388,7 @@ mod tests {
                 RendererDef::Sprites { textures, .. }
                 | RendererDef::Ropes { textures, .. }
                 | RendererDef::Trails { textures, .. } => textures,
-                RendererDef::Models { .. } => continue,
+                RendererDef::Models { .. } | RendererDef::Light { .. } => continue,
             };
             let (t0, t1) = select_active_textures(textures);
             for t in [t0, t1].into_iter().flatten() {
@@ -431,6 +433,7 @@ mod tests {
         let dropped_enemy_id =
             resource_id("particles/environment/spirit_orb_dropped_ambient_enemy.vpcf");
         let cp0 = [ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [0.0, 0.0, 64.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -478,11 +481,13 @@ mod tests {
         let orb_id = resource_id("particles/generic/spirit_orb_ambient.vpcf");
         let orb_cps = [
             ControlPointSample {
+                binding_current: true,
                 index: 0,
                 position: [0.0, 0.0, 100.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
             },
             ControlPointSample {
+                binding_current: true,
                 index: 1,
                 position: [4.0, 2.2, 1.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
@@ -536,6 +541,7 @@ mod tests {
         for step in 61..=75 {
             let dt = sim.begin_frame(step as f64 / 60.0);
             let moved_cp0 = [ControlPointSample {
+                binding_current: true,
                 index: 0,
                 position: [(step - 60) as f32 * 4.0, 0.0, 64.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
@@ -569,6 +575,7 @@ mod tests {
         for step in 76..=95 {
             let dt = sim.begin_frame(step as f64 / 60.0);
             let moved_cp0 = [ControlPointSample {
+                binding_current: true,
                 index: 0,
                 position: [0.0, (step - 75) as f32 * 3.0, 64.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
@@ -641,7 +648,7 @@ mod tests {
                         RendererDef::Sprites { textures, .. }
                         | RendererDef::Ropes { textures, .. }
                         | RendererDef::Trails { textures, .. } => textures,
-                        RendererDef::Models { .. } => continue,
+                        RendererDef::Models { .. } | RendererDef::Light { .. } => continue,
                     };
                     let (t0, t1) = select_active_textures(textures);
                     for t in [t0, t1].into_iter().flatten() {
@@ -738,6 +745,7 @@ mod tests {
 
         let id = crate::source2_resource::resource_id(path);
         let cp = [ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [0.0, 0.0, 100.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -846,11 +854,13 @@ mod tests {
         let mut sim = super::sim::ParticleSimWorld::default();
         let cps = [
             ControlPointSample {
+                binding_current: true,
                 index: 0,
                 position: [0.0, 0.0, 100.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
             },
             ControlPointSample {
+                binding_current: true,
                 index: 1,
                 position: [3.0, 1.0, 1.0],
                 orientation: [0.0, 0.0, 0.0, 1.0],
@@ -1000,11 +1010,13 @@ mod tests {
             let (cp1_z, pop, tint) = super::render::soul_orb_attackable_state(now, 10.65);
             let cps = [
                 ControlPointSample {
+                    binding_current: true,
                     index: 0,
                     position: [0.0, 0.0, 100.0],
                     orientation: [0.0, 0.0, 0.0, 1.0],
                 },
                 ControlPointSample {
+                    binding_current: true,
                     index: 1,
                     position: [1.35, 1.2, cp1_z],
                     orientation: [0.0, 0.0, 0.0, 1.0],
@@ -1040,11 +1052,13 @@ mod tests {
             let (cp1_z, pop, tint) = super::render::soul_orb_attackable_state(now, 10.65);
             let cps = [
                 ControlPointSample {
+                    binding_current: true,
                     index: 0,
                     position: [0.0, 0.0, 100.0],
                     orientation: [0.0, 0.0, 0.0, 1.0],
                 },
                 ControlPointSample {
+                    binding_current: true,
                     index: 1,
                     position: [1.35, 1.2, cp1_z],
                     orientation: [0.0, 0.0, 0.0, 1.0],

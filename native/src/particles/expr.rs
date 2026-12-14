@@ -115,6 +115,22 @@ impl Default for FloatExpr {
 }
 
 impl FloatExpr {
+    /// Inputs consulted by the runtime expression, independent of which
+    /// value a replay happened to supply. FloatMap only transforms that value.
+    #[cfg(test)]
+    pub(crate) fn render_cp_reads(&self) -> (u64, u64) {
+        use FloatSource::*;
+        let bit = |cp: u8| 1u64 << cp.min(63);
+        match self.source {
+            ControlPointComponent { cp, .. } | DistanceToCp { cp } => (bit(cp), 0),
+            ControlPointSpeed { cp } => (0, bit(cp)),
+            Literal(_) | RandomUniform(..) | RandomBiased { .. } | ParticleAge
+            | ParticleAgeNormalized | ParticleLifetime | ParticleNumber
+            | ParticleNumberNormalized | ParticleSpeed | ParticleNoise { .. }
+            | ParticleFloat(_) | ParticleVectorComponent { .. } | CollectionAge | EmitterAge => (0, 0),
+        }
+    }
+
     pub(crate) fn literal(v: f32) -> Self {
         Self {
             source: FloatSource::Literal(v),
@@ -436,6 +452,20 @@ pub(crate) enum VecExpr {
 }
 
 impl VecExpr {
+    #[cfg(test)]
+    pub(crate) fn render_cp_reads(&self) -> (u64, u64) {
+        match self {
+            Self::ControlPointPos(cp) => (1u64 << (*cp).min(63), 0),
+            Self::FloatComponents(x, y, z) => [x, y, z].into_iter().fold((0, 0), |(p, s), expr| {
+                let (position, speed) = expr.render_cp_reads();
+                (p | position, s | speed)
+            }),
+            Self::ColorCurve(_, Some(input)) => input.render_cp_reads(),
+            Self::Literal(_) | Self::Color(_) | Self::RandomUniform(..) | Self::ParticleColor
+            | Self::ColorCurve(_, None) => (0, 0),
+        }
+    }
+
     pub(crate) fn parse(kv: Option<&KvValue>, default: Vec3) -> Self {
         let Some(v) = kv else {
             return Self::Literal(default);
@@ -563,20 +593,19 @@ impl VecExpr {
 }
 
 /// Compact storage for extended Source 2 per-particle scalar attributes beyond the core fields.
-pub(crate) const EXTRA_FIELD_COUNT: usize = 9;
+pub(crate) const EXTRA_FIELD_COUNT: usize = 8;
 
 #[inline]
 pub(crate) fn extra_field_slot(field: u32) -> Option<usize> {
     match field {
         12 => Some(0), // yaw
-        13 => Some(1), // sequence2
-        18 => Some(2), // shader/radius/alpha2 scalar
-        20 => Some(3), // pitch
-        26 => Some(4), // alpha2 / trail texcoord
-        27 => Some(5), // alpha2
-        38 => Some(6), // shader_extra_data1 / manual frame / erosion
-        39 => Some(7), // shader_extra_data2
-        40 => Some(8), // shader_extra_data3
+        18 => Some(1), // shader/radius/alpha2 scalar
+        20 => Some(2), // pitch
+        26 => Some(3), // alpha2 / trail texcoord
+        27 => Some(4), // alpha2
+        38 => Some(5), // shader_extra_data1 / manual frame / erosion
+        39 => Some(6), // shader_extra_data2
+        40 => Some(7), // shader_extra_data3
         _ => None,
     }
 }
@@ -600,6 +629,7 @@ pub(crate) struct EvalCtx<'a> {
     pub(crate) particle_rot_speed_deg: f32,
     pub(crate) particle_trail_length: f32,
     pub(crate) particle_sequence: u32,
+    pub(crate) particle_second_sequence: u32,
     pub(crate) particle_extra: &'a [f32; EXTRA_FIELD_COUNT],
     pub(crate) cp_positions: &'a [Vec3; 64],
     pub(crate) cp_speeds: &'a [f32; 64],
@@ -627,6 +657,7 @@ impl<'a> EvalCtx<'a> {
             8 => self.particle_age,
             9 => self.particle_sequence as f32,
             10 => self.particle_trail_length,
+            13 => self.particle_second_sequence as f32,
             16 => self.particle_alpha2,
             _ => extra_field_slot(attr).map_or(0.0, |slot| self.particle_extra[slot]),
         }

@@ -1,4 +1,6 @@
 //! Bounded raw selector proof. Keep packet positions, not an inferred render order.
+mod b001_lash;
+mod b001_silver;
 mod generic;
 
 use super::super::{

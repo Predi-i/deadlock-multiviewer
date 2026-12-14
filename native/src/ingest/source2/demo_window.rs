@@ -1,10 +1,11 @@
 //! Opt-in benchmark input. Decode from the beginning so transient packet state
 //! survives into the retained frames; Haste's run_to_tick skips intervening packets.
-use super::{FrameSink, MatchVisitor};
+use super::{FrameSink, MatchVisitor, match_parser};
 use crate::{SLOT_COUNT, match_state::Frame};
 use anyhow::{Context as _, Result, bail, ensure};
-use haste::{demofile::DemoFile, demostream::DemoStream, parser::Parser};
+use haste::{demofile::DemoFile, demostream::DemoStream};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::File,
     io::BufReader,
@@ -31,13 +32,15 @@ pub(super) fn scan_stream(
     through: i32,
     inspect: impl FnMut(&Frame) -> bool + Send + 'static,
 ) -> Result<()> {
-    let visitor = MatchVisitor::new(FrameSink::Inspect {
+    let visitor = RefCell::new(MatchVisitor::new(FrameSink::Inspect {
         through,
         inspect: Box::new(inspect),
-    });
-    let mut parser = Parser::from_stream_with_visitor(stream, visitor)
+    }));
+    let mut parser = match_parser(stream, &visitor)
         .with_context(|| format!("Creating parser for {}", path.display()))?;
-    match parser.run_to_end() {
+    let result = parser.run_to_end()
+        .and_then(|()| visitor.borrow_mut().seal_pending(parser.context()));
+    match result {
         Err(err) if err.is::<InspectionComplete>() => Ok(()),
         result => result.with_context(|| format!("Scanning {}", path.display())),
     }
@@ -151,6 +154,37 @@ pub(crate) fn replay_cue_audit_window(
     Ok((frames, slots))
 }
 
+// Only the tests that ask for this exact 493-frame mounted fixture share its
+// immutable decode. Production windows and per-view roster checks are unchanged.
+#[cfg(test)]
+pub(crate) fn recorded_kelvin_cue_window(
+    path: &Path,
+    focus_slot: Option<usize>,
+) -> Result<(&'static [Frame], u16)> {
+    use std::{path::PathBuf, sync::OnceLock, time::{Instant, SystemTime}};
+
+    type Identity = (PathBuf, u64, SystemTime);
+    type Window = (Identity, std::result::Result<Vec<Frame>, String>);
+    static FIXTURE: OnceLock<Window> = OnceLock::new();
+    let canonical = path.canonicalize().context("Resolve recorded Kelvin fixture")?;
+    let metadata = std::fs::metadata(&canonical)?;
+    let wanted = (canonical, metadata.len(), metadata.modified()?);
+    let (observed, result) = FIXTURE.get_or_init(|| {
+        let start = Instant::now();
+        let data = read_window(&wanted.0, "3740:4232");
+        if let Ok(frames) = &data {
+            eprintln!(
+                "recorded Kelvin fixture decoded once: frames={} elapsed_ms={}",
+                frames.len(), start.elapsed().as_millis()
+            );
+        }
+        (wanted.clone(), data.map_err(|error| format!("{error:#}")))
+    });
+    ensure!(observed == &wanted, "Recorded Kelvin fixture identity changed");
+    let frames = result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok((frames, audit_slots(frames, focus_slot)?))
+}
+
 fn audit_slots(frames: &[Frame], focus_slot: Option<usize>) -> Result<u16> {
     let mut expected = None;
     for frame in frames {
@@ -230,6 +264,9 @@ mod tests {
                 max_hp: 100,
                 hidden: false,
                 scale: 1.,
+                pawn_handle: None,
+                pawn_serial: None,
+                scene_model: None,
                 model_override: None,
                 flags: Default::default(),
                 animation: Default::default(),
@@ -325,5 +362,89 @@ mod tests {
             err.downcast_ref::<ReadCmdError>(),
             Some(ReadCmdError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof
         ));
+    }
+}
+
+// Prepend a synthetically empty SyncTick to one real outer tick. It makes
+// Haste's first-command callback fire before the real cue without changing
+// any game packet, identity or payload. Compare the sealed recorded frame.
+#[cfg(test)]
+mod seal_witness {
+    use super::*;
+    use crate::match_state::EffectKind;
+    use haste::broadcast::BroadcastFile;
+    use std::{io::Cursor, path::PathBuf};
+
+    fn alternate_prefix(input: &[u8], target: i32) -> (Vec<u8>, Vec<u8>) {
+        const HEADER: usize = 10;
+        const SYNC: u8 = 3;
+        let mut pos = 0usize;
+        let mut insert = None;
+        while pos + HEADER <= input.len() {
+            let tick = i32::from_le_bytes(input[pos + 1..pos + 5].try_into().unwrap());
+            let bytes = u32::from_le_bytes(input[pos + 6..pos + 10].try_into().unwrap()) as usize;
+            if tick > target {
+                break;
+            }
+            if tick == target && insert.is_none() {
+                insert = Some(pos);
+            }
+            pos = pos.checked_add(HEADER + bytes).unwrap();
+            assert!(pos <= input.len(), "recorded packet must be complete");
+        }
+        let at = insert.expect("target must begin in the packaged recording");
+        let mut split = Vec::with_capacity(pos + HEADER);
+        split.extend_from_slice(&input[..at]);
+        split.push(SYNC);
+        split.extend_from_slice(&target.to_le_bytes());
+        split.extend_from_slice(&[0; 5]); // reserved byte and empty body length
+        split.extend_from_slice(&input[at..pos]);
+        (input[..pos].to_vec(), split)
+    }
+
+    type Projection = (i32, Vec<(u8, Option<u32>)>, Vec<(i32, Option<u8>, Option<String>)>);
+
+    fn capture(path: &Path, bytes: Vec<u8>, target: i32) -> Vec<Projection> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let rows = Arc::clone(&captured);
+        scan_stream(
+            path,
+            BroadcastFile::start_reading(Cursor::new(bytes)),
+            target,
+            move |frame| {
+                if frame.tick + 1 >= target {
+                    let roster = frame.players.iter().map(|p| (p.slot, p.pawn_serial)).collect();
+                    let ultimates = frame.effects.iter()
+                        .filter(|e| e.kind == EffectKind::Ultimate)
+                        .map(|e| (e.tick, e.slot, e.ability_name.as_deref().map(str::to_owned))).collect();
+                    rows.lock().unwrap().push((frame.tick, roster, ultimates));
+                }
+                true
+            },
+        ).unwrap();
+        Arc::try_unwrap(captured).unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn recorded_ultimate_in_second_outer_command_stays_with_its_tick_and_eof() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
+        assert_eq!(
+            std::fs::metadata(&path).expect("packaged broadcast required").len(),
+            6_389_803,
+            "fixture must match the pinned byte bound",
+        );
+        let bytes = std::fs::read(&path).expect("packaged broadcast required");
+        let tick = 112_377;
+        let (normal, split) = alternate_prefix(&bytes, tick);
+        let a = capture(&path, normal, tick);
+        let b = capture(&path, split, tick);
+        assert_eq!(a, b);
+        assert_eq!(b.iter().filter(|(t, _, _)| *t == tick).count(), 1);
+        assert_eq!(
+            b.iter().flat_map(|(_, _, effects)| effects.iter())
+                .filter(|(t, slot, name)| *t == tick && slot.is_some() && name.is_some()).count(),
+            1,
+            "a known recorded use must stay on the original tick, not on the next one",
+        );
     }
 }

@@ -49,7 +49,7 @@ fn update_bags(
                     frame
                         .players
                         .iter()
-                        .find(|candidate| candidate.same_player(player))
+                        .find(|candidate| candidate.same_actor(player) && candidate.hidden == player.hidden)
                 })
                 .filter(|player| player.alive())
                 .and_then(|player| player.soul_bag)

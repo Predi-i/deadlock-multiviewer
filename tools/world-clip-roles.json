@@ -1,0 +1,114 @@
+{
+  "reject": [
+    "bind",
+    "bindpose",
+    "ref",
+    "reference",
+    "refpose",
+    "additive"
+  ],
+  "nonLoop": [
+    "aim",
+    "crouch",
+    "attack",
+    "shoot",
+    "deploy",
+    "death",
+    "flinch",
+    "hit",
+    "stagger",
+    "reload",
+    "transition",
+    "start",
+    "stop",
+    "end",
+    "intro",
+    "outro",
+    "turn",
+    "land",
+    "jump",
+    "zipline",
+    "charge",
+    "enter",
+    "exit",
+    "shielded",
+    "hurt",
+    "hurtloop",
+    "fall",
+    "to"
+  ],
+  "motion": [
+    "run",
+    "walk",
+    "fly"
+  ],
+  "nonForward": [
+    "ne",
+    "e",
+    "se",
+    "s",
+    "sw",
+    "w",
+    "nw",
+    "left",
+    "right",
+    "back",
+    "backward",
+    "reverse"
+  ],
+  "neutral": [
+    "idle",
+    "loop",
+    "primary",
+    "stand",
+    "standing",
+    "unshielded",
+    "target",
+    "no",
+    "without",
+    "has",
+    "n",
+    "forward",
+    "phase",
+    "transformed",
+    "one",
+    "two"
+  ],
+  "actions": {
+    "deploy": [
+      "deploy"
+    ],
+    "attack": [
+      "attack",
+      "shoot",
+      "melee"
+    ],
+    "hit": [
+      "hit",
+      "flinch"
+    ],
+    "stagger": [
+      "stagger"
+    ],
+    "shield": [
+      "shield",
+      "shielded"
+    ],
+    "transition": [
+      "transition",
+      "to"
+    ],
+    "death": [
+      "death",
+      "die"
+    ],
+    "zipline": [
+      "zipline"
+    ],
+    "landing": [
+      "land",
+      "landing",
+      "fall"
+    ]
+  }
+}

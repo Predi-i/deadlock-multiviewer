@@ -106,7 +106,6 @@ pub(super) fn spawn(
 
 fn update_rifts(
     mut commands: Commands,
-    time: Res<Time>,
     director: Res<Director>,
     catalog: Option<Res<PickupCatalog>>,
     common: Option<Res<PickupCommonArt>>,
@@ -120,7 +119,7 @@ fn update_rifts(
     let (Some(catalog), Some(common), Some(art)) = (catalog, common, art) else {
         return;
     };
-    let elapsed = time.elapsed_secs();
+    let elapsed = director.timeline.pickup_seconds();
 
     for entry in pool.items.values_mut() {
         entry.seen = false;

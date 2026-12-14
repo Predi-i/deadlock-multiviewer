@@ -15,6 +15,7 @@ struct ParticleUniforms {
     params: vec4<f32>,
     // xyz: max_size, start_fade_size, end_fade_size. Zero cap or empty fade range disables it.
     // SpriteCard thresholds are radius per unit of camera distance.
+    // w: weight of the decoded secondary texture layer, 0 = base, 1 = full.
     size_params: vec4<f32>,
 }
 
@@ -182,6 +183,8 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let m1 = m1_raw - blend_op * 16.0;
     if m1 > 0.5 {
         let t1 = textureSample(tex1, samp1, in.uv_1);
+        let lower_rgb = rgb;
+        let lower_alpha = a;
         var m_rgb = vec3<f32>(1.0);
         var m_a = t1.a;
         var has_rgb = false;
@@ -245,6 +248,9 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
             }
             a = a * m_a;
         }
+        let layer_weight = clamp(uniforms.size_params.w, 0.0, 1.0);
+        rgb = mix(lower_rgb, rgb, layer_weight);
+        a = mix(lower_alpha, a, layer_weight);
     }
 
     let final_rgb = rgb * in.color.rgb;

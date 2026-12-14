@@ -61,6 +61,10 @@ pub struct Player {
     pub slot: u8,
     pub controller_index: i32,
     pub pawn_index: i32,
+    /// The replay handle carries only the low bits of the entity serial.
+    pub(crate) pawn_handle: Option<u32>,
+    pub(crate) pawn_serial: Option<u32>,
+    pub(crate) scene_model: Option<u64>,
     pub hero: u32,
     pub team: u8,
     pub name: String,
@@ -84,6 +88,18 @@ pub struct Player {
 impl Player {
     pub fn alive(&self) -> bool {
         self.hp > 0 && self.flags.alive
+    }
+
+    /// Same person can respawn on a different pawn. Normalized recordings
+    /// that never carried handles keep their original identity policy.
+    pub(crate) fn same_pawn(&self, other: &Self) -> bool {
+        self.pawn_handle == other.pawn_handle
+            && self.pawn_serial == other.pawn_serial
+            && self.same_player(other)
+    }
+
+    pub(crate) fn same_actor(&self, other: &Self) -> bool {
+        self.scene_model == other.scene_model && self.same_pawn(other)
     }
 
     pub fn same_player(&self, other: &Self) -> bool {
@@ -136,6 +152,51 @@ pub enum ObjectiveKind {
     Breakable,
 }
 
+/// Typed ETier3Phase_t for presentation only. Unknown tags never select Phase2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BossPhase {
+    #[default]
+    First = 0,
+    Second = 1,
+    Transforming = 2,
+    Unknown = u8::MAX,
+}
+
+impl BossPhase {
+    pub(crate) fn from_wire(raw: Option<u64>) -> Self {
+        match raw {
+            Some(0) => Self::First,
+            Some(1) => Self::Second,
+            Some(2) => Self::Transforming,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn uses_second_loop(self) -> bool {
+        self == Self::Second
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tier3_phase_selection_requires_exact_wire_value() {
+    assert_eq!(std::mem::size_of::<BossPhase>(), std::mem::size_of::<u8>());
+    for (wire, expected) in [
+        (Some(0), BossPhase::First),
+        (Some(1), BossPhase::Second),
+        (Some(2), BossPhase::Transforming),
+        (None, BossPhase::Unknown),
+        (Some(3), BossPhase::Unknown),
+        (Some(257), BossPhase::Unknown),
+        (Some(u64::MAX), BossPhase::Unknown),
+    ] {
+        let phase = BossPhase::from_wire(wire);
+        assert_eq!(phase, expected);
+        assert_eq!(phase.uses_second_loop(), wire == Some(1));
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Objective {
     pub entity_index: i32,
@@ -148,7 +209,7 @@ pub struct Objective {
     pub(crate) model: Option<u64>,
     pub(crate) rotation: Option<[f32; 3]>,
     pub(crate) scale: Option<f32>,
-    pub(crate) phase: u8,
+    pub(crate) phase: BossPhase,
     pub(crate) mesh_group_mask: u64,
 }
 
@@ -171,4 +232,4 @@ pub struct Frame {
 }
 
 mod timeline;
-pub(crate) use timeline::{LIVE_HISTORY_SECS, Source, Timeline};
+pub(crate) use timeline::{LIVE_HISTORY_SECS, ParticleStamp, Source, Timeline};

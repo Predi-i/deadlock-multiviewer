@@ -10,7 +10,7 @@ use self::{
 };
 use crate::{
     SLOT_COUNT,
-    match_state::{Player, Timeline, pose_recipe::PoseRecipe},
+    match_state::{ParticleStamp, Player, Timeline, pose_recipe::PoseRecipe},
 };
 use bevy::prelude::*;
 use std::sync::Arc;
@@ -23,8 +23,13 @@ struct EvaluatedSample {
     pose: Ag2Pose,
 }
 
-// Keep only the identity used by Player::same_player, not a whole frame's recipe.
+// Pose ownership is stricter than scoreboard identity. A recycled pawn or
+// a new model must not inherit the previous rig's cached pose bank.
+// Normalized legacy feeds keep both optional keys absent.
 struct PoseOwner {
+    pawn_handle: Option<u32>,
+    pawn_serial: Option<u32>,
+    scene_model: Option<u64>,
     slot: u8,
     hero: u32,
     team: u8,
@@ -36,6 +41,7 @@ struct SlotState {
     graph_id: u64,
     graph_iteration: i32,
     serialization_iteration: i32,
+    presentation: Option<ParticleStamp>,
     last_shown_tick: Option<i32>,
     cached_poses: [Option<Ag2Pose>; 64],
     prev_sample: Option<EvaluatedSample>,
@@ -53,6 +59,7 @@ impl Default for SlotState {
             graph_id: 0,
             graph_iteration: 0,
             serialization_iteration: 0,
+            presentation: None,
             last_shown_tick: None,
             cached_poses: std::array::from_fn(|_| None),
             prev_sample: None,
@@ -70,6 +77,7 @@ impl Default for SlotState {
 
 impl SlotState {
     fn reset(&mut self) {
+        self.presentation = None;
         self.last_shown_tick = None;
         for entry in &mut self.cached_poses {
             *entry = None;
@@ -81,9 +89,43 @@ impl SlotState {
         self.last_blend_clock = f64::NEG_INFINITY;
     }
 
+    fn sync_shown<'a>(
+        &mut self,
+        slot: usize,
+        timeline: &'a Timeline,
+    ) -> Option<(i32, &'a PoseRecipe, bool)> {
+        let shown = timeline.shown[slot].as_ref().filter(|p| p.alive() && !p.hidden);
+        let recipe = shown.and_then(|p| p.pose_recipe.as_ref())
+            .filter(|r| r.algorithm == 2 && r.version == 3);
+        let (Some(player), Some(tick), Some(recipe)) = (shown, timeline.last_tick, recipe) else {
+            // A corpse, a missing actor or an unsupported sample ends continuity.
+            // Do not repeatedly walk the pose bank for an already empty slot.
+            if self.last_shown_tick.is_some() {
+                self.reset();
+            }
+            return None;
+        };
+
+        // A replay reset or a correction can keep the same actor, graph and tick.
+        // Holding the same snapshot on pause still reuses the evaluated pose.
+        let stamp = timeline.particle_stamp();
+        if self.presentation.is_some_and(|prior| {
+            prior.epoch != stamp.epoch || prior.source != stamp.source
+                || (prior.latch != stamp.latch && self.last_shown_tick == Some(tick))
+        }) {
+            self.reset();
+        }
+        let same_tick = self.sync_identity(player, recipe, tick);
+        self.presentation = Some(stamp);
+        Some((tick, recipe, same_tick))
+    }
+
     fn belongs_to(&self, player: &Player) -> bool {
         self.owner.as_ref().is_some_and(|owner| {
-            owner.slot == player.slot
+            owner.pawn_handle == player.pawn_handle
+                && owner.pawn_serial == player.pawn_serial
+                && owner.scene_model == player.scene_model
+                && owner.slot == player.slot
                 && owner.hero == player.hero
                 && owner.team == player.team
                 && owner.name == player.name
@@ -107,6 +149,9 @@ impl SlotState {
             self.reset();
             if !same_player {
                 self.owner = Some(PoseOwner {
+                    pawn_handle: player.pawn_handle,
+                    pawn_serial: player.pawn_serial,
+                    scene_model: player.scene_model,
                     slot: player.slot,
                     hero: player.hero,
                     team: player.team,
@@ -153,31 +198,10 @@ impl Ag2Runtime {
         if slot >= SLOT_COUNT {
             return false;
         }
-        let Some(shown_player) = timeline.shown[slot].as_ref() else {
-            self.slots[slot].has_blended = false;
-            return false;
-        };
-        // Deadlock transitions dead heroes to client-side ragdolls and stops updating AG2 recipes;
-        // let dead corpses fall through to the authored death animation instead of freezing upright.
-        if !shown_player.alive() {
-            self.slots[slot].has_blended = false;
-            return false;
-        }
-        let Some(shown_tick) = timeline.last_tick else {
-            self.slots[slot].has_blended = false;
-            return false;
-        };
-        let Some(shown_recipe) = shown_player.pose_recipe.as_ref() else {
-            self.slots[slot].has_blended = false;
-            return false;
-        };
-        if shown_recipe.algorithm != 2 || shown_recipe.version != 3 {
-            self.slots[slot].has_blended = false;
-            return false;
-        }
-
         let state = &mut self.slots[slot];
-        let same_tick = state.sync_identity(shown_player, shown_recipe, shown_tick);
+        let Some((shown_tick, shown_recipe, same_tick)) = state.sync_shown(slot, timeline) else {
+            return false;
+        };
 
         if same_tick && state.has_blended && (timeline.clock - state.last_blend_clock).abs() < 0.25 {
             return true;
@@ -216,7 +240,7 @@ impl Ag2Runtime {
             let next_p = frame
                 .players
                 .iter()
-                .find(|p| p.same_player(shown_player))?;
+                .find(|p| p.alive() && !p.hidden && state.belongs_to(p))?;
             let recipe = next_p.pose_recipe.as_ref()?;
             (recipe.algorithm == 2
                 && recipe.version == 3
@@ -393,6 +417,9 @@ mod tests {
                 max_hp: 100,
                 hidden: false,
                 scale: 1.,
+                pawn_handle: None,
+                pawn_serial: None,
+                scene_model: None,
                 model_override: None,
                 flags: Default::default(),
                 animation: Default::default(),
@@ -442,11 +469,101 @@ mod tests {
     }
 
     #[test]
+    fn pose_bank_cannot_follow_a_recycled_handle_or_replaced_rig() {
+        let recipe = cached_read(0);
+        let mut player = cached_frame(0).players.pop().unwrap();
+        for (index, serial, model) in [(76, 11, 42), (127, 62, 200)] {
+            player.pawn_index = index;
+            let handle = index as u32 | serial << 14;
+            player.pawn_handle = Some(handle);
+            player.scene_model = Some(model);
+            for (next_handle, next_model) in [
+                (Some(handle ^ (1 << 14)), Some(model)),
+                (Some(handle), Some(model + 1)),
+                (None, Some(model)),
+                (Some(handle), None),
+            ] {
+                let mut slot = SlotState::default();
+                slot.sync_identity(&player, &recipe, 10);
+                slot.cached_poses[63] = Some(Ag2Pose::zero_additive(1));
+                assert!(slot.sync_identity(&player, &recipe, 10));
+                assert!(slot.cached_poses[63].is_some());
+                let mut changed = player.clone();
+                changed.pawn_handle = next_handle;
+                changed.scene_model = next_model;
+                assert!(changed.same_player(&player));
+                assert!(!slot.belongs_to(&changed));
+                assert!(!slot.sync_identity(&changed, &recipe, 10));
+                assert!(slot.cached_poses[63].is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn pose_bank_respects_actor_gaps_and_same_clock_corrections() {
+        let mut frame = cached_frame(0);
+        let player = &mut frame.players[0];
+        player.pawn_handle = Some((1016 << 14) | player.pawn_index as u32);
+        player.pawn_serial = Some(1016);
+        let mut timeline = Timeline::new(vec![]);
+        let mut state = SlotState::default();
+        let prime = |state: &mut SlotState, timeline: &mut Timeline| {
+            timeline.latch(&frame);
+            state.sync_shown(0, timeline).unwrap();
+            state.cached_poses[63] = Some(Ag2Pose::zero_additive(1));
+            assert!(state.sync_shown(0, timeline).unwrap().2);
+            assert!(state.cached_poses[63].is_some());
+        };
+        let gaps: [fn(&mut Frame); 4] = [
+            |f| f.players.clear(),
+            |f| f.players[0].hp = 0,
+            |f| f.players[0].hidden = true,
+            |f| f.players[0].pose_recipe = None,
+        ];
+        for gap in gaps {
+            prime(&mut state, &mut timeline);
+            let mut interrupted = frame.clone();
+            gap(&mut interrupted);
+            timeline.latch(&interrupted);
+            assert!(state.sync_shown(0, &timeline).is_none());
+            assert!(state.cached_poses[63].is_none());
+        }
+
+        prime(&mut state, &mut timeline);
+        let mut next = frame.clone();
+        next.tick += 1;
+        timeline.latch(&next);
+        assert!(!state.sync_shown(0, &timeline).unwrap().2);
+        assert!(state.cached_poses[63].is_some(), "normal forward sample");
+        next.tick += 1;
+        next.players[0].pawn_serial = Some(2040); // Same packed handle, different full serial.
+        timeline.latch(&next);
+        assert!(!state.sync_shown(0, &timeline).unwrap().2);
+        assert!(state.cached_poses[63].is_none());
+
+        for replace_timeline in [false, true] {
+            timeline = Timeline::new(vec![]);
+            prime(&mut state, &mut timeline);
+            if replace_timeline {
+                timeline = Timeline::new(vec![]);
+            }
+            timeline.latch(&frame);
+            assert!(!state.sync_shown(0, &timeline).unwrap().2);
+            assert!(state.cached_poses[63].is_none());
+        }
+    }
+
+    #[test]
     fn pose_owner_change_drops_cached_reads_and_lookahead_at_the_same_tick() {
         let Some((mut runtime, graph)) = cached_read_runtime() else {
             return;
         };
-        let edits: [fn(&mut Player); 2] = [|p| p.name.make_ascii_uppercase(), |p| p.team += 1];
+        let edits: [fn(&mut Player); 4] = [
+            |p| p.name.make_ascii_uppercase(),
+            |p| p.team += 1,
+            |p| p.pawn_handle = Some((11 << 14) | p.pawn_index as u32),
+            |p| p.scene_model = Some(42),
+        ];
         for edit in edits {
             let mut timeline = Timeline::new((0..2).map(cached_frame).collect());
             timeline.advance(0., true);

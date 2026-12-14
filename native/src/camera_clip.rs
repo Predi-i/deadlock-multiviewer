@@ -1,5 +1,6 @@
 use bevy::{math::Vec3A, prelude::*};
 
+#[cfg(test)]
 const CLEARANCE: f32 = 0.10;
 const LEAF_MAX: usize = 8;
 
@@ -58,6 +59,7 @@ impl CameraClip {
         Self { triangles, nodes }
     }
 
+    #[cfg(test)]
     pub(super) fn camera_position(&self, origin: Vec3, desired: Vec3) -> Vec3 {
         self.stop(origin, desired, CLEARANCE)
     }
@@ -108,6 +110,15 @@ impl CameraClip {
         // A non-convex obstruction can need more constraints. Never return
         // an untested endpoint, even if the slide budget was exhausted.
         self.stop(eye, desired, radius)
+    }
+
+    /// A slide can exhaust its passes and return a clipped endpoint. Check
+    /// that the full sphere fits at that point before using it as a new shot.
+    pub(super) fn has_camera_clearance(&self, centre: Vec3, radius: f32) -> bool {
+        centre.is_finite()
+            && radius.is_finite()
+            && radius > 0.
+            && self.trace(centre, Vec3::Y, 0., radius).is_none()
     }
 
     pub(super) fn cast_ray(&self, origin: Vec3, direction: Vec3, limit: f32) -> f32 {
@@ -542,6 +553,96 @@ mod tests {
         ] {
             assert!(clip.static_contact(start, end).is_none());
         }
+    }
+
+    #[test]
+    fn static_contact_saved_dlc2_faces_keep_the_camera_clearance() {
+        // Exact f32 words (row 1324 floor, 1764 wall, 835 incline), not VPK
+        // physics metadata. Local saved Midtown DLC2, 2_204_191 records,
+        // SHA-256 first 147_464 bytes:
+        // b21e8fc824a687371af13a257c4561647bca27380810a69a2ded479877ac23e2.
+        // Repack three unmodified geometric records for the production decoder.
+        let rows: [[u32; 9]; 3] = [
+            [0xc305d9fa, 0x3ceec7ae, 0xc1e1df02, 0xc2b102fe, 0x3ceed8f5, 0xc1e1df02,
+                0xc305d9fa, 0x3ceec7ae, 0xc0eafcf5],
+            [0xc2c7ae14, 0x4023d709, 0x42c60f14, 0xc2c7ae14, 0x4023d709, 0x42a3d70a,
+                0xc2c7ae14, 0x00000000, 0x42c60f14],
+            [0xc30bd34b, 0xbfbc55a5, 0x408ad614, 0xc30bd3a6, 0xbf986791, 0x409e5611,
+                0xc30fa4f4, 0xbf9830d2, 0x40873baa],
+        ];
+        let mut bytes = b"DLC2".to_vec();
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        for word in rows.into_iter().flatten() {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let tris = crate::map_vpk::physics::read_collision_cache(&mut bytes.as_slice()).unwrap();
+        assert_eq!(tris.len(), 3);
+        let clip = CameraClip::from_triangles(tris);
+        // The centroids and unit normals were independently evaluated in f64
+        // from the saved words. Affine geometry does not identify a surface material.
+        let samples = [
+            (Vec3::new(-118.736_26, 0.029_150_695, -21.270_386), Vec3::new(1.816_819e-7, -1., 0.)),
+            (Vec3::new(-99.839_996, 1.706_666_5, 93.326_3), Vec3::NEG_X),
+            (Vec3::new(-141.098_82, -1.283_671_4, 4.504_224), Vec3::new(-0.079_243_4, -0.905_481_3, 0.416_922_15)),
+        ];
+        for (center, baseline_normal) in samples {
+            for normal in [baseline_normal, -baseline_normal] {
+                let origin = center + normal * 0.25;
+                let aim = center - normal * 0.25;
+                let c = clip.static_contact(origin, aim).expect("two-sided real face");
+                assert!(c.position.abs_diff_eq(center, 0.0001), "{c:?}");
+                assert!((c.distance - 0.25).abs() < 0.0001, "{c:?}");
+                assert!(c.normal.abs_diff_eq(normal, 0.0001), "{c:?}");
+                assert_eq!(c.surface, None);
+                assert!((clip.cast_ray(origin, -normal, 0.5) - 0.25).abs() < 0.0001);
+                let camera = clip.stop(origin, aim, 0.1);
+                assert!(camera.abs_diff_eq(center + normal * 0.1, 0.0001), "{camera:?}");
+                assert!(clip.static_contact(origin, center + normal * 0.125).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn static_contact_inside_a_thin_closed_shell_and_near_parallel_graze() {
+        let near = 1.;
+        let thickness = 1. / 64.;
+        let far = near + thickness;
+        let mut tris = Vec::new();
+        // Twelve triangles avoid an artificially single-leaf BVH.
+        for (axis, low, high) in [(0, near, far), (1, -1., 1.), (2, -1., 1.)] {
+            for plane in [low, high] {
+                let make = |a, b| {
+                    let mut p = Vec3::ZERO;
+                    p[axis] = plane;
+                    let range = |i, sign| if i == 0 {
+                        if sign < 0. { near } else { far }
+                    } else { sign };
+                    p[(axis + 1) % 3] = range((axis + 1) % 3, a);
+                    p[(axis + 2) % 3] = range((axis + 2) % 3, b);
+                    p
+                };
+                let [a, b, c, d] = [make(-1., -1.), make(1., -1.), make(1., 1.), make(-1., 1.)];
+                tris.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let clip = CameraClip::from_triangles(tris);
+        let inside = Vec3::new((near + far) * 0.5, 0.125, -0.25);
+        assert!(clip.static_contact(inside, inside).is_none());
+        assert!(clip.static_contact(inside, inside + Vec3::Y * 0.125).is_none());
+        for (dir, xc) in [(Vec3::X, far), (Vec3::NEG_X, near)] {
+            let c = clip.static_contact(inside, inside + dir).expect("first exit, not initial overlap");
+            assert_eq!(c.position, Vec3::new(xc, inside.y, inside.z));
+            assert_eq!(c.distance, thickness * 0.5);
+            assert_eq!(c.normal, -dir);
+            assert_eq!(c.surface, None);
+        }
+        let epsilon = 1. / 1024.;
+        let lead = Vec3::new(near - epsilon, -0.5, 0.25);
+        let through = Vec3::new(near + epsilon, 0.5, 0.25);
+        let c = clip.static_contact(lead, through).expect("shallow crossing");
+        assert!(c.position.abs_diff_eq(Vec3::new(near, 0., 0.25), 1e-5), "{c:?}");
+        assert_eq!(c.normal, Vec3::NEG_X);
+        assert!(clip.static_contact(lead, through - Vec3::X * (2. * epsilon)).is_none());
     }
 
     #[test]

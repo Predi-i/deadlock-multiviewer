@@ -1,12 +1,10 @@
-use super::{
-    is_ultimate_name,
-    source2::{FrameSink, MatchVisitor, entities::entity_index},
-};
+use super::source2::{FrameSink, MatchVisitor, entities::entity_index, match_parser};
 use crate::match_state::{Effect, EffectKind, Frame, Player, PlayerFlags, ShotDetails};
 use anyhow::{Context as _, Result, bail};
-use haste::{broadcast::BroadcastFile, parser::Parser};
+use haste::broadcast::BroadcastFile;
 use serde::Deserialize;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     io::{BufRead, BufReader},
@@ -90,10 +88,12 @@ fn replay_broadcast_bin(bin_path: &Path) -> Result<Vec<Frame>> {
     );
     let stream = BroadcastFile::start_reading(reader);
     let collected = Arc::new(Mutex::new(Vec::new()));
-    let visitor = MatchVisitor::new(FrameSink::Collect(Arc::clone(&collected)));
-    let mut parser = Parser::from_stream_with_visitor(stream, visitor)?;
+    let visitor = RefCell::new(MatchVisitor::new(FrameSink::Collect(Arc::clone(&collected))));
+    let mut parser = match_parser(stream, &visitor)?;
     parser.run_to_end()?;
+    visitor.borrow_mut().seal_pending(parser.context())?;
     drop(parser);
+    drop(visitor);
     let frames = Arc::try_unwrap(collected)
         .map_err(|_| anyhow::anyhow!("Broadcast frame buffer still shared"))?
         .into_inner()
@@ -200,7 +200,10 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                         .filter_map(entity_index)
                         .find_map(|index| pawns.get(&index));
                     if let Some(player) = player {
-                        let is_ult = row.ability_name.as_deref().is_some_and(is_ultimate_name);
+                        let is_ult = crate::content::hero_models::signature_slot(
+                            player.hero_id,
+                            row.ability_name.as_deref(),
+                        ) == Some(3);
                         effects.push(Effect {
                             tick: row.tick,
                             kind: if is_ult {
@@ -288,6 +291,9 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                 max_hp: player.max_hp,
                 hidden: false,
                 scale: 1.0,
+                pawn_handle: None,
+                pawn_serial: None,
+                scene_model: None,
                 model_override: None,
                 flags: PlayerFlags {
                     alive: player.hp > 0,
@@ -412,7 +418,7 @@ mod tests {
             assert!(frames.windows(2).any(|pair| {
                 pair[0].projectiles.iter().any(|first| {
                     first.appearance.model.is_none()
-                        && first.appearance.particle == Some(resource)
+                        && first.appearance.particle.fallback() == Some(resource)
                         && pair[1].projectiles.iter().any(|next| {
                             first.identity() == next.identity() && first.position != next.position
                         })
@@ -422,7 +428,7 @@ mod tests {
         assert!(frames.iter().any(|frame| frame.projectiles.len() > 1));
         for (start, detonation) in [(112141, 112247), (112597, 112656), (113909, 113975)] {
             let launch = at(start).projectiles.iter()
-                .find(|sample| sample.appearance.particle == Some(ghost))
+                .find(|sample| sample.appearance.particle.fallback() == Some(ghost))
                 .unwrap();
             assert!(!at(detonation).projectiles.iter().any(|sample| launch.identity() == sample.identity()));
         }
@@ -486,7 +492,11 @@ mod tests {
         assert_eq!(link.source.slot, Some(10));
         assert_eq!(link.target.handle, 5328268);
         assert_eq!(link.target.slot, None);
-        assert!(link.bright, "CP4 enables the authored overbright rope");
+        let mut original = frames[cast].native_particles.iter().filter(|p| p.id == link.id);
+        let particle = original.next().expect("generic beam reaches the renderer input");
+        assert!(original.next().is_none(), "no duplicate stream for this instance");
+        assert_eq!(particle.resource, link.resource);
+        assert!(particle.points.iter().any(|cp| cp.index == 4 && cp.position[0] == 1.0));
         assert!(link.source.attachment_sample && link.target.attachment_sample);
         assert_eq!(link.target.position, [-2712.063, 2549.5122, -3.96875]);
         assert_ne!(link.source.position, link.target.position);
@@ -505,12 +515,12 @@ mod tests {
         let first = frames[0].tick;
         let mut timeline = Timeline::new(frames);
         timeline.advance(0., false);
-        assert!(timeline.effect_links().next().is_none());
+        assert!(timeline.effect_links().all(|(link, _)| link.index != 84005));
         timeline.advance(f64::from(last - first + 1) / TICKS_PER_SECOND, true);
         assert!(timeline.effect_links().any(|(link, _)| link.index == 84005));
         timeline.advance(0., true);
         assert_eq!(timeline.last_tick, Some(first));
-        assert!(timeline.effect_links().next().is_none());
+        assert!(timeline.effect_links().all(|(link, _)| link.index != 84005));
     }
 
     #[test]

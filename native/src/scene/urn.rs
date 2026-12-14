@@ -180,7 +180,6 @@ pub(super) fn spawn(
 #[allow(clippy::too_many_arguments)]
 fn update_urns(
     mut commands: Commands,
-    time: Res<Time>,
     director: Res<Director>,
     catalog: Option<Res<PickupCatalog>>,
     common: Option<Res<PickupCommonArt>>,
@@ -197,7 +196,7 @@ fn update_urns(
     let timeline = &director.timeline;
     let next = timeline.next_frame();
     let blend = timeline.blend();
-    let elapsed = time.elapsed_secs();
+    let elapsed = director.timeline.pickup_seconds();
 
     for entry in pool.items.values_mut() {
         entry.seen = false;
@@ -225,7 +224,7 @@ fn update_urns(
         let (pos, yaw) = interpolate_urn_pose(urn, timeline, next, blend);
         if let Ok(mut tf) = transforms.get_mut(entry.root) {
             let mut next_tf = *tf;
-            next_tf.translation = world(pos);
+            next_tf.translation = pos;
             next_tf.rotation = match tag {
                 UrnTag::Carried | UrnTag::PickingUp => {
                     Quat::from_rotation_y((yaw - 90.0).to_radians())
@@ -259,12 +258,12 @@ fn update_urns(
             tf.set_if_neq(next_tf);
         }
 
-        if let UrnPhase::Carried { carrier_slot, .. } = urn.phase {
+        if let UrnPhase::Carried { carrier_handle } = urn.phase {
             sync_carried_attachment(
                 &mut commands,
                 &catalog,
                 entry,
-                carrier_slot,
+                timeline.pickup_carrier(carrier_handle),
                 &actors,
                 &children,
                 &names,
@@ -297,14 +296,13 @@ fn sync_carried_attachment(
     commands: &mut Commands,
     catalog: &PickupCatalog,
     entry: &mut SpawnedUrn,
-    carrier_slot: Option<u8>,
+    carrier_slot: Option<usize>,
     actors: &Query<&Actor>,
     children: &Query<&Children>,
     names: &Query<&Name>,
 ) {
     let appearance = carrier_slot
-        .and_then(|s| s.checked_sub(1))
-        .and_then(|idx| actors.iter().find(|a| a.slot == usize::from(idx)))
+        .and_then(|idx| actors.iter().find(|a| a.slot == idx))
         .and_then(|actor| actor.appearance);
     let socket = appearance.and_then(|root| find_attachment(root, "attachment_idol", children, names));
     let (desired_parent, transform) = if let Some(socket) = socket {
@@ -434,7 +432,7 @@ fn interpolate_pick_progress(
     next: Option<&crate::match_state::Frame>,
     blend: f32,
 ) -> f32 {
-    let UrnPhase::PickingUp { progress, .. } = urn.phase else {
+    let UrnPhase::PickingUp { progress, picker_handle, .. } = urn.phase else {
         return 0.0;
     };
     let next_prog = next
@@ -444,9 +442,8 @@ fn interpolate_pick_progress(
                 .binary_search_by_key(&urn.entity_index, |u| u.entity_index)
                 .ok()?;
             match f.urns[idx].phase {
-                UrnPhase::PickingUp { progress: p, .. } if f.urns[idx].serial == urn.serial => {
-                    Some(p)
-                }
+                UrnPhase::PickingUp { progress: p, picker_handle: h, .. }
+                    if f.urns[idx].serial == urn.serial && picker_handle == h && p >= progress => Some(p),
                 _ => None,
             }
         })
@@ -459,66 +456,31 @@ fn interpolate_urn_pose(
     timeline: &crate::match_state::Timeline,
     next: Option<&crate::match_state::Frame>,
     blend: f32,
-) -> ([f32; 3], f32) {
+) -> (Vec3, f32) {
+    let base = world(urn.position);
+    let carrier = |handle| {
+        let slot = timeline.pickup_carrier(handle)?;
+        crate::match_state::pose::pose(timeline, slot)
+    };
     match urn.phase {
-        UrnPhase::Carried {
-            carrier_slot: Some(slot),
-            ..
-        } => live_player_pose(timeline, next, blend, slot)
-            .unwrap_or((urn.position, urn.rotation[1])),
-        UrnPhase::PickingUp {
-            picker_slot,
-            target_position,
-            progress,
-        } => {
-            let (mut target, yaw) = picker_slot
-                .and_then(|s| live_player_pose(timeline, next, blend, s))
-                .unwrap_or((target_position, urn.rotation[1]));
-            target[2] += 54.0;
-            let p = interpolate_pick_progress(urn, next, blend).max(progress * 0.0);
+        UrnPhase::Carried { carrier_handle } => carrier(carrier_handle)
+            .map_or((base, urn.rotation[1]), |pose| (pose.position, pose.body_yaw)),
+        UrnPhase::PickingUp { picker_handle, target_position, .. } => {
+            let (target, yaw) = carrier(picker_handle)
+                .map_or((world(target_position), urn.rotation[1]), |pose| (pose.position, pose.body_yaw));
+            let p = interpolate_pick_progress(urn, next, blend);
             let pull = p * p * (3.0 - 2.0 * p);
-            let pos = Vec3::from_array(urn.position)
-                .lerp(Vec3::from_array(target), pull)
-                .to_array();
-            (pos, yaw)
+            (base.lerp(target + world([0., 0., 54.]), pull), yaw)
         }
-        _ => {
-            if let Some(next) = next
-                && let Ok(idx) =
-                    next.urns.binary_search_by_key(&urn.entity_index, |u| u.entity_index)
-            {
-                let target = &next.urns[idx];
-                if target.serial == urn.serial {
-                    let pos = Vec3::from_array(urn.position)
-                        .lerp(Vec3::from_array(target.position), blend)
-                        .to_array();
-                    return (pos, urn.rotation[1]);
-                }
-            }
-            (urn.position, urn.rotation[1])
+        UrnPhase::Dropping | UrnPhase::OnGround => {
+            let target = next.and_then(|frame| {
+                let idx = frame.urns.binary_search_by_key(&urn.entity_index, |u| u.entity_index).ok()?;
+                let item = &frame.urns[idx];
+                (item.serial == urn.serial && matches!(item.phase, UrnPhase::Dropping | UrnPhase::OnGround))
+                    .then_some(world(item.position))
+            });
+            (base.lerp(target.unwrap_or(base), blend), urn.rotation[1])
         }
-    }
-}
-
-fn live_player_pose(
-    timeline: &crate::match_state::Timeline,
-    next: Option<&crate::match_state::Frame>,
-    blend: f32,
-    slot: u8,
-) -> Option<([f32; 3], f32)> {
-    let cur = timeline
-        .shown
-        .get(usize::from(slot.saturating_sub(1)))
-        .and_then(|p| p.as_ref())?;
-    let next_player = next.and_then(|f| f.players.iter().find(|p| p.slot == slot));
-    if let Some(np) = next_player {
-        let pos = Vec3::from_array(cur.position)
-            .lerp(Vec3::from_array(np.position), blend)
-            .to_array();
-        let diff = ((np.body_yaw - cur.body_yaw + 180.0).rem_euclid(360.0)) - 180.0;
-        Some((pos, cur.body_yaw + diff * blend))
-    } else {
-        Some((cur.position, cur.body_yaw))
     }
 }
 

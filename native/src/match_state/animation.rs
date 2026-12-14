@@ -12,9 +12,11 @@ pub(crate) enum AbilityPhase {
     Recovery,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AbilityMotion {
     pub(crate) handle: u32,
+    pub(crate) serial: u32,
+    pub(crate) subclass: Option<u32>,
     pub(crate) completed: f32,
     pub(crate) phase: AbilityPhase,
     pub(crate) hit: bool,
@@ -22,11 +24,91 @@ pub(crate) struct AbilityMotion {
     pub(crate) intro: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Adjacent frames with identical recorded signals share a sample. Normalized
+/// and synthetic inputs with no captured activity allocate nothing.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PawnAnimation {
+    pub(crate) shared: Option<Arc<AnimationSample>>,
+    /// Confirmed on this tick only. This pawn received the defender's stun.
+    pub(crate) parried_by: Option<u32>,
+}
+
+impl std::ops::Deref for PawnAnimation {
+    type Target = AnimationSample;
+
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: AnimationSample = AnimationSample {
+            parry: None,
+            guard: None,
+            abilities: [None; SIGNATURE_SLOTS],
+            reloading: false,
+            zoomed: false,
+        };
+        self.shared.as_deref().unwrap_or(&EMPTY)
+    }
+}
+
+// Camera and timeline fixtures may toggle a flag on a cloned player.
+#[cfg(test)]
+impl std::ops::DerefMut for PawnAnimation {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(self.shared.get_or_insert_with(Default::default))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AnimationSample {
+    pub(crate) parry: Option<ParrySample>,
+    pub(crate) guard: Option<ParryWindow>,
     pub(crate) abilities: [Option<AbilityMotion>; SIGNATURE_SLOTS],
     pub(crate) reloading: bool,
     pub(crate) zoomed: bool,
+}
+
+impl PawnAnimation {
+    pub(crate) fn ultimate_active(&self) -> bool {
+        self.abilities[3].is_some_and(|m| m.phase == AbilityPhase::Active)
+    }
+}
+
+/// Original particle phases remain independent of inferred state. One window
+/// may have both a start and a success at the very same tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParryResult {
+    Deflected,
+    ReflectedAbility,
+    SuccessUnspecified,
+    Miss,
+    Interrupted,
+    UnknownEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParryWindow {
+    pub(crate) first: i32,
+    pub(crate) active_index: Option<u32>,
+    pub(crate) override_fx: bool,
+    pub(crate) result: Option<(i32, ParryResult)>,
+    pub(crate) stopped: Option<i32>,
+}
+
+/// Raw GameTime fields are in server seconds. A missing mask is not an explicit clear.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ParrySample {
+    pub(crate) owner: u32,
+    pub(crate) owner_serial: u32,
+    pub(crate) ability: u32,
+    pub(crate) ability_serial: u32,
+    pub(crate) subclass: Option<u32>,
+    pub(crate) wire_slot: Option<u32>,
+    pub(crate) predicted: Option<bool>,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) disabled: Option<bool>,
+    pub(crate) start: Option<f32>,
+    pub(crate) duration: Option<f32>,
+    pub(crate) parried: Option<bool>,
+    pub(crate) success_end: Option<f32>,
+    pub(crate) cooldown_end: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,10 +141,14 @@ impl AbilityPlayback {
         tick: i32,
         on_ground: bool,
     ) -> Option<Self> {
-        let previous = previous.filter(|old| old.handle == current.handle);
+        let previous = previous.filter(|old| {
+            old.handle == current.handle
+                && old.serial == current.serial
+                && old.subclass == current.subclass
+        });
         let playback = playback.filter(|_| previous.is_some());
-        let cast = previous
-            .is_some_and(|old| current.completed > 0. && current.completed != old.completed);
+        let cast =
+            previous.is_some_and(|old| current.completed > 0. && current.completed > old.completed);
         let phase = current.phase;
         if cast
             || (phase != AbilityPhase::Idle
@@ -167,5 +253,20 @@ mod tests {
             ..idle
         };
         assert!(AbilityPlayback::update(Some(windup), other, Some(prep), 12, true).is_none());
+        let make = |serial| AbilityMotion {
+            handle: (1016 << 14) | 12,
+            serial,
+            ..idle
+        };
+        let prior = AbilityMotion {
+            phase: AbilityPhase::Windup,
+            ..make(1016)
+        };
+        let actual = AbilityMotion {
+            completed: 3.,
+            ..make(2040)
+        };
+        assert_eq!(prior.handle, actual.handle);
+        assert!(AbilityPlayback::update(Some(prior), actual, Some(prep), 12, true).is_none());
     }
 }

@@ -85,7 +85,6 @@ struct ReturnIdolMsg {
 
 #[derive(Clone, Copy)]
 pub(super) struct CarrierPose {
-    pub(super) slot: Option<u8>,
     pub(super) team: u8,
     pub(super) position: [f32; 3],
     pub(super) yaw: f32,
@@ -101,14 +100,19 @@ struct TrackedEntity {
     visible: bool,
 }
 
+struct VisibleSerial {
+    serial: u32,
+    visible: bool,
+}
+
 #[derive(Default)]
 pub(super) struct WorldPickups {
     gamerules_idx: Option<i32>,
     pickups: HashMap<i32, TrackedEntity>,
-    vacuum_starts: HashMap<(i32, u32), (u32, i32)>,
+    vacuum_starts: PullStarts,
     ground_urns: HashMap<i32, TrackedEntity>,
-    idol_pick_starts: HashMap<(i32, u32), (i32, i32)>,
-    carried_urns: HashMap<i32, u32>,
+    idol_pick_starts: PullStarts,
+    carried_urns: HashMap<i32, VisibleSerial>,
     urn_triggers: HashMap<i32, [f32; 3]>,
     explicit_return: Option<UrnReturnAltar>,
     last_urn_spawn_x: Option<f32>,
@@ -155,7 +159,7 @@ impl WorldPickups {
             return;
         }
         if hash == ABILITY_GOLDEN_IDOL {
-            self.carried_urns.insert(idx, serial);
+            self.carried_urns.insert(idx, VisibleSerial { serial, visible: true });
             return;
         }
         if hash == KOTH_SPAWNER {
@@ -196,6 +200,13 @@ impl WorldPickups {
     }
 
     pub(super) fn leave(&mut self, index: i32) {
+        self.vacuum_starts.retire(index);
+        self.idol_pick_starts.retire(index);
+        if let Some(entry) = self.carried_urns.get_mut(&index) {
+            // Keep the lifetime for explicit altar selection, not the attachment.
+            entry.visible = false;
+        }
+        self.koth_cashins.remove(&index);
         if let Some(entry) = self.pickups.get_mut(&index) {
             entry.visible = false;
         }
@@ -211,12 +222,10 @@ impl WorldPickups {
         if self.gamerules_idx == Some(index) {
             self.gamerules_idx = None;
         }
-        if let Some(removed) = self.pickups.remove(&index) {
-            self.vacuum_starts.remove(&(index, removed.serial));
-        }
-        if let Some(removed) = self.ground_urns.remove(&index) {
-            self.idol_pick_starts.remove(&(index, removed.serial));
-        }
+        self.pickups.remove(&index);
+        self.vacuum_starts.retire(index);
+        self.ground_urns.remove(&index);
+        self.idol_pick_starts.retire(index);
         self.carried_urns.remove(&index);
         self.urn_triggers.remove(&index);
         self.koth_spawners.remove(&index);
@@ -252,7 +261,7 @@ impl WorldPickups {
         tick: i32,
         world: WorldOrigin,
         entity_at: impl Fn(i32) -> Option<&'a Entity>,
-        pawns: &HashMap<i32, CarrierPose>,
+        pawns: &HashMap<u32, CarrierPose>,
     ) -> (
         Vec<WorldPickup>,
         Vec<UrnItem>,
@@ -264,23 +273,25 @@ impl WorldPickups {
             if !tracked.visible {
                 continue;
             }
-            let Some(entity) = entity_at(entity_index) else {
+            let Some(entity) = entity_at(entity_index)
+                .filter(|e| e.serial() == tracked.serial && world_object_drawn(e))
+            else {
+                self.vacuum_starts.clear(entity_index);
                 continue;
             };
-            if entity.serial() != tracked.serial {
-                continue;
-            }
             let Some(position) = world.position(entity) else {
+                self.vacuum_starts.clear(entity_index);
                 continue;
             };
             let vacuum = resolve_pickup_vacuum(
                 &mut self.vacuum_starts,
                 (entity_index, tracked.serial),
                 tick,
-                entity,
+                unsigned(entity, VACUUM_TARGET).filter(|_| !boolean(entity, VACUUM_FINISHED).unwrap_or(false)),
                 pawns,
             );
             let Some(kind) = classify_pickup(tracked, entity, position[2], vacuum.is_some()) else {
+                self.vacuum_starts.clear(entity_index);
                 continue;
             };
             pickups.push(WorldPickup {
@@ -305,13 +316,14 @@ impl WorldPickups {
             if !tracked.visible {
                 continue;
             }
-            let Some(entity) = entity_at(entity_index) else {
+            let Some(entity) = entity_at(entity_index)
+                .filter(|e| e.serial() == tracked.serial && world_object_drawn(e))
+            else {
+                self.idol_pick_starts.clear(entity_index);
                 continue;
             };
-            if entity.serial() != tracked.serial || !world_object_drawn(entity) {
-                continue;
-            }
             let Some(position) = world.position(entity) else {
+                self.idol_pick_starts.clear(entity_index);
                 continue;
             };
             let from_sky = tracked.first_z.is_some_and(|z| z >= PARACHUTE_SPAWN_MIN_Z);
@@ -319,7 +331,7 @@ impl WorldPickups {
                 &mut self.idol_pick_starts,
                 (entity_index, tracked.serial),
                 tick,
-                entity,
+                unsigned(entity, TARGET_PLAYER),
                 position,
                 pawns,
             ) {
@@ -341,21 +353,16 @@ impl WorldPickups {
                 phase,
             });
         }
-        for (&ability_idx, &serial) in &self.carried_urns {
-            let Some(entity) = entity_at(ability_idx) else {
-                continue;
-            };
-            if entity.serial() != serial {
+        for (&ability_idx, tracked) in &self.carried_urns {
+            if !tracked.visible {
                 continue;
             }
+            let serial = tracked.serial;
+            let Some(entity) = entity_at(ability_idx).filter(|e| e.serial() == serial) else {
+                continue;
+            };
             let owner_handle = unsigned(entity, OWNER_ENTITY).unwrap_or(INVALID_HANDLE);
-            if owner_handle == INVALID_HANDLE {
-                continue;
-            }
-            let Some(pawn_idx) = entity_index(owner_handle) else {
-                continue;
-            };
-            let Some(carrier) = pawns.get(&pawn_idx) else {
+            let Some(carrier) = pawns.get(&owner_handle) else {
                 continue;
             };
             let team = unsigned(entity, TEAM_NUM)
@@ -370,8 +377,7 @@ impl WorldPickups {
                 scale: 1.0,
                 team_bias: team,
                 phase: UrnPhase::Carried {
-                    carrier_slot: carrier.slot,
-                    carrier_pawn: pawn_idx,
+                    carrier_handle: owner_handle,
                 },
             });
         }
@@ -432,15 +438,15 @@ impl WorldPickups {
                 let Some(position) = world.position(entity) else {
                     continue;
                 };
-                let elapsed =
-                    ((tick - tracked.start_tick).max(0) as f32) / TICKS_PER_SECOND as f32;
                 rifts.push(RiftState {
                     entity_index,
                     serial: tracked.serial,
                     position,
                     radius: KOTH_DEFAULT_RADIUS,
                     phase: RiftPhase::Countdown {
-                        remaining_seconds: Some((20.0 - elapsed).clamp(0.0, 20.0)),
+                        // Spawner creation can be the early warning, not countdown onset.
+                        // Until we have a current authored timer cue, duration is unknown.
+                        remaining_seconds: None,
                     },
                 });
             }
@@ -468,15 +474,21 @@ impl WorldPickups {
 
     fn fallback_return_altar(&self) -> Option<UrnReturnAltar> {
         let spawn_x = self.last_urn_spawn_x?;
-        let target = self
-            .urn_triggers
-            .values()
-            .copied()
-            .find(|pos| (pos[0] * spawn_x) < 0.0)?;
-        Some(UrnReturnAltar {
-            position: target,
-            team: 4,
-        })
+        if !spawn_x.is_finite() || spawn_x == 0.0 {
+            return None;
+        }
+        let mut positions = self.urn_triggers.values().copied().filter(|pos| {
+            pos.iter().all(|coordinate| coordinate.is_finite())
+                && pos[0] != 0.0
+                && pos[0].is_sign_negative() != spawn_x.is_sign_negative()
+        });
+        let position = positions.next()?;
+        // Historical maps can have several distinct alternatives on the
+        // opposite side. Side alone cannot identify the enabled trigger.
+        if positions.any(|candidate| candidate != position) {
+            return None;
+        }
+        Some(UrnReturnAltar { position, team: 4 })
     }
 }
 
@@ -571,9 +583,6 @@ fn classify_pickup(
     cur_z: f32,
     vacuuming: bool,
 ) -> Option<PickupVisualKind> {
-    if !world_object_drawn(entity) {
-        return None;
-    }
     let subclass = unsigned(entity, SUBCLASS_ID).unwrap_or(0);
     match tracked.class_hash {
         PICKUP_ITEM_SPAWNER => Some(PickupVisualKind::BridgeSpawner {
@@ -639,83 +648,89 @@ fn classify_pickup(
     }
 }
 
+struct Pull {
+    serial: u32,
+    target: u32,
+    start: i32,
+}
+
+/// A channel belongs to two entity lifetimes, not an item slot or a hero slot.
+#[derive(Default)]
+struct PullStarts(HashMap<i32, Pull>);
+
+impl PullStarts {
+    fn clear(&mut self, index: i32) {
+        self.0.remove(&index);
+    }
+
+    // A target can re-enter before the next snapshot, even with the same
+    // low serial bits. Retire both ends at the actual LEAVE/DELETE boundary.
+    fn retire(&mut self, index: i32) {
+        self.0.retain(|&item, pull| item != index && entity_index(pull.target) != Some(index));
+    }
+
+    fn sample(
+        &mut self,
+        (index, serial): (i32, u32),
+        tick: i32,
+        handle: Option<u32>,
+        pawns: &HashMap<u32, CarrierPose>,
+    ) -> Option<(u32, CarrierPose, f32)> {
+        let Some((target, pose)) = handle.and_then(|h| pawns.get(&h).map(|p| (h, *p))) else {
+            self.clear(index);
+            return None;
+        };
+        let pull = self.0.entry(index).or_insert(Pull { serial, target, start: tick });
+        if pull.serial != serial || pull.target != target || tick < pull.start {
+            *pull = Pull { serial, target, start: tick };
+        }
+        let seconds = tick.saturating_sub(pull.start) as f32 / TICKS_PER_SECOND as f32;
+        Some((target, pose, seconds))
+    }
+}
+
 fn resolve_pickup_vacuum(
-    vacuum_starts: &mut HashMap<(i32, u32), (u32, i32)>,
+    starts: &mut PullStarts,
     key: (i32, u32),
     tick: i32,
-    entity: &Entity,
-    pawns: &HashMap<i32, CarrierPose>,
+    target: Option<u32>,
+    pawns: &HashMap<u32, CarrierPose>,
 ) -> Option<PickupVacuum> {
-    let target_handle = unsigned(entity, VACUUM_TARGET).unwrap_or(INVALID_HANDLE);
-    if target_handle == INVALID_HANDLE || boolean(entity, VACUUM_FINISHED).unwrap_or(false) {
-        vacuum_starts.remove(&key);
-        return None;
-    }
-    let pawn_idx = entity_index(target_handle)?;
-    let target = pawns.get(&pawn_idx)?;
-    let &mut (_, start_tick) = vacuum_starts
-        .entry(key)
-        .and_modify(|(prev_handle, prev_tick)| {
-            if *prev_handle != target_handle {
-                *prev_handle = target_handle;
-                *prev_tick = tick;
-            }
-        })
-        .or_insert((target_handle, tick));
-    let elapsed = ((tick - start_tick).max(0) as f32) / TICKS_PER_SECOND as f32;
+    let (target_handle, pose, elapsed) = starts.sample(key, tick, target, pawns)?;
     Some(PickupVacuum {
-        target_slot: target.slot,
-        target_position: target.position,
+        target_handle,
+        target_position: pose.position,
         elapsed,
     })
 }
 
 fn resolve_idol_pickup(
-    pick_starts: &mut HashMap<(i32, u32), (i32, i32)>,
+    starts: &mut PullStarts,
     key: (i32, u32),
     tick: i32,
-    entity: &Entity,
+    target: Option<u32>,
     urn_pos: [f32; 3],
-    pawns: &HashMap<i32, CarrierPose>,
+    pawns: &HashMap<u32, CarrierPose>,
 ) -> Option<UrnPhase> {
-    let picker = unsigned(entity, TARGET_PLAYER)
-        .filter(|&h| h != INVALID_HANDLE)
-        .and_then(entity_index)
-        .and_then(|idx| pawns.get(&idx).map(|pose| (idx, *pose)))
-        .or_else(|| {
-            pawns
-                .iter()
-                .filter(|(_, pose)| pose.picking_up_idol)
-                .filter_map(|(&idx, &pose)| {
-                    let dx = pose.position[0] - urn_pos[0];
-                    let dy = pose.position[1] - urn_pos[1];
-                    let dz = pose.position[2] - urn_pos[2];
-                    let dist_sq = dx * dx + dy * dy + dz * dz;
-                    (dist_sq <= 250.0 * 250.0).then_some((dist_sq, idx, pose))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, idx, pose)| (idx, pose))
-        });
-
-    let Some((picker_idx, pose)) = picker else {
-        pick_starts.remove(&key);
-        return None;
-    };
-    let &mut (_, start_tick) = pick_starts
-        .entry(key)
-        .and_modify(|(prev_idx, prev_tick)| {
-            if *prev_idx != picker_idx {
-                *prev_idx = picker_idx;
-                *prev_tick = tick;
+    // A stale explicit handle is evidence against a fallback to its replacement.
+    let picker = target.filter(|&h| entity_index(h).is_some()).or_else(|| {
+        let mut candidates = pawns.iter().filter_map(|(&handle, pose)| {
+            if !pose.picking_up_idol {
+                return None;
             }
-        })
-        .or_insert((picker_idx, tick));
-    let progress = (((tick - start_tick).max(0) as f32) / (1.5 * TICKS_PER_SECOND as f32))
-        .clamp(0.0, 1.0);
+            let dx = pose.position[0] - urn_pos[0];
+            let dy = pose.position[1] - urn_pos[1];
+            let dz = pose.position[2] - urn_pos[2];
+            (dx * dx + dy * dy + dz * dz <= 250.0 * 250.0).then_some(handle)
+        });
+        let only = candidates.next()?;
+        candidates.next().is_none().then_some(only)
+    });
+    let (picker_handle, pose, elapsed) = starts.sample(key, tick, picker, pawns)?;
     Some(UrnPhase::PickingUp {
-        picker_slot: pose.slot,
+        picker_handle,
         target_position: pose.position,
-        progress,
+        progress: (elapsed / 1.5).clamp(0.0, 1.0),
     })
 }
 
@@ -732,6 +747,139 @@ fn array_elem(key: u64, idx: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn carrier(team: u8) -> CarrierPose {
+        CarrierPose { team, position: [1., 2., 3.], yaw: 0., picking_up_idol: true }
+    }
+
+    #[test]
+    fn pickup_pull_holds_two_lifetimes_and_resets_after_loss() {
+        let mut state = WorldPickups::default();
+        let a = (12 << 14) | 4;
+        let b = (13 << 14) | 19;
+        let replacement = a + (1 << 14);
+        let mut pawns = HashMap::from([(a, carrier(2)), (b, carrier(3))]);
+        let sample = |state: &mut WorldPickups, key, t, h, pawns: &HashMap<_, _>| {
+            resolve_pickup_vacuum(&mut state.vacuum_starts, key, t, Some(h), pawns)
+                .map(|v| (v.target_handle, v.elapsed))
+        };
+        let x = (18, 19);
+        let y = (28, 29);
+        assert_eq!(sample(&mut state, x, 12, a, &pawns), Some((a, 0.)));
+        assert_eq!(sample(&mut state, y, 12, b, &pawns), Some((b, 0.)));
+        state.leave(x.0);
+        assert_eq!(sample(&mut state, x, 44, a, &pawns), Some((a, 0.)));
+        assert_eq!(sample(&mut state, y, 44, b, &pawns), Some((b, 0.5)));
+        assert_eq!(sample(&mut state, (y.0, y.1 + 1), 52, b, &pawns), Some((b, 0.)));
+        pawns.remove(&a);
+        pawns.insert(replacement, carrier(2));
+        assert_eq!(sample(&mut state, x, 55, a, &pawns), None);
+        assert_eq!(sample(&mut state, x, 56, replacement, &pawns), Some((replacement, 0.)));
+        assert_eq!(sample(&mut state, x, 57, b, &pawns), Some((b, 0.)));
+        state.remove(x.0);
+        state.remove(y.0);
+        assert!(state.vacuum_starts.0.is_empty());
+    }
+
+    #[test]
+    fn target_reentry_between_snapshots_restarts_only_its_pickup_and_idol_pulls() {
+        let handle = |serial: u32| ((serial & 0x3ff) << 14) | 4;
+        let old = handle(1016);
+        let other = (7 << 14) | 9;
+        let pawns = HashMap::from([(old, carrier(2)), (other, carrier(3))]);
+        let boundaries: [(fn(&mut WorldPickups, i32), u32); 2] =
+            [(WorldPickups::leave, 1016), (WorldPickups::remove, 2040)];
+        for (depart, serial) in boundaries {
+            let mut state = WorldPickups::default();
+            let elapsed = |s: &mut WorldPickups, tick, target| {
+                let vacuum = resolve_pickup_vacuum(
+                    &mut s.vacuum_starts, (18, 19), tick, Some(target), &pawns,
+                ).unwrap();
+                let Some(UrnPhase::PickingUp { progress, .. }) = resolve_idol_pickup(
+                    &mut s.idol_pick_starts, (28, 29), tick, Some(target), [0.; 3], &pawns,
+                ) else { panic!("expected a current picker") };
+                let independent = resolve_pickup_vacuum(
+                    &mut s.vacuum_starts, (38, 39), tick, Some(other), &pawns,
+                ).unwrap();
+                (vacuum.elapsed, progress, independent.elapsed)
+            };
+            assert_eq!(elapsed(&mut state, 10, old), (0., 0., 0.));
+            // No intermediate empty frame. The replacement has the same wire handle.
+            depart(&mut state, 4);
+            assert_eq!(elapsed(&mut state, 58, handle(serial)), (0., 0., 0.75));
+            assert_eq!(elapsed(&mut state, 106, handle(serial)), (0.75, 0.5, 1.5));
+        }
+    }
+
+    #[test]
+    fn idol_picker_never_redirects_stale_handles_or_guesses_between_pawns() {
+        let mut starts = PullStarts::default();
+        let a = (26 << 14) | 8;
+        let b = (3 << 14) | 4;
+        let mut pawns = HashMap::from([(a, carrier(3))]);
+        let mut sample = |tick, target, pawns: &HashMap<_, _>| {
+            match resolve_idol_pickup(&mut starts, (2, 4), tick, target, [0.; 3], pawns) {
+                Some(UrnPhase::PickingUp { picker_handle, progress, .. }) => Some((picker_handle, progress)),
+                _ => None,
+            }
+        };
+        assert_eq!(sample(10, None, &pawns), Some((a, 0.)));
+        assert_eq!(sample(58, Some(a), &pawns), Some((a, 0.5)));
+        assert_eq!(sample(60, Some(a + (1 << 14)), &pawns), None);
+        assert_eq!(sample(64, Some(a), &pawns), Some((a, 0.)));
+        pawns.insert(b, carrier(2));
+        assert_eq!(sample(70, Some(INVALID_HANDLE), &pawns), None);
+        assert_eq!(sample(71, Some(b), &pawns), Some((b, 0.)));
+    }
+
+    #[test]
+    fn carried_and_active_rifts_leave_visibility_without_faking_deletion() {
+        let mut state = WorldPickups::default();
+        state.carried_urns.insert(12, VisibleSerial { serial: 3, visible: true });
+        state.koth_cashins.insert(7, 4);
+        state.leave(12);
+        state.leave(7);
+        assert!(!state.carried_urns[&12].visible);
+        assert!(!state.koth_cashins.contains_key(&7));
+        state.remove(12);
+        assert!(state.carried_urns.is_empty());
+    }
+
+    #[test]
+    fn legacy_urn_preview_refuses_ambiguous_trigger_on_same_side() {
+        let east = [6579.0, 0.0, 208.0];
+        let west = [-6579.0, 0.0, 208.0];
+        let alt_west = [-4544.0, 3392.0, 496.0];
+        let alt_east = [3680.0, 3072.0, 496.0];
+        // Real historical layout had several possible destinations on
+        // either side; map geometry alone is not authoritative.
+        for order in [[east, west, alt_west, alt_east], [alt_east, alt_west, west, east]] {
+            let mut state = WorldPickups::default();
+            state.urn_triggers = [46, 113, 127, 165].into_iter().zip(order).collect();
+            for spawn in [6584.0, -6584.0] {
+                state.last_urn_spawn_x = Some(spawn);
+                assert!(state.fallback_return_altar().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_urn_preview_keeps_unique_opposite_position_and_no_duplicate() {
+        let mut state = WorldPickups::default();
+        let west = [-6592.0, -8.0, 192.0];
+        let east = [6304.0, -96.0, 192.0];
+        state.urn_triggers = [(31, west), (19, east), (70, west)].into_iter().collect();
+        for (spawn, expected) in [(6304.0, west), (-6584.0, east)] {
+            state.last_urn_spawn_x = Some(spawn);
+            let preview = state.fallback_return_altar().unwrap();
+            assert_eq!(preview.position, expected);
+            assert_eq!(preview.team, 4);
+        }
+        for spawn in [None, Some(0.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            state.last_urn_spawn_x = spawn;
+            assert!(state.fallback_return_altar().is_none());
+        }
+    }
 
     #[test]
     fn return_idol_message_toggles_explicit_altar_location() {

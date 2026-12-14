@@ -9,7 +9,33 @@ pub(crate) struct ModelData {
     pub(crate) skeleton: Option<String>,
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Signatures([Option<String>; 4]);
+
+impl Signatures {
+    fn read(entry: &KvValue) -> Self {
+        let map = entry.get("m_mapBoundAbilities");
+        Self(std::array::from_fn(|i| {
+            map?.get(&format!("ESlot_Signature_{}", i + 1))?
+                .as_string()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }))
+    }
+
+    fn resolve(&self, name: &str) -> Option<usize> {
+        let mut slots = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| key.as_ref().is_some_and(|k| k.eq_ignore_ascii_case(name)));
+        let (slot, _) = slots.next()?;
+        slots.next().is_none().then_some(slot)
+    }
+}
+
 struct Model {
+    signatures: Option<Signatures>,
     path: String,
     ambiguous: bool,
     data: OnceLock<Option<ModelData>>,
@@ -53,9 +79,16 @@ fn catalog(root: KvValue) -> HashMap<u32, Model> {
         let ambiguous = models
             .get(&hero)
             .is_some_and(|m| m.ambiguous || m.path != path);
+        // A model alias must not silently overwrite a different set of bindings.
+        let signatures = Signatures::read(&entry);
+        let signatures = models
+            .get(&hero)
+            .is_none_or(|m| m.signatures.as_ref() == Some(&signatures))
+            .then_some(signatures);
         models.insert(
             hero,
             Model {
+                signatures,
                 path,
                 ambiguous,
                 data: OnceLock::new(),
@@ -95,16 +128,23 @@ impl Model {
 }
 
 /// Read the catalog once and at most one VMDL per requested hero, including misses.
-pub(crate) fn for_hero(hero: u32) -> Option<&'static ModelData> {
+fn heroes() -> &'static HashMap<u32, Model> {
     static HEROES: OnceLock<HashMap<u32, Model>> = OnceLock::new();
-    HEROES
-        .get_or_init(|| {
-            read("scripts/heroes.vdata")
-                .map(catalog)
-                .unwrap_or_default()
-        })
-        .get(&hero)?
-        .load(read)
+    HEROES.get_or_init(|| {
+        read("scripts/heroes.vdata")
+            .map(catalog)
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn for_hero(hero: u32) -> Option<&'static ModelData> {
+    heroes().get(&hero)?.load(read)
+}
+
+/// Zero-based static slot for a recording without bound ability entities.
+/// A missing key, foreign signature or ambiguous hero is not an ultimate.
+pub(crate) fn signature_slot(hero: u32, name: Option<&str>) -> Option<usize> {
+    heroes().get(&hero)?.signatures.as_ref()?.resolve(name?)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -270,5 +310,91 @@ mod tests {
         ] {
             assert!(entries[&1].skeleton(&malformed).is_none(), "{malformed:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn hero(keys: [&str; 4]) -> KvValue {
+        let bindings = keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| {
+                (
+                    format!("ESlot_Signature_{}", i + 1),
+                    KvValue::String(k.into()),
+                )
+            })
+            .collect();
+        KvValue::Object(BTreeMap::from([
+            ("m_HeroID".into(), KvValue::UInt(9001)),
+            (
+                "m_strModelName".into(),
+                KvValue::String("models/fixture.vmdl".into()),
+            ),
+            ("m_mapBoundAbilities".into(), KvValue::Object(bindings)),
+        ]))
+    }
+
+    #[test]
+    fn exact_key_and_slot_not_substrings_or_alias_order() {
+        for (false_key, true_key, slot) in [
+            ("ability_afterburn", "ability_fire_bomb", 2),
+            ("synth_barrage", "synth_affliction", 0),
+            ("ability_punkgoat_ult", "ability_punkgoat_tether", 0),
+            ("new_ultimate", "new_name", 1),
+        ] {
+            let mut keys = ["", "", "", true_key];
+            keys[slot] = false_key;
+            let slots = Signatures::read(&hero(keys));
+            assert_eq!(slots.resolve(false_key), Some(slot));
+            assert_eq!(slots.resolve(&true_key.to_uppercase()), Some(3));
+            assert_eq!(slots.resolve("ultimate"), None);
+            assert_eq!(slots.resolve(""), None);
+            keys.swap(slot, 3);
+            assert_eq!(Signatures::read(&hero(keys)).resolve(true_key), Some(slot));
+            keys[slot] = false_key;
+            assert_eq!(Signatures::read(&hero(keys)).resolve(false_key), None);
+        }
+        let entries = catalog(KvValue::Object(BTreeMap::from([
+            ("a".into(), hero(["a", "b", "c", "d"])),
+            ("b".into(), hero(["a", "d", "c", "b"])),
+        ])));
+        assert!(entries[&9001].signatures.is_none());
+        assert_eq!(signature_slot(0, None), None);
+    }
+
+    #[test]
+    fn mounted_signature_catalog_matches_pinned_main_and_development_rows() {
+        if vpk::shared_pak01().is_none() {
+            return;
+        }
+        let mut seen = [0; 2];
+        for line in include_str!("../../../docs/parity/roster.md").lines() {
+            let group = if line.starts_with("| hero-") {
+                0
+            } else if line.starts_with("| development-") {
+                1
+            } else {
+                continue;
+            };
+            let mut keys = line.split('`').skip(1).step_by(2);
+            let expected: [&str; 4] = std::array::from_fn(|_| keys.next().unwrap());
+            let matching = heroes()
+                .keys()
+                .filter(|&&hero| {
+                    expected
+                        .iter()
+                        .enumerate()
+                        .all(|(i, k)| signature_slot(hero, Some(k)) == Some(i))
+                })
+                .count();
+            assert!(matching >= 1, "missing or ambiguous bindings: {expected:?}");
+            seen[group] += 4;
+        }
+        assert_eq!(seen, [168, 8]);
     }
 }

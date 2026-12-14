@@ -568,6 +568,51 @@ fn filter_components_by_extent(
     (lod0_src, lod1_src)
 }
 
+// Keep the old exact integer shift when it fits. If the island midpoint
+// is fractional and the positive edge would clamp, its next integer may
+// fit. This does not claim that islands wider than the cache's UV range
+// can be represented: they still need a separate wide-island policy.
+fn uv0_rebase_axis(min: f32, max: f32) -> f32 {
+    let center = f64::from(min).midpoint(f64::from(max));
+    let floor = center.floor() as f32;
+    let ceil = center.ceil() as f32;
+    let range = crate::preview_clusters_format::UV0_RANGE;
+    if max - floor > range && min - ceil >= -range && max - ceil <= range {
+        ceil
+    } else {
+        floor
+    }
+}
+
+fn rebase_uv0_islands(uvs: &mut [[f32; 2]], lods: [&[u32]; 2]) {
+    let mut uv_dsu = DisjointSet::new(uvs.len());
+    for indices in lods {
+        for tri in indices.chunks_exact(3) {
+            uv_dsu.union(tri[0], tri[1]);
+            uv_dsu.union(tri[1], tri[2]);
+        }
+    }
+    let mut ranges: HashMap<u32, ([f32; 2], [f32; 2])> = HashMap::new();
+    for (vi, &uv) in uvs.iter().enumerate() {
+        let bounds = ranges
+            .entry(uv_dsu.find(vi as u32))
+            .or_insert(([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]));
+        for (axis, k) in uv.into_iter().enumerate() {
+            bounds.0[axis] = bounds.0[axis].min(k);
+            bounds.1[axis] = bounds.1[axis].max(k);
+        }
+    }
+    // Compute the exact integer offset once per component.
+    for (min, max) in ranges.values_mut() {
+        *min = std::array::from_fn(|axis| uv0_rebase_axis(min[axis], max[axis]));
+    }
+    for (vi, uv) in uvs.iter_mut().enumerate() {
+        let (shift, _) = ranges[&uv_dsu.find(vi as u32)];
+        uv[0] -= shift[0];
+        uv[1] -= shift[1];
+    }
+}
+
 fn tri_mesh_area(positions: &[[f32; 3]], indices: &[u32]) -> f32 {
     let mut area = 0.0f64;
     for tri in indices.chunks_exact(3) {
@@ -1129,33 +1174,9 @@ fn decode_mesh_drawcalls(vbib: &RawVbib, mesh_data: &KvValue) -> Vec<Option<Deco
                         }
                     }
                 }
-                // Center each triangle-connected island's albedo UV0 by an exact integer shift
-                // (100% lossless under AddressMode::Repeat) so Snorm16x2 [-64..64] never clamps.
+                // Rebase by exact integer repeats before the Snorm16 cache.
                 if let Some(uvs) = &mut f_uv0 {
-                    let mut uv_dsu = DisjointSet::new(uvs.len());
-                    for tri in indices_lod0.chunks_exact(3) {
-                        uv_dsu.union(tri[0], tri[1]);
-                        uv_dsu.union(tri[1], tri[2]);
-                    }
-                    let mut ranges: HashMap<u32, ([f32; 2], [f32; 2])> = HashMap::new();
-                    for (vi, &uv) in uvs.iter().enumerate() {
-                        let r = uv_dsu.find(vi as u32);
-                        let e = ranges
-                            .entry(r)
-                            .or_insert(([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]));
-                        e.0[0] = e.0[0].min(uv[0]);
-                        e.0[1] = e.0[1].min(uv[1]);
-                        e.1[0] = e.1[0].max(uv[0]);
-                        e.1[1] = e.1[1].max(uv[1]);
-                    }
-                    for (vi, uv) in uvs.iter_mut().enumerate() {
-                        let r = uv_dsu.find(vi as u32);
-                        let (mn, mx) = ranges[&r];
-                        let su = ((mn[0] + mx[0]) * 0.5).floor();
-                        let sv = ((mn[1] + mx[1]) * 0.5).floor();
-                        uv[0] -= su;
-                        uv[1] -= sv;
-                    }
+                    rebase_uv0_islands(uvs, [&indices_lod0, &indices_lod1]);
                 }
 
                 if indices_lod0.len() >= 3 {
@@ -1264,22 +1285,23 @@ fn select_prop_mesh_indices(
             Some((idx, lmask))
         })
         .collect();
-    // Prefer Valve's artist-authored LOD1 (bit 1) for 640x400 preview tiles when present,
-    // otherwise fall back to LOD0 (bit 0) — never stacking multiple LODs on top of each other!
-    let has_lod1 = eligible
-        .iter()
-        .any(|&(_, m)| m != 0 && (m & 2) != 0 && (m & 1) == 0);
-    let target_bit = if has_lod1 { 2u64 } else { 1u64 };
-    let picked: Vec<usize> = eligible
-        .iter()
-        .filter(|&&(_, m)| m == 0 || (m & target_bit) != 0)
-        .map(|&(idx, _)| idx)
-        .collect();
-    if !picked.is_empty() {
-        picked
+    // Prefer the existing authored LOD1 selection when it has its own mesh.
+    // If neither LOD0 nor LOD1 exists, choose the finest provided LOD rather
+    // than stacking the entire list or dropping all encoded LODs beside an
+    // unmasked subset.
+    let present = eligible.iter().fold(0u64, |set, &(_, mask)| set | mask);
+    let has_lod1 = eligible.iter().any(|&(_, m)| (m & 2) != 0 && (m & 1) == 0);
+    let target_bit = if has_lod1 {
+        2
+    } else if present & 1 != 0 || present == 0 {
+        1
     } else {
-        eligible.into_iter().map(|(idx, _)| idx).collect()
-    }
+        1u64 << present.trailing_zeros()
+    };
+    eligible
+        .into_iter()
+        .filter_map(|(idx, m)| (m == 0 || (m & target_bit) != 0).then_some(idx))
+        .collect()
 }
 
 fn decode_vmdl(
@@ -1428,16 +1450,14 @@ fn decode_vmdl(
     })
 }
 
-fn parse_transform_3x4(val: Option<&KvValue>) -> [f32; 12] {
-    let ident = [
-        1.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0,
-    ];
-    let Some(v) = val else {
-        return ident;
-    };
-    if let Some(rows) = v.as_array()
+const WORLD_IDENTITY: [f32; 12] = [
+    1., 0., 0., 0., //
+    0., 1., 0., 0., //
+    0., 0., 1., 0.,
+];
+
+fn parse_transform_3x4(v: &KvValue) -> Option<[f32; 12]> {
+    let matrix = if let Some(rows) = v.as_array()
         && rows.len() == 3
         && let (Some(r0), Some(r1), Some(r2)) = (
             kv_f32_slice(&rows[0]),
@@ -1448,18 +1468,37 @@ fn parse_transform_3x4(val: Option<&KvValue>) -> [f32; 12] {
         && r1.len() >= 4
         && r2.len() >= 4
     {
-        return [
+        [
             r0[0], r0[1], r0[2], r0[3], //
             r1[0], r1[1], r1[2], r1[3], //
             r2[0], r2[1], r2[2], r2[3],
-        ];
+        ]
+    } else {
+        kv_f32_slice(v)?.get(..12)?.try_into().ok()?
+    };
+    matrix.iter().all(|v| v.is_finite()).then_some(matrix)
+}
+
+fn object_transform(val: Option<&KvValue>) -> Option<[f32; 12]> {
+    match val {
+        Some(matrix) => parse_transform_3x4(matrix),
+        None => Some(WORLD_IDENTITY),
     }
-    if let Some(flat) = kv_f32_slice(v)
-        && flat.len() >= 12
-    {
-        return flat[..12].try_into().unwrap();
+}
+
+fn fragment_transform(
+    has_transform: bool,
+    rows: &[KvValue],
+    cursor: &mut usize,
+) -> Option<[f32; 12]> {
+    if !has_transform {
+        return Some(WORLD_IDENTITY);
     }
-    ident
+    let index = *cursor;
+    *cursor += 1;
+    // Keep consuming explicit transform rows even when that drawcall cannot
+    // be used. Returning identity would place the fragment at the map origin.
+    parse_transform_3x4(rows.get(index)?)
 }
 
 fn parse_tint(val: Option<&KvValue>) -> [f32; 4] {
@@ -1799,7 +1838,9 @@ pub(crate) fn build_world_clusters(
                     .unwrap_or(&[]);
 
                 if agg_meshes.is_empty() {
-                    let xf = parse_transform_3x4(obj.get("m_vTransform"));
+                    let Some(xf) = object_transform(obj.get("m_vTransform")) else {
+                        continue;
+                    };
                     let tint = parse_tint(obj.get("m_vTintColor"));
                     for &dc_idx in &model.prop_drawcall_indices {
                         if let Some(Some(dc)) = model.drawcalls.get(dc_idx) {
@@ -1819,19 +1860,10 @@ pub(crate) fn build_world_clusters(
                 }
 
                 let mut frag_cursor = 0usize;
-                let ident = [
-                    1.0, 0.0, 0.0, 0.0, //
-                    0.0, 1.0, 0.0, 0.0, //
-                    0.0, 0.0, 1.0, 0.0,
-                ];
                 for am in agg_meshes {
                     let has_xform = kv_bool(am, "m_bHasTransform");
-                    let xf = if has_xform {
-                        let t = parse_transform_3x4(frags.get(frag_cursor));
-                        frag_cursor += 1;
-                        t
-                    } else {
-                        ident
+                    let Some(xf) = fragment_transform(has_xform, frags, &mut frag_cursor) else {
+                        continue;
                     };
                     let lod_mask = am
                         .get("m_nLODGroupMask")
@@ -1892,7 +1924,9 @@ pub(crate) fn build_world_clusters(
                     stats.failed_models += 1;
                     continue;
                 };
-                let xf = parse_transform_3x4(obj.get("m_vTransform"));
+                let Some(xf) = object_transform(obj.get("m_vTransform")) else {
+                    continue;
+                };
                 let max_scale = (xf[0] * xf[0] + xf[4] * xf[4] + xf[8] * xf[8])
                     .sqrt()
                     .max((xf[1] * xf[1] + xf[5] * xf[5] + xf[9] * xf[9]).sqrt())
@@ -2348,6 +2382,9 @@ pub(crate) fn build_world_clusters(
 }
 
 #[cfg(test)]
+mod cluster_audit;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2467,6 +2504,105 @@ mod tests {
     }
 
     #[test]
+    fn coarse_only_meshes_pick_one_authored_lod_without_losing_shared_geometry() {
+        let masks = |bits: &[u64]| bits.iter().copied().map(KvValue::UInt).collect::<Vec<_>>();
+        let select = |bits: &[u64]| select_prop_mesh_indices(bits.len(), Some(&masks(bits)), None, 1);
+        assert_eq!(select(&[8, 4, 16, 8 | 4]), vec![1, 3]);
+        assert_eq!(select(&[8, 4, 16, 8 | 4, 0]), vec![1, 3, 4]);
+        assert_eq!(select(&[0, 0, 0]), vec![0, 1, 2]);
+        assert_eq!(select(&[1, 1 | 2, 2, 4, 0]), vec![1, 2, 4]);
+        assert_eq!(select(&[1, 1 | 2, 4, 0]), vec![0, 1, 3]);
+        let lods = masks(&[4, 8, 16, 0]);
+        let groups = masks(&[2, 1, 1, 0]);
+        assert_eq!(
+            select_prop_mesh_indices(4, Some(&lods), Some(&groups), 1),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn omitted_implicit_and_invalid_explicit_placements_are_distinct() {
+        let shifted = [
+            0., 1., 0., 30., //
+            -1., 0., 0., 20., //
+            0., 0., 1., -40.,
+        ];
+        let val = |matrix: &[f32]| {
+            KvValue::Array(matrix.iter().map(|&x| KvValue::Float(f64::from(x))).collect())
+        };
+        let explicit = val(&shifted);
+        let nonfinite = val(&[
+            f32::NAN, 1., 0., 30., -1., 0., 0., 20., 0., 0., 1., -40.,
+        ]);
+        assert_eq!(parse_transform_3x4(&explicit), Some(shifted));
+        let rows = KvValue::Array(shifted.chunks(4).map(val).collect());
+        assert_eq!(parse_transform_3x4(&rows), Some(shifted));
+        assert_eq!(object_transform(None), Some(WORLD_IDENTITY));
+        assert!(object_transform(Some(&KvValue::Null)).is_none());
+        assert!(object_transform(Some(&nonfinite)).is_none());
+        let sequence = [nonfinite, explicit];
+        let mut i = 0;
+        assert!(fragment_transform(true, &sequence, &mut i).is_none());
+        assert_eq!(fragment_transform(false, &sequence, &mut i), Some(WORLD_IDENTITY));
+        assert_eq!(fragment_transform(true, &sequence, &mut i), Some(shifted));
+        assert!(fragment_transform(true, &sequence, &mut i).is_none());
+        assert_eq!(i, 3);
+    }
+
+    #[test]
+    #[ignore = "mounted Midtown worldnode DATA census; no geometry or cache writes"]
+    fn mounted_placement_census_never_substitutes_identity_for_bad_rows() {
+        let (map, _) = super::super::midtown_vpk_paths().expect("installed Midtown");
+        let archive = VpkArchive::open(&map).expect("open map");
+        let mut counts = [0usize; 6];
+        let mut refused = BTreeMap::<(String, String), usize>::new();
+        for path in archive.list_entries().into_iter().filter(|p| p.ends_with(".vwnod_c")) {
+            let resource = Resource::parse(archive.extract_entry(&path).unwrap()).unwrap();
+            let node = kv3::parse(resource.block_bytes("DATA").unwrap()).unwrap();
+            counts[0] += 1;
+            for k in ["m_aggregateSceneObjects", "m_sceneObjects"] {
+                for obj in node.get(k).and_then(KvValue::as_array).unwrap_or(&[]) {
+                    let model = kv_str(obj, "m_renderableModel").unwrap_or("");
+                    let fragments = obj
+                        .get("m_aggregateMeshes")
+                        .and_then(KvValue::as_array)
+                        .unwrap_or(&[]);
+                    if fragments.is_empty() {
+                        counts[1] += 1;
+                        counts[2] += usize::from(obj.get("m_vTransform").is_none());
+                        if object_transform(obj.get("m_vTransform")).is_none() {
+                            counts[3] += 1;
+                            *refused.entry((path.clone(), model.to_owned())).or_default() += 1;
+                        }
+                        continue;
+                    }
+                    let transforms = obj
+                        .get("m_fragmentTransforms")
+                        .and_then(KvValue::as_array)
+                        .unwrap_or(&[]);
+                    let mut cursor = 0;
+                    for f in fragments {
+                        let has = kv_bool(f, "m_bHasTransform");
+                        counts[4] += usize::from(has);
+                        if fragment_transform(has, transforms, &mut cursor).is_none() {
+                            counts[5] += 1;
+                            *refused.entry((path.clone(), model.to_owned())).or_default() += 1;
+                        }
+                    }
+                    assert_eq!(cursor, fragments.iter().filter(|f| kv_bool(f, "m_bHasTransform")).count());
+                }
+            }
+        }
+        let [nodes, objects, implicit, bad_objects, explicit_fragments, bad_fragments] = counts;
+        assert!(nodes > 0 && objects > 0 && explicit_fragments > 0);
+        eprintln!(
+            "[MAP_TRANSFORMS] nodes={nodes} objects={objects} implicit={implicit} bad_objects={bad_objects} \
+             explicit_fragments={explicit_fragments} bad_fragments={bad_fragments} {refused:?}"
+        );
+        assert_eq!((bad_objects, bad_fragments), (0, 0), "{refused:?}");
+    }
+
+    #[test]
     fn current_midtown_worldnode_has_ordered_overlays() {
         let Ok((map_path, _)) = super::super::midtown_vpk_paths() else {
             return;
@@ -2524,6 +2660,42 @@ mod tests {
             area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
         }
         area
+    }
+
+    #[test]
+    fn repeat_uv_rebase_avoids_rounding_into_cache_limits_and_shares_both_lods() {
+        use crate::preview_clusters_format::{UV0_RANGE, decode_uv0_snorm16};
+
+        // Half-integer midpoint: floor would force the +64.5 edge to clamp.
+        let original = [[-63., -20.], [64.5, 20.25], [0.25, 30.75]];
+        let mut uvs = original;
+        rebase_uv0_islands(&mut uvs, [&[0, 1, 2], &[]]);
+        assert_eq!(uvs, [[-64., -25.], [63.5, 15.25], [-0.75, 25.75]]);
+        for uv in uvs {
+            assert!(uv.iter().all(|v| v.abs() <= UV0_RANGE));
+            let packed = decode_uv0_snorm16(encode_uv0_snorm16(uv));
+            for axis in 0..2 {
+                assert!((packed[axis] - uv[axis]).abs() < 0.001);
+            }
+        }
+
+        // Two fine islands only meet at the coarse triangle. Shift every
+        // vertex on both representations together to preserve its UV range.
+        let original = [
+            [32.5, 33.25], [32.75, 33.], [33.5, 33.6],
+            [35.5, 36.25], [35.75, 36.], [36.5, 36.6],
+        ];
+        let mut uvs = original;
+        rebase_uv0_islands(&mut uvs, [&[0, 1, 2, 3, 4, 5], &[0, 3, 4]]);
+        for (before, after) in original.into_iter().zip(uvs) {
+            assert_eq!(after, [before[0] - 34., before[1] - 34.]);
+        }
+
+        // An impossible island is explicitly not fixed by either shift.
+        let shift = uv0_rebase_axis(-65.25, 64.5);
+        assert!(64.5 - shift > UV0_RANGE || -65.25 - shift < -UV0_RANGE);
+        // Keep legacy floor for all already representable ranges.
+        assert_eq!(uv0_rebase_axis(12.1, 18.9), 15.);
     }
 
     #[test]
@@ -2840,6 +3012,8 @@ mod tests {
         let mut total_lod0_tris = 0usize;
         let mut total_lod1_tris = 0usize;
         let mut checked_drawcalls = 0usize;
+        let mut rebased_drawcalls = 0usize;
+        let mut alias_drawcalls = 0usize;
 
         for model_path in &sample {
             let Ok(bytes) = map_vpk.extract_entry(model_path) else {
@@ -3066,7 +3240,7 @@ mod tests {
                         let orig_lm_dens = c_uv_lm
                             .as_ref()
                             .map_or(0.0f32, |u| max_uv_density(&c_pos, u, &filtered, 1.0));
-                        let (lod0_src, _) = filter_components_by_extent(
+                        let (lod0_src, lod1_src) = filter_components_by_extent(
                             &c_pos,
                             &filtered,
                             MIN_LOD0_EXTENT_IN,
@@ -3091,8 +3265,21 @@ mod tests {
                             assert!(!lod0.is_empty(), "{model_path}: empty LOD0");
                         }
 
+                        let mut rebased = c_uv0.clone();
+                        if let Some(uvs) = &mut rebased {
+                            rebase_uv0_islands(uvs, [&lod0, &lod1]);
+                            rebased_drawcalls += usize::from(!lod0.is_empty());
+                        }
+                        // The packed single-LOD path aliases empty LOD1 spans to LOD0.
+                        let (far_src, far) = if lod1.is_empty() {
+                            alias_drawcalls += usize::from(!lod0.is_empty());
+                            (&lod0_src, &lod0)
+                        } else {
+                            (&lod1_src, &lod1)
+                        };
                         for (label, src, lod, max_aabb_drift, min_area_ratio) in [
                             ("lod0", &lod0_src, &lod0, 4.5f32, 0.90f32),
+                            ("lod1", far_src, far, 4.5f32, 0.90f32),
                         ] {
                             if lod.is_empty() || src.len() < 3 {
                                 continue;
@@ -3128,12 +3315,27 @@ mod tests {
                                     "{model_path} {label}: triangle bridged disjoint UV/topology islands ({ra}, {rb}, {rc})!"
                                 );
                             }
-                            if let Some(u) = &c_uv0 {
-                                let d = max_uv_density(&c_pos, u, lod, 6.0);
-                                assert!(
-                                    d <= orig_uv0_dens * 1.6 + 0.02,
-                                    "{model_path} {label}: UV0 density stretched! got={d:.4} orig={orig_uv0_dens:.4}"
-                                );
+                            if let (Some(original), Some(u)) = (&c_uv0, &rebased) {
+                                for tri in lod.chunks_exact(3) {
+                                    for axis in 0..2 {
+                                        let first = tri[0] as usize;
+                                        let shift = (original[first][axis] - u[first][axis]).round();
+                                        for &index in tri {
+                                            let i = index as usize;
+                                            assert_eq!(
+                                                u[i][axis], original[i][axis] - shift,
+                                                "{model_path} {label}: inconsistent UV0 tile offset on {tri:?} axis={axis}"
+                                            );
+                                        }
+                                    }
+                                }
+                                for uv in [original, u] {
+                                    let d = max_uv_density(&c_pos, uv, lod, 6.0);
+                                    assert!(
+                                        d <= orig_uv0_dens * 1.6 + 0.02,
+                                        "{model_path} {label}: UV0 density stretched! got={d:.4} orig={orig_uv0_dens:.4}"
+                                    );
+                                }
                             }
                             if let Some(lm) = &c_uv_lm {
                                 let d = max_uv_density(&c_pos, lm, lod, 6.0);
@@ -3149,6 +3351,8 @@ mod tests {
         }
 
         assert!(checked_drawcalls > 20, "Expected to audit >20 real drawcalls");
+        assert!(rebased_drawcalls > 0, "No retained UV0 drawcalls");
+        eprintln!("Midtown UV0 drawcalls={rebased_drawcalls}, LOD1 aliases={alias_drawcalls}");
         eprintln!(
             "Midtown VPK audit ({checked_drawcalls} drawcalls across {} models): orig={total_orig_tris} tris -> lod0={total_lod0_tris} ({:.1}%) -> lod1={total_lod1_tris} ({:.1}%)",
             sample.len(),

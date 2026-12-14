@@ -9,22 +9,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $textures = (New-Item -ItemType Directory -Force -Path (Join-Path $WorkDirectory 'combat-textures')).FullName
 $destination = (New-Item -ItemType Directory -Force -Path (Join-Path $Assets 'combat')).FullName
-$paths = 'materials/particle/beam_generic_2.vtex_c,materials/particle/sparks/sparks.vtex_c,materials/particle/tile/tile_electric_01.vtex_c'
+$paths = 'materials/particle/beam_generic_2.vtex_c,materials/particle/sparks/sparks.vtex_c'
 & $Viewer -i $GameArchive -f $paths -d -o $textures -q
 if ($LASTEXITCODE -ne 0) { throw 'Unable to export the combat textures.' }
 
 # default_tracer_trail_hot and default_muzzle_flash reference these textures.
 Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/beam_generic_2.png') -Destination (Join-Path $destination 'tracer.png')
 Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/sparks/sparks_seq4.png') -Destination (Join-Path $destination 'muzzle.png')
-# The additive rope renderer in ghost_life_drain_beam references this texture.
-Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/tile/tile_electric_01.png') -Destination (Join-Path $destination 'life-drain-electric.png')
-
-$bombTextures = 'materials/particle/smoke1/smoke1.vtex_c,materials/particle/particle_smokegrenade_color_tga_2ad3f78e.vtex_c,materials/particle/swoop_01.vtex_c'
-& $Viewer -i $GameArchive -f $bombTextures -d -o $textures -q
-if ($LASTEXITCODE -ne 0) { throw 'Unable to export the Essence Bomb textures.' }
-Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/smoke1/smoke1_seq0.png') -Destination (Join-Path $destination 'essence-bomb-flash.png')
-Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/particle_smokegrenade_color_tga_2ad3f78e.png') -Destination (Join-Path $destination 'essence-bomb-residue.png')
-Copy-Item -LiteralPath (Join-Path $textures 'materials/particle/swoop_01.png') -Destination (Join-Path $destination 'essence-bomb-warning-detail.png')
 
 $names = [ordered]@{}
 Get-ChildItem -LiteralPath $Localization -File -Recurse -Filter '*_english.txt' | ForEach-Object {

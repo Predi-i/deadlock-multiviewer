@@ -6,7 +6,7 @@ use crate::camera_clip::CameraClip;
 // change of look direction can't invalidate the contact. At near = 0.1,
 // near * sqrt(1 + tan(fov/2)^2 * (1 + aspect^2)) rounds up to 0.161 for
 // both Grid (67 deg, 16:10) and Focus (63 deg, 16:9).
-const HULL: f32 = 0.161;
+pub(super) const HULL: f32 = 0.161;
 pub(super) const NEAR: f32 = 0.1;
 const INNER_CONE: f32 = 27_f32.to_radians();
 
@@ -262,6 +262,9 @@ mod collision_regression {
             max_hp: 100,
             hidden: false,
             scale: 1.,
+            pawn_handle: None,
+            pawn_serial: None,
+            scene_model: None,
             model_override: None,
             flags: default(),
             animation: default(),

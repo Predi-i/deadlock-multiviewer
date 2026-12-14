@@ -1729,6 +1729,9 @@ pub(crate) fn update_alerts(mut director: ResMut<Director>, mut alerts: ResMut<A
 
 #[cfg(test)]
 mod tests {
+    mod recorded_copied_use;
+    mod recorded_teamfight;
+
     use super::*;
     use crate::match_state::{PlayerFlags, ShotDetails};
 
@@ -1750,6 +1753,9 @@ mod tests {
             max_hp,
             hidden: false,
             scale: 1.0,
+            pawn_handle: None,
+            pawn_serial: None,
+            scene_model: None,
             model_override: None,
             flags: PlayerFlags {
                 alive: hp > 0,
@@ -3207,6 +3213,48 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_fourth_slot_use_can_upgrade_a_low_damage_five_player_trade() {
+        use crate::content::hero_models::signature_slot;
+        if crate::vpk::shared_pak01().is_none() {
+            return;
+        }
+        for (hero, key, expected) in [
+            (1, "ability_afterburn", false),
+            (1, "ability_fire_bomb", true),
+            (50, "synth_barrage", false),
+            (50, "synth_affliction", true),
+            (72, "ability_punkgoat_ult", false),
+            (72, "ability_punkgoat_tether", true),
+            (72, "unknown_ultimate", false),
+        ] {
+            let mut alerts = AlertDirector::default();
+            let mut roster = make_roster();
+            let caster = roster[0].as_mut().unwrap();
+            caster.hero = hero;
+            caster.flags.ult_ready = true;
+            let pos = [0.; 3];
+            let hits = [
+                hit(1000, 1, 7, 20, pos),
+                hit(1001, 2, 7, 20, pos),
+                hit(1002, 2, 8, 20, pos),
+                hit(1003, 3, 8, 20, pos),
+            ];
+            alerts.ingest_step(1003., Some(1), &roster, &[], hits.into_iter());
+            assert!(alerts.alerts.is_empty(), "ready is not used");
+            let mut cast = hit(1004, 1, 7, 0, pos);
+            cast.target_slot = None;
+            cast.ability_name = Some(key.into());
+            cast.kind = if signature_slot(hero, Some(key)) == Some(3) {
+                EffectKind::Ultimate
+            } else {
+                EffectKind::Ability
+            };
+            alerts.ingest_step(1004., Some(1), &roster, &[], std::iter::once(cast));
+            assert_eq!(alerts.alerts.iter().any(|a| a.kind == AlertKind::Teamfight { count: 5 }), expected, "{key}");
+        }
+    }
+
+    #[test]
     fn lane_poke_2v2_does_not_trigger_teamfight_but_real_burst_does() {
         let mut alerts = AlertDirector::default();
         let mut roster = make_roster();
@@ -3338,7 +3386,7 @@ mod tests {
             model: None,
             rotation: None,
             scale: None,
-            phase: 0,
+            phase: Default::default(),
             mesh_group_mask: 0,
         };
         alerts.ingest_step(100.0, Some(1), &roster, &[boss], std::iter::empty());

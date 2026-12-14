@@ -7,10 +7,10 @@ use crate::{
     },
     director::Director,
     grid_material::{GridActorMaterial, GridUnitMaterial, fog_range_for},
-    match_state::projectiles::ProjectileKey,
+    match_state::{ParticleStamp, Source, projectiles::ProjectileKey},
     particles::{
         NativeParticleEngine, archive::BlendMode, material::S2ParticleMaterial,
-        render::ProjectilePresentation,
+        render::{ProjectilePresentation, lights},
     },
     perf::{ALL_SLOTS_MASK, PerformanceSettings, TileCadence, dm_profile_enabled},
     preview_clusters::{
@@ -71,6 +71,7 @@ use bytemuck::{bytes_of, cast_slice};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering},
@@ -79,6 +80,7 @@ use std::{
 
 #[path = "grid_atlas_cue_audit.rs"]
 mod cue_audit;
+use crate::diagnostics::model_cue::GridModelOwners;
 #[path = "grid_atlas_mesh_audit.rs"]
 mod mesh_audit;
 
@@ -152,7 +154,7 @@ impl Plugin for GridAtlasPlugin {
             app,
             GRID_ATLAS_SHADER,
             "grid_atlas.wgsl",
-            Shader::from_wgsl
+            lights::receiver_shader
         );
         load_internal_asset!(
             app,
@@ -262,6 +264,7 @@ struct GridAtlasExtract {
     extract_us: u64,
     fog_range: Vec4,
     slots: [ExtractedSlotCam; SLOT_COUNT],
+    particle_lights: Vec<lights::ParticleLight>,
     items: Vec<ExtractMeshItem>,
     hero_bones: Vec<Mat4>,
 }
@@ -285,6 +288,7 @@ struct AtlasProjectile {
 #[derive(Default)]
 struct AtlasProjectiles {
     clock: f64,
+    scope: Option<(u64, Source)>,
     samples: Vec<AtlasProjectile>,
 }
 
@@ -292,11 +296,13 @@ impl AtlasProjectiles {
     fn extract(
         &mut self,
         clock: f64,
+        stamp: ParticleStamp,
         cadence: TileCadence,
         presented: impl Iterator<Item = (ProjectileKey, ProjectilePresentation)>,
     ) {
         self.samples.clear();
         self.clock = clock;
+        self.scope = Some((stamp.epoch, stamp.source));
         if cadence == TileCadence::Full {
             return;
         }
@@ -463,6 +469,7 @@ type AtlasExtractQueries = (
             &'static GlobalTransform,
             &'static Mesh3d,
             &'static MeshMaterial3d<StandardMaterial>,
+            Entity,
             Option<&'static RenderLayers>,
             &'static InheritedVisibility,
             Option<&'static Aabb>,
@@ -518,6 +525,7 @@ fn extract_grid_atlas(
     ) = &*queries;
 
     state.mesh_audit = None;
+    state.cue_audit.clear_models();
     state.items.clear();
     state.hero_bones.clear();
     for s in &mut state.slots {
@@ -549,6 +557,10 @@ fn extract_grid_atlas(
     let exposure = Exposure::default().exposure();
     let fog = fog_range_for(eff_dist);
     state.fog_range = Vec4::new(fog.x, fog.y, exposure, 0.0);
+    state.particle_lights.clear();
+    if let Some(engine) = native_particles.as_deref() {
+        state.particle_lights.extend_from_slice(&engine.lights);
+    }
 
     let tile_w_f = state.tile_size.x.max(1) as f32;
     let tile_h_f = state.tile_size.y.max(1) as f32;
@@ -583,9 +595,10 @@ fn extract_grid_atlas(
 
     state
         .cue_audit
-        .extract(director.timeline.clock, native_particles.as_deref());
+        .extract(&director.timeline, native_particles.as_deref(), &main);
     state.projectiles.extract(
         director.timeline.clock,
+        director.timeline.particle_stamp(),
         perf.as_ref().map_or(TileCadence::Full, |p| p.cadence),
         native_particles
             .iter()
@@ -742,7 +755,8 @@ fn extract_grid_atlas(
             });
         }
 
-    for (gt, mesh3d, mat_h, layers, vis, aabb) in solids {
+    let audit_model_items = state.cue_audit.model_key().is_some();
+    for (gt, mesh3d, mat_h, entity, layers, vis, aabb) in solids {
         if !vis.get() {
             continue;
         }
@@ -752,6 +766,10 @@ fn extract_grid_atlas(
         let (alpha, cutoff) = alpha_to_u8(mat.alpha_mode);
         let base = mat.base_color.to_linear().to_f32_array();
         let em = mat.emissive.to_f32_array();
+        if audit_model_items {
+            let item_index = state.items.len();
+            state.cue_audit.note_model_item(item_index, entity, mesh3d.0.id());
+        }
         state.items.push(ExtractMeshItem {
             mesh_id: mesh3d.0.id(),
             world_from_local: gt.to_matrix(),
@@ -866,7 +884,7 @@ impl FromWorld for AtlasClusterPipeline {
             "atlas_view_layout",
             &BindGroupLayoutEntries::single(
                 ShaderStages::VERTEX_FRAGMENT,
-                uniform_buffer_sized(true, NonZeroU64::new(176)),
+                uniform_buffer_sized(true, NonZeroU64::new(lights::uniform_size(176) as u64)),
             ),
         );
         let mat_layout = BindGroupLayoutDescriptor::new(
@@ -1710,6 +1728,7 @@ struct GridAtlasGpu {
     slot_opaque_runs: [Vec<AtlasDrawRun>; SLOT_COUNT],
     slot_transparent_runs: [Vec<AtlasDrawRun>; SLOT_COUNT],
     draw_indices_u32: Vec<u32>,
+    model_owners: Option<Box<GridModelOwners>>,
     view_bytes: Vec<u8>,
     inst_bytes: Vec<u8>,
     prof_frames: u32,
@@ -1749,17 +1768,19 @@ impl GridAtlasGpu {
 
         // A short lifetime can fall entirely between two updates of a tile.
         // Merge in entity order (the same invariant as projectile interpolation).
-        // On rewind, retire the old view even if the same identity is live again.
+        // On rewind or a source cut, retire the old view even if a projectile
+        // with the same local identity is live again.
         let current = &mut state.projectiles;
         if !self.full_redraw {
-            let rewind = current.clock < self.projectiles.clock;
+            let cut =
+                current.clock < self.projectiles.clock || current.scope != self.projectiles.scope;
             let mut old = self.projectiles.samples.iter().peekable();
             for sample in &mut current.samples {
                 while let Some(prev) = old.next_if(|p| p.entity_index < sample.entity_index) {
                     dirty |= prev.eligible;
                 }
                 if let Some(prev) = old.next_if(|p| p.entity_index == sample.entity_index) {
-                    if !rewind && prev.key == sample.key {
+                    if !cut && prev.key == sample.key {
                         sample.eligible = prev.eligible;
                         continue;
                     }
@@ -1835,6 +1856,9 @@ fn prepare_grid_atlas(
 ) {
     let gpu = &mut *gpu;
     gpu.ready_to_draw = false;
+    if let Some(owners) = &mut gpu.model_owners {
+        owners.begin(None);
+    }
     gpu.hiz_active = false;
     gpu.hiz_candidate_count = 0;
     if !state.active {
@@ -1862,6 +1886,9 @@ fn prepare_grid_atlas(
     // Keep scheduled work pending across early returns in both prepare and the render node.
     let effective_mask = gpu.schedule_slots(&mut state, active_mask, target_changed);
     let state = &*state;
+    if let Some(key) = state.cue_audit.model_key() {
+        gpu.model_owners.get_or_insert_with(Box::default).begin(Some(key));
+    }
 
     for s in 0..SLOT_COUNT {
         gpu.slot_active[s] = state.slots[s].active;
@@ -2077,10 +2104,11 @@ fn prepare_grid_atlas(
             .limits()
             .min_uniform_buffer_offset_alignment
             .max(256);
-        gpu.view_stride = align;
+        let stride = (lights::uniform_size(176) as u32).div_ceil(align) * align;
+        gpu.view_stride = stride;
         let buf = render_device.create_buffer(&BufferDescriptor {
             label: Some("grid_atlas_views"),
-            size: (align as usize * SLOT_COUNT) as u64,
+            size: (stride as usize * SLOT_COUNT) as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2092,7 +2120,7 @@ fn prepare_grid_atlas(
                 bevy::render::render_resource::BufferBinding {
                     buffer: &buf,
                     offset: 0,
-                    size: NonZeroU64::new(176),
+                    size: NonZeroU64::new(lights::uniform_size(176) as u64),
                 },
             )),
         ));
@@ -2125,6 +2153,13 @@ fn prepare_grid_atlas(
             );
             write_f32s(&mut gpu.view_bytes, &mut off, &state.fog_range.to_array());
             write_f32s(&mut gpu.view_bytes, &mut off, &slot.sky_params.to_array());
+            if lights::particle_lights_enabled() && slot.layers_mask & 1 != 0 {
+                let sources = lights::select_lights(
+                    &state.particle_lights, slot.pos, &slot.frustum, state.preview_distance,
+                );
+                let bytes = bytes_of(&sources);
+                gpu.view_bytes[off..off + bytes.len()].copy_from_slice(bytes);
+            }
         }
         render_queue.write_buffer(&view_buf, 0, &gpu.view_bytes);
     }
@@ -2776,6 +2811,11 @@ fn prepare_grid_atlas(
                 gpu.inst_bytes.extend_from_slice(bytes_of(&item.emissive_cutoff));
                 gpu.inst_bytes.extend_from_slice(bytes_of(&item.extra));
                 this_inst_idx = inst_idx;
+                if let Some(owners) = &mut gpu.model_owners
+                    && let Some(part) = state.cue_audit.model_for_item(item_index)
+                {
+                    owners.record(this_inst_idx, part);
+                }
                 if let Some(frame) = &state.mesh_audit {
                     frame.prepare(item_index, inst_idx);
                 }
@@ -3044,6 +3084,9 @@ fn prepare_grid_atlas(
     }
 
     stats.0.store(total_drawn, Ordering::Relaxed);
+    if let Some(owners) = &mut gpu.model_owners {
+        owners.finish_prepare();
+    }
     gpu.ready_to_draw = true;
 }
 
@@ -3113,24 +3156,32 @@ fn draw_slot_meshes<'w>(
 ) {
     // Choose once per list, not once per draw. The normal callback is a no-op.
     if audit.is_some() || bindings.4.is_some() {
-        draw_atlas_list(pass, bindings, runs, |run, nonempty| {
+        draw_atlas_list(pass, bindings, runs, |run, nonempty, index_count| {
             if let Some(audit) = audit {
-                audit.draw(slot, run, nonempty);
+                audit.draw(slot, run, nonempty, index_count);
+                if nonempty && let Some(owners) = &bindings.3.model_owners {
+                    audit.draw_models(slot, run, index_count, owners, &bindings.3.draw_indices_u32);
+                }
             }
             if nonempty && let Some(frame) = bindings.4 {
                 frame.draw(slot, run, &bindings.3.draw_indices_u32);
             }
         });
     } else {
-        draw_atlas_list(pass, bindings, runs, |_, _| {});
+        draw_atlas_list(pass, bindings, runs, |_, _, _| {});
     }
+}
+
+fn checked_mesh_draw_range(allocated: Range<u32>, count: u32) -> Option<Range<u32>> {
+    let end = allocated.start.checked_add(count)?;
+    (count != 0 && end <= allocated.end).then_some(allocated.start..end)
 }
 
 fn draw_atlas_list<'w>(
     pass: &mut bevy::render::render_phase::TrackedRenderPass<'w>,
     (pipeline_cache, render_meshes, mesh_allocator, gpu, _): AtlasMeshBindings<'w>,
     runs: &[AtlasDrawRun],
-    mut encoded: impl FnMut(&AtlasDrawRun, bool),
+    mut encoded: impl FnMut(&AtlasDrawRun, bool, u32),
 ) {
     let Some(inst_bg) = &gpu.instance_bg else {
         return;
@@ -3154,6 +3205,17 @@ fn draw_atlas_list<'w>(
         let Some(bg) = mesh_bgs.get(run.bg_idx) else {
             continue;
         };
+        // Bevy binds the whole slab below. Guard the individual allocation, not
+        // just the buffer bounds, before submitting any work against it.
+        let Some(vertices) = checked_mesh_draw_range(v_slice.range, gpu_mesh.vertex_count) else {
+            continue;
+        };
+        let Some(instances) = run.first_draw.checked_add(run.draw_count).and_then(|end| {
+            (run.draw_count != 0 && end as usize <= gpu.draw_indices_u32.len())
+                .then_some(run.first_draw..end)
+        }) else {
+            continue;
+        };
         if last_pid != Some(run.pipeline) {
             pass.set_render_pipeline(pipeline);
             last_pid = Some(run.pipeline);
@@ -3171,7 +3233,6 @@ fn draw_atlas_list<'w>(
             pass.set_vertex_buffer(0, v_slice.buffer.slice(..));
             last_vb = Some(vb_id);
         }
-        let instances = run.first_draw..(run.first_draw + run.draw_count);
         match &gpu_mesh.buffer_info {
             RenderMeshBufferInfo::Indexed {
                 index_format,
@@ -3180,24 +3241,23 @@ fn draw_atlas_list<'w>(
                 let Some(i_slice) = mesh_allocator.mesh_index_slice(&run.mesh_id) else {
                     continue;
                 };
+                let Some(indices) = checked_mesh_draw_range(i_slice.range, *count) else {
+                    continue;
+                };
+                let Ok(base_vertex) = i32::try_from(vertices.start) else {
+                    continue;
+                };
                 let ib_key = (i_slice.buffer.id(), *index_format);
                 if last_ib != Some(ib_key) {
                     pass.set_index_buffer(i_slice.buffer.slice(..), *index_format);
                     last_ib = Some(ib_key);
                 }
-                pass.draw_indexed(
-                    i_slice.range.start..(i_slice.range.start + *count),
-                    v_slice.range.start as i32,
-                    instances,
-                );
-                encoded(
-                    run,
-                    *count > 0 && !v_slice.range.is_empty() && !i_slice.range.is_empty(),
-                );
+                pass.draw_indexed(indices, base_vertex, instances);
+                encoded(run, true, *count);
             }
             RenderMeshBufferInfo::NonIndexed => {
-                pass.draw(v_slice.range.clone(), instances);
-                encoded(run, !v_slice.range.is_empty());
+                pass.draw(vertices, instances);
+                encoded(run, true, 0);
             }
         }
     }
@@ -3790,6 +3850,28 @@ mod projectile_tests;
 mod tests {
     use super::*;
     use bevy::camera::CameraProjection;
+
+    #[test]
+    fn guarded_mesh_draw_range_excludes_allocation_padding() {
+        assert_eq!(checked_mesh_draw_range(120..124, 3), Some(120..123));
+        assert_eq!(checked_mesh_draw_range(10..16, 6), Some(10..16));
+    }
+
+    #[test]
+    fn guarded_mesh_draw_range_rejects_empty_or_short_allocations() {
+        assert_eq!(checked_mesh_draw_range(120..124, 0), None);
+        assert_eq!(checked_mesh_draw_range(120..120, 1), None);
+        assert_eq!(checked_mesh_draw_range(120..124, 5), None);
+    }
+
+    #[test]
+    fn guarded_mesh_draw_range_rejects_numeric_overflow() {
+        assert_eq!(checked_mesh_draw_range((u32::MAX - 2)..u32::MAX, 3), None);
+        assert_eq!(
+            checked_mesh_draw_range((u32::MAX - 2)..u32::MAX, 2),
+            Some((u32::MAX - 2)..u32::MAX)
+        );
+    }
 
     fn tile_uv_bounds(uv: Vec2, texel: Vec2) -> (Vec2, Vec2) {
         let grid = Vec2::new(ATLAS_COLS as f32, ATLAS_ROWS as f32);

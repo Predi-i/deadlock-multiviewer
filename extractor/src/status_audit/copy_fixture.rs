@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod standard_bearer;
+
 const FIRST: i32 = 4353;
 const LAST: i32 = 4421;
 const SUBJECT: u32 = 5_177_413;

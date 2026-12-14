@@ -1,7 +1,6 @@
 pub(crate) mod actors;
 mod carried_souls;
 pub(crate) mod effects;
-mod essence_bomb;
 mod grid_objectives;
 pub(crate) mod hero_bounds;
 pub(crate) mod map;
@@ -42,7 +41,6 @@ pub(crate) fn register(app: &mut App) {
         (shrink_grid_textures, shrink_grid_meshes).after(bevy::asset::AssetEventSystems),
     );
     hero_bounds::register(app);
-    essence_bomb::register(app);
     crate::particles::register(app);
     pickup_visuals::register(app);
     carried_souls::register(app);
@@ -376,13 +374,6 @@ pub(crate) fn setup(
         &director,
         true,
     );
-    essence_bomb::spawn(
-        &mut commands,
-        &mut meshes,
-        &mut materials,
-        &assets,
-        &director,
-    );
     objectives::spawn(&mut commands, &mut meshes, &mut materials, &director);
     let pickup_catalog = crate::content::pickups::PickupCatalog::load(
         &director.assets,
@@ -556,3 +547,6 @@ mod tests {
         assert!(!mesh_needs_grid_compaction(&skinned));
     }
 }
+
+#[cfg(test)]
+mod ice_footprint_scene_probe;

@@ -4,7 +4,6 @@ mod bullet_travel;
 mod carried_souls;
 pub(super) mod demo_window;
 pub(super) mod entities;
-mod essence_bomb;
 pub(super) mod events;
 #[cfg(test)]
 pub(crate) mod ingest_tests;
@@ -12,6 +11,7 @@ mod native_particles;
 pub(crate) mod particle_systems;
 mod particles;
 mod pickups;
+mod tick_close;
 mod world_entities;
 pub(crate) mod world_props;
 
@@ -43,7 +43,8 @@ use haste::{
         deadlock::CCitadelUserMessageDamage,
     },
 };
-use particles::{PARTICLE_MANAGER, ParticleLinks};
+use particles::PARTICLE_MANAGER;
+pub(super) use tick_close::match_parser;
 use prost::Message as _;
 use crate::source2_projectiles::{
     NULL_MODEL, ability_id, particle_def, particle_radius, projectile_width,
@@ -96,19 +97,23 @@ pub(super) struct MatchVisitor {
     world_entities: world_entities::WorldEntities,
     world_particle_systems: particle_systems::WorldParticleSystems,
     pickups: pickups::WorldPickups,
+    visible_pawns: HashSet<i32>,
+    // Haste retains replicas on LEAVE, even if a stale field still refers to them.
+    outside_pvs: HashSet<i32>,
     pawn_slots: HashMap<i32, (u8, u8)>,
     pawn_handles: HashMap<u32, u8>,
     hero_base_models: HashMap<u32, u64>,
     effects: Vec<Effect>,
-    ability_contacts: HashSet<i32>,
+    ability_contacts: animation::AbilityContacts,
     pose_recipes: animation::PoseRecipeCache,
     bullet_travel: bullet_travel::BulletTravel,
     carried_souls: carried_souls::CarriedSouls,
-    particle_links: ParticleLinks,
     native_particles: native_particles::NativeParticleTracker,
-    essence_bombs: essence_bomb::EssenceBombs,
     net_tick: Option<u32>,
+    net_source_tick: Option<i32>,
+    parry: animation::ParryTracker,
     last_tick: Option<i32>,
+    tick_close: tick_close::TickClose,
 }
 
 impl MatchVisitor {
@@ -120,54 +125,86 @@ impl MatchVisitor {
             world_entities: world_entities::WorldEntities::default(),
             world_particle_systems: particle_systems::WorldParticleSystems::default(),
             pickups: pickups::WorldPickups::default(),
+            visible_pawns: HashSet::new(),
+            outside_pvs: HashSet::new(),
             pawn_slots: HashMap::new(),
             pawn_handles: HashMap::new(),
             hero_base_models: HashMap::new(),
             effects: Vec::new(),
-            ability_contacts: HashSet::new(),
+            ability_contacts: animation::AbilityContacts::default(),
             pose_recipes: animation::PoseRecipeCache::default(),
             bullet_travel: bullet_travel::BulletTravel::default(),
             carried_souls: carried_souls::CarriedSouls::default(),
-            particle_links: ParticleLinks::default(),
             native_particles: native_particles::NativeParticleTracker::default(),
-            essence_bombs: essence_bomb::EssenceBombs::default(),
             net_tick: None,
+            net_source_tick: None,
+            parry: animation::ParryTracker::default(),
             last_tick: None,
+            tick_close: tick_close::TickClose::default(),
         }
     }
 }
 
 impl Visitor for MatchVisitor {
-    fn on_cmd(&mut self, _: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+    fn on_cmd(&mut self, ctx: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+        // Haste has read the next header, but has not applied its body yet.
+        // Its entity tables here still describe the tick we are sealing.
+        if let Some(tick) = self.tick_close.before(header.tick) {
+            self.complete_tick(ctx, tick)?;
+        }
         // Bound inspection even when no entities have produced a frame yet.
         if let FrameSink::Inspect { through, .. } = &self.sink
             && header.tick > *through
         {
             return Err(anyhow::Error::msg(demo_window::InspectionComplete));
         }
-        self.world_entities.read_command(header, data)
+        self.world_entities.read_command(header, data)?;
+        self.tick_close.parsed_command(header.tick);
+        Ok(())
     }
 
     fn on_entity(&mut self, ctx: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
         if delta != DeltaHeader::UPDATE {
             let idx = entity.index();
             if delta == DeltaHeader::DELETE {
+                self.ability_contacts.departed(ctx.tick(), idx);
+            } else if delta == DeltaHeader::CREATE {
+                self.ability_contacts.created(ctx.tick(), idx);
+            }
+            if delta == DeltaHeader::DELETE {
+                self.outside_pvs.remove(&idx);
                 self.world_entities.remove(idx);
+                self.bullet_travel.remove_npc(idx);
                 self.world_particle_systems.remove(idx);
                 self.pickups.remove(idx);
                 if entity.serializer_name_heq(PAWN) {
+                    self.visible_pawns.remove(&idx);
+                    self.parry.forget_pawn(ctx.tick(), idx);
+                    self.pawn_slots.remove(&idx);
                     self.bullet_travel.remove_pawn(idx, &mut self.pawn_handles);
                     self.carried_souls.remove_pawn(idx);
                     self.pose_recipes.remove_pawn(idx);
                 }
-                self.particle_links.entity_deleted(idx);
+                if entity.serializer_name_heq(animation::PARRY) {
+                    self.parry.forget_ability(ctx.tick(), idx);
+                }
                 self.native_particles.entity_deleted(ctx.tick(), idx);
             } else if delta == DeltaHeader::CREATE {
+                // Pending shots or muzzle evidence from before this generation
+                // cannot join it. Existing flights continue independently.
+                self.bullet_travel.discard_npc_pending(idx);
+                self.outside_pvs.remove(&idx);
+                if entity.serializer_name_heq(PAWN) {
+                    self.visible_pawns.insert(idx);
+                }
                 if let Some(origin) = WorldOrigin::from_world(entity) {
                     self.world_origin = origin;
                 }
                 self.world_entities.enter(ctx.tick(), entity);
-                self.world_particle_systems.enter(ctx.tick(), entity);
+                self.world_particle_systems.observe_actor_create(idx, entity.serial());
+                self.world_particle_systems.enter(ctx.tick(), entity, |index| {
+                    ctx.entities().and_then(|entities| entities.get(&index)).map(|entity| entity.serial())
+                });
                 self.pickups.enter(ctx.tick(), entity, self.world_origin);
             }
             if entity.serializer_name_heq(CONTROLLER) {
@@ -177,11 +214,32 @@ impl Visitor for MatchVisitor {
                     self.controllers.insert(idx);
                 }
             }
+        } else {
+            self.world_entities.update(ctx.tick(), entity);
+            self.world_particle_systems.update(entity, |index| {
+                ctx.entities().and_then(|entities| entities.get(&index)).map(|entity| entity.serial())
+            });
         }
         Ok(())
     }
 
-    fn on_entity_leave(&mut self, _ctx: &Context, index: i32) -> Result<()> {
+    fn on_entity_leave(&mut self, ctx: &Context, index: i32) -> Result<()> {
+        self.outside_pvs.insert(index);
+        self.bullet_travel.discard_npc_pending(index);
+        let departing = ctx.entities().and_then(|entities| entities.get(&index));
+        self.ability_contacts.departed(ctx.tick(), index);
+        if departing.is_some_and(|entity| entity.serializer_name_heq(animation::PARRY))
+        {
+            self.parry.forget_ability(ctx.tick(), index);
+        }
+        // Haste keeps the entity on LEAVE; only a new enter restores visibility.
+        // Remove the cached roster now, including consumers between this and the tick seal.
+        if self.visible_pawns.remove(&index) {
+            self.parry.forget_pawn(ctx.tick(), index);
+            self.pawn_slots.remove(&index);
+            self.pawn_handles.retain(|&handle, _| entity_index(handle) != Some(index));
+            self.pose_recipes.remove_pawn(index);
+        }
         self.world_entities.leave(index);
         self.world_particle_systems.leave(index);
         self.pickups.leave(index);
@@ -194,6 +252,7 @@ impl Visitor for MatchVisitor {
                 && let Some(t) = msg.tick
             {
                 self.net_tick = Some(t);
+                self.net_source_tick = Some(ctx.tick());
             }
             return Ok(());
         }
@@ -201,10 +260,25 @@ impl Visitor for MatchVisitor {
         if kind == PARTICLE_MANAGER {
             if let Ok(packet) = particles::ParticleMessage::decode(data) {
                 self.bullet_travel.particle(tick, &packet, &self.pawn_handles);
-                self.essence_bombs.apply(tick, &packet);
-                self.native_particles.apply(tick, &packet);
+                self.parry.observe(tick, &packet);
                 self.carried_souls.apply(tick, &packet);
-                self.particle_links.apply(tick, packet);
+                let parry = &mut self.parry;
+                self.native_particles.apply_claimed_with_actor_stamps(
+                    tick,
+                    &packet,
+                    self.carried_souls.owns_create(&packet),
+                    |index| {
+                        ctx.entities().and_then(|entities| entities.get(&index))
+                            .map(|entity| native_particles::CpActorStamp {
+                                serial: entity.serial(),
+                                visible: !self.outside_pvs.contains(&index)
+                                    && self.world_entities.visible(index)
+                                    && (!entity.serializer_name_heq(PAWN)
+                                        || self.visible_pawns.contains(&index)),
+                            })
+                    },
+                    |close| parry.observe_scope_close(tick, close),
+                );
             }
             return Ok(());
         }
@@ -221,16 +295,40 @@ impl Visitor for MatchVisitor {
                 self.bullet_travel.remove_bullet(tick, data);
                 None
             }
+            // CCitadelUserMessage_AbilityNotify: corroboration, not another effect.
+            338 => {
+                self.parry.notify(tick, data);
+                None
+            }
             IMPORTANT_ABILITY_USED => {
-                ability_effect(ctx, tick, data, &self.pawn_slots, self.world_origin)
+                ability_effect(
+                    ctx, tick, data, &self.pawn_slots, &self.pawn_handles, self.world_origin,
+                    |index| !self.outside_pvs.contains(&index),
+                )
             }
             DAMAGE_MSG => CCitadelUserMessageDamage::decode(data).ok().and_then(|damage| {
                 if damage.damage() > 0
-                    && let Some(victim) = damage.entindex_victim.and_then(|id| entity_index(id as u32))
-                    && self.pawn_slots.contains_key(&victim)
-                    && let Some(ability) = damage.entindex_ability.and_then(|id| entity_index(id as u32))
+                    && let Some(victim) = damage.entindex_victim
+                    && let Some(ability) = damage.entindex_ability
+                    && let Some(entities) = ctx.entities()
                 {
-                    self.ability_contacts.insert(ability);
+                    self.ability_contacts.record(
+                        tick,
+                        victim,
+                        ability,
+                        |index| {
+                            self.visible_pawns.contains(&index)
+                                && self.pawn_slots.contains_key(&index)
+                                && entities.get(&index).is_some_and(|e| e.serializer_name_heq(PAWN))
+                        },
+                        |index| {
+                            if self.outside_pvs.contains(&index) {
+                                return None;
+                            }
+                            let ability = entities.get(&index)?;
+                            animation::signature_contact_ability(entities, ability)
+                        },
+                    );
                 }
                 damage_effect(tick, &damage, &self.pawn_slots)
             }),
@@ -248,8 +346,20 @@ impl Visitor for MatchVisitor {
         Ok(())
     }
 
-    fn on_tick_end(&mut self, ctx: &Context) -> Result<()> {
-        let tick = ctx.tick();
+}
+
+impl MatchVisitor {
+    /// Call at a normal, complete input end only, not at a live chunk boundary.
+    pub(super) fn seal_pending(&mut self, ctx: &Context) -> Result<()> {
+        if let Some(tick) = self.tick_close.finish() {
+            self.complete_tick(ctx, tick)?;
+        }
+        Ok(())
+    }
+
+    fn complete_tick(&mut self, ctx: &Context, tick: i32) -> Result<()> {
+        self.ability_contacts.advance(tick);
+        self.bullet_travel.resolve_npcs(ctx, tick, &self.world_entities);
         self.bullet_travel.end_tick(tick);
         if tick <= 0
             || self
@@ -267,6 +377,14 @@ impl Visitor for MatchVisitor {
 
         self.pawn_slots.clear();
         self.pawn_handles.clear();
+        let rules = self.pickups.game_clock_params(|index| entities.get(&index));
+        let server_time = entities::server_time(
+            tick,
+            self.net_source_tick,
+            self.net_tick,
+            ctx.tick_interval(),
+            rules,
+        );
         let mut players = Vec::with_capacity(12);
         for &index in &self.controllers {
             let Some(controller) = entities.get(&index) else {
@@ -283,18 +401,35 @@ impl Visitor for MatchVisitor {
             };
             let Some(pawn) = entities
                 .get(&pawn_idx)
-                .filter(|entity| entity.serializer_name_heq(PAWN))
+                .filter(|entity| {
+                    entity.serializer_name_heq(PAWN)
+                        && self.visible_pawns.contains(&pawn_idx)
+                        && entity.serial() & 0x3ff == handle >> 14
+                })
             else {
                 continue;
             };
-            if let Some(mut player) = player_state(controller, pawn, tick, self.world_origin) {
-                if let Some(model_id) = scene_model(pawn).filter(|&id| id != NULL_MODEL) {
+            if let Some(mut player) = player_state(controller, pawn, server_time, self.world_origin) {
+                player.pawn_handle = Some(handle);
+                player.pawn_serial = Some(pawn.serial());
+                player.scene_model = scene_model(pawn)
+                    .filter(|&id| id != 0 && id != u64::MAX && id != NULL_MODEL);
+                if let Some(model_id) = player.scene_model {
                     let base = *self.hero_base_models.entry(player.hero).or_insert(model_id);
                     if model_id != base {
                         player.model_override = Some(model_id);
                     }
                 }
-                player.animation = animation::pawn_animation(entities, pawn, &self.ability_contacts);
+                self.parry.capture(
+                    tick,
+                    server_time,
+                    &mut player,
+                    animation::pawn_animation(
+                        entities, pawn, &self.ability_contacts,
+                        |index| !self.outside_pvs.contains(&index),
+                    ),
+                );
+                player.flags.ult_active = player.alive() && player.animation.ultimate_active();
                 player.pose_recipe = self.pose_recipes.read(pawn);
                 player.soul_bag = self.carried_souls.sample(handle);
                 self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
@@ -302,25 +437,31 @@ impl Visitor for MatchVisitor {
                 players.push(player);
             }
         }
-        self.ability_contacts.clear();
+        self.parry.resolve(tick, &mut players);
         players.sort_unstable_by_key(|player| player.slot);
-        let mut carrier_poses = HashMap::with_capacity(self.pawn_slots.len());
-        for (&pawn_idx, &(slot, team)) in &self.pawn_slots {
-            if let Some(player) = players.iter().find(|p| p.slot == slot) {
-                let picking_up_idol = entities
-                    .get(&pawn_idx)
-                    .is_some_and(|pawn| entities::modifier_bit(pawn, 154));
-                carrier_poses.insert(
-                    pawn_idx,
-                    pickups::CarrierPose {
-                        slot: Some(slot),
-                        team,
-                        position: player.position,
-                        yaw: player.body_yaw,
-                        picking_up_idol,
-                    },
-                );
+        let mut carrier_poses = HashMap::with_capacity(players.len());
+        for player in &players {
+            let Some(handle) = player.pawn_handle else {
+                continue;
+            };
+            let Some(pawn_idx) = entity_index(handle) else {
+                continue;
+            };
+            if player.hidden || !player.alive() {
+                continue;
             }
+            let picking_up_idol = entities
+                .get(&pawn_idx)
+                .is_some_and(|pawn| entities::modifier_bit(pawn, 154));
+            carrier_poses.insert(
+                handle,
+                pickups::CarrierPose {
+                    team: player.team,
+                    position: player.position,
+                    yaw: player.body_yaw,
+                    picking_up_idol,
+                },
+            );
         }
         let mut objectives = Vec::new();
         let mut projectiles = Vec::new();
@@ -375,7 +516,10 @@ impl Visitor for MatchVisitor {
                             entity_index: index,
                             serial: instance.serial,
                             visible_since: instance.visible_since,
-                            appearance: ProjectileAppearance { model, particle },
+                            appearance: ProjectileAppearance {
+                                model,
+                                particle: particle.into(),
+                            },
                             position,
                             rotation: scene_rotation(entity),
                             scale: scene_scale(entity),
@@ -408,12 +552,13 @@ impl Visitor for MatchVisitor {
             }
         }
         self.bullet_travel.append_samples(tick, &mut projectiles);
-        let world_effects = self.essence_bombs.sample(tick).collect::<Vec<_>>();
-        let resolve_entity_handle = |handle: u32| {
+        let resolve_entity_pose = |handle: u32, full_serial: Option<u32>| {
             let index = entity_index(handle)?;
             let entity = entities.get(&index)?;
-            if !self.world_entities.visible(index)
+            if self.outside_pvs.contains(&index)
+                || !self.world_entities.visible(index)
                 || entity.serial() & 0x3ff != handle >> 14
+                || full_serial.is_some_and(|serial| entity.serial() != serial)
                 || (entity.serializer_name_heq(PAWN) && !self.pawn_handles.contains_key(&handle))
             {
                 return None;
@@ -430,32 +575,28 @@ impl Visitor for MatchVisitor {
             });
             Some((pos, rot))
         };
-        let mut native_particles = self.native_particles.snapshot_with_serials(
+        let resolve_entity_handle = |handle| resolve_entity_pose(handle, None);
+        let mut native_particles = self.native_particles.snapshot_and_claim_projectile_trails(
             tick,
             &resolve_entity_handle,
             |index| entities.get(&index).map(|entity| entity.serial()),
+            &mut projectiles,
         );
+        let world_effects = abilities_vdata::project_areas(tick, ctx.tick_interval(), &native_particles);
         self.world_particle_systems.append_snapshot(
             &mut native_particles,
             self.world_origin,
             |idx| entities.get(&idx),
-            &resolve_entity_handle,
+            |handle, serial| resolve_entity_pose(handle, Some(serial)),
         );
-        let links = self.particle_links.sample(
-            entities,
-            self.world_origin,
-            &self.pawn_handles,
-            |index| self.world_entities.visible(index),
-        );
+        let links = self.native_particles.links(&self.pawn_handles);
         let (pickups, urns, urn_return, rifts) = self.pickups.snapshot(
             tick,
             self.world_origin,
             |index| entities.get(&index),
             &carrier_poses,
         );
-        let match_time_secs = self
-            .pickups
-            .game_clock_params(|index| entities.get(&index))
+        let match_time_secs = rules
             .map(|(start, paused_ticks, pause_start)| {
                 let iv = ctx.tick_interval();
                 let tick_interval = if iv.is_finite() && iv > 0.0 {

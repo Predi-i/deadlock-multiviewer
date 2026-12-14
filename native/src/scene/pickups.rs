@@ -228,7 +228,6 @@ pub(super) fn spawn(
 
 fn update_pickups(
     mut commands: Commands,
-    time: Res<Time>,
     director: Res<Director>,
     native_engine: Option<Res<crate::particles::NativeParticleEngine>>,
     catalog: Option<Res<PickupCatalog>>,
@@ -249,7 +248,7 @@ fn update_pickups(
     let timeline = &director.timeline;
     let next = timeline.next_frame();
     let blend = timeline.blend();
-    let elapsed = time.elapsed_secs();
+    let elapsed = director.timeline.pickup_seconds();
 
     for entry in pool.items.values_mut() {
         entry.seen = false;
@@ -291,18 +290,19 @@ fn update_pickups(
 
         let next_pickup = next.and_then(|frame| pickup.next_interpolation_sample(&frame.pickups));
         let soul_bag = matches!(pickup.kind, PickupVisualKind::SoulBag);
+        let carrier = pickup.vacuum.and_then(|vacuum| timeline.pickup_carrier(vacuum.target_handle));
         let socket = if soul_bag {
-            pickup.vacuum.and_then(|vacuum| vacuum.target_slot)
-                .and_then(|slot| slot.checked_sub(1))
-                .and_then(|slot| actors.iter().find(|actor| actor.slot == usize::from(slot)))
+            carrier
+                .and_then(|slot| actors.iter().find(|actor| actor.slot == slot))
                 .and_then(|actor| actor.appearance)
                 .and_then(|root| find_attachment(root, "attachment_ability_apply", &children, &names))
                 .and_then(|socket| globals.get(socket).ok())
                 .map(GlobalTransform::translation)
+                .filter(|position| position.is_finite())
         } else {
             None
         };
-        let (position, vacuum_progress) = interpolate_pickup_pos(pickup, next_pickup, timeline, next, blend, socket);
+        let (position, vacuum_progress) = interpolate_pickup_pos(pickup, next_pickup, timeline, carrier, blend, socket);
         if let Ok(mut tf) = transforms.get_mut(entry.root) {
             let mut next_tf = *tf;
             next_tf.translation = position;
@@ -352,7 +352,7 @@ fn interpolate_pickup_pos(
     pickup: &WorldPickup,
     next_pickup: Option<&WorldPickup>,
     timeline: &crate::match_state::Timeline,
-    next: Option<&crate::match_state::Frame>,
+    carrier: Option<usize>,
     blend: f32,
     socket: Option<Vec3>,
 ) -> (Vec3, f32) {
@@ -363,7 +363,6 @@ fn interpolate_pickup_pos(
         return (base_pos, 0.0);
     };
     let next_elapsed = next_pickup.and_then(|next| next.vacuum)
-        .filter(|next| next.target_slot == vac.target_slot && next.elapsed >= vac.elapsed)
         .map_or(vac.elapsed, |next| next.elapsed);
     let elapsed = vac.elapsed + (next_elapsed - vac.elapsed) * blend;
     let t = (elapsed / 0.50).clamp(0.0, 1.0);
@@ -374,24 +373,11 @@ fn interpolate_pickup_pos(
     if let Some(socket) = socket {
         return (base_pos.lerp(socket, pull) + lift, shrink_progress);
     }
-    let mut target = vac.target_position;
-    if let Some(slot) = vac.target_slot
-        && let Some(cur_p) = timeline
-            .shown
-            .get(usize::from(slot.saturating_sub(1)))
-            .and_then(|p| p.as_ref())
-    {
-        let np = next.and_then(|f| f.players.iter().find(|p| p.slot == slot));
-        target = if let Some(np) = np {
-            Vec3::from_array(cur_p.position)
-                .lerp(Vec3::from_array(np.position), blend)
-                .to_array()
-        } else {
-            cur_p.position
-        };
-    }
-    target[2] += 48.0;
-    (base_pos.lerp(world(target), pull) + lift, shrink_progress)
+    let target = carrier
+        .and_then(|slot| crate::match_state::pose::pose(timeline, slot))
+        .map_or_else(|| world(vac.target_position), |pose| pose.position)
+        + world([0., 0., 48.]);
+    (base_pos.lerp(target, pull) + lift, shrink_progress)
 }
 
 fn spawn_pickup(

@@ -1,21 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
-
-use haste::{
-    entities::EntityContainer,
-    valveprotos::common::{CMsgQuaternion, CMsgVector},
-};
-#[cfg(test)]
-use prost::Message as _;
-
-use super::entities::{PAWN, WorldOrigin, entity_index};
-use crate::match_state::links::{EffectLink, LinkEndpoint, LinkKind};
+use haste::valveprotos::common::{CMsgQuaternion, CMsgVector};
 
 pub(super) const PARTICLE_MANAGER: u32 = 145;
-
-// Match 147950421 calls ability_life_drain as this resource creates instance
-// 84005. Its first two entity bindings match the authored beam and damage event.
-const LIFE_DRAIN_RESOURCE: u64 =
-    crate::source2_resource::resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
 
 #[derive(prost::Message)]
 pub(super) struct ParticleMessage {
@@ -145,314 +130,184 @@ pub(super) struct ControlPointTransform {
     pub(super) orientation: Option<CMsgQuaternion>,
 }
 
-struct ActiveLink {
-    start_tick: i32,
-    resource: u64,
-    kind: LinkKind,
-    owner: Option<u32>,
-    endpoints: [Option<Binding>; 2],
-    visible: bool,
-    bright: bool,
-}
-
-impl ActiveLink {
-    fn handles(&self) -> impl Iterator<Item = u32> + '_ {
-        self.endpoints
-            .iter()
-            .flatten()
-            .map(|endpoint| endpoint.handle)
-            .chain(self.owner)
-    }
-}
-
-struct Binding {
-    handle: u32,
-    serial: Option<u32>,
-    fallback: Option<[f32; 3]>,
-    offset: Option<[f32; 3]>,
-}
-
-impl Binding {
-    fn new(bind: Bind) -> Option<Self> {
-        let handle = bind.handle?;
-        entity_index(handle)?;
-        Some(Self {
-            handle,
-            serial: None,
-            fallback: bind.fallback.and_then(|position| {
-                let position = [position.x?, position.y?, position.z?];
-                position
-                    .iter()
-                    .all(|value| value.is_finite())
-                    .then_some(position)
-            }),
-            offset: None,
-        })
-    }
-
-    fn resolve(
-        &mut self,
-        resolve: &impl Fn(u32) -> Option<(LinkEndpoint, u32)>,
-    ) -> Option<LinkEndpoint> {
-        let (mut sample, serial) = resolve(self.handle)?;
-        if *self.serial.get_or_insert(serial) != serial {
-            return None;
-        }
-        if let Some(fallback) = self.fallback.take() {
-            // The on-bind fallback is a world-space sample of the attachment.
-            let offset = std::array::from_fn(|axis| fallback[axis] - sample.position[axis]);
-            if offset.iter().map(|value| value * value).sum::<f32>() < 96.0_f32.powi(2) {
-                self.offset = Some(offset);
-            }
-        }
-        if let Some(offset) = self.offset {
-            for (coordinate, offset) in sample.position.iter_mut().zip(offset) {
-                *coordinate += offset;
-            }
-            sample.attachment_sample = true;
-        }
-        Some(sample)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ParticleLinks(BTreeMap<u32, ActiveLink>);
-
-impl ParticleLinks {
-    #[cfg(test)]
-    fn packet(&mut self, tick: i32, data: &[u8]) {
-        let Ok(packet) = ParticleMessage::decode(data) else {
-            return;
-        };
-        self.apply(tick, packet);
-    }
-
-    pub(super) fn apply(&mut self, tick: i32, packet: ParticleMessage) {
-        match packet.kind {
-            0 => {
-                let Some(index) = packet.index else { return };
-                self.0.remove(&index);
-                let Some(create) = packet.create else { return };
-                if create.resource == LIFE_DRAIN_RESOURCE {
-                    self.0.insert(
-                        index,
-                        ActiveLink {
-                            start_tick: tick,
-                            resource: create.resource,
-                            kind: LinkKind::LifeDrain,
-                            owner: create
-                                .owner
-                                .filter(|&handle| entity_index(handle).is_some()),
-                            endpoints: [const { None }; 2],
-                            visible: true,
-                            bright: false,
-                        },
-                    );
-                }
-            }
-            5 => {
-                if let Some((link, bind)) = packet
-                    .index
-                    .and_then(|index| self.0.get_mut(&index))
-                    .zip(packet.bind)
-                    && let Some(endpoint) = link.endpoints.get_mut(bind.point as usize)
-                {
-                    *endpoint = Binding::new(bind);
-                }
-            }
-            7 | 9 => {
-                if let Some(index) = packet.index {
-                    self.0.remove(&index);
-                }
-            }
-            8 => {
-                if let Some(handle) = packet.destroy_involving.and_then(|event| event.handle) {
-                    self.0
-                        .retain(|_, link| !link.handles().any(|bound| bound == handle));
-                }
-            }
-            11 => {
-                if let Some((link, visibility)) = packet
-                    .index
-                    .and_then(|index| self.0.get_mut(&index))
-                    .zip(packet.visibility)
-                {
-                    link.visible = visibility.draw;
-                }
-            }
-            23 => {
-                if let Some(event) = packet.destroy_named {
-                    self.0.retain(|_, link| {
-                        link.resource != event.resource || link.owner != event.owner
-                    });
-                }
-            }
-            27 => {
-                if let Some((link, transform)) = packet
-                    .index
-                    .and_then(|index| self.0.get_mut(&index))
-                    .zip(packet.transform)
-                    && transform.point == 4
-                    && let Some(value) = transform.position.and_then(|position| position.x)
-                {
-                    link.bright = value >= 0.5;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn entity_deleted(&mut self, deleted: i32) {
-        self.0.retain(|_, link| {
-            !link
-                .handles()
-                .any(|handle| entity_index(handle) == Some(deleted))
-        });
-    }
-
-    pub(super) fn sample(
-        &mut self,
-        entities: &EntityContainer,
-        world: WorldOrigin,
-        pawn_slots: &HashMap<u32, u8>,
-        visible: impl Fn(i32) -> bool,
-    ) -> Vec<EffectLink> {
-        self.sample_with(|handle| {
-            let index = entity_index(handle)?;
-            if !visible(index) {
-                return None;
-            }
-            let entity = entities.get(&index)?;
-            let slot = pawn_slots.get(&handle).copied();
-            if entity.serializer_name_heq(PAWN) && slot.is_none() {
-                return None;
-            }
-            Some((
-                LinkEndpoint {
-                    handle,
-                    slot,
-                    position: world.position(entity)?,
-                    attachment_sample: false,
-                },
-                entity.serial(),
-            ))
-        })
-    }
-
-    fn sample_with(
-        &mut self,
-        resolve: impl Fn(u32) -> Option<(LinkEndpoint, u32)>,
-    ) -> Vec<EffectLink> {
-        self.0
-            .iter_mut()
-            .filter(|(_, link)| link.visible)
-            .filter_map(|(&index, link)| {
-                let [Some(source), Some(target)] = &mut link.endpoints else {
-                    return None;
-                };
-                Some(EffectLink {
-                    index,
-                    start_tick: link.start_tick,
-                    kind: link.kind,
-                    bright: link.bright,
-                    source: source.resolve(&resolve)?,
-                    target: target.resolve(&resolve)?,
-                })
-            })
-            .collect()
-    }
-}
-
+// D11 replay witness only. These fields are neither production overrides nor
+// a new serialized contract: capture the original payload before deciding
+// which model/pose provider can safely consume it.
 #[cfg(test)]
-mod tests {
+mod override_probe {
     use super::*;
+    use anyhow::Result;
+    use haste::{demofile::DemoFile, demostream::CmdHeader, parser::{Context, Parser, Visitor}};
+    use prost::Message as _;
+    use std::{collections::BTreeMap, fs::File, io::BufReader};
+
+    const SET_MODEL: i32 = 18;
+    const SET_SNAPSHOT: i32 = 19;
+
+    #[derive(::prost::Message)]
+    struct ObservedPacket {
+        #[prost(int32, tag = "1")]
+        kind: i32,
+        #[prost(uint32, optional, tag = "2")]
+        index: Option<u32>,
+        #[prost(message, optional, tag = "4")]
+        create: Option<Create>,
+        #[prost(message, optional, tag = "21")]
+        model: Option<NamedControlPoint>,
+        #[prost(message, optional, tag = "22")]
+        snapshot: Option<NamedControlPoint>,
+    }
+
+    #[derive(::prost::Message)]
+    struct NamedControlPoint {
+        #[prost(int32, optional, tag = "1")]
+        point: Option<i32>,
+        #[prost(string, optional, tag = "2")]
+        path: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Lifetime {
+        instance_start: i32,
+        ordinal: u32,
+        resource: u64,
+        owner: Option<u32>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Receipt {
+        tick: i32,
+        index: u32,
+        kind: i32,
+        life: Lifetime,
+        point: Option<i32>,
+        name: Option<String>,
+    }
+
+    struct Probe {
+        tick: i32,
+        sequence: u32,
+        live: BTreeMap<u32, Lifetime>,
+        rows: Vec<Receipt>,
+    }
+
+    impl Probe {
+        fn for_tick(tick: i32) -> Self {
+            Self { tick, sequence: 0, live: BTreeMap::new(), rows: Vec::new() }
+        }
+
+        fn observe(&mut self, tick: i32, data: &[u8]) -> Result<()> {
+            if tick != self.tick {
+                return Ok(());
+            }
+            let p = ObservedPacket::decode(data)?;
+            let Some(index) = p.index else { return Ok(()) };
+            self.sequence += 1;
+            match p.kind {
+                0 => {
+                    self.live.remove(&index);
+                    if let Some(c) = p.create {
+                        self.live.insert(index, Lifetime {
+                            instance_start: tick, ordinal: self.sequence, resource: c.resource, owner: c.owner,
+                        });
+                    }
+                }
+                7 | 9 => {
+                    self.live.remove(&index);
+                }
+                SET_MODEL | SET_SNAPSHOT => {
+                    let Some(&life) = self.live.get(&index) else {
+                        // This deliberately narrow probe only proves overrides
+                        // attached to a same-tick observed CREATE.
+                        return Ok(());
+                    };
+                    let selected = if p.kind == SET_MODEL { p.model } else { p.snapshot };
+                    if let Some(entry) = selected {
+                        self.rows.push(Receipt {
+                            tick, index, kind: p.kind, life, point: entry.point, name: entry.path,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            if self.live.len() > 1024 || self.rows.len() > 1024 {
+                anyhow::bail!("single-tick control-point override probe overflow");
+            }
+            Ok(())
+        }
+    }
+
+    impl Visitor for &mut Probe {
+        fn on_cmd(&mut self, _: &Context, header: &CmdHeader, _: &[u8]) -> Result<()> {
+            if header.tick > self.tick {
+                return Err(anyhow::Error::msg(super::super::demo_window::InspectionComplete));
+            }
+            Ok(())
+        }
+
+        fn on_packet(&mut self, ctx: &Context, kind: u32, data: &[u8]) -> Result<()> {
+            if kind == PARTICLE_MANAGER {
+                self.observe(ctx.tick(), data)?;
+            }
+            Ok(())
+        }
+    }
 
     #[test]
-    fn link_lifetimes_follow_commands_and_drop_recycled_entities() {
-        let mut links = ParticleLinks::default();
-        let send = |links: &mut ParticleLinks, tick, packet: ParticleMessage| {
-            links.packet(tick, &packet.encode_to_vec());
+    fn override_probe_keeps_same_tick_lifetimes_and_optional_clear_separate() -> Result<()> {
+        let start = |id, resource, owner| ObservedPacket {
+            index: Some(id), create: Some(Create { resource, owner: Some(owner), ..Default::default() }),
+            ..Default::default()
         };
-        let make = |links: &mut ParticleLinks, tick, target| {
-            send(
-                links,
-                tick,
-                ParticleMessage {
-                    index: Some(12),
-                    create: Some(Create {
-                        resource: LIFE_DRAIN_RESOURCE,
-                        owner: Some(85),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            );
-            for (point, handle) in [(0, 85), (1, target)] {
-                send(
-                    links,
-                    tick,
-                    ParticleMessage {
-                        kind: 5,
-                        index: Some(12),
-                        bind: Some(Bind {
-                            point,
-                            handle: Some(handle),
-                            fallback: None,
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                );
-            }
+        let model = |id, path: &str| ObservedPacket {
+            kind: SET_MODEL, index: Some(id), model: Some(NamedControlPoint {
+                point: Some(3), path: Some(path.into()),
+            }), ..Default::default()
         };
-        let at_serial = |links: &mut ParticleLinks, serial| {
-            links.sample_with(|handle| {
-                Some((
-                    LinkEndpoint {
-                        handle,
-                        slot: None,
-                        position: [1., 2., 3.],
-                        attachment_sample: false,
-                    },
-                    serial,
-                ))
-            })
+        let snapshot = ObservedPacket {
+            kind: SET_SNAPSHOT, index: Some(80), snapshot: Some(NamedControlPoint {
+                point: Some(7), path: None,
+            }), ..Default::default()
         };
-        let state = |links: &mut ParticleLinks| at_serial(links, 1);
-        for kind in [7, 9] {
-            make(&mut links, kind, 3468);
-            assert_eq!(state(&mut links)[0].start_tick, kind);
-            send(
-                &mut links,
-                kind + 1,
-                ParticleMessage {
-                    kind,
-                    index: Some(12),
-                    ..Default::default()
-                },
-            );
-            assert!(state(&mut links).is_empty());
+        let mut probe = Probe::for_tick(71);
+        let release = ObservedPacket { kind: 9, index: Some(14), ..Default::default() };
+        for p in [start(14, 111, 77), start(80, 222, 44), model(14, "models/one.vmdl"),
+            release, model(14, "models/stale.vmdl"), start(14, 333, 77), model(14, ""), snapshot]
+        {
+            probe.observe(71, &p.encode_to_vec())?;
         }
-        make(&mut links, 15, 3468);
-        links.entity_deleted(3468);
-        assert!(state(&mut links).is_empty());
-        let replacement = 3468 + (1 << 14);
-        make(&mut links, 16, replacement);
-        assert_eq!(state(&mut links)[0].target.handle, replacement);
-        assert!(at_serial(&mut links, 2).is_empty());
-        send(
-            &mut links,
-            17,
-            ParticleMessage {
-                index: Some(12),
-                create: Some(Create {
-                    resource: 128,
-                    owner: None,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        );
-        assert!(state(&mut links).is_empty());
+        assert_eq!(probe.rows.len(), 3);
+        assert!(probe.rows[0].life.ordinal < probe.rows[1].life.ordinal);
+        assert_eq!(probe.rows.iter().map(|p| (p.index, p.life.resource, p.point, p.name.as_deref()))
+            .collect::<Vec<_>>(), [
+                (14, 111, Some(3), Some("models/one.vmdl")),
+                (14, 333, Some(3), Some("")),
+                (80, 222, Some(7), None),
+            ]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "mounted game demo 141230379 required; replay until a recorded override"]
+    fn recorded_control_point_model_yields_the_raw_payload() -> Result<()> {
+        let replay = crate::vpk::find_deadlock_root()?.join("game/citadel/replays/141230379.dem");
+        let mut found = Probe::for_tick(11688);
+        let stream = DemoFile::start_reading(BufReader::new(File::open(replay)?))?;
+        let mut parser = Parser::from_stream_with_visitor(stream, &mut found)?;
+        match parser.run_to_end() {
+            Err(error) if error.is::<super::super::demo_window::InspectionComplete>() => (),
+            other => other?,
+        }
+        drop(parser);
+        let rows: Vec<_> = found.rows.iter().filter(|p| p.index == 9462).collect();
+        assert_eq!(rows.len(), 1, "model override index 9462; same-tick decoded receipts: {}", found.rows.len());
+        let row = rows[0];
+        eprintln!("recorded same-tick control-point override (before validation): {row:?}");
+        assert_eq!((row.kind, row.life.instance_start, row.life.resource, row.life.owner),
+            (SET_MODEL, 11688, 0x1794_daa0_e7e4_c993, Some(15597649)));
+        assert_eq!(row.point, Some(2));
+        assert_eq!(row.name.as_deref(),
+            Some("models/props_gameplay/powerup_tomes/powerup_spirit_tome.vmdl"));
+        Ok(())
     }
 }

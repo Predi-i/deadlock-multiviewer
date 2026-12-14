@@ -27,10 +27,10 @@ use crate::{
     TICKS_PER_SECOND,
     director::{self, Director},
     match_state::{
-        Frame, Timeline,
+        Frame, ParticleStamp, Timeline,
         particles::ControlPointSample,
         pickups::{PickupVisualKind, WorldPickup},
-        projectiles::{Projectile, ProjectileKey, ProjectilePose},
+        projectiles::{Projectile, ProjectileKey, ProjectileParticle, ProjectilePose},
     },
     source2_resource::resource_id,
     spatial::{SCALE, model_rotation, world},
@@ -42,19 +42,16 @@ const DROPPED_SOUL_AMBER: u64 =
     resource_id("particles/environment/spirit_orb_dropped_ambient.vpcf");
 const DROPPED_SOUL_SAPPHIRE: u64 =
     resource_id("particles/environment/spirit_orb_dropped_ambient_enemy.vpcf");
-const HOLDING_GOLD_NEUTRAL: u64 = resource_id("particles/generic/holding_gold_neutral.vpcf");
-const GHOST_LIFE_DRAIN: u64 = resource_id("particles/abilities/ghost/ghost_life_drain.vpcf");
-
-fn is_custom_rendered_resource(resource: u64) -> bool {
-    matches!(
-        resource,
-        HOLDING_GOLD_NEUTRAL
-            | GHOST_LIFE_DRAIN
-            | crate::content::essence_bomb::WARNING
-            | crate::content::essence_bomb::EXPLOSION
-            | crate::content::essence_bomb::RESIDUE
-    )
-}
+mod batch_audit;
+mod model_owners;
+pub(crate) use model_owners::{ModelOwnerFrame, ModelOwnerPart};
+#[cfg(test)]
+pub(crate) use model_owners::ModelOrigin;
+mod cables;
+pub(crate) use cables::particle_cables_enabled;
+pub(crate) mod lights;
+pub(crate) use lights::particle_lights_enabled;
+pub(crate) use batch_audit::{ParticleDrawSpan, cue_audit_particles};
 
 const MAX_MODEL_ENTITIES: usize = 192;
 const MAX_NEW_TEXTURES_PER_FRAME: usize = 16;
@@ -193,6 +190,7 @@ struct BatchKey {
     tex1: Option<u32>,
     tex0_mode: u8,
     tex1_mode: u8,
+    layer_weight: u32, // exact f32 bits; partial blends cannot share a full-weight material
     blend: BlendMode,
     add_self_q: u8,
     max_size_q: u16,
@@ -410,6 +408,9 @@ pub(crate) struct ProjectilePresentation {
 #[derive(Default)]
 pub(crate) struct ParticleCadence {
     last_rebuild_clock: Option<f64>,
+    rebuild_stamp: Option<ParticleStamp>,
+    observed: Option<(f64, Option<i32>, ParticleStamp)>,
+    cut: bool,
     projectiles: Vec<(ProjectileKey, Option<ProjectilePresentation>)>,
 }
 
@@ -421,11 +422,24 @@ impl ParticleCadence {
         drained_async: bool,
     ) -> Option<f64> {
         let clock_sec = timeline.clock / TICKS_PER_SECOND;
-        // A whole projectile lifetime can fit between Grid updates. Compare only
-        // visible instances in entity order so ordinary motion stays throttled.
+        let stamp = timeline.particle_stamp();
+        let previous = self.observed.replace((clock_sec, timeline.last_tick, stamp));
+        let cut = previous.is_some_and(|(clock, _, last)| {
+            clock_sec < clock || last.epoch != stamp.epoch || last.source != stamp.source
+        });
+        // An equal-tick correction is meaningful even if the previous
+        // snapshot was observed but never consumed at the lower cadence.
+        let relatch = previous.is_some_and(|(clock, tick, last)| {
+            (clock_sec == clock && self.rebuild_stamp != Some(stamp))
+                || (last != stamp && tick == timeline.last_tick)
+        });
+        // Moving through ordinary forward snapshots retains the original
+        // cadence. A projectile launch or retirement can still bypass it.
         if !drained_async
+            && !cut
+            && !relatch
             && let Some(last) = self.last_rebuild_clock
-            && (clock_sec - last).abs() < min_step
+            && clock_sec - last < min_step
             && timeline
                 .projectile_keys()
                 .eq(self.projectiles.iter().map(|(key, _)| *key))
@@ -433,6 +447,8 @@ impl ParticleCadence {
             return None;
         }
         self.last_rebuild_clock = Some(clock_sec);
+        self.rebuild_stamp = Some(stamp);
+        self.cut = cut;
         self.projectiles.clear();
         self.projectiles
             .extend(timeline.projectile_keys().map(|key| (key, None)));
@@ -449,7 +465,7 @@ impl ParticleCadence {
             .iter_mut()
             .zip(timeline.projectile_poses())
             .map(|((_, presentation), (sample, pose))| {
-                if sample.appearance.model.is_some() || sample.appearance.particle.is_some() {
+                if sample.appearance.model.is_some() || sample.appearance.particle.fallback().is_some() {
                     *presentation = Some(ProjectilePresentation {
                         entity_index: sample.entity_index,
                         source_position: pose.source_position,
@@ -490,6 +506,8 @@ pub(crate) struct NativeParticleEngine {
     tex_slots: Vec<Option<CachedTexture>>,
     materials: HashMap<BatchKey, Handle<S2ParticleMaterial>>,
     batches: HashMap<(BatchKey, (i16, i16)), BatchSlot>,
+    batch_audit: Option<Box<batch_audit::BatchAudit>>,
+    pub(crate) lights: Vec<lights::ParticleLight>,
     model_meshes: HashMap<String, Option<Vec<CachedModelMeshPart>>>,
     override_mats: HashMap<String, CachedOverrideMat>,
     model_mats: HashMap<ModelMatKey, Handle<StandardMaterial>>,
@@ -516,6 +534,8 @@ impl Default for NativeParticleEngine {
             tex_slots: Vec::new(),
             materials: HashMap::new(),
             batches: HashMap::new(),
+            batch_audit: batch_audit::BatchAudit::for_particle_flag(cue_audit_particles()),
+            lights: Vec::new(),
             model_meshes: HashMap::new(),
             override_mats: HashMap::new(),
             model_mats: HashMap::new(),
@@ -538,6 +558,10 @@ pub(crate) fn cue_audit_model() -> Option<&'static str> {
 }
 
 impl NativeParticleEngine {
+    pub(crate) fn batch_matches(&self, timeline: &Timeline) -> bool {
+        self.cadence.rebuild_stamp == Some(timeline.particle_stamp())
+    }
+
     pub(crate) fn cached_model_mesh_ids(
         &self,
         path: &str,
@@ -593,6 +617,7 @@ impl NativeParticleEngine {
                 while let Some(sys) = stack.pop() {
                     for rend in &sys.renderers {
                         match rend {
+                            RendererDef::Light { .. } => continue,
                             RendererDef::Sprites { textures, .. } => {
                                 let (t0, t1) = select_active_textures(textures);
                                 for t in [t0, t1].into_iter().flatten() {
@@ -783,15 +808,17 @@ impl NativeParticleEngine {
         self.async_worker.as_ref()
     }
 
-    fn queue_async_system(&mut self, id: u64) {
+    fn queue_async_system(&mut self, id: u64) -> bool {
         if self.pending_systems.contains(&id) {
-            return;
+            return false;
         }
         if let Some(worker) = self.ensure_worker()
             && worker.tx.try_send(AsyncLoadReq::System(id)).is_ok()
         {
             self.pending_systems.insert(id);
+            return true;
         }
+        false
     }
 
     fn queue_async_texture(&mut self, path: &str, repeat: bool) {
@@ -812,16 +839,18 @@ impl NativeParticleEngine {
         }
     }
 
-    fn queue_async_model(&mut self, path: &str) {
+    fn queue_async_model(&mut self, path: &str) -> bool {
         if self.pending_models.contains(path) {
-            return;
+            return false;
         }
         let owned = path.to_owned();
         if let Some(worker) = self.ensure_worker()
             && worker.tx.try_send(AsyncLoadReq::Model(owned.clone())).is_ok()
         {
             self.pending_models.insert(owned);
+            return true;
         }
+        false
     }
 
     fn queue_async_override_mat(&mut self, path: &str) {
@@ -1267,10 +1296,14 @@ fn update_native_particles(
         perf.as_ref()
             .map_or(PARTICLE_SIM_MIN_STEP, |p| p.particle_sim_step())
     };
+    let previous_rebuild_clock = engine.cadence.last_rebuild_clock;
     let Some(clock_sec) = engine.cadence.begin_rebuild(timeline, min_step, drained_async) else {
         return;
     };
 
+    if engine.cadence.cut {
+        engine.sim.reset_discontinuity();
+    }
     let dt = engine.sim.begin_frame(clock_sec);
     let mut pending_models: Vec<PendingModelDraw> = Vec::new();
     let mut missing_systems: Vec<u64> = Vec::new();
@@ -1281,32 +1314,75 @@ fn update_native_particles(
             return;
         };
         let sim = &mut engine_ref.sim;
+        let model_meshes = &engine_ref.model_meshes;
+        if dt > 0.0 {
+            for sample in timeline.projectile_samples() {
+                sim.reserve_projectile_model_birth(sample, |resource| {
+                    let (subsystem, model) = archive.projectile_model_bootstrap(resource)?;
+                    model_meshes.get(model)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|parts| !parts.is_empty())
+                        .then_some(subsystem)
+                });
+            }
+        }
 
+        // Only a recorded ownership receipt permits a targeted replacement.
+        // No allocations for the ordinary no-claim path.
+        let mut claims: HashMap<u64, (Option<&Projectile>, Option<u64>)> = HashMap::new();
+        for (id, sample) in timeline.projectile_native_claims() {
+            claims
+                .entry(id)
+                .and_modify(|(sample, _)| *sample = None)
+                .or_insert((Some(sample), None));
+        }
         // 1. Refresh combat instances before projectile admission checks for missing owners.
         for inst in &timeline.native_particles {
-            if crate::match_state::particles::is_world_particle_system_id(inst.id)
-                || is_custom_rendered_resource(inst.resource)
-            {
+            // The producer has already routed custom packet consumers.
+            if crate::match_state::particles::is_world_particle_system_id(inst.id) {
                 continue;
             }
+            let claim = claims
+                .get(&inst.id)
+                .and_then(|&(sample, _)| sample)
+                .filter(|sample| {
+                    inst.visible
+                        && !inst.released
+                        && inst.stop_tick.is_none()
+                        && inst.start_tick >= sample.visible_since
+                });
             if use_async_vpk && !archive.has_cached_system_id(inst.resource) {
+                if claim.is_some()
+                    && let Some((_, unavailable)) = claims.get_mut(&inst.id)
+                {
+                    *unavailable = Some(inst.resource);
+                }
                 missing_systems.push(inst.resource);
                 continue;
             }
             let age_sec =
                 ((timeline.clock - f64::from(inst.start_tick)) / TICKS_PER_SECOND) as f32;
-            sim.sync_instance(
-                inst.id,
-                inst.resource,
-                age_sec,
-                inst.stop_tick.is_some(),
-                inst.visible,
-                inst.tint,
-                1.0,
-                &inst.points,
-                archive,
-                focus,
-            );
+            if let Some(sample) = claim {
+                if !sim.sync_claimed_native(inst, sample, age_sec, focus, || {
+                    archive.system_by_id(inst.resource)
+                }) && let Some((_, unavailable)) = claims.get_mut(&inst.id)
+                {
+                    *unavailable = Some(inst.resource);
+                }
+            } else {
+                sim.sync_instance(
+                    inst.id,
+                    inst.resource,
+                    age_sec,
+                    inst.stop_tick.is_some(),
+                    inst.visible,
+                    inst.tint,
+                    1.0,
+                    &inst.points,
+                    archive,
+                    focus,
+                );
+            }
             // Active non-released instances that abruptly vanish from snapshots were
             // removed by DESTROY(destroy_immediately=true); soft-stopped & released
             // instances stay in snapshots for their TTL and fade out via EndCap ops.
@@ -1388,11 +1464,13 @@ fn update_native_particles(
                 //   CP1.z = attackable/shell-dissolve progress (0 = black invul shell, 1 = popped open).
                 let cps = [
                     ControlPointSample {
+                        binding_current: true,
                         index: 0,
                         position: src_pos,
                         orientation: [0.0, 0.0, 0.0, 1.0],
                     },
                     ControlPointSample {
+                        binding_current: true,
                         index: 1,
                         position: [lifetime, radius_scale.clamp(0.6, 2.5), cp1_z],
                         orientation: [0.0, 0.0, 0.0, 1.0],
@@ -1415,6 +1493,7 @@ fn update_native_particles(
                 sim.set_destroy_on_missing(id, true);
             } else {
                 let cp0 = [ControlPointSample {
+                    binding_current: true,
                     index: 0,
                     position: src_pos,
                     orientation: [0.0, 0.0, 0.0, 1.0],
@@ -1436,17 +1515,25 @@ fn update_native_particles(
 
         // 3. Projectiles: render both an authored model and a particle, if available.
         for (sample, pose) in engine_ref.cadence.rebuild_projectile_poses(timeline) {
-            if let Some(particle_id) = sample.appearance.particle {
+            let particle_id = match sample.appearance.particle {
+                ProjectileParticle::Native(id) => {
+                    claims.get(&id).and_then(|&(_, unavailable)| unavailable)
+                }
+                other => other.fallback(),
+            };
+            if let Some(particle_id) = particle_id {
                 if use_async_vpk && !archive.has_cached_system_id(particle_id) {
                     missing_systems.push(particle_id);
                 } else {
                     let mut cps = [ControlPointSample {
+                        binding_current: true,
                         index: 0,
                         position: pose.source_position,
                         orientation: pose.source_rotation().to_array(),
                     }; 4];
                     let mut cp_count = 1;
                     let scalar_cp = |index, position| ControlPointSample {
+                        binding_current: true,
                         index,
                         position,
                         orientation: [0.0, 0.0, 0.0, 1.0],
@@ -1502,9 +1589,7 @@ fn update_native_particles(
             6_500.0f32 * 6_500.0
         };
         for inst in &timeline.native_particles {
-            if !crate::match_state::particles::is_world_particle_system_id(inst.id)
-                || is_custom_rendered_resource(inst.resource)
-            {
+            if !crate::match_state::particles::is_world_particle_system_id(inst.id) {
                 continue;
             }
             if !hero_positions.is_empty()
@@ -1567,7 +1652,7 @@ fn update_native_particles(
                     RendererDef::Ropes { textures, .. } | RendererDef::Trails { textures, .. } => {
                         (textures, true)
                     }
-                    RendererDef::Models { .. } => continue,
+                    RendererDef::Models { .. } | RendererDef::Light { .. } => continue,
                 };
                 let (t0, t1) = select_active_textures(textures);
                 for t in [t0, t1].into_iter().flatten() {
@@ -1604,17 +1689,35 @@ fn update_native_particles(
     let edge_fade_id = engine.edge_fade_texture_id(&mut images);
     let mut sprite_draws: Vec<(BatchKey, SpriteDraw)> = Vec::new();
     let mut ribbon_draws: Vec<(BatchKey, RibbonDraw)> = Vec::new();
+    let mut cable_draws = Vec::new();
 
+    // Keep diagnostic ownership out of the hot draw structs and material keys.
+    let mut lights = std::mem::take(&mut engine.lights);
+    lights.clear();
+    let mut audit = engine.batch_audit.take();
+    if let Some(audit) = &mut audit {
+        audit.begin();
+    }
     for inst in engine.sim.visible_instances() {
         let inst_scale = inst.scale_override;
         let inst_tint = inst.tint;
-        for sub in &inst.subsystems {
+        for (subsystem, sub) in inst.subsystems.iter().enumerate() {
             if sub.particles.is_empty() {
                 continue;
             }
             let local_age = (sub.age - sub.delay).max(0.0);
-            for rend in &sub.def.renderers {
+            for (renderer, rend) in sub.def.renderers.iter().enumerate() {
+                let source = || ParticleDrawSpan {
+                    instance: inst.id,
+                    resource: inst.resource,
+                    subsystem: subsystem as u32,
+                    renderer: renderer as u32,
+                    pose_tick: timeline.clock.floor() as i32,
+                    first_index: 0,
+                    index_count: 0,
+                };
                 match rend {
+                    RendererDef::Light { .. } => lights::collect(&mut lights, inst, sub, rend),
                     RendererDef::Sprites {
                         textures,
                         blend_mode,
@@ -1651,7 +1754,7 @@ fn update_native_particles(
                         } else {
                             (None, None)
                         };
-                        let has_t1 = cached1.is_some();
+                        let has_t1 = cached1.is_some() && layer_weight(t1) > 0.0;
                         let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
                         let tex1_mode = match (t1, cached1) {
                             (Some(ti), Some(c1)) => {
@@ -1667,6 +1770,7 @@ fn update_native_particles(
                             tex1: cached1.and(id1),
                             tex0_mode,
                             tex1_mode,
+                            layer_weight: layer_weight(t1).to_bits(),
                             blend: *blend_mode,
                             add_self_q: (add_self_val * 10.0).round().clamp(0.0, 10.0) as u8,
                             max_size_q,
@@ -1683,6 +1787,8 @@ fn update_native_particles(
                             .map(|cp| inst.cp_positions[cp.min(63) as usize])
                             .unwrap_or(Vec3::ZERO);
 
+                        let second = cached1.is_some_and(|c| c.sequences.len() > 1)
+                            && has_second_sequence(&sub.def);
                         for p in &sub.particles {
                             let ctx = p.eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
                             let mut rng = Rng::new(p.seq_index ^ 0x4a1d_932b);
@@ -1721,7 +1827,7 @@ fn update_native_particles(
                                 {
                                     sample_sheet_uv(
                                         &c1.sequences,
-                                        p.sequence,
+                                        if second { p.second_sequence } else { p.sequence },
                                         p.age,
                                         p.age_norm(),
                                         *animation_rate,
@@ -1766,6 +1872,7 @@ fn update_native_particles(
                         }
                     }
                     RendererDef::Ropes {
+                        cable,
                         textures,
                         blend_mode,
                         overbright,
@@ -1801,9 +1908,13 @@ fn update_native_particles(
                         } else {
                             (None, None)
                         };
-                        let auto_edge_fade = t1.is_none() && cached0.hard_u_edges;
-                        let has_t1 = cached1.is_some();
-                        let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
+                        let auto_edge_fade = cable.is_none() && t1.is_none() && cached0.hard_u_edges;
+                        let has_t1 = cached1.is_some() && layer_weight(t1) > 0.0;
+                        let tex0_mode = if cable.is_some() {
+                            0 // Opaque cable colour maps must not become luminance-keyed masks.
+                        } else {
+                            resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1)
+                        };
                         let (eff_tex1, tex1_mode) = match (t1, cached1) {
                             (Some(ti), Some(c1)) => (
                                 id1,
@@ -1818,6 +1929,7 @@ fn update_native_particles(
                             tex1: eff_tex1,
                             tex0_mode,
                             tex1_mode,
+                            layer_weight: layer_weight(t1).to_bits(),
                             blend: *blend_mode,
                             add_self_q: (add_self_val * 10.0).round().clamp(0.0, 10.0) as u8,
                             max_size_q: 0,
@@ -1830,6 +1942,31 @@ fn update_native_particles(
                             .map(|cp| inst.cp_positions[cp.min(63) as usize])
                             .unwrap_or(Vec3::ZERO);
 
+                        if let Some(style) = cable {
+                            // A pin missing from this sample is not a request to bridge
+                            // the chain to the last frame or the world origin.
+                            if !inst.has_pinned_endpoints(&sub.def) {
+                                continue;
+                            }
+                            let points = sub.particles.iter().map(|p| {
+                                let ctx = p.eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
+                                let mut rng = Rng::new(p.seq_index ^ 0x3b71_2e15);
+                                let color = eval_particle_rgba(
+                                    p, &ctx, &mut rng, *color_blend, inst_tint, hsv_shift,
+                                    overbright, *blend_mode, alpha_scale, *alpha2_field,
+                                );
+                                cables::Point {
+                                    center: world(p.pos.to_array()),
+                                    radius: p.radius * radius_scale.eval(&ctx, &mut rng) * inst_scale * SCALE,
+                                    color,
+                                }
+                            }).collect();
+                            let uv = Vec2::new(style.repeats_circumference, style.repeats_per_segment);
+                            if let Some(tube) = cables::Cable::new(points, uv) {
+                                cable_draws.push((key, tube, audit.is_some().then(source)));
+                            }
+                            continue;
+                        }
                         let mut dist_acc = 0.0f32;
                         let seg_count = sub.particles.len().saturating_sub(1);
                         let total_segs = seg_count.max(1) as f32;
@@ -1965,7 +2102,7 @@ fn update_native_particles(
                             (None, None)
                         };
                         let auto_edge_fade = t1.is_none() && cached0.hard_u_edges;
-                        let has_t1 = cached1.is_some();
+                        let has_t1 = cached1.is_some() && layer_weight(t1) > 0.0;
                         let tex0_mode = resolve_tex0_mode(t0.channels, cached0.opaque_alpha, has_t1);
                         let (eff_tex1, tex1_mode) = match (t1, cached1) {
                             (Some(ti), Some(c1)) => (
@@ -1983,6 +2120,7 @@ fn update_native_particles(
                             tex1: eff_tex1,
                             tex0_mode,
                             tex1_mode,
+                            layer_weight: layer_weight(t1).to_bits(),
                             blend: *blend_mode,
                             add_self_q: (add_self_val * 10.0).round().clamp(0.0, 10.0) as u8,
                             max_size_q,
@@ -1993,6 +2131,8 @@ fn update_native_particles(
                             .map(|cp| inst.cp_positions[cp.min(63) as usize])
                             .unwrap_or(Vec3::ZERO);
 
+                        let second = cached1.is_some_and(|c| c.sequences.len() > 1)
+                            && has_second_sequence(&sub.def);
                         for p in &sub.particles {
                             let ctx = p.eval_ctx(local_age, &inst.cp_positions, &inst.cp_speeds);
                             let mut rng = Rng::new(p.seq_index ^ 0x6c21_a41f);
@@ -2077,7 +2217,19 @@ fn update_native_particles(
                             let uv0_corners =
                                 build_ribbon_uvs(uv0_min, uv0_max, t0, &ctx, &mut rng);
                             let uv1_corners = if let Some(ti1) = t1 {
-                                build_ribbon_uvs([0.0, 0.0], [1.0, 1.0], ti1, &ctx, &mut rng)
+                                let (min, max) = cached1.map_or(([0.0; 2], [1.0; 2]), |c1| {
+                                    sample_sheet_uv(
+                                        &c1.sequences,
+                                        if second { p.second_sequence } else { p.sequence },
+                                        p.age,
+                                        p.age_norm(),
+                                        *animation_rate,
+                                        *animation_type,
+                                        *animate_in_fps,
+                                        p.get_scalar(38),
+                                    )
+                                });
+                                build_ribbon_uvs(min, max, ti1, &ctx, &mut rng)
                             } else {
                                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
                             };
@@ -2185,6 +2337,18 @@ fn update_native_particles(
                             ];
                             let alpha_test_cutoff = alpha_test_field
                                 .map(|f| p.get_scalar(f).clamp(0.0, 0.95));
+                            if let Some(audit) = &mut audit {
+                                audit.models.queue(
+                                    pending_models.len(),
+                                    model_owners::ModelOrigin {
+                                        instance: inst.id,
+                                        resource: inst.resource,
+                                        subsystem: subsystem as u32,
+                                        renderer: renderer as u32,
+                                        particle: p.seq_index,
+                                    },
+                                );
+                            }
                             pending_models.push(PendingModelDraw {
                                 model_path: model_path.clone(),
                                 override_mat: override_material.clone(),
@@ -2196,6 +2360,13 @@ fn update_native_particles(
                             });
                         }
                     }
+                }
+                if let Some(audit) = &mut audit {
+                    audit.queued(
+                        source(),
+                        sprite_draws.len(),
+                        ribbon_draws.len(),
+                    );
                 }
             }
         }
@@ -2239,7 +2410,7 @@ fn update_native_particles(
                                 f32::from(key.max_size_q) / 1000.0,
                                 f32::from(key.start_fade_q) / 1000.0,
                                 f32::from(key.end_fade_q) / 1000.0,
-                                0.0,
+                                f32::from_bits(key.layer_weight),
                             ),
                         },
                         tex0: h0,
@@ -2278,10 +2449,11 @@ fn update_native_particles(
         }
     };
 
-    for (key, draw) in sprite_draws {
+    for (ordinal, (key, draw)) in sprite_draws.into_iter().enumerate() {
         let cell = particle_cell(draw.center);
         ensure_slot(key, cell, &mut engine, &mut commands, &mut meshes, &mut materials);
         if let Some(slot) = engine.batches.get_mut(&(key, cell)) {
+            let first = slot.geo.indices.len();
             slot.geo.push_quad(
                 draw.center,
                 draw.mode,
@@ -2293,13 +2465,17 @@ fn update_native_particles(
                 draw.uv1_corners,
                 draw.color,
             );
+            if let Some(audit) = &mut audit {
+                audit.emitted(slot, false, ordinal, first);
+            }
         }
     }
 
-    for (key, draw) in ribbon_draws {
+    for (ordinal, (key, draw)) in ribbon_draws.into_iter().enumerate() {
         let cell = particle_cell(draw.p0);
         ensure_slot(key, cell, &mut engine, &mut commands, &mut meshes, &mut materials);
         if let Some(slot) = engine.batches.get_mut(&(key, cell)) {
+            let first = slot.geo.indices.len();
             slot.geo.push_ribbon_segment(
                 draw.p0,
                 draw.p1,
@@ -2310,6 +2486,21 @@ fn update_native_particles(
                 draw.c0,
                 draw.c1,
             );
+            if let Some(audit) = &mut audit {
+                audit.emitted(slot, true, ordinal, first);
+            }
+        }
+    }
+
+    for (key, tube, source) in cable_draws {
+        let cell = tube.cell();
+        ensure_slot(key, cell, &mut engine, &mut commands, &mut meshes, &mut materials);
+        if let Some(slot) = engine.batches.get_mut(&(key, cell)) {
+            let first = slot.geo.indices.len();
+            tube.emit(&mut slot.geo);
+            if let (Some(audit), Some(source)) = (&mut audit, source) {
+                audit.attribute(slot, source, first);
+            }
         }
     }
 
@@ -2342,8 +2533,11 @@ fn update_native_particles(
             }
             slot.was_visible = true;
             slot.idle_frames = 0;
+        } else if let Some(audit) = &mut audit {
+            audit.discard(slot.mesh.id());
         }
     }
+    engine.lights = lights;
     for key in stale_keys {
         if let Some(slot) = engine.batches.remove(&key) {
             commands.entity(slot.entity).despawn();
@@ -2354,7 +2548,8 @@ fn update_native_particles(
     // Render 3D model particles with per-path mesh cache & separate material cache (zero VPK re-opens!)
     let mut model_budget = MAX_NEW_MODELS_PER_FRAME;
     let mut used_models = 0usize;
-    for draw in pending_models {
+    for (ordinal, draw) in pending_models.into_iter().enumerate() {
+        let owner = audit.as_ref().and_then(|a| a.models.queued_owner(ordinal));
         if used_models >= MAX_MODEL_ENTITIES {
             break;
         }
@@ -2522,12 +2717,23 @@ fn update_native_particles(
                 })
                 .clone();
 
-            if let Some(&entity) = engine.model_pool.get(used_models) {
+            let audit_mesh = owner.and_then(|_| {
+                let mesh = meshes.get(&mesh_h)?;
+                if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+                    return None;
+                }
+                let count = u32::try_from(mesh.try_indices_option().ok()??.len()).ok()?;
+                Some((mesh_h.id(), count))
+            });
+            let applied_entity = if let Some(&entity) = engine.model_pool.get(used_models) {
                 if let Ok((mut tf, mut vis, mut m3d, mut mat3d)) = model_query.get_mut(entity) {
                     tf.set_if_neq(draw.transform);
                     vis.set_if_neq(Visibility::Visible);
                     m3d.set_if_neq(Mesh3d(mesh_h));
                     mat3d.set_if_neq(MeshMaterial3d(mat_h));
+                    Some(entity)
+                } else {
+                    None
                 }
             } else {
                 let entity = commands
@@ -2540,6 +2746,17 @@ fn update_native_particles(
                     ))
                     .id();
                 engine.model_pool.push(entity);
+                Some(entity)
+            };
+            if let (Some(audit), Some(origin), Some((mesh, index_count)), Some(main_entity)) =
+                (&mut audit, owner, audit_mesh, applied_entity)
+            {
+                audit.models.installed(model_owners::ModelOwnerPart {
+                    origin,
+                    main_entity,
+                    mesh,
+                    index_count,
+                });
             }
             used_models += 1;
         }
@@ -2547,6 +2764,47 @@ fn update_native_particles(
     for &entity in engine.model_pool.iter().skip(used_models) {
         if let Ok((_, mut vis, _, _)) = model_query.get_mut(entity) {
             vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+    if let Some(audit) = &mut audit
+        && timeline.clock.is_finite()
+    {
+        audit.models.publish(timeline.particle_stamp(), timeline.clock.floor() as i32);
+    }
+    engine.batch_audit = audit;
+
+    // Real draws always request their assets first. Spend only idle slots
+    // on already-buffered Live frames, without spawning or advancing effects.
+    if use_async_vpk
+        && dt > 0.
+        && !engine.cadence.cut
+        && previous_rebuild_clock.is_some_and(|last| clock_sec > last && clock_sec - last <= 3.)
+    {
+        use crate::match_state::projectiles::ProjectileAsset::{Model, System};
+        let pending = engine.pending_systems.len()
+            + engine.pending_models.len()
+            + engine.pending_textures.len()
+            + engine.pending_overrides.len();
+        let free_slots = 2usize.saturating_sub(pending);
+        if free_slots != 0 {
+            timeline.prewarm_projectiles(free_slots, |asset| match asset {
+                System(id) => {
+                    if engine.archive.as_ref().is_none_or(|a| a.has_cached_system_id(id)) {
+                        return false;
+                    }
+                    engine.queue_async_system(id)
+                }
+                Model(id) => {
+                    let Some(path) = engine.archive.as_ref().and_then(|a| a.model_path_for_id(id)) else {
+                        return false;
+                    };
+                    if engine.model_meshes.contains_key(path) || engine.pending_models.contains(path) {
+                        return false;
+                    }
+                    let owned = path.to_owned();
+                    engine.queue_async_model(&owned)
+                }
+            });
         }
     }
 }
@@ -2602,20 +2860,21 @@ fn interpolate_orb_source_pos(
     };
     let next_elapsed = next_pickup
         .and_then(|n| n.vacuum)
-        .filter(|n| n.target_slot == vac.target_slot && n.elapsed >= vac.elapsed)
+        .filter(|n| n.target_handle == vac.target_handle && n.elapsed >= vac.elapsed)
         .map_or(vac.elapsed, |n| n.elapsed);
     let elapsed = vac.elapsed + (next_elapsed - vac.elapsed) * blend;
     let t = (elapsed / 0.50).clamp(0.0, 1.0);
     let pull = t * t * (3.0 - 2.0 * t);
 
     let mut target = Vec3::from_array(vac.target_position);
-    if let Some(slot) = vac.target_slot
-        && let Some(cur_p) = timeline
-            .shown
-            .get(usize::from(slot.saturating_sub(1)))
-            .and_then(|p| p.as_ref())
+    if let Some(slot) = timeline.pickup_carrier(vac.target_handle)
+        && let Some(cur_p) = timeline.shown[slot].as_ref()
     {
-        let np = next.and_then(|f| f.players.iter().find(|p| p.slot == slot));
+        let np = next.and_then(|f| {
+            f.players.iter().find(|p| {
+                p.same_actor(cur_p) && p.alive() && !p.hidden
+            })
+        });
         target = if let Some(np) = np {
             Vec3::from_array(cur_p.position).lerp(Vec3::from_array(np.position), blend)
         } else {
@@ -2808,6 +3067,25 @@ pub(crate) fn resolve_tex1_mode(
     base + op_offset
 }
 
+/// Only consume the second sequence when the compiled graph drives it. A zero
+/// value can be an authored frame; never test the sampled index for truthiness.
+fn has_second_sequence(def: &CompiledSystem) -> bool {
+    use super::archive::{InitDef, OpDef};
+    def.constant_second_sequence != 0
+        || def.initializers.iter().any(|op| matches!(
+            op, InitDef::RandomSequence { second: true, .. } | InitDef::InitFloat { field: 13, .. }
+        ))
+        || def.operators.iter().any(|op| matches!(op.op, OpDef::SetFloat { field: 13, .. }))
+}
+
+fn layer_weight(texture: Option<&TextureInput>) -> f32 {
+    // Implicit edge fades are full strength, as are authored default layers.
+    texture.map_or(1.0, |t| if t.blend.is_finite() { t.blend.clamp(0., 1.) } else { 1. })
+}
+
+#[cfg(test)]
+mod texture_layer_tests;
+
 #[allow(clippy::too_many_arguments)]
 fn sample_sheet_uv(
     sequences: &[SpriteSheetSequence],
@@ -2904,7 +3182,7 @@ mod bullet_visibility_tests;
 mod projectile_cadence_tests {
     use super::{Frame, ParticleCadence, TICKS_PER_SECOND, Timeline};
     use crate::{
-        match_state::projectiles::{Projectile, ProjectileAppearance},
+        match_state::projectiles::{Projectile, ProjectileAppearance, ProjectileParticle},
         perf::{PerformanceSettings, TileCadence},
     };
 
@@ -2914,7 +3192,7 @@ mod projectile_cadence_tests {
         visible_since: 4229,
         appearance: ProjectileAppearance {
             model: Some(1),
-            particle: Some(2),
+            particle: ProjectileParticle::Fallback(2),
         },
         position: [10., 0., 0.],
         rotation: None,
@@ -2982,6 +3260,50 @@ mod projectile_cadence_tests {
     }
 
     #[test]
+    fn paused_relatch_and_one_tick_rewind_restart_scope_without_forcing_forward_frames() {
+        let step = PerformanceSettings::new(Some(60), TileCadence::Low).particle_sim_step();
+        let mut cadence = ParticleCadence::default();
+        let mut timeline = Timeline::new(Vec::new());
+        timeline.clock = 4230.;
+        let mut sample = frame(4230, None);
+        sample.native_particles.push(crate::match_state::particles::NativeParticleInstance {
+            id: 21, resource: 45, start_tick: 4230, released: false,
+            stop_tick: None, visible: true, tint: None, points: vec![],
+        });
+        timeline.latch(&sample);
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_some());
+        assert_eq!(cadence.rebuild_stamp, Some(timeline.particle_stamp()));
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_none());
+        sample.native_particles.clear();
+        timeline.latch(&sample);
+        assert_ne!(cadence.rebuild_stamp, Some(timeline.particle_stamp()));
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_some());
+        assert!(!cadence.cut);
+        let mut next = frame(4231, None);
+        timeline.clock += 1.;
+        timeline.latch(&next);
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_none());
+        // A pause may occur just after the cadence skipped this snapshot.
+        // Consume it once even if no different latch ever comes in.
+        assert_ne!(cadence.rebuild_stamp, Some(timeline.particle_stamp()));
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_some());
+        assert_eq!(cadence.rebuild_stamp, Some(timeline.particle_stamp()));
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_none());
+        timeline.clock = 4229.;
+        next.tick = 4229;
+        timeline.latch(&next);
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_some());
+        assert!(cadence.cut);
+
+        timeline.reset(crate::match_state::Source::Live);
+        timeline.clock = 4229.;
+        timeline.latch(&next);
+        assert_ne!(cadence.rebuild_stamp, Some(timeline.particle_stamp()));
+        assert!(cadence.begin_rebuild(&timeline, step, false).is_some());
+        assert!(cadence.cut);
+    }
+
+    #[test]
     fn equal_count_replacements_bypass_cadence_even_while_paused() {
         let step = PerformanceSettings::new(Some(60), TileCadence::Low).particle_sim_step();
         let mut timeline = Timeline::new(Vec::new());
@@ -3008,7 +3330,7 @@ mod projectile_cadence_tests {
             },
             Projectile {
                 appearance: ProjectileAppearance {
-                    particle: Some(4),
+                    particle: ProjectileParticle::Fallback(4),
                     ..SHOT.appearance
                 },
                 ..SHOT

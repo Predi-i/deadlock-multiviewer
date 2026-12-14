@@ -169,7 +169,14 @@ impl VpkModelCache {
             for _ in 0..max_per_frame {
                 match rx.try_recv() {
                     Ok(item) => drained.push(item),
-                    Err(_) => break,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // Never leave an objective polling a dead worker forever.
+                        for id in self.pending.drain() {
+                            self.models.insert(id, None);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -193,20 +200,26 @@ impl VpkModelCache {
         }
     }
 
+    pub(super) fn is_pending(&self, model_id: u64) -> bool {
+        self.pending.contains(&model_id)
+    }
+
     /// Request or retrieve a decoded VPK model by Source 2 resource ID.
     pub(crate) fn get_or_queue(&mut self, model_id: u64) -> Option<&DecodedVpkModel> {
-        if let Some(entry) = self.models.get(&model_id) {
-            return entry.as_ref();
-        }
-        if !self.pending.contains(&model_id)
-            && let Some(path) = self.paths.models.get(&model_id).cloned()
-            && !path.starts_with("maps/")
-            && let Some(worker) = &self.worker
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.models.entry(model_id)
+            && !self.pending.contains(&model_id)
         {
-            self.pending.insert(model_id);
-            let _ = worker.tx.send((model_id, path));
+            if let Some(path) = self.paths.models.get(&model_id)
+                && !path.starts_with("maps/")
+                && let Some(worker) = &self.worker
+                && worker.tx.send((model_id, path.clone())).is_ok()
+            {
+                self.pending.insert(model_id);
+            } else {
+                entry.insert(None);
+            }
         }
-        None
+        self.models.get(&model_id)?.as_ref()
     }
 }
 
@@ -319,7 +332,7 @@ fn build_decoded_model(
     let mut parts = Vec::new();
     let mut tex_cache: HashMap<usize, Option<Handle<Image>>> = HashMap::new();
 
-    for (prim_idx, prim) in render_model.primitives.iter().enumerate() {
+    for prim in &render_model.primitives {
         if prim.positions.len() < 9 || prim.indices.len() < 3 {
             continue;
         }
@@ -405,19 +418,15 @@ fn build_decoded_model(
             None => ([1.0, 1.0, 1.0, 1.0], None, AlphaMode::Opaque),
         };
 
-        let mesh_group_mask = meta
-            .ref_mesh_group_masks
-            .get(prim_idx)
-            .copied()
-            .unwrap_or(u64::MAX);
-
         parts.push(DecodedVpkPart {
             mesh: meshes.add(mesh),
             base_tex,
             base_color_factor,
             emissive_factor,
             alpha_mode,
-            mesh_group_mask,
+            // The decoder already mapped mesh -> draw calls. A single mesh
+            // can contribute many primitives; their ordinals are not mesh IDs.
+            mesh_group_mask: prim.mesh_group_mask,
         });
     }
 
@@ -573,6 +582,9 @@ mod hero_override_tests {
             max_hp: 100,
             hidden: false,
             scale: 1.,
+            pawn_handle: None,
+            pawn_serial: None,
+            scene_model: None,
             model_override,
             flags: default(),
             animation: default(),
@@ -643,6 +655,340 @@ mod hero_override_tests {
             }
         }
         visible
+    }
+
+    fn objective_viewer(
+        focus: bool,
+    ) -> (App, mpsc::Receiver<(u64, String)>, mpsc::Sender<DecodeResult>) {
+        use crate::grid_material::{GridActorMaterial, GridUnitMaterial};
+        use bevy::{
+            gltf::{GltfMesh, GltfNode},
+            mesh::skinning::SkinnedMeshInverseBindposes,
+            render::storage::ShaderStorageBuffer,
+        };
+        let (mut app, requests, responses) = viewer();
+        app.world_mut().resource_mut::<Director>().focus = focus;
+        app.init_resource::<Assets<AnimationGraph>>()
+            .init_resource::<Assets<AnimationClip>>()
+            .init_resource::<Assets<GltfMesh>>()
+            .init_resource::<Assets<GltfNode>>()
+            .init_resource::<Assets<Scene>>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .init_resource::<Assets<ShaderStorageBuffer>>()
+            .init_resource::<Assets<GridActorMaterial>>()
+            .init_resource::<Assets<GridUnitMaterial>>()
+            .add_systems(Update, objectives::update_objectives);
+        (app, requests, responses)
+    }
+
+    fn neutral_step(app: &mut App, tick: i32, serial: u32, model: Option<u64>, mask: u64) -> usize {
+        use crate::match_state::{Objective, ObjectiveKind};
+        {
+            let mut director = app.world_mut().resource_mut::<Director>();
+            let timeline = &mut director.timeline;
+            timeline.clock = f64::from(tick);
+            let objectives = model.into_iter().map(|id| Objective {
+                entity_index: 41,
+                serial,
+                kind: ObjectiveKind::Neutral,
+                team: 0,
+                position: [100., 200., 300.],
+                hp: 100,
+                max_hp: 100,
+                model: Some(id),
+                rotation: None,
+                scale: Some(1.5),
+                phase: Default::default(),
+                mesh_group_mask: mask,
+            }).collect();
+            timeline.latch(&Frame {
+                tick,
+                objectives,
+                players: vec![],
+                effects: vec![],
+                projectiles: vec![],
+                world_props: vec![],
+                links: vec![],
+                native_particles: vec![],
+                world_effects: vec![],
+                pickups: vec![],
+                urns: vec![],
+                urn_return: None,
+                rifts: vec![],
+                match_time_secs: None,
+            });
+        }
+        app.update();
+        visible_neutral(app)
+    }
+
+    fn visible_neutral(app: &mut App) -> usize {
+        let world = app.world_mut();
+        let mut meshes = world.query_filtered::<(&InheritedVisibility, &ChildOf), With<Mesh3d>>();
+        let mut count = 0;
+        for (vis, parent) in meshes.iter(world) {
+            if vis.get() && world.get::<objectives::WorldModel>(parent.parent()).is_some() {
+                let pose = world.get::<Transform>(parent.parent()).unwrap();
+                assert!(pose.translation.abs_diff_eq(Vec3::new(1., 3., -2.), 1e-5));
+                assert!(pose.scale.abs_diff_eq(Vec3::splat(0.015), 1e-6));
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn objective_fallback_waits_once_then_tracks_masks_replacement_and_rewind() {
+        for focus in [false, true] {
+            let (mut app, requests, responses) = objective_viewer(focus);
+            assert_eq!(neutral_step(&mut app, 1, 4, Some(41), 1), 0);
+            assert_eq!(requests.try_recv().unwrap().0, 41);
+            assert_eq!(neutral_step(&mut app, 1, 4, Some(41), 1), 0);
+            assert!(requests.try_recv().is_err());
+            assert_eq!(neutral_step(&mut app, 2, 5, Some(42), 1), 0);
+            assert_eq!(requests.try_recv().unwrap().0, 42);
+            responses.send(decoded(41, 1)).unwrap();
+            assert_eq!(neutral_step(&mut app, 2, 5, Some(42), 1), 0);
+            responses.send(decoded(42, 1)).unwrap();
+            // The shared poll may run after update_objectives. Even with a
+            // paused clock the next update must notice the decoded model.
+            neutral_step(&mut app, 2, 5, Some(42), 1);
+            assert_eq!(neutral_step(&mut app, 2, 5, Some(42), 1), 1);
+            // An unchanged paused snapshot can idle without resubmitting or requeueing.
+            for _ in 0..3 {
+                app.update();
+                assert_eq!(visible_neutral(&mut app), 1);
+            }
+            // A correction can carry exactly the same integer tick and playhead.
+            assert_eq!(neutral_step(&mut app, 2, 5, Some(42), 2), 0);
+            assert_eq!(neutral_step(&mut app, 2, 5, Some(42), 1), 1);
+            assert_eq!(neutral_step(&mut app, 2, 6, None, 1), 0);
+            assert_eq!(neutral_step(&mut app, 2, 6, Some(41), 1), 1);
+            assert_eq!(neutral_step(&mut app, 1, 4, None, 1), 0);
+            assert_eq!(neutral_step(&mut app, 1, 7, Some(41), 1), 1);
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn throttled_grid_applies_same_tick_correction_after_skipped_draw() {
+        use crate::perf::{PerformanceSettings, TileCadence};
+
+        fn roots(app: &mut App) -> Vec<Entity> {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<Entity, With<objectives::WorldModel>>();
+            query.iter(world).collect()
+        }
+
+        for cadence in [TileCadence::Low, TileCadence::Balanced] {
+            let (mut app, requests, responses) = objective_viewer(false);
+            app.insert_resource(PerformanceSettings::new(Some(60), cadence));
+            assert_eq!(neutral_step(&mut app, 82, 4, Some(41), 1), 0);
+            assert_eq!(requests.try_recv().unwrap().0, 41);
+            responses.send(decoded(41, 1)).unwrap();
+            // Settle all prior asynchronous work without changing tick or generation.
+            app.update();
+            app.update();
+            assert_eq!(visible_neutral(&mut app), 1);
+            let before = roots(&mut app);
+            assert_eq!(before.len(), 1);
+            // The first forwarded t83 is deliberately throttled from t82, and
+            // mask 2 would otherwise hide the old geometry.
+            assert_eq!(neutral_step(&mut app, 83, 4, Some(41), 2), 1);
+            assert_eq!(roots(&mut app), before);
+            // Correct t83 on the very same playhead. The old test only covered
+            // a revision of the last depicted tick; this tick wasn't depicted.
+            assert_eq!(neutral_step(&mut app, 83, 4, Some(41), 0), 0);
+            assert_eq!(roots(&mut app), before);
+            assert_eq!(neutral_step(&mut app, 83, 5, Some(42), 1), 0);
+            assert!(!roots(&mut app).contains(&before[0]));
+            assert_eq!(requests.try_recv().unwrap().0, 42);
+            for _ in 0..3 {
+                app.update();
+                assert_eq!(visible_neutral(&mut app), 0);
+                assert!(requests.try_recv().is_err());
+            }
+            responses.send(decoded(42, 1)).unwrap();
+            app.update();
+            app.update();
+            assert_eq!(visible_neutral(&mut app), 1);
+            let after = roots(&mut app);
+            assert_eq!(after.len(), 1);
+            assert_ne!(before, after);
+            let warm_meshes = app.world().resource::<Assets<Mesh>>().len();
+            for _ in 0..4 {
+                app.update();
+                assert_eq!(visible_neutral(&mut app), 1);
+                assert_eq!(roots(&mut app), after);
+                assert_eq!(app.world().resource::<Assets<Mesh>>().len(), warm_meshes);
+                assert!(requests.try_recv().is_err());
+            }
+            // Same corrected tick, no model: clear rather than leave a ghost.
+            assert_eq!(neutral_step(&mut app, 83, 6, None, 1), 0);
+            assert!(roots(&mut app).is_empty());
+        }
+    }
+
+    #[test]
+    fn throttled_grid_catches_a_held_unpresented_snapshot_once() {
+        use crate::perf::{PerformanceSettings, TileCadence};
+
+        for cadence in [TileCadence::Low, TileCadence::Balanced] {
+            let (mut app, requests, responses) = objective_viewer(false);
+            app.insert_resource(PerformanceSettings::new(Some(60), cadence));
+            assert_eq!(neutral_step(&mut app, 82, 4, Some(41), 1), 0);
+            assert_eq!(requests.try_recv().unwrap().0, 41);
+            responses.send(decoded(41, 1)).unwrap();
+            app.update();
+            app.update();
+            assert_eq!(visible_neutral(&mut app), 1);
+
+            // The first observation was deliberately throttled.
+            assert_eq!(neutral_step(&mut app, 83, 4, Some(41), 0), 1);
+            // Same integer tick but playback is still advancing: keep cadence.
+            app.world_mut().resource_mut::<Director>().timeline.clock = 83.125;
+            app.update();
+            assert_eq!(visible_neutral(&mut app), 1);
+            // Now hold the playhead with the exact same snapshot: no relatch.
+            let stamp = app.world().resource::<Director>().timeline.particle_stamp();
+            app.update();
+            assert_eq!(visible_neutral(&mut app), 0);
+            let assets = app.world().resource::<Assets<Mesh>>().len();
+            for _ in 0..4 {
+                app.update();
+                assert_eq!(visible_neutral(&mut app), 0);
+                assert_eq!(app.world().resource::<Director>().timeline.particle_stamp(), stamp);
+                assert_eq!(app.world().resource::<Assets<Mesh>>().len(), assets);
+                assert!(requests.try_recv().is_err());
+            }
+
+            // Same-index new serial must also get one paused catch-up, a cold
+            // request and a ready replacement, never the old model resurrected.
+            assert_eq!(neutral_step(&mut app, 84, 5, Some(42), 1), 0);
+            assert!(requests.try_recv().is_err());
+            app.update();
+            assert_eq!(requests.try_recv().unwrap().0, 42);
+            responses.send(decoded(42, 1)).unwrap();
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(visible_neutral(&mut app), 1);
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn objective_fallback_negative_cache_and_broken_worker_do_not_spin() {
+        let (mut app, requests, responses) = objective_viewer(false);
+        assert_eq!(neutral_step(&mut app, 1, 4, Some(41), 1), 0);
+        assert_eq!(requests.try_recv().unwrap().0, 41);
+        responses.send(DecodeResult::Failed(41)).unwrap();
+        for tick in 2..=4 {
+            assert_eq!(neutral_step(&mut app, tick, 4, Some(41), 1), 0);
+        }
+        assert!(requests.try_recv().is_err());
+        drop(requests);
+        assert_eq!(neutral_step(&mut app, 5, 4, Some(42), 1), 0);
+        let cache = app.world().resource::<VpkModelCache>();
+        for id in [41, 42] {
+            assert!(!cache.is_pending(id));
+            assert!(matches!(cache.models.get(&id), Some(None)));
+        }
+    }
+
+    #[test]
+    fn vpk_parts_preserve_masks_across_multiple_draw_calls_per_mesh() {
+        let DecodeResult::Loaded { mut render_model, mut meta, .. } = decoded(41, 1) else {
+            unreachable!()
+        };
+        let first = render_model.primitives[0].clone();
+        render_model.primitives.push(first.clone());
+        render_model.primitives.push(source2_model::RenderPrimitive {
+            mesh_group_mask: 2,
+            ..first
+        });
+        meta.ref_mesh_group_masks = vec![1, 2];
+        let parts = build_decoded_model(&render_model, &meta, &mut default(), &mut default())
+            .unwrap().parts;
+        assert_eq!(parts.iter().map(|p| p.mesh_group_mask).collect::<Vec<_>>(), [1, 1, 2]);
+    }
+
+    #[test]
+    fn mounted_neutral_fallbacks_produce_visible_parts_in_both_modes() {
+        use crate::source2_resource::resource_id;
+        let (Some(path), Some(vpk)) = (pak01_path(), shared_pak01()) else {
+            eprintln!("skipping mounted neutral models: no pak01");
+            return;
+        };
+        for model in [
+            "models/npc_units/neutral_dock_creature_01/neutral_dock_creature_01.vmdl",
+            "models/npc_units/neutral_mushroom_small_01/neutral_mushroom_small_01.vmdl",
+            "models/npc_units/neutral_park_watcher_01/neutral_park_watcher_01.vmdl",
+            "models/npc_units/neutral_pigeon_cerberus/neutral_pigeon_cerberus.vmdl",
+            "models/npc_units/neutral_street_trash_01/neutral_street_trash_01.vmdl",
+        ] {
+            let id = resource_id(model);
+            let meta = read_vmdl_meta(&vpk, model);
+            let render_model = source2_model::decode_model_render_model(&path, &compiled_path(model))
+                .unwrap_or_else(|e| panic!("cannot decode {model}: {e:#}"));
+            for focus in [false, true] {
+                let (mut app, _, responses) = objective_viewer(focus);
+                responses.send(DecodeResult::Loaded {
+                    model_id: id,
+                    render_model: render_model.clone(),
+                    meta: meta.clone(),
+                }).unwrap();
+                neutral_step(&mut app, 1, 1, Some(id), u64::MAX);
+                let visible = neutral_step(&mut app, 2, 1, Some(id), u64::MAX);
+                assert!(visible > 0, "missing {model}, focus={focus}");
+                eprintln!("neutral model={model} focus={focus} visible_parts={visible}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "mounted VPK and isolated dependency test; exercise the real background worker"]
+    fn mounted_worker_repaints_paused_neutrals_in_grid_and_focus() {
+        use crate::source2_resource::resource_id;
+        use std::{thread, time::{Duration, Instant}};
+
+        let (mut app, _, _) = objective_viewer(false);
+        let cache = VpkModelCache::default();
+        assert!(cache.worker.is_some(), "mounted worker test requires local pak01");
+        assert!(cache.models.is_empty());
+        app.insert_resource(cache);
+        let assets = [
+            "models/npc_units/neutral_dock_creature_01/neutral_dock_creature_01.vmdl",
+            "models/npc_units/neutral_mushroom_small_01/neutral_mushroom_small_01.vmdl",
+            "models/npc_units/neutral_pigeon_cerberus/neutral_pigeon_cerberus.vmdl",
+            "models/npc_units/neutral_park_watcher_01/neutral_park_watcher_01.vmdl",
+            "models/npc_units/neutral_street_trash_01/neutral_street_trash_01.vmdl",
+        ];
+        let stop = Instant::now() + Duration::from_secs(30);
+        for (i, model) in assets.into_iter().enumerate() {
+            let id = resource_id(model);
+            let serial = i as u32 + 1;
+            app.world_mut().resource_mut::<Director>().focus = false;
+            neutral_step(&mut app, 82, serial, Some(id), u64::MAX);
+            // Do not advance playhead or relatch while the worker is decoding.
+            let parts = loop {
+                let visible = visible_neutral(&mut app);
+                if visible > 0 {
+                    break visible;
+                }
+                let cache = app.world().resource::<VpkModelCache>();
+                assert!(!matches!(cache.models.get(&id), Some(None)), "decode failed: {model}");
+                assert!(Instant::now() < stop, "worker did not produce visible parts: {model}");
+                thread::sleep(Duration::from_millis(5));
+                app.update();
+            };
+            assert!(app.world().resource::<VpkModelCache>().models.get(&id).is_some_and(Option::is_some));
+            app.world_mut().resource_mut::<Director>().focus = true;
+            app.update();
+            assert_eq!(visible_neutral(&mut app), parts, "Focus did not use the warm model: {model}");
+            assert_eq!(neutral_step(&mut app, 82, serial, Some(id), 0), 0);
+            assert_eq!(neutral_step(&mut app, 82, serial, None, u64::MAX), 0);
+        }
     }
 
     // Counterexample uses either scene route's common PropKey with an injected

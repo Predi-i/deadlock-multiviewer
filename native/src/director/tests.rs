@@ -26,10 +26,75 @@ fn players() -> Vec<Player> {
             max_hp: 100,
             hidden: false,
             scale: 1.0,
+            pawn_handle: None,
+            pawn_serial: None,
+            scene_model: None,
             model_override: None,
             flags: PlayerFlags::default(),
         })
         .collect()
+}
+
+#[test]
+fn recycled_pawn_cannot_inherit_reload_melee_or_ultimate_cues() {
+    let mut director = Director::new(PathBuf::new(), Vec::new(), None);
+    let mut frame = Frame {
+        tick: 100,
+        players: players(),
+        effects: Vec::new(),
+        objectives: Vec::new(),
+        projectiles: Vec::new(),
+        world_props: Vec::new(),
+        links: Vec::new(),
+        native_particles: Vec::new(),
+        world_effects: Vec::new(),
+        pickups: Vec::new(),
+        urns: Vec::new(),
+        urn_return: None,
+        rifts: Vec::new(),
+        match_time_secs: None,
+    };
+    for player in &mut frame.players {
+        player.animation.reloading = true;
+        player.flags.melee = true;
+    }
+    frame.players[0].pawn_handle = Some(101 | (3 << 14));
+    director.latch(&frame);
+    director.timeline.ult_glow[0] = 1.;
+    director.timeline.ult_glow[1] = 1.;
+    frame.tick += 1;
+    frame.players[0].pawn_handle = Some(101 | (4 << 14));
+    director.latch(&frame);
+    let t = &director.timeline;
+    assert_eq!(t.ult_glow[..2], [0., 1.]);
+    assert_eq!(t.animation[0].reload_tick, Some(101));
+    assert_eq!(t.animation[1].reload_tick, Some(100));
+    assert_eq!(t.last_melee[..2], [Some(101), Some(100)]);
+
+    // Events remain available to the director, but a missing or dead player
+    // must not retain a cue even when the ultimate arrives on that tick.
+    frame.tick += 1;
+    frame.players[0].hp = 0;
+    frame.players.remove(1);
+    frame.effects = (1..=3)
+        .map(|slot| crate::match_state::Effect {
+            tick: frame.tick,
+            kind: crate::match_state::EffectKind::Ultimate,
+            team: 2,
+            slot: Some(slot),
+            target_slot: None,
+            amount: 0,
+            position: [0.; 3],
+            angles: [0.; 2],
+            ability_name: None,
+            shot: Default::default(),
+        })
+        .collect();
+    director.latch(&frame);
+    let t = &mut director.timeline;
+    assert_eq!(t.ult_glow[..3], [0., 0., 1.6]);
+    assert_eq!(t.last_melee[..3], [None, None, Some(100)]);
+    assert_eq!(t.drain_combat_events().count(), 3);
 }
 
 #[test]

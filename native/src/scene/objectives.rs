@@ -1,3 +1,5 @@
+pub(super) mod clips;
+
 use super::{
     TeamGlow,
     grid_objectives::{
@@ -10,7 +12,7 @@ use crate::{
     animation::SOURCE_INCHES_PER_METER,
     director::Director,
     grid_material::{GridActorMaterial, GridUnitMaterial},
-    match_state::{Objective, ObjectiveKind},
+    match_state::{Objective, ObjectiveKind, ParticleStamp},
     source2_resource::resource_id,
     spatial::{SCALE, model_rotation, world},
 };
@@ -43,6 +45,7 @@ struct Visual {
     marker: Option<Entity>,
     model: Option<Entity>,
     model_id: Option<u64>,
+    vpk: bool,
     focus_mode: bool,
     player: Option<Entity>,
     playing: Option<AnimationNodeIndex>,
@@ -50,6 +53,53 @@ struct Visual {
     baked_parts: Vec<Entity>,
     baked_vis_parts: Vec<(Entity, u64)>,
     last_mesh_group_mask: Option<u64>,
+}
+
+impl Visual {
+    fn select_source(
+        &mut self,
+        commands: &mut Commands,
+        id: Option<u64>,
+        focus: bool,
+        vpk: bool,
+    ) {
+        if self.model_id == id && self.focus_mode == focus && self.vpk == vpk {
+            return;
+        }
+        if let Some(model) = self.model.take() {
+            commands.entity(model).despawn();
+        }
+        *self = Self {
+            marker: self.marker,
+            model_id: id,
+            focus_mode: focus,
+            vpk,
+            ..default()
+        };
+    }
+
+    fn update_masks(
+        &mut self,
+        mask: u64,
+        vis_q: &mut Query<(Option<&Mesh3d>, &mut Visibility), Without<ObjectiveMarker>>,
+    ) {
+        if self.last_mesh_group_mask != Some(mask) {
+            self.last_mesh_group_mask = Some(mask);
+            for &(child, part_mask) in &self.baked_vis_parts {
+                if let Ok((_, mut vis)) = vis_q.get_mut(child) {
+                    vis.set_if_neq(part_visibility(part_mask, mask));
+                }
+            }
+        }
+    }
+}
+
+fn part_visibility(group: u64, mask: u64) -> Visibility {
+    if group & mask != 0 {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    }
 }
 
 struct RigidModel {
@@ -217,51 +267,14 @@ struct ModelAnimation {
 }
 
 fn animation_for(model: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Option<ModelAnimation> {
-    let clip = |names: &[&str]| {
-        names.iter().find_map(|&candidate| {
-            model.named_animations.get(candidate).or_else(|| {
-                model
-                    .named_animations
-                    .iter()
-                    .filter(|(name, _)| name.rsplit('/').next() == Some(candidate))
-                    .min_by(|(a, _), (b, _)| a.cmp(b))
-                    .map(|(_, clip)| clip)
-            })
-        })
-    };
-    let idle = clip(&[
-        "primary_idle_no_target",
-        "idle_no_target",
-        "primary_idle",
-        "boss_tier1_stand_idle",
-        "unshielded_idle",
-        "patron_sapphire_phase1_idle",
-        "turret_idle",
-        "idle",
-        "idle_01",
-        "stand_idle",
-        "bookmoth_idle",
-        "underhand_hover_idle",
-        "chinatown_bell_tower_sign_02_idle",
-    ])?;
-    let phase2 = clip(&[
-        "patron_sapphire_phase2_idle",
-        "phase_two_idle",
-        "transformed_idle",
-    ])
-    .filter(|h| *h != idle);
-    let walk = clip(&[
-        "no_target_run_n",
-        "run_n",
-        "has_target_run_n",
-        "primary_run_n",
-        "walk_n",
-    ])
-    .unwrap_or(idle);
-    let mut clip_list = vec![idle.clone(), walk.clone()];
+    let available = clips::Preview::from_gltf(model);
+    let idle = available.idle?;
+    let phase2 = available.phase2.filter(|h| *h != idle);
+    let walk = available.walk.unwrap_or_else(|| idle.clone());
+    let mut clip_list = vec![idle, walk];
     let has_phase2 = phase2.is_some();
     if let Some(p2) = phase2 {
-        clip_list.push(p2.clone());
+        clip_list.push(p2);
     }
     let (graph, nodes) = AnimationGraph::from_clips(clip_list);
     Some(ModelAnimation {
@@ -294,12 +307,15 @@ fn build_gltf_mesh_group_masks(
 #[derive(Default)]
 pub(crate) struct WorldVisuals {
     tick: Option<i32>,
+    observed: Option<(Option<i32>, ParticleStamp, u64)>,
+    drawn: Option<ParticleStamp>,
     last_clock: f64,
     last_focus: bool,
     all_ready: bool,
     entities: HashMap<(i32, u32), Visual>,
     seen: HashSet<(i32, u32)>,
     models: HashMap<u64, (AssetId<Gltf>, Option<Handle<Gltf>>)>,
+    vpk_materials: HashMap<(u64, usize), Handle<StandardMaterial>>,
     patched_gltfs: HashSet<AssetId<Gltf>>,
     mesh_group_masks: HashMap<AssetId<Gltf>, HashMap<AssetId<Mesh>, u64>>,
     rigid_models: HashMap<AssetId<Gltf>, Option<RigidModel>>,
@@ -376,9 +392,27 @@ pub(crate) fn update_objectives(
     } else {
         state.tick == timeline.last_tick
     };
+    let snapshot = timeline.particle_stamp();
+    // Observe revisions even when Grid cadence skips the draw. A correction at
+    // the most recently observed tick may precede the next rendered frame.
+    let clock_bits = timeline.clock.to_bits();
+    let prior = state.observed.replace((timeline.last_tick, snapshot, clock_bits));
+    let reset = prior.is_some_and(|(tick, prev, _)| {
+        tick > timeline.last_tick || prev.epoch != snapshot.epoch || prev.source != snapshot.source
+    });
+    let revised_same_tick = prior.is_some_and(|(tick, prev, _)| {
+        tick == timeline.last_tick && prev != snapshot
+    });
+    // A genuinely held clock may never cross the next cadence boundary.
+    // Present its last observation once, not every display frame on pause.
+    let held_pending = state.drawn != Some(snapshot)
+        && prior == Some((timeline.last_tick, snapshot, clock_bits));
     if state.all_ready
         && state.last_focus == director.focus
         && same_or_forward_tick
+        && !reset
+        && !revised_same_tick
+        && !held_pending
         && (timeline.clock - state.last_clock).abs() < min_ticks
     {
         return;
@@ -386,7 +420,7 @@ pub(crate) fn update_objectives(
     state.last_clock = timeline.clock;
     state.last_focus = director.focus;
     let mut all_ready = !timeline.objectives.is_empty();
-    if timeline.last_tick < state.tick {
+    if reset || timeline.last_tick < state.tick {
         for (_, visual) in state.entities.drain() {
             commands.queue(move |world: &mut World| {
                 for entity in [visual.marker, visual.model].into_iter().flatten() {
@@ -397,6 +431,7 @@ pub(crate) fn update_objectives(
         state.breakable_chunks.clear(&mut commands);
     }
     state.tick = timeline.last_tick;
+    state.drawn = Some(snapshot);
     state.seen.clear();
     if director.focus {
         state.breakable_chunks.clear(&mut commands);
@@ -417,41 +452,47 @@ pub(crate) fn update_objectives(
         let model_id = obj
             .model
             .or_else(|| (obj.kind == ObjectiveKind::MidBoss).then(|| resource_id(MID_BOSS)));
-        if visual.model_id != model_id || visual.focus_mode != director.focus {
-            if let Some(model) = visual.model.take() {
-                commands.entity(model).despawn();
-            }
-            visual.player = None;
-            visual.playing = None;
-            visual.baked_frame = None;
-            visual.baked_parts.clear();
-            visual.baked_vis_parts.clear();
-            visual.last_mesh_group_mask = None;
-            visual.model_id = model_id;
-            visual.focus_mode = director.focus;
-        }
-
-        let mut model_ready = false;
-        if let Some(id) = model_id
-            && let Some(path) = art.model_paths.get(&id)
-        {
-            let is_breakable = obj.kind == ObjectiveKind::Breakable;
-            let (gltf_id, has_handle) = {
-                let entry = state.models.entry(id).or_insert_with(|| {
-                    let h = assets.load(path.clone());
-                    (h.id(), Some(h))
-                });
-                (entry.0, entry.1.is_some())
-            };
+        let is_breakable = obj.kind == ObjectiveKind::Breakable;
+        let prepared = model_id.and_then(|id| {
+            let path = art.model_paths.get(&id)?;
+            let entry = state.models.entry(id).or_insert_with(|| {
+                let h = assets.load(path.clone());
+                (h.id(), Some(h))
+            });
             let already_baked = !director.focus
-                && state
-                    .baked_models
-                    .get(&(gltf_id, is_breakable))
-                    .is_some_and(Option::is_some);
-            let gltf_ready = already_baked
-                || (has_handle
-                    && gltfs.get(gltf_id).is_some_and(|g| g.scenes.first().is_some())
-                    && assets.is_loaded_with_dependencies(gltf_id));
+                && state.baked_models.get(&(entry.0, is_breakable)).is_some_and(Option::is_some);
+            if already_baked {
+                return Some((id, entry.0, true, true));
+            }
+            // Grid may have released the GLB after baking. Reacquire on a mode change.
+            if entry.1.is_none() {
+                let h = assets.load(path.clone());
+                *entry = (h.id(), Some(h));
+            }
+            let gltf_id = entry.0;
+            let ready = assets.is_loaded_with_dependencies(gltf_id);
+            // Do not race a live GLB load with a duplicate VPK decode. Missing,
+            // failed or scene-less assets are the only reasons to fall back.
+            if ready && gltfs.get(gltf_id).is_none_or(|g| g.scenes.is_empty())
+                || !ready && assets.get_load_states(gltf_id).is_some_and(|(root, deps, tree)| {
+                    root.is_failed() || deps.is_failed() || tree.is_failed()
+                })
+            {
+                return None;
+            }
+            Some((id, gltf_id, false, ready))
+        });
+        visual.select_source(&mut commands, model_id, director.focus, prepared.is_none());
+        let next_obj = next.and_then(|frame| {
+            let index = frame
+                .objectives
+                .binary_search_by_key(&obj.entity_index, |sample| sample.entity_index)
+                .ok()?;
+            let sample = &frame.objectives[index];
+            (sample.serial == obj.serial && sample.model == obj.model).then_some(sample)
+        });
+        let mut model_ready = false;
+        if let Some((id, gltf_id, already_baked, gltf_ready)) = prepared {
             if gltf_ready {
                 if !already_baked
                     && let Some(gltf) = gltfs.get(gltf_id)
@@ -475,14 +516,6 @@ pub(crate) fn update_objectives(
                     state.mesh_group_masks.insert(gltf_id, masks);
                 }
                 let gltf_masks = state.mesh_group_masks.get(&gltf_id);
-                let next_obj = next.and_then(|frame| {
-                    let index = frame
-                        .objectives
-                        .binary_search_by_key(&obj.entity_index, |sample| sample.entity_index)
-                        .ok()?;
-                    let sample = &frame.objectives[index];
-                    (sample.serial == obj.serial && sample.model == obj.model).then_some(sample)
-                });
                 let mut pose = model_pose(obj, next_obj, blend);
                 if !director.focus {
                     let empty_masks = HashMap::new();
@@ -634,19 +667,7 @@ pub(crate) fn update_objectives(
                                 transform.set_if_neq(pose);
                             }
 
-                            if visual.last_mesh_group_mask != Some(obj.mesh_group_mask) {
-                                visual.last_mesh_group_mask = Some(obj.mesh_group_mask);
-                                for &(child, part_mask) in &visual.baked_vis_parts {
-                                    if let Ok((_, mut vis)) = vis_q.get_mut(child) {
-                                        let target = if (part_mask & obj.mesh_group_mask) != 0 {
-                                            Visibility::Inherited
-                                        } else {
-                                            Visibility::Hidden
-                                        };
-                                        vis.set_if_neq(target);
-                                    }
-                                }
-                            }
+                            visual.update_masks(obj.mesh_group_mask, &mut vis_q);
 
                             let moving = next.zip(next_obj).is_some_and(|(frame, sample)| {
                                 let dt = (frame.tick - timeline.last_tick.unwrap_or(frame.tick))
@@ -661,7 +682,7 @@ pub(crate) fn update_objectives(
                                 }
                                 BakedUnitPart::Static { .. } => false,
                             });
-                            let has_phase2 = obj.phase >= 1
+                            let has_phase2 = obj.phase.uses_second_loop()
                                 && unit.parts.iter().any(|p| match p {
                                     BakedUnitPart::Skinned { phase2_frames, .. } => {
                                         !phase2_frames.is_empty()
@@ -799,7 +820,7 @@ pub(crate) fn update_objectives(
                         });
                         let node = if moving {
                             animation.walk
-                        } else if obj.phase >= 1
+                        } else if obj.phase.uses_second_loop()
                             && let Some(p2) = animation.phase2_idle
                         {
                             p2
@@ -827,10 +848,51 @@ pub(crate) fn update_objectives(
                 }
                 }
             }
-        }
-
-        if !model_ready && model_id.is_some_and(|id| art.model_paths.contains_key(&id)) {
-            all_ready = false;
+            all_ready &= model_ready;
+        } else if let Some(id) = model_id {
+            if let Some(decoded) = vpk_cache.get_or_queue(id) {
+                // Source 2 vertices use inches, unlike the prepared GLB. This is
+                // a rigid fallback, not an animated or posed neutral.
+                let mut pose = model_pose(obj, next_obj, blend);
+                pose.scale = Vec3::splat(SCALE * obj.scale.unwrap_or(1.));
+                if let Some(root) = visual.model {
+                    if let Ok((mut transform, _)) = models.get_mut(root) {
+                        transform.set_if_neq(pose);
+                    }
+                    visual.update_masks(obj.mesh_group_mask, &mut vis_q);
+                } else {
+                    let root = commands.spawn((WorldModel, pose, Visibility::Inherited)).id();
+                    let materials_by_part = &mut state.vpk_materials;
+                    commands.entity(root).with_children(|parent| {
+                        for (i, part) in decoded.parts.iter().enumerate() {
+                            let mat = materials_by_part.entry((id, i)).or_insert_with(|| {
+                                super::world_props::material_for_vpk_part(
+                                    part, [255; 4], false, &mut materials,
+                                )
+                            });
+                            let mut child = parent.spawn((
+                                Mesh3d(part.mesh.clone()),
+                                MeshMaterial3d(mat.clone()),
+                                part_visibility(part.mesh_group_mask, obj.mesh_group_mask),
+                            ));
+                            if !director.focus {
+                                let mut range = VisibilityRange::abrupt(
+                                    0.0, director.preview_distance + 4.0,
+                                );
+                                range.use_aabb = true;
+                                child.insert(range);
+                            }
+                            visual.baked_vis_parts.push((child.id(), part.mesh_group_mask));
+                        }
+                    });
+                    visual.model = Some(root);
+                    visual.last_mesh_group_mask = Some(obj.mesh_group_mask);
+                }
+                model_ready = true;
+            } else {
+                // Only a live request should force an update while paused.
+                all_ready &= !vpk_cache.is_pending(id);
+            }
         }
         if model_ready {
             if let Some(marker) = visual.marker.take() {
@@ -899,7 +961,7 @@ mod tests {
             model: None,
             rotation: Some([0.0, 280.86, 0.0]),
             scale: Some(1.0),
-            phase: 0,
+            phase: Default::default(),
             mesh_group_mask: u64::MAX,
         };
         let tf = model_pose(&trooper, None, 0.0);

@@ -2,7 +2,11 @@
 //! visible pixels. The tick is the extraction clock; a pose can be held by the
 //! particle cadence. Separate casts sharing the same model are not distinguished.
 use super::{ALL_SLOTS_MASK, AssetId, AtlasDrawRun, Mesh, NativeParticleEngine, SLOT_COUNT};
-use crate::particles::render::cue_audit_model;
+use crate::{
+    diagnostics::model_cue::{GridModelOwners, ModelCueAudit, OwnerKey},
+    particles::render::cue_audit_model,
+};
+use bevy::prelude::{Entity, World};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 const MAX_LINES: usize = 1024;
@@ -12,12 +16,26 @@ pub(super) struct CueAudit {
     model: &'static str,
     tick: i32,
     parts: Vec<(AssetId<Mesh>, AtomicU16)>,
+    particles: crate::diagnostics::particle_cue::ParticleAudit,
+    models: ModelCueAudit,
+    model_items: Vec<(usize, usize)>,
     reported: AtomicU16,
     lines: AtomicUsize,
 }
 
 impl CueAudit {
-    pub(super) fn extract(&mut self, clock: f64, engine: Option<&NativeParticleEngine>) {
+    pub(super) fn extract(
+        &mut self,
+        timeline: &crate::match_state::Timeline,
+        engine: Option<&NativeParticleEngine>,
+        main: &World,
+    ) {
+        let clock = timeline.clock;
+        self.particles.extract(
+            clock.floor() as i32,
+            engine.filter(|e| e.batch_matches(timeline)),
+        );
+        self.models.extract(engine.and_then(|e| e.model_owner_frame(timeline)), main);
         let Some(model) = cue_audit_model() else {
             return;
         };
@@ -41,11 +59,46 @@ impl CueAudit {
         }
     }
 
-    pub(super) fn active(&self) -> Option<&Self> {
-        (!self.parts.is_empty()).then_some(self)
+    pub(super) fn clear_models(&mut self) {
+        self.models.clear();
+        self.model_items.clear();
     }
 
-    pub(super) fn draw(&self, slot: usize, run: &AtlasDrawRun, nonempty: bool) {
+    pub(super) fn model_key(&self) -> Option<OwnerKey> {
+        self.models.key()
+    }
+
+    pub(super) fn note_model_item(&mut self, item: usize, entity: Entity, mesh: AssetId<Mesh>) {
+        if let Some(owner) = self.models.ordinal(entity, mesh) {
+            self.model_items.push((item, owner));
+        }
+    }
+
+    pub(super) fn model_for_item(&self, item: usize) -> Option<usize> {
+        let i = self.model_items.binary_search_by_key(&item, |pair| pair.0).ok()?;
+        Some(self.model_items[i].1)
+    }
+
+    pub(super) fn draw_models(
+        &self,
+        slot: usize,
+        run: &AtlasDrawRun,
+        count: u32,
+        prepared: &GridModelOwners,
+        draw_indices: &[u32],
+    ) {
+        self.models.grid(prepared, draw_indices, run.first_draw, run.draw_count, run.mesh_id, count, slot);
+    }
+
+    pub(super) fn active(&self) -> Option<&Self> {
+        (!self.parts.is_empty() || self.particles.active() || self.models.key().is_some())
+            .then_some(self)
+    }
+
+    pub(super) fn draw(&self, slot: usize, run: &AtlasDrawRun, nonempty: bool, indices: u32) {
+        if nonempty && run.draw_count == 1 && self.particles.active() {
+            self.particles.grid(run.mesh_id, indices, slot);
+        }
         if nonempty
             && run.draw_count > 0
             && slot < SLOT_COUNT
@@ -56,6 +109,8 @@ impl CueAudit {
     }
 
     pub(super) fn finish(&self, encoded: bool, effective_mask: u16) {
+        self.particles.finish_grid(encoded, effective_mask);
+        self.models.finish_grid(encoded, effective_mask);
         for (mesh, slots) in &self.parts {
             // Consume even on failure. A later successful post pass cannot
             // retroactively turn a skipped/failed frame into a receipt.
@@ -96,12 +151,12 @@ mod tests {
         let target = run(1, 2);
         assert!(audit.active().is_none());
         audit.reset(10, [target.mesh_id].into_iter());
-        audit.draw(0, &run(2, 1), true);
-        audit.draw(1, &run(1, 0), true);
-        audit.draw(2, &target, false);
-        audit.draw(3, &target, true);
-        audit.draw(4, &target, true);
-        audit.draw(11, &target, true);
+        audit.draw(0, &run(2, 1), true, 6);
+        audit.draw(1, &run(1, 0), true, 6);
+        audit.draw(2, &target, false, 6);
+        audit.draw(3, &target, true, 6);
+        audit.draw(4, &target, true, 6);
+        audit.draw(11, &target, true, 6);
         audit.finish(true, ALL_SLOTS_MASK & !(1 << 4));
         assert_eq!(audit.reported.load(Relaxed), (1 << 3) | (1 << 11));
         assert_eq!(audit.lines.load(Relaxed), 1);
@@ -114,18 +169,18 @@ mod tests {
         let other_part = run(2, 1);
         let meshes = [target.mesh_id, other_part.mesh_id];
         audit.reset(10, meshes.into_iter());
-        audit.draw(0, &target, true);
+        audit.draw(0, &target, true, 6);
         audit.finish(false, ALL_SLOTS_MASK);
         audit.finish(true, ALL_SLOTS_MASK);
         assert_eq!(audit.lines.load(Relaxed), 0);
-        audit.draw(1, &target, true);
+        audit.draw(1, &target, true, 6);
         audit.reset(10, meshes.into_iter());
         audit.finish(true, ALL_SLOTS_MASK);
         assert_eq!(audit.reported.load(Relaxed), 0);
         for tick in [10, 10, 11] {
             audit.reset(tick, meshes.into_iter());
-            audit.draw(0, &target, true);
-            audit.draw(0, &other_part, true);
+            audit.draw(0, &target, true, 6);
+            audit.draw(0, &other_part, true, 6);
             audit.finish(true, ALL_SLOTS_MASK);
         }
         assert_eq!(audit.lines.load(Relaxed), 2);

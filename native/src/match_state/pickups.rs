@@ -21,7 +21,7 @@ pub(crate) enum PickupVisualKind {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PickupVacuum {
-    pub(crate) target_slot: Option<u8>,
+    pub(crate) target_handle: u32,
     pub(crate) target_position: [f32; 3],
     pub(crate) elapsed: f32,
 }
@@ -50,7 +50,14 @@ impl WorldPickup {
             .binary_search_by_key(&self.entity_index, |pickup| pickup.entity_index)
             .ok()?;
         let next = &next[index];
-        if next.serial != self.serial {
+        let compatible_pull = match (self.vacuum, next.vacuum) {
+            (None, None) => true,
+            (Some(current), Some(next)) => {
+                current.target_handle == next.target_handle && next.elapsed >= current.elapsed
+            }
+            _ => false,
+        };
+        if next.serial != self.serial || !compatible_pull {
             return None;
         }
         // The particle renderer treats each orb launch as a separate visual instance.
@@ -73,13 +80,12 @@ pub(crate) enum UrnPhase {
     Dropping,
     OnGround,
     PickingUp {
-        picker_slot: Option<u8>,
+        picker_handle: u32,
         target_position: [f32; 3],
         progress: f32,
     },
     Carried {
-        carrier_slot: Option<u8>,
-        carrier_pawn: i32,
+        carrier_handle: u32,
     },
 }
 
@@ -100,9 +106,48 @@ pub(crate) struct UrnReturnAltar {
     pub(crate) team: u8,
 }
 
+impl super::Timeline {
+    pub(crate) fn pickup_carrier(&self, handle: u32) -> Option<usize> {
+        self.shown.iter().position(|shown| {
+            shown.as_ref().is_some_and(|p| {
+                p.pawn_handle == Some(handle) && p.alive() && !p.hidden
+            })
+        })
+    }
+
+    pub(crate) fn pickup_seconds(&self) -> f32 {
+        (self.clock / crate::TICKS_PER_SECOND) as f32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bag_interpolation_stops_on_transfer_and_interrupted_pull() {
+        let bag = |target_handle, elapsed| WorldPickup {
+            entity_index: 84,
+            serial: 112,
+            kind: PickupVisualKind::SoulBag,
+            team: 3,
+            position: [1., 2., 3.],
+            rotation: [0.; 3],
+            scale: 1.,
+            vacuum: Some(PickupVacuum { target_handle, target_position: [5.; 3], elapsed }),
+        };
+        let current = bag(22, 0.1);
+        assert!(current.next_interpolation_sample(&[bag(22, 0.2)]).is_some());
+        assert!(current.next_interpolation_sample(&[bag(22, 0.)]).is_none());
+        assert!(current.next_interpolation_sample(&[bag(22 + (1 << 14), 0.2)]).is_none());
+        let interrupted = WorldPickup { vacuum: None, position: [42.; 3], ..current };
+        assert!(current.next_interpolation_sample(&[interrupted]).is_none());
+        assert!(interrupted.next_interpolation_sample(&[current]).is_none());
+        assert!(interrupted.next_interpolation_sample(&[WorldPickup {
+            position: [43.; 3],
+            ..interrupted
+        }]).is_some());
+    }
 
     #[test]
     fn soul_orb_interpolation_does_not_cross_launches() {

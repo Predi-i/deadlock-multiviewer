@@ -27,7 +27,7 @@ pub(crate) fn pose(d: &Timeline, slot: usize) -> Option<Pose> {
         frame
             .players
             .iter()
-            .find(|f| f.same_player(p) && f.alive() == p.alive())
+            .find(|f| f.same_actor(p) && f.hidden == p.hidden && f.alive() == p.alive())
             .map(|player| (frame.tick, player))
     }) else {
         let extra = d.extrapolate_secs();

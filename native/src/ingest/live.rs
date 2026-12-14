@@ -1,14 +1,12 @@
 use super::{
     Message, send,
-    source2::{FrameSink, MatchVisitor},
+    source2::{FrameSink, MatchVisitor, match_parser},
 };
 use anyhow::{Context as _, Result, ensure};
-use haste::{
-    broadcast::{BroadcastHttp, BroadcastHttpClientError},
-    parser::Parser,
-};
+use haste::broadcast::{BroadcastHttp, BroadcastHttpClientError};
 use reqwest::StatusCode;
 use std::{
+    cell::RefCell,
     fmt,
     str::FromStr,
     sync::{
@@ -154,11 +152,11 @@ pub fn run_live(
             ) {
                 return Ok(());
             }
-            let visitor = MatchVisitor::new(FrameSink::Channel {
+            let visitor = RefCell::new(MatchVisitor::new(FrameSink::Channel {
                 tx,
                 stop: stop.clone(),
-            });
-            let mut parser = Parser::from_stream_with_visitor(stream, visitor)
+            }));
+            let mut parser = match_parser(stream, &visitor)
                 .context("Could not initialize the SourceTV decoder.")?;
             while !stop.load(Ordering::Relaxed) {
                 let packet = parser.demo_stream_mut().next_packet().await;
@@ -179,7 +177,10 @@ pub fn run_live(
                         return Err(error)
                             .context("SourceTV broadcast interrupted. Press Enter to retry.");
                     }
-                    None => break,
+                    None => {
+                        visitor.borrow_mut().seal_pending(parser.context())?;
+                        break;
+                    }
                 }
             }
             Ok(())

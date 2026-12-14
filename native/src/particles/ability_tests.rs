@@ -33,21 +33,25 @@ fn render_projected_decals_compile_with_vmat_textures_and_simulate_live_particle
     };
     let cps = [
         ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [0.0, 0.0, 32.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 1,
             position: [140.0, 140.0, 140.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 2,
             position: [200.0, 0.0, 0.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 3,
             position: [200.0, 200.0, 0.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -108,11 +112,13 @@ fn pocket_all_four_abilities_compile_and_simulate_expected_models_and_vfx() {
     // 1st: Barrage channel + explosion (with projected decal) + tracer
     let cp_basic = [
         ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [100.0, 200.0, 64.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 1,
             position: [500.0, 200.0, 64.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -135,11 +141,13 @@ fn pocket_all_four_abilities_compile_and_simulate_expected_models_and_vfx() {
     // 2nd: Flying Cloak projectile (parent C_OP_SetControlPointsToParticle drives CP3 + cloak model)
     let cp_cloak = [
         ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [400.0, 300.0, 120.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 1,
             position: [177.0, 177.0, 0.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -210,11 +218,13 @@ fn pocket_all_four_abilities_compile_and_simulate_expected_models_and_vfx() {
     // 4th: Affliction AoE frogs (models/abilities/pocket_frog_small.vmdl + Orient2DRelToCP)
     let cp_affliction = [
         ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [0.0, 0.0, 50.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 1,
             position: [450.0, 450.0, 450.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -263,21 +273,25 @@ fn dynamo_all_four_abilities_cheat_death_infernus_and_fan_wind_simulate_live() {
     // Dynamo 1st: Kinetic Pulse wave (parent C_OP_SetChildControlPoints -> CP6 + model + projected decal)
     let cp_wave = [
         ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [250.0, 400.0, 64.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 1,
             position: [216.5, 216.5, 0.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 2,
             position: [216.5, 0.0, 0.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 3,
             position: [216.5, 216.5, 0.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -322,11 +336,13 @@ fn dynamo_all_four_abilities_cheat_death_infernus_and_fan_wind_simulate_live() {
     // Dynamo 2nd, 3rd, 4th + Cheat Death + Infernus Flame Dash + Air Vent fan_wind
     let cp_std = [
         ControlPointSample {
+            binding_current: true,
             index: 0,
             position: [100.0, 100.0, 80.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
         },
         ControlPointSample {
+            binding_current: true,
             index: 1,
             position: [300.0, 100.0, 80.0],
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -349,5 +365,140 @@ fn dynamo_all_four_abilities_cheat_death_infernus_and_fan_wind_simulate_live() {
             .map(|i| i.subsystems.iter().map(|s| s.particles.len()).sum())
             .unwrap_or(0);
         assert!(live > 0, "{path} must emit live simulated particles");
+    }
+}
+
+/// Reuse the bundled replay parser run. Check actual renderer inputs, not merely
+/// the presence of a rope operator or of the (non-rendering) link diagnostic.
+pub(super) fn check_broadcast_moving_path(
+    frames: &[crate::match_state::Frame],
+    archive: &mut VpkParticleArchive,
+) {
+    use super::expr::Rng;
+    use bevy::math::Vec3;
+    let cast = frames.iter().position(|f| f.tick == 114037).expect("cast tick");
+    let link = frames[cast].links.iter().find(|l| l.index == 84005).expect("recorded binding");
+    assert_eq!(link.resource, resource_id("particles/abilities/ghost/ghost_life_drain.vpcf"));
+    let recorded = frames[cast].native_particles.iter().find(|p| p.id == link.id).unwrap();
+    for index in [0, 1] {
+        assert!(recorded.points.iter().any(|cp| cp.index == index && cp.binding_current));
+    }
+    let run = |archive: &mut VpkParticleArchive, focus: bool| {
+        let mut sim = ParticleSimWorld::default();
+        let mut states = Vec::new();
+        for f in &frames[cast..cast + 16] {
+            let sample = f.native_particles.iter().find(|s| s.id == link.id).expect("native owner");
+            assert!(sample.visible && sample.stop_tick.is_none());
+            let age = f64::from(f.tick - link.start_tick) / 64.;
+            let dt = 1. / 64.;
+            sim.begin_frame(age);
+            sim.sync_instance(sample.id, sample.resource, age as f32, false, true,
+                sample.tint, 1., &sample.points, archive, focus);
+            sim.step_all(dt, focus);
+            let inst = &sim.instances[&sample.id];
+            let sub = inst.subsystems.iter().find(|s| {
+                s.def.path == "particles/abilities/ghost/ghost_life_drain_beam.vpcf"
+            }).expect("compiled beam");
+            let cp = &inst.cp_positions;
+            assert_eq!(cp[4].x, 1.0);
+            let points = &sub.particles;
+            assert_eq!(points.len(), 10);
+            assert!(points[0].pos.distance(cp[1]) < 0.001);
+            assert!(points[9].pos.distance(cp[0]) < 0.001);
+            let length = points.windows(2).map(|p| p[0].pos.distance(p[1].pos)).sum::<f32>();
+            assert!(length > 1.0 && (length - cp[0].distance(cp[1])).abs() < 0.01);
+            let mut dim = *cp;
+            dim[4] = Vec3::ZERO;
+            let brightness = |positions: &[Vec3; 64]| {
+                let ctx = points[4].eval_ctx(sub.age, positions, &inst.cp_speeds);
+                sub.def.renderers.iter().filter_map(|r| match r {
+                    RendererDef::Ropes { overbright, .. } => Some(overbright.eval(&ctx, &mut Rng::new(1))),
+                    _ => None,
+                }).fold(0.0f32, f32::max)
+            };
+            assert_eq!((brightness(cp), brightness(&dim)), (6.0, 1.0));
+            states.push((cp[0], cp[1], length.to_bits(), points[4].radius.to_bits()));
+        }
+        assert!(states.windows(2).any(|s| s[0].0 != s[1].0 || s[0].1 != s[1].1));
+        states
+    };
+    let grid = run(archive, false);
+    assert_eq!(grid, run(archive, false), "repeat");
+    assert_eq!(grid, run(archive, true), "Focus");
+}
+
+#[test]
+fn authored_direction_and_parry_distance_reach_live_particles() {
+    use bevy::math::Vec3;
+    let Some(mut archive) = VpkParticleArchive::open_default() else { return };
+    let cp = |index, position| ControlPointSample {
+        binding_current: true,
+        index, position, orientation: [0., 0., 0., 1.],
+    };
+    let mut anchors = [cp(0, [40., 10., 50.]), cp(1, [40., 50., 50.])];
+    for path in ["particles/generic/headshot_flash.vpcf", "particles/dev/bullet_debug_muzzle_flash_side.vpcf"] {
+        let world = simulate_system(&mut archive, path, &anchors, 1, 1./64.);
+        let effect = &world.instances[&1];
+        assert!(effect.cp_forwards[0].distance(Vec3::Y) < 1e-5);
+        assert!(effect.subsystems.iter().any(|s| !s.particles.is_empty()), "{path}");
+    }
+    anchors[1].position = [0.75, 0., 0.];
+    let world = simulate_system(&mut archive, "particles/abilities/melee/melee_parry_symbol.vpcf",
+        &anchors, 4, 1./64.);
+    let symbol = &world.instances[&1].subsystems[0];
+    assert_eq!(symbol.def.distances.len(), 1);
+    assert!(!symbol.particles.is_empty());
+    let center = Vec3::from_array(anchors[0].position) + Vec3::Z * 40.;
+    assert!(symbol.particles.iter().all(|p| p.pos.distance(center) <= 100.001));
+}
+
+#[test]
+fn mounted_remap_initial_direction_moves_normals_of_different_renderers() {
+    use bevy::math::Vec3;
+    let Some(mut archive) = VpkParticleArchive::open_default() else { return };
+    let cp = |index, position| ControlPointSample {
+        binding_current: true,
+        index, position, orientation: [0., 0., 0., 1.],
+    };
+    let try_normals = |archive: &mut VpkParticleArchive, path, other: Vec3| {
+        let world = simulate_system(archive, path, &[cp(0, [0.; 3]), cp(1, other.to_array())],
+            2, 1./64.);
+        let sub = &world.instances[&1].subsystems[0];
+        assert!(!sub.particles.is_empty(), "{path}");
+        sub.particles.iter().map(|p| p.normal).collect::<Vec<_>>()
+    };
+    let bits = "particles/npc/neutral_trooper_death_bits.vpcf";
+    for side in [-1., 1.] {
+        let normals = try_normals(&mut archive, bits, side * Vec3::X * 400.);
+        assert!(normals.iter().all(|n| n.x * side < -0.9 && n.is_normalized()));
+    }
+    let tube = "particles/abilities/melee/melee_heavy_activate_charge_tube.vpcf";
+    let normals = try_normals(&mut archive, tube, Vec3::new(30., 99., 10.));
+    assert!(normals.iter().all(|n| n.is_normalized() && n.z.abs() < 0.01));
+    assert!(normals.windows(2).any(|p| p[0].distance(p[1]) > 0.1));
+}
+
+#[test]
+fn mounted_calculate_vector_updates_radial_normals_and_angular_spread() {
+    use bevy::math::Vec3;
+    let Some(mut archive) = VpkParticleArchive::open_default() else { return };
+    for (path, start) in [
+        ("particles/npc/npc_melee_swing_blur.vpcf", Vec3::ZERO),
+        ("particles/upgrades/spirit_melee_t3_proc_ring.vpcf", Vec3::NEG_Z * 40.),
+    ] {
+        let origin = Vec3::new(0., 0., 250.);
+        let cp = |index, position: Vec3| ControlPointSample {
+            binding_current: true,
+            index, position: position.to_array(), orientation: [0., 0., 0., 1.],
+        };
+        let world = simulate_system(&mut archive, path, &[cp(0, origin), cp(1, origin)], 2, 1./64.);
+        let effect = &world.instances[&1];
+        let sub = &effect.subsystems[0];
+        assert!(!sub.particles.is_empty(), "{path}");
+        assert!(sub.particles.iter().all(|p| {
+            let expected = (p.pos - effect.cp_positions[0] + start).normalize_or_zero();
+            expected.is_finite() && p.normal.distance(expected) < 0.01
+        }), "{path} must apply an authored vector to live particles");
+        assert!(sub.particles.windows(2).any(|p| p[0].normal.distance(p[1].normal) > 0.05));
     }
 }

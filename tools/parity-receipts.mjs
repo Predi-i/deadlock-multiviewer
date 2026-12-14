@@ -14,6 +14,10 @@ const uint = (x, max = 0xffffffff) =>
 const instance = id => typeof id === 'string' && /^(?:0|[1-9]\d{0,19})$/.test(id) &&
   BigInt(id) <= 0xffffffffffffffffn;
 const resource = id => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id);
+const inSequence = (c, view, seq) => {
+  const range = c.sequence?.[view];
+  return !range || (BigInt(seq) >= BigInt(range[0]) && BigInt(seq) < BigInt(range[1]));
+};
 
 export function receipt(line, run, view) {
   const pos = line.indexOf(tag);
@@ -33,8 +37,11 @@ export function receipt(line, run, view) {
   assert(instance(r.instance) && resource(r.resource), 'invalid instance');
   assert(instance(r.seq) && uint(r.batch), 'missing extraction or batch identity');
   assert(uint(r.subsystem) && uint(r.renderer), 'invalid renderer');
-  assert(uint(r.count) && +r.count > 0 && uint(r.first) &&
-    +r.count + +r.first <= 0xffffffff, 'empty or overflowing range');
+  assert(uint(r.batch_total) && +r.batch_total > 0 &&
+    uint(r.count) && +r.count > 0 && uint(r.first) &&
+    +r.count + +r.first <= +r.batch_total, 'empty, overflowing or unbounded range');
+  assert([r.first, r.count, r.batch_total].every(n => Number(n) % 6 === 0),
+    'receipt splits a quad primitive');
   return {...r, tick: +r.tick, slots, count: +r.count};
 }
 
@@ -61,6 +68,15 @@ export function pair({run, cases}) {
     for (const field of ['renderer', 'subsystem']) {
       if (field in c) assert(Number.isInteger(c[field]) && uint(c[field]), 'invalid filter');
     }
+    if ('sequence' in c) {
+      assert(c.sequence && typeof c.sequence === 'object' &&
+        Object.keys(c.sequence).length === 2, 'expected sequence ranges for both views');
+      for (const view of ['Grid', 'Focus']) {
+        const range = c.sequence[view];
+        assert(Array.isArray(range) && range.length === 2 && range.every(instance) &&
+          BigInt(range[0]) < BigInt(range[1]), 'invalid extraction sequence range');
+      }
+    }
     const row = {name: c.name, Grid: 0, Focus: 0};
     stats.push(row);
     if (!byInstance.has(c.instance)) byInstance.set(c.instance, []);
@@ -68,7 +84,6 @@ export function pair({run, cases}) {
   }
   assert(positive, 'need an encoded control');
   const totals = {Grid: 0, Focus: 0};
-  const seen = new Set();
   const extractions = new Map();
   const negatives = cases.filter(c => c.expect === 'absent').map(c => ({c, Grid: false, Focus: false}));
   return {
@@ -84,17 +99,22 @@ export function pair({run, cases}) {
       const frame = extractions.get(frameKey);
       assert(r.tick === frame.tick, 'one extraction cannot publish several ticks');
       if (view === 'Focus') assert(r.slots === frame.slots, 'Focus changed slot within one extraction');
-      if (!frame.batches.has(r.batch)) frame.batches.set(r.batch, r.slots);
-      assert(r.slots === frame.batches.get(r.batch), 'batch changed visible slots within one extraction');
-      const id = [view, r.seq, r.batch, r.first].join('/');
-      assert(!seen.has(id), 'duplicate receipt within one extraction');
-      seen.add(id);
+      if (!frame.batches.has(r.batch)) {
+        frame.batches.set(r.batch, {slots: r.slots, total: +r.batch_total, end: 0});
+      }
+      const batch = frame.batches.get(r.batch);
+      assert(r.slots === batch.slots, 'batch changed visible slots within one extraction');
+      assert(+r.batch_total === batch.total, 'batch changed index count within one extraction');
+      assert(+r.first === batch.end, 'duplicate, overlapping or missing receipt range');
+      batch.end = +r.first + r.count;
       for (const neg of negatives) {
         const {c} = neg;
-        if (r.tick === c.refresh && (r.slots & Number(c.slots))) neg[view] = true;
+        if (r.tick === c.refresh && (r.slots & Number(c.slots)) &&
+          inSequence(c, view, r.seq)) neg[view] = true;
       }
       for (const {c, row} of byInstance.get(r.instance) ?? []) {
-        if (r.tick < c.from || r.tick >= c.until || !(r.slots & Number(c.slots))) continue;
+        if (r.tick < c.from || r.tick >= c.until || !(r.slots & Number(c.slots)) ||
+          !inSequence(c, view, r.seq)) continue;
         if (r.resource !== c.resource) continue;
         if (('renderer' in c && +r.renderer !== c.renderer) ||
           ('subsystem' in c && +r.subsystem !== c.subsystem)) continue;
@@ -103,6 +123,9 @@ export function pair({run, cases}) {
       }
     },
     finish() {
+      for (const frame of extractions.values()) for (const batch of frame.batches.values()) {
+        assert(batch.end === batch.total, 'missing final receipt range');
+      }
       for (const [i, c] of cases.entries()) {
         if (c.expect === 'encoded') {
           for (const view of ['Grid', 'Focus']) assert(stats[i][view] > 0, c.name + ': no ' + view + ' submission');

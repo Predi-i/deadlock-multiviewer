@@ -16,7 +16,7 @@ const SHOT: Projectile = Projectile {
     visible_since: 4229,
     appearance: ProjectileAppearance {
         model: None,
-        particle: Some(11),
+        particle: crate::match_state::projectiles::ProjectileParticle::Fallback(11),
     },
     position: [0., 1000., 0.],
     rotation: None,
@@ -63,6 +63,7 @@ fn camera(x: f32) -> ExtractedSlotCam {
 
 struct Grid {
     perf: PerformanceSettings,
+    replay: Option<Timeline>,
     particles: ParticleCadence,
     extract: GridAtlasExtract,
     gpu: GridAtlasGpu,
@@ -72,6 +73,7 @@ impl Grid {
     fn new(cadence: TileCadence) -> Self {
         Self {
             perf: PerformanceSettings::new(Some(60), cadence),
+            replay: Some(Timeline::new(Vec::new())),
             particles: default(),
             extract: GridAtlasExtract {
                 slots: std::array::from_fn(|i| camera(i as f32 * 100.)),
@@ -96,6 +98,7 @@ impl Grid {
         }
         self.extract.projectiles.extract(
             timeline.clock,
+            timeline.particle_stamp(),
             self.perf.cadence,
             self.particles.presented_projectiles(),
         );
@@ -106,9 +109,15 @@ impl Grid {
     }
 
     fn at(&mut self, tick: i32, samples: &[Projectile]) -> u16 {
-        let mut timeline = Timeline::new(vec![frame(tick, samples)]);
-        timeline.advance(0., true);
-        self.step(&timeline)
+        // Each call is the next presentation of the same replay, including
+        // rewinds. A new Timeline is a new presentation namespace, not motion
+        // of a projectile within the current namespace.
+        let mut timeline = self.replay.take().expect("synthetic replay");
+        timeline.clock = f64::from(tick);
+        timeline.latch(&frame(tick, samples));
+        let mask = self.step(&timeline);
+        self.replay = Some(timeline);
+        mask
     }
 
     fn warm(&mut self, frames: i32) {
@@ -224,7 +233,7 @@ fn replacement_and_rewind_retire_old_tiles_and_refresh_only_new_observers() {
         Projectile {
             appearance: ProjectileAppearance {
                 model: Some(12),
-                particle: None,
+                particle: crate::match_state::projectiles::ProjectileParticle::None,
             },
             ..other
         },
@@ -238,6 +247,32 @@ fn replacement_and_rewind_retire_old_tiles_and_refresh_only_new_observers() {
     grid.warm(4);
     assert_eq!(grid.at(4234, &[other]), 0x0f2);
     assert_eq!(grid.at(4229, &[SHOT]), 0xf03);
+}
+
+#[test]
+fn same_clock_source_cut_retires_old_projectile_slots_and_refreshes_new_observers() {
+    let relocated = Projectile {
+        position: [10_000., 1000., 0.],
+        ..SHOT
+    };
+    let mut grid = Grid::new(TileCadence::Low);
+    grid.warm(4);
+    assert_eq!(grid.at(4229, &[SHOT]), 0x0f1);
+
+    // Independent replay namespace, the same clock, key and viewport mask.
+    let mut next = Timeline::new(vec![frame(4229, &[relocated])]);
+    next.advance(0., true);
+    assert_eq!(grid.step(&next), 0xf03);
+    assert_eq!(grid.perf.dirty_slot_mask(), 0xf00);
+    assert!(!grid.gpu.full_redraw);
+    assert_eq!(grid.gpu.projectiles.samples[0].eligible, 0x002);
+
+    // Ordinary forward motion keeps cadence and the last simulated origin.
+    let mut continuous = Grid::new(TileCadence::Low);
+    continuous.warm(4);
+    assert_eq!(continuous.at(4229, &[SHOT]), 0x0f1);
+    assert_eq!(continuous.at(4230, &[relocated]), 0xf00);
+    assert_eq!(continuous.gpu.projectiles.samples[0].eligible, 0x001);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use super::world_effects::WorldEffect;
 use super::world_props::WorldProp;
 use super::{Effect, EffectKind, Frame, Objective, Player};
 use crate::{SLOT_COUNT, TICKS_PER_SECOND, spatial::world};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::atomic::{AtomicU64, Ordering::Relaxed}};
 
 const DEATH_VIEW_TICKS: f64 = 5. * TICKS_PER_SECOND;
 pub(crate) const LIVE_HISTORY_SECS: f64 = 45.;
@@ -26,13 +26,28 @@ struct Death {
     player: Player,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Demo,
     Live,
 }
 
+/// Identity of a presentation snapshot, never part of Frame, replay or wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParticleStamp {
+    pub(crate) epoch: u64,
+    pub(crate) latch: u64,
+    pub(crate) source: Source,
+}
+
+fn next_presentation_epoch() -> u64 {
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    EPOCH.fetch_add(1, Relaxed)
+}
+
 pub(crate) struct Timeline {
+    particle_epoch: u64,
+    particle_latch: u64,
     replay: Vec<Frame>,
     buffer: VecDeque<Frame>,
     live_clock_samples: VecDeque<(f64, i32)>,
@@ -68,6 +83,8 @@ pub(crate) struct Timeline {
 impl Timeline {
     pub(crate) fn new(replay: Vec<Frame>) -> Self {
         Self {
+            particle_epoch: next_presentation_epoch(),
+            particle_latch: 0,
             replay,
             buffer: VecDeque::new(),
             live_clock_samples: VecDeque::new(),
@@ -110,7 +127,19 @@ impl Timeline {
         self.source = source;
     }
 
+    pub(crate) fn particle_stamp(&self) -> ParticleStamp {
+        ParticleStamp {
+            epoch: self.particle_epoch,
+            latch: self.particle_latch,
+            source: self.source,
+        }
+    }
+
     fn reset_presentation(&mut self) {
+        if self.particle_latch != 0 {
+            self.particle_epoch = next_presentation_epoch();
+            self.particle_latch = 0;
+        }
         self.client_phase = None;
         self.client_target_high_water = None;
         self.shown.fill(None);
@@ -300,7 +329,7 @@ impl Timeline {
                 frame
                     .projectiles
                     .iter()
-                    .filter_map(|p| p.appearance.particle),
+                    .filter_map(|p| p.appearance.particle.fallback()),
             )
         })
     }
@@ -482,14 +511,21 @@ impl Timeline {
             if player.alive()
                 || self.deaths[index]
                     .as_ref()
-                    .is_some_and(|death| !death.player.same_player(player))
+                    .is_some_and(|death| !death.player.same_pawn(player))
             {
                 self.deaths[index] = None;
             }
             let current = self.shown[index]
                 .as_ref()
-                .filter(|current| current.same_player(player));
+                .filter(|current| {
+                    if current.alive() && player.alive() {
+                        current.same_actor(player)
+                    } else {
+                        current.same_pawn(player)
+                    }
+                });
             if !player.alive() || current.is_none_or(|current| !current.alive()) {
+                self.ult_glow[index] = 0.;
                 self.last_melee[index] = None;
                 self.animation[index] = AnimationPlayback::default();
             }
@@ -587,8 +623,11 @@ impl Timeline {
                 *glow = 1.6;
             }
         }
-        for (pose, player) in self.animation.iter_mut().zip(&next) {
-            if player.is_none() {
+        for (index, (pose, player)) in self.animation.iter_mut().zip(&next).enumerate() {
+            // The final sample wins over effects arriving on the death tick.
+            if !player.as_ref().is_some_and(Player::alive) {
+                self.ult_glow[index] = 0.;
+                self.last_melee[index] = None;
                 *pose = AnimationPlayback::default();
             }
         }
@@ -607,6 +646,7 @@ impl Timeline {
         self.world_props.clone_from(&frame.world_props);
         self.links.clone_from(&frame.links);
         self.native_particles.clone_from(&frame.native_particles);
+        self.particle_latch = self.particle_latch.wrapping_add(1);
         self.world_effects.clone_from(&frame.world_effects);
         self.pickups.clone_from(&frame.pickups);
         self.urns.clone_from(&frame.urns);

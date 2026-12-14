@@ -89,7 +89,7 @@ pub(crate) fn register(app: &mut App) {
         );
 }
 
-fn material_for_vpk_part(
+pub(super) fn material_for_vpk_part(
     part: &DecodedVpkPart,
     render_color: [u8; 4],
     translucent: bool,

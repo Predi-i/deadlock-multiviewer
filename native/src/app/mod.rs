@@ -103,7 +103,9 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         let spec = window
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("DM_DEMO_WINDOW requires START:END"))?;
-        if crate::particles::render::cue_audit_model().is_some() {
+        if crate::particles::render::cue_audit_model().is_some()
+            || crate::particles::render::cue_audit_particles()
+        {
             anyhow::ensure!(
                 screenshot.is_none() && capture_tick.is_none(),
                 "A bounded cue audit cannot be combined with a screenshot"

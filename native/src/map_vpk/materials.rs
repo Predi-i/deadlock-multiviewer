@@ -1140,3 +1140,6 @@ fn midtown_preserves_the_authored_overlay_shader_and_occlusion_flag() {
     let plain = atlas.resolve_material("materials/models/solids/black.vmat", &pak, &map);
     assert_eq!(plain.overlay_writes_occlusion, None);
 }
+
+#[cfg(test)]
+mod slot_audit;

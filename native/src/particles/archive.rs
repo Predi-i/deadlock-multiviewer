@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::Arc,
@@ -140,11 +140,21 @@ pub(crate) enum ScalarExprOp {
 
 #[derive(Clone, Debug)]
 pub(crate) enum PreEmissionDef {
+    PointAtCp {
+        input: u8,
+        output: u8,
+        amount: FloatExpr,
+        planar: bool,
+        avoid_pole: bool,
+        away: bool,
+        endcap: EndCapState,
+    },
     SetSingleControlPointPosition {
         cp: u8,
         pos: VecExpr,
         transform_cp: Option<u8>,
         set_once: bool,
+        scope_repeated: bool,
         endcap: EndCapState,
     },
     HSVShiftToCP {
@@ -273,6 +283,7 @@ pub(crate) enum InitDef {
         deg_max: f32,
     },
     RandomSequence {
+        second: bool,
         min: u32,
         max: u32,
     },
@@ -304,6 +315,12 @@ pub(crate) enum InitDef {
         num_to_create: FloatExpr,
         bulge: f32,
     },
+    RemapInitialDirectionToNormal {
+        cp: u8,
+        rotation: bevy::math::Mat3,
+        normalize: bool,
+        scale: f32,
+    },
     NormalAlignToCp {
         cp: u8,
     },
@@ -318,6 +335,75 @@ pub(crate) enum InitDef {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VectorCpTerm {
+    pub(crate) index: u8,
+    pub(crate) offset: Vec3,
+    pub(crate) local: bool,
+    pub(crate) scale: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CalculateVector {
+    pub(crate) start: Vec3,
+    pub(crate) output_scale: Vec3,
+    pub(crate) output: u32,
+    pub(crate) cp_terms: [Option<VectorCpTerm>; 2],
+    pub(crate) field_terms: [Option<(u32, f32)>; 2],
+}
+
+impl CalculateVector {
+    fn parse(item: &KvValue) -> Option<Self> {
+        let scalar = |name, default| item.get(name).and_then(kv_f32).unwrap_or(default);
+        let vector = |name, default| item.get(name).and_then(kv_vec3).unwrap_or(default);
+        let cp = |name, scale: f32| -> Option<Option<VectorCpTerm>> {
+            if scale == 0.0 {
+                return Some(None);
+            }
+            let reference = item.get(name);
+            let i = reference.and_then(|v| v.as_i64().or_else(||
+                v.get("m_controlPointNameString").and_then(KvValue::as_i64)
+            )).unwrap_or(0);
+            if i == -1 {
+                return Some(None);
+            }
+            if !(0..64).contains(&i) || !scale.is_finite() {
+                return None;
+            }
+            let offset = reference.and_then(|v| v.get("m_vOffsetFromControlPoint"))
+                .and_then(kv_vec3).unwrap_or(Vec3::ZERO);
+            offset.is_finite().then_some(Some(VectorCpTerm {
+                index: i as u8,
+                offset,
+                local: reference.and_then(|v| v.get("m_bOffsetInLocalSpace"))
+                    .and_then(KvValue::as_bool) == Some(true),
+                scale,
+            }))
+        };
+        let is_supported = |field| matches!(field, 0 | 2 | 6 | 21);
+        let field = |name, scale: f32| -> Option<Option<(u32, f32)>> {
+            if scale == 0.0 {
+                return Some(None);
+            }
+            let f = parse_field_output(item.get(name), 0);
+            (scale.is_finite() && is_supported(f)).then_some(Some((f, scale)))
+        };
+        let start = vector("m_vStartValue", Vec3::ZERO);
+        let output_scale = vector("m_vFinalOutputScale", Vec3::ONE);
+        let output = parse_field_output(item.get("m_nFieldOutput"), 21);
+        if !is_supported(output) || !start.is_finite() || !output_scale.is_finite() {
+            return None;
+        }
+        Some(Self {
+            start, output_scale, output,
+            cp_terms: [cp("m_nControlPointInput1", scalar("m_flControlPointScale1", -1.0))?,
+                       cp("m_nControlPointInput2", scalar("m_flControlPointScale2", 0.0))?],
+            field_terms: [field("m_nFieldInput1", scalar("m_flInputScale1", 1.0))?,
+                          field("m_nFieldInput2", scalar("m_flInputScale2", 0.0))?],
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct OpEntry {
     pub(crate) op: OpDef,
@@ -327,6 +413,7 @@ pub(crate) struct OpEntry {
 
 #[derive(Clone, Debug)]
 pub(crate) enum OpDef {
+    CalculateVector(Box<CalculateVector>),
     Decay,
     EndCapTimedDecay {
         decay_time: f32,
@@ -481,11 +568,34 @@ pub(crate) enum OpDef {
         first_cp: u8,
         num_cps: u8,
         set_orientation: bool,
+        // Exact position-only subset; previous approximation remains until
+        // all CP consumers use the same child-local frame.
+        scoped_group: Option<i32>,
     },
+    SetControlPointsToParticle {
+        first_cp: u8,
+        num_cps: u8,
+        set_orientation: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CableStyle {
+    pub(crate) repeats_per_segment: f32,
+    pub(crate) repeats_circumference: f32,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum RendererDef {
+    Light {
+        omni2: bool,
+        // Omni2: authored lumens, range in Source units, skirt.
+        // Standard: scalar intensity, particle-radius multiplier, falloff linearity.
+        intensity: FloatExpr,
+        radius_scale: FloatExpr,
+        falloff: FloatExpr,
+        color_blend: Vec3,
+    },
     Sprites {
         textures: Vec<TextureInput>,
         blend_mode: BlendMode,
@@ -505,6 +615,7 @@ pub(crate) enum RendererDef {
         end_fade_size: f32,
     },
     Ropes {
+        cable: Option<CableStyle>,
         textures: Vec<TextureInput>,
         blend_mode: BlendMode,
         overbright: FloatExpr,
@@ -558,11 +669,134 @@ pub(crate) enum RendererDef {
     },
 }
 
+/// Inputs of our compiled CPU draw collector, not a census of unimplemented
+/// authored shader modes. Root-render reuse is valid only for the zero-use case.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RendererCpUse {
+    pub(crate) positions: u64,
+    pub(crate) speeds: u64,
+    pub(crate) native_pins: bool,
+}
+
+#[cfg(test)]
+impl RendererCpUse {
+    pub(crate) fn can_reuse_root_after_position_scope(self) -> bool {
+        self == Self::default()
+    }
+
+    fn extend(&mut self, (positions, speeds): (u64, u64)) {
+        self.positions |= positions;
+        self.speeds |= speeds;
+    }
+
+    fn include_hsv(&mut self, cp: Option<u8>) {
+        if let Some(cp) = cp {
+            self.positions |= 1u64 << cp.min(63);
+        }
+    }
+}
+
+impl RendererDef {
+    #[cfg(test)]
+    pub(crate) fn cp_use_in_draw_collector(&self) -> RendererCpUse {
+        let mut uses = RendererCpUse::default();
+        // Keep this next to descriptors consumed by render.rs and render/lights.rs.
+        // Overclassifying an eval_literal input is safe: never ignore an expression
+        // evaluated against particle ctx in another branch of the same renderer.
+        match self {
+            Self::Sprites { overbright, add_self, radius_scale, alpha_scale, hsv_shift_cp, .. }
+            | Self::Ropes { overbright, add_self, radius_scale, alpha_scale, hsv_shift_cp, .. } => {
+                for exp in [overbright, add_self, radius_scale, alpha_scale] {
+                    uses.extend(exp.render_cp_reads());
+                }
+                uses.include_hsv(*hsv_shift_cp);
+                uses.native_pins = matches!(self, Self::Ropes { cable: Some(_), .. });
+            }
+            Self::Trails { overbright, add_self, radius_scale, alpha_scale, hsv_shift_cp,
+                radius_head_taper, radius_taper, head_alpha_scale, tail_alpha_scale, .. } => {
+                for exp in [overbright, add_self, radius_scale, alpha_scale,
+                    radius_head_taper, radius_taper, head_alpha_scale, tail_alpha_scale] {
+                    uses.extend(exp.render_cp_reads());
+                }
+                uses.include_hsv(*hsv_shift_cp);
+            }
+            Self::Light { intensity, radius_scale, falloff, .. } => {
+                for exp in [intensity, radius_scale, falloff] {
+                    uses.extend(exp.render_cp_reads());
+                }
+            }
+            Self::Models { scale_multiplier, component_scale, alpha_scale, .. } => {
+                uses.extend(scale_multiplier.render_cp_reads());
+                uses.extend(component_scale.render_cp_reads());
+                uses.extend(alpha_scale.render_cp_reads());
+            }
+        }
+        uses
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ChildSystemDef {
     pub(crate) system: Arc<CompiledSystem>,
     pub(crate) delay: f32,
     pub(crate) end_cap: bool,
+    /// Authored zero delay and no endcap before normalization or defaults.
+    pub(crate) authored_immediate_edge: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PerChildPoint {
+    pub(crate) group: i32,
+    pub(crate) cp: u8,
+    pub(crate) count: Option<usize>,
+    pub(crate) first: FloatExpr,
+    pub(crate) increment: FloatExpr,
+    pub(crate) velocity: bool,
+    pub(crate) orientation: u32,
+    pub(crate) endcap: EndCapState,
+    pub(crate) strength: Option<FloatExpr>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RopeRules {
+    pub(crate) unsupported_pin: bool,
+    pub(crate) pins: Vec<ParticlePin>,
+    pub(crate) springs: Vec<RopeSpring>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParticlePin {
+    pub(crate) cp: u8,
+    pub(crate) from_end: bool,
+    pub(crate) number: FloatExpr,
+    pub(crate) local: bool,
+    pub(crate) offset: VecExpr,
+    pub(crate) interpolation: FloatExpr,
+    pub(crate) endcap: EndCapState,
+    pub(crate) strength: Option<FloatExpr>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RopeSpring {
+    pub(crate) initial: FloatExpr,
+    pub(crate) rest: FloatExpr,
+    pub(crate) min: FloatExpr,
+    pub(crate) max: FloatExpr,
+    pub(crate) scale: f32,
+    pub(crate) endcap: EndCapState,
+    pub(crate) strength: Option<FloatExpr>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DistanceConstraint {
+    pub(crate) cp: u8,
+    pub(crate) global: bool,
+    pub(crate) center: VecExpr,
+    pub(crate) min: FloatExpr,
+    pub(crate) max: FloatExpr,
+    pub(crate) endcap: EndCapState,
+    pub(crate) strength: Option<FloatExpr>,
 }
 
 #[derive(Clone, Debug)]
@@ -577,14 +811,22 @@ pub(crate) struct CompiledSystem {
     pub(crate) constant_rotation_deg: f32,
     pub(crate) constant_rot_speed_deg: f32,
     pub(crate) constant_sequence: u32,
+    pub(crate) constant_second_sequence: u32,
     pub(crate) screen_space: bool,
     pub(crate) has_ropes: bool,
     pub(crate) drives_control_points: bool,
+    /// A single enabled raw emitter proves one unconditional birth at local age zero.
+    /// This alone proves neither an active route nor a drawable model.
+    pub(crate) authored_immediate_single_birth: bool,
+    pub(crate) group: i32,
+    pub(crate) per_child: Vec<PerChildPoint>,
     pub(crate) pre_emission: Vec<PreEmissionDef>,
     pub(crate) emitters: Vec<EmitterEntry>,
     pub(crate) initializers: Vec<InitDef>,
     pub(crate) operators: Vec<OpEntry>,
     pub(crate) forces: Vec<ForceDef>,
+    pub(crate) distances: Vec<DistanceConstraint>,
+    pub(crate) rope: Option<Box<RopeRules>>,
     pub(crate) renderers: Vec<RendererDef>,
     pub(crate) children: Vec<ChildSystemDef>,
 }
@@ -593,6 +835,53 @@ impl CompiledSystem {
     pub(crate) fn has_visuals(&self) -> bool {
         !self.renderers.is_empty() || self.children.iter().any(|c| c.system.has_visuals())
     }
+}
+
+/// Narrow structural witness: one ready, unscoped, one-particle model leaf.
+pub(crate) fn model_bootstrap_leaf(root: &CompiledSystem) -> Option<(usize, &str)> {
+    fn visit<'a>(
+        def: &'a CompiledSystem,
+        delayed_or_end_cap: bool,
+        slot: &mut usize,
+        found: &mut Option<(usize, &'a str)>,
+    ) -> Option<()> {
+        if !def.per_child.is_empty()
+            || def.pre_emission.iter().any(|op| matches!(op, PreEmissionDef::StopAfterCPDuration { .. }))
+        {
+            return None;
+        }
+        let admitted = !def.pre_emission.is_empty()
+            || ((!def.renderers.is_empty() || def.drives_control_points)
+                && !def.screen_space && def.max_particles > 0);
+        let index = *slot;
+        *slot += usize::from(admitted);
+        for renderer in &def.renderers {
+            let RendererDef::Models { models, .. } = renderer else { continue };
+            if found.is_some() || !admitted || def.screen_space || def.max_particles == 0
+                || delayed_or_end_cap
+                || !def.children.is_empty()
+                || models.len() != 1
+                || !def.authored_immediate_single_birth
+            {
+                return None;
+            }
+            *found = Some((index, models[0].as_str()));
+        }
+        for child in &def.children {
+            visit(
+                &child.system,
+                delayed_or_end_cap || !child.authored_immediate_edge
+                    || child.delay != 0. || child.end_cap,
+                slot,
+                found,
+            )?;
+        }
+        Some(())
+    }
+    let mut slot = 0;
+    let mut found = None;
+    visit(root, false, &mut slot, &mut found)?;
+    found
 }
 
 pub(crate) struct DecodedParticleTexture {
@@ -617,12 +906,38 @@ pub(crate) struct OverrideMatMeta {
     pub(crate) double_sided: bool,
 }
 
+type StoredModelBootstrap = (usize, Box<str>);
+
+#[derive(Default)]
+struct ProjectileModelBootstraps(HashMap<u64, Option<StoredModelBootstrap>>);
+
+impl ProjectileModelBootstraps {
+    fn get_or_compute(
+        &mut self,
+        resource: u64,
+        compute: impl FnOnce() -> Option<Option<StoredModelBootstrap>>,
+    ) -> Option<(usize, &str)> {
+        let stored = match self.0.entry(resource) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            // The outer None is not loaded, the inner None is loaded but
+            // ineligible. Cache only the latter, not an async/cold miss.
+            Entry::Vacant(entry) => entry.insert(compute()?),
+        };
+        stored.as_ref().map(|(index, path)| (*index, path.as_ref()))
+    }
+
+    fn invalidate(&mut self, resource: u64) {
+        self.0.remove(&resource);
+    }
+}
+
 pub(crate) struct VpkParticleArchive {
     vpk_path: PathBuf,
     vpk: Arc<VpkArchive>,
     core_vpk: Option<Arc<VpkArchive>>,
     paths: Arc<ResourcePaths>,
     systems: HashMap<String, Option<Arc<CompiledSystem>>>,
+    projectile_bootstraps: ProjectileModelBootstraps,
 }
 
 impl VpkParticleArchive {
@@ -641,6 +956,7 @@ impl VpkParticleArchive {
             core_vpk,
             paths,
             systems: HashMap::new(),
+            projectile_bootstraps: ProjectileModelBootstraps::default(),
         }
     }
 
@@ -669,6 +985,25 @@ impl VpkParticleArchive {
         self.paths.models.get(&id).map(String::as_str)
     }
 
+    /// Test the difference between cache presence and a successfully loaded root.
+    #[cfg(test)]
+    pub(crate) fn cached_system_by_id(&self, id: u64) -> Option<&CompiledSystem> {
+        let canonical = self.paths.particles.get(&id)?;
+        self.systems.get(canonical)?.as_deref()
+    }
+
+    /// Lazily classify only queried loaded roots. No parse, decode or graph
+    /// walk on either kind of cache hit. The returned model path is exact.
+    pub(crate) fn projectile_model_bootstrap(&mut self, resource: u64) -> Option<(usize, &str)> {
+        let paths = &self.paths;
+        let systems = &self.systems;
+        self.projectile_bootstraps.get_or_compute(resource, || {
+            let path = paths.particles.get(&resource)?;
+            let root = systems.get(path)?.as_deref()?;
+            Some(model_bootstrap_leaf(root).map(|(index, path)| (index, Box::<str>::from(path))))
+        })
+    }
+
     pub(crate) fn has_cached_system_id(&self, id: u64) -> bool {
         let Some(path) = self.paths.particles.get(&id) else {
             return true;
@@ -679,6 +1014,7 @@ impl VpkParticleArchive {
 
     pub(crate) fn insert_compiled_system(&mut self, id: u64, sys: Option<Arc<CompiledSystem>>) {
         if let Some(path) = self.paths.particles.get(&id) {
+            self.projectile_bootstraps.invalidate(id);
             self.systems.insert(normalize_canonical(path), sys);
         }
     }
@@ -691,6 +1027,7 @@ impl VpkParticleArchive {
             core_vpk: self.core_vpk.as_ref().map(Arc::clone),
             paths: Arc::clone(&self.paths),
             systems: HashMap::new(),
+            projectile_bootstraps: ProjectileModelBootstraps::default(),
         }
     }
 
@@ -742,6 +1079,7 @@ impl VpkParticleArchive {
                             system: child_sys,
                             delay,
                             end_cap,
+                            authored_immediate_edge: raw_immediate_child_edge(ch),
                         });
                     }
                 }
@@ -902,6 +1240,147 @@ impl VpkParticleArchive {
     }
 }
 
+
+// D01 read-only authored config evidence. Binding an actor or accepting a
+// socket pose from these rows is intentionally not part of this probe.
+#[cfg(test)]
+mod authored_configuration_probe {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn unique_named_drivers<'a>(data: &'a KvValue, name: &str) -> Option<&'a [KvValue]> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut matches = data.get("m_controlPointConfigurations")?.as_array()?.iter()
+            .filter(|row| row.get("m_name").and_then(KvValue::as_string) == Some(name));
+        let selected = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let drivers = selected.get("m_drivers")?.as_array()?;
+        (!drivers.is_empty()).then_some(drivers)
+    }
+
+    #[test]
+    fn configuration_probe_does_not_guess_a_missing_or_duplicate_name() {
+        let table = |configs| KvValue::Object(BTreeMap::from([
+            ("m_controlPointConfigurations".into(), KvValue::Array(configs)),
+        ]));
+        let config = |name: &str, cp| KvValue::Object(BTreeMap::from([
+            ("m_name".into(), KvValue::String(name.into())),
+            ("m_drivers".into(), KvValue::Array(vec![KvValue::Object(BTreeMap::from([
+                ("m_iControlPoint".into(), KvValue::Int(cp)),
+                ("m_iAttachType".into(), KvValue::String("PATTACH_POINT_FOLLOW".into())),
+            ]))])),
+        ]));
+        let data = table(vec![config("other", 0), config("preview", 4)]);
+        let driver = &unique_named_drivers(&data, "preview").unwrap()[0];
+        assert_eq!(driver.get("m_iControlPoint").and_then(KvValue::as_i64), Some(4));
+        assert!(unique_named_drivers(&data, "").is_none());
+        assert!(unique_named_drivers(&data, "missing").is_none());
+        assert!(unique_named_drivers(&data, "Preview").is_none());
+        let ambiguous = table(vec![config("preview", 4), config("preview", 5)]);
+        assert!(unique_named_drivers(&ambiguous, "preview").is_none());
+        let empty = table(vec![KvValue::Object(BTreeMap::from([
+            ("m_name".into(), KvValue::String("preview".into())),
+            ("m_drivers".into(), KvValue::Array(Vec::new())),
+        ]))]);
+        assert!(unique_named_drivers(&empty, "preview").is_none());
+    }
+
+    #[test]
+    #[ignore = "mounted game: inspect current raw drivers, not runtime binding"]
+    fn mounted_replay_configuration_names_match_unique_authored_drivers() {
+        let archive = VpkParticleArchive::open_default().expect("mounted particle archive");
+        // Both independently appear as CREATE with named "preview", no explicit
+        // BIND/TRANSFORM in the preserved SourceTV event window.
+        for graph in [
+            "particles/abilities/frank/frank_anim_zipline.vpcf",
+            "particles/abilities/frank/frank_anim_slide_hand.vpcf",
+        ] {
+            let raw = archive.parse_kv3_data(graph).expect("recorded root authored data");
+            let configurations = raw.get("m_controlPointConfigurations").and_then(KvValue::as_array);
+            let visible_names = configurations.into_iter().flatten().map(|cfg| {
+                cfg.get("m_name").and_then(KvValue::as_string)
+            }).collect::<Vec<_>>();
+            eprintln!("D01 {graph} names={visible_names:?}");
+            let drivers = unique_named_drivers(&raw, "preview")
+                .expect("wire configuration has no unique authored driver table");
+            assert!(drivers.len() <= 64, "unexpected driver count for {graph}");
+            // Output exact authored attachment names, offsets and types for a
+            // later owner/model/pose check. Do not treat omissions as guessed defaults.
+            eprintln!("D01 {graph} preview authored drivers: {drivers:?}");
+            assert!(unique_named_drivers(&raw, "probe/absent/authored/route").is_none());
+        }
+    }
+}
+
+fn cable_material(
+    archive: &VpkParticleArchive, path: &str,
+) -> Option<(TextureInput, Vec3, bool)> {
+    let material = archive.override_material_meta(path);
+    let (path, gradient_stops) = match material.tex_path {
+        Some(path) if !path.is_empty() => (normalize_canonical(&path), None),
+        _ => {
+            // A missing file, an unresolved texture name and a valid flat-color
+            // material are not interchangeable. Only the last can use neutral RGBA.
+            let kv = archive.parse_kv3_data(&normalize_canonical(path)).ok()?;
+            if kv.get("m_shaderName")?.as_string()?.is_empty()
+                || !kv.get("m_textureParams")?.as_array()?.is_empty()
+            {
+                return None;
+            }
+            let white = vec![
+                GradientStop { pos: 0.0, color: [255; 4] },
+                GradientStop { pos: 1.0, color: [255; 4] },
+            ];
+            (gradient_cache_key(&white), Some(white))
+        }
+    };
+    Some((TextureInput {
+        path,
+        gradient_stops,
+        channels: ChannelMix::Rgba,
+        blend_mode: TextureBlendMode::Multiply,
+        blend: 1.0,
+        uv_scale: [1.0, 1.0],
+        uv_offset: [FloatExpr::literal(0.0), FloatExpr::literal(0.0)],
+        uv_rotation_deg: 0.0,
+        is_uv_distortion: false,
+    }, material.color.unwrap_or(Vec3::ONE), material.additive))
+}
+
+// The reference applies a Rodrigues matrix to the authored axis as-is. A
+// normalized quaternion would erase non-unit axes and zero-axis cosine scaling.
+fn direction_remap_matrix(axis: Vec3, degrees: f32) -> bevy::math::Mat3 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let column = |basis: Vec3| basis * cos + axis.cross(basis) * sin
+        + axis * (axis.dot(basis) * (1.0 - cos));
+    bevy::math::Mat3::from_cols(column(Vec3::X), column(Vec3::Y), column(Vec3::Z))
+}
+
+fn light_descriptor(item: &KvValue, omni2: bool) -> RendererDef {
+    let scalar = |name, default| FloatExpr::parse(item.get(name), default);
+    if omni2 {
+        RendererDef::Light {
+            omni2,
+            intensity: scalar("m_flBrightnessLumens", 1000.0),
+            radius_scale: scalar("m_flRange", 512.0),
+            falloff: scalar("m_flSkirt", 0.1),
+            color_blend: VecExpr::parse_color_literal(item.get("m_vColorBlend"), Vec3::ONE),
+        }
+    } else {
+        RendererDef::Light {
+            omni2,
+            intensity: scalar("m_flIntensity", 1.0),
+            radius_scale: scalar("m_flRadiusMultiplier", 8.0),
+            falloff: scalar("m_flFalloffLinearity", 0.0),
+            color_blend: VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE),
+        }
+    }
+}
+
 fn compile_single_system(
     canonical: &str,
     kv: &KvValue,
@@ -963,6 +1442,24 @@ fn compile_single_system(
         let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
         let endcap = parse_endcap_state(item);
         match cls {
+            "C_OP_SetCPOrientationToPointAtCP" => {
+                let cp = |name, default| {
+                    let i = item.get(name).and_then(KvValue::as_i64).unwrap_or(default);
+                    (0..64).contains(&i).then_some(i as u8)
+                };
+                let (Some(input), Some(output)) = (cp("m_nInputCP", 1), cp("m_nOutputCP", 0))
+                    else { continue };
+                let flag = |name| item.get(name).and_then(KvValue::as_bool).unwrap_or(false);
+                pre_emission.push(PreEmissionDef::PointAtCp {
+                    input,
+                    output,
+                    amount: FloatExpr::parse(item.get("m_flInterpolation"), 1.0),
+                    planar: flag("m_b2DOrientation"),
+                    avoid_pole: flag("m_bAvoidSingularity"),
+                    away: flag("m_bPointAway"),
+                    endcap,
+                });
+            }
             "C_OP_SetSingleControlPointPosition" => {
                 let cp = item
                     .get("m_nCP1")
@@ -993,6 +1490,7 @@ fn compile_single_system(
                     pos,
                     transform_cp,
                     set_once,
+                    scope_repeated: raw_stateless_scope_position_writer(item),
                     endcap,
                 });
             }
@@ -1105,8 +1603,11 @@ fn compile_single_system(
         }
     }
 
+    let raw_emitters = enabled_items(kv, "m_Emitters");
+    let authored_immediate_single_birth = !screen_space && raw_max > 0
+        && raw_single_immediate_birth(&raw_emitters);
     let mut emitters = Vec::new();
-    for item in enabled_items(kv, "m_Emitters") {
+    for item in raw_emitters {
         let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
         let endcap = parse_endcap_state(item);
         let strength = parse_op_strength(item);
@@ -1279,18 +1780,22 @@ fn compile_single_system(
                     deg_max: d_max,
                 });
             }
-            "C_INIT_RandomSequence" => {
+            "C_INIT_RandomSequence" | "C_INIT_RandomSecondSequence" => {
                 let min = item
                     .get("m_nSequenceMin")
                     .and_then(KvValue::as_i64)
                     .unwrap_or(0)
-                    .max(0) as u32;
+                    .clamp(0, i32::MAX as i64) as u32;
                 let max = item
                     .get("m_nSequenceMax")
                     .and_then(KvValue::as_i64)
                     .unwrap_or(min as i64)
-                    .max(min as i64) as u32;
-                initializers.push(InitDef::RandomSequence { min, max });
+                    .clamp(min as i64, i32::MAX as i64) as u32;
+                initializers.push(InitDef::RandomSequence {
+                    min,
+                    max,
+                    second: cls == "C_INIT_RandomSecondSequence",
+                });
             }
             "C_INIT_RemapParticleCountToScalar" => {
                 let field = parse_field_output(item.get("m_nFieldOutput"), 3);
@@ -1349,10 +1854,12 @@ fn compile_single_system(
                     .and_then(KvValue::as_i64)
                     .unwrap_or(0)
                     .clamp(0, 63) as u8;
+                // CPathParameters defaults both endpoints to CP0. An authored
+                // start at CP1 with the end omitted is a reversed path, not CP1→CP1.
                 let end_cp = params
                     .and_then(|p| p.get("m_nEndControlPointNumber"))
                     .and_then(KvValue::as_i64)
-                    .unwrap_or(1)
+                    .unwrap_or(0)
                     .clamp(0, 63) as u8;
                 let bulge = params
                     .and_then(|p| p.get("m_flBulge"))
@@ -1363,6 +1870,41 @@ fn compile_single_system(
                     end_cp,
                     num_to_create: FloatExpr::parse(item.get("m_flNumToAssign"), 10.0),
                     bulge,
+                });
+            }
+            "C_INIT_RemapInitialDirectionToTransformToVector" => {
+                // Normal is the supported output. Do not silently map a scratch
+                // vector or an unresolved transform provider to that field.
+                if item.get("m_nFieldOutput").and_then(KvValue::as_i64) != Some(21) {
+                    continue;
+                }
+                let transform = item.get("m_TransformInput");
+                if transform.and_then(|t| t.get("m_nType")).is_some_and(|kind|
+                    kind.as_string() != Some("PT_TYPE_CONTROL_POINT")
+                ) {
+                    continue;
+                }
+                let cp = transform.and_then(|t| t.get("m_nControlPoint"))
+                    .and_then(KvValue::as_i64).unwrap_or(0);
+                if !(0..64).contains(&cp) {
+                    continue;
+                }
+                let VecExpr::Literal(axis) = VecExpr::parse(item.get("m_vecOffsetAxis"), Vec3::ZERO)
+                    else { continue };
+                let degrees = item.get("m_flOffsetRot").and_then(kv_f32).unwrap_or(0.);
+                let scale = item.get("m_flScale").and_then(kv_f32).unwrap_or(1.);
+                if !axis.is_finite() || !degrees.is_finite() || !scale.is_finite() {
+                    continue;
+                }
+                let rotation = direction_remap_matrix(axis, degrees);
+                if !rotation.is_finite() {
+                    continue;
+                }
+                initializers.push(InitDef::RemapInitialDirectionToNormal {
+                    cp: cp as u8,
+                    rotation,
+                    normalize: item.get("m_bNormalize").and_then(KvValue::as_bool) == Some(true),
+                    scale,
                 });
             }
             "C_INIT_NormalAlignToCP" => {
@@ -1398,6 +1940,8 @@ fn compile_single_system(
         }
     }
 
+    let mut per_child = Vec::new();
+    let mut rope = RopeRules::default();
     let mut operators = Vec::new();
     for item in enabled_items(kv, "m_Operators") {
         let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
@@ -1569,6 +2113,8 @@ fn compile_single_system(
                     .map(SetMethod::parse)
                     .unwrap_or(SetMethod::Set),
             }),
+            "C_OP_CalculateVectorAttribute" => CalculateVector::parse(item)
+                .map(|vector| OpDef::CalculateVector(Box::new(vector))),
             "C_OP_SetVec" => Some(OpDef::SetVec {
                 field: parse_field_output(item.get("m_nOutputField"), 6),
                 expr: VecExpr::parse(item.get("m_InputValue"), Vec3::ONE),
@@ -1601,10 +2147,12 @@ fn compile_single_system(
                     .and_then(KvValue::as_i64)
                     .unwrap_or(0)
                     .clamp(0, 63) as u8;
+                // CPathParameters defaults both endpoints to CP0. An authored
+                // start at CP1 with the end omitted is a reversed path, not CP1→CP1.
                 let end_cp = params
                     .and_then(|p| p.get("m_nEndControlPointNumber"))
                     .and_then(KvValue::as_i64)
-                    .unwrap_or(1)
+                    .unwrap_or(0)
                     .clamp(0, 63) as u8;
                 let bulge = params
                     .and_then(|p| p.get("m_flBulge"))
@@ -1690,26 +2238,54 @@ fn compile_single_system(
             "C_OP_NormalLock" => Some(OpDef::NormalLock {
                 cp: parse_transform_cp(item, "m_TransformInput", "m_nControlPointNumber"),
             }),
+            "C_OP_PinParticleToCP" => {
+                let cp = item.get("m_nControlPointNumber").and_then(KvValue::as_i64).unwrap_or(0);
+                let selection = item.get("m_nParticleSelection").and_then(KvValue::as_string)
+                    .unwrap_or("PARTICLE_SELECTION_FIRST");
+                // Never turn a breakable pin into a permanent anchor.
+                if !(0..64).contains(&cp)
+                    || item.get("m_nPinBreakType").and_then(KvValue::as_string)
+                        .is_some_and(|kind| kind != "PARTICLE_PIN_DISTANCE_NONE")
+                    || !matches!(selection, "PARTICLE_SELECTION_FIRST" | "PARTICLE_SELECTION_LAST" | "PARTICLE_SELECTION_NUMBER")
+                    || item.get("m_bRetainInitialVelocity").and_then(KvValue::as_bool) == Some(true)
+                {
+                    rope.unsupported_pin = true;
+                    continue;
+                }
+                rope.pins.push(ParticlePin {
+                    cp: cp as u8,
+                    from_end: selection == "PARTICLE_SELECTION_LAST",
+                    number: FloatExpr::parse(item.get("m_nParticleNumber"), 0.),
+                    local: item.get("m_bOffsetLocal").and_then(KvValue::as_bool).unwrap_or(true),
+                    offset: VecExpr::parse(item.get("m_vecOffset"), Vec3::ZERO),
+                    interpolation: FloatExpr::parse(item.get("m_flInterpolation"), 1.),
+                    endcap,
+                    strength,
+                });
+                continue;
+            }
+            "C_OP_SetPerChildControlPoint" => {
+                let int = |key, default| item.get(key).and_then(KvValue::as_i64).unwrap_or(default);
+                let flag = |key| item.get(key).and_then(KvValue::as_bool).unwrap_or(false);
+                let cp = int("m_nFirstControlPoint", 0);
+                if (0..64).contains(&cp) {
+                    per_child.push(PerChildPoint {
+                        group: int("m_nChildGroupID", 0) as i32,
+                        cp: cp as u8,
+                        count: (!flag("m_bNumBasedOnParticleCount"))
+                            .then(|| int("m_nNumControlPoints", 1).max(0) as usize),
+                        first: FloatExpr::parse(item.get("m_nFirstSourcePoint"), 0.),
+                        increment: FloatExpr::parse(item.get("m_nParticleIncrement"), 1.),
+                        velocity: flag("m_bSetOrientation"),
+                        orientation: parse_field_output(item.get("m_nOrientationField"), 19),
+                        endcap,
+                        strength,
+                    });
+                }
+                continue;
+            }
             "C_OP_SetChildControlPoints" | "C_OP_SetControlPointsToParticle" => {
-                let first_cp = item
-                    .get("m_nFirstControlPoint")
-                    .and_then(KvValue::as_i64)
-                    .unwrap_or(0)
-                    .clamp(0, 63) as u8;
-                let num_cps = item
-                    .get("m_nNumControlPoints")
-                    .and_then(KvValue::as_i64)
-                    .unwrap_or(1)
-                    .clamp(1, 32) as u8;
-                let set_orientation = item
-                    .get("m_bSetOrientation")
-                    .and_then(KvValue::as_bool)
-                    .unwrap_or(false);
-                Some(OpDef::SetChildControlPoints {
-                    first_cp,
-                    num_cps,
-                    set_orientation,
-                })
+                parse_particle_cp_writer(item)
             }
             _ => None,
         };
@@ -1718,6 +2294,39 @@ fn compile_single_system(
                 op,
                 endcap,
                 strength,
+            });
+        }
+    }
+
+    let mut distances = Vec::new();
+    for item in enabled_items(kv, "m_Constraints") {
+        if item.get("_class").and_then(KvValue::as_string) == Some("C_OP_RopeSpringConstraint") {
+            rope.springs.push(RopeSpring {
+                initial: FloatExpr::parse(item.get("m_flInitialRestingLength"), -1.0),
+                rest: FloatExpr::parse(item.get("m_flRestLength"), 1.0),
+                min: FloatExpr::parse(item.get("m_flMinDistance"), 0.9),
+                max: FloatExpr::parse(item.get("m_flMaxDistance"), 1.1),
+                scale: item.get("m_flAdjustmentScale").and_then(kv_f32).unwrap_or(15.0),
+                endcap: parse_endcap_state(item),
+                strength: parse_op_strength(item),
+            });
+        }
+        if item.get("_class").and_then(KvValue::as_string) == Some("C_OP_ConstrainDistance") {
+            let input = item.get("m_nControlPointNumber");
+            let index = input.and_then(|v| v.get("m_nControlPoint").unwrap_or(v).as_i64())
+                .unwrap_or(0);
+            let global = item.get("m_bGlobalCenter").and_then(KvValue::as_bool).unwrap_or(false);
+            if !global && !(0..64).contains(&index) {
+                continue;
+            }
+            distances.push(DistanceConstraint {
+                cp: if global { 0 } else { index as u8 },
+                global,
+                center: VecExpr::parse(item.get("m_CenterOffset"), Vec3::ZERO),
+                min: FloatExpr::parse(item.get("m_fMinDistance"), 0.0),
+                max: FloatExpr::parse(item.get("m_fMaxDistance"), 100.0),
+                endcap: parse_endcap_state(item),
+                strength: parse_op_strength(item),
             });
         }
     }
@@ -1761,6 +2370,11 @@ fn compile_single_system(
     for item in enabled_items(kv, "m_Renderers") {
         let cls = item.get("_class").and_then(KvValue::as_string).unwrap_or("");
         match cls {
+            "C_OP_RenderStandardLight" | "C_OP_RenderOmni2Light" => {
+                if super::render::particle_lights_enabled() {
+                    renderers.push(light_descriptor(item, cls == "C_OP_RenderOmni2Light"));
+                }
+            }
             "C_OP_RenderSprites" | "C_OP_RenderProjected" => {
                 if item.get("m_bRefract").and_then(KvValue::as_bool) == Some(true) {
                     continue;
@@ -1862,15 +2476,35 @@ fn compile_single_system(
                     end_fade_size,
                 });
             }
-            "C_OP_RenderRopes" => {
+            "C_OP_RenderRopes" | "C_OP_RenderCables" => {
                 if item.get("m_bRefract").and_then(KvValue::as_bool) == Some(true) {
                     continue;
                 }
-                let textures = parse_texture_inputs(item);
+                let mut cable = None;
+                let mut tint = Vec3::ONE;
+                let mut additive = false;
+                let textures = if cls == "C_OP_RenderCables" {
+                    if !super::render::particle_cables_enabled() {
+                        continue;
+                    }
+                    let Some(material) = item.get("m_hMaterial").and_then(KvValue::as_string)
+                        .filter(|path| !path.is_empty()) else { continue };
+                    let Some((texture, color, add)) = cable_material(archive, material) else { continue };
+                    let repeats = |key| FloatExpr::parse(item.get(key), 1.0).eval_literal(1.0);
+                    cable = Some(CableStyle {
+                        repeats_per_segment: repeats("m_flTextureRepeatsPerSegment"),
+                        repeats_circumference: repeats("m_flTextureRepeatsCircumference"),
+                    });
+                    tint = color;
+                    additive = add;
+                    vec![texture]
+                } else {
+                    parse_texture_inputs(item)
+                };
                 if textures.is_empty() {
                     continue;
                 }
-                let blend_mode = parse_blend_mode(item);
+                let blend_mode = if additive { BlendMode::Add } else { parse_blend_mode(item) };
                 let overbright = FloatExpr::parse(item.get("m_flOverbrightFactor"), 1.0);
                 let add_self = FloatExpr::parse(item.get("m_flAddSelfAmount"), 0.0);
                 let orientation = parse_orientation(item);
@@ -1879,7 +2513,7 @@ fn compile_single_system(
                 let alpha2_field = parse_field_output(item.get("m_nAlpha2Field"), 16);
                 let hsv_shift_cp = parse_optional_cp(item.get("m_nHSVShiftControlPoint"));
                 let mut color_blend =
-                    VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE);
+                    VecExpr::parse_color_literal(item.get("m_vecColorScale"), Vec3::ONE) * tint;
                 if let Some(lut_tint) = parse_color_lookup_tint(item) {
                     color_blend *= lut_tint;
                 }
@@ -1890,6 +2524,7 @@ fn compile_single_system(
                 let texture_v_scroll_rate =
                     FloatExpr::parse(item.get("m_flTextureVScrollRate"), 0.0).eval_literal(0.0);
                 renderers.push(RendererDef::Ropes {
+                    cable,
                     textures,
                     blend_mode,
                     overbright,
@@ -2063,7 +2698,8 @@ fn compile_single_system(
         .any(|r| matches!(r, RendererDef::Ropes { .. }));
     let drives_control_points = operators
         .iter()
-        .any(|entry| matches!(entry.op, OpDef::SetChildControlPoints { .. }));
+        .any(|entry| matches!(entry.op, OpDef::SetChildControlPoints { .. }
+            | OpDef::SetControlPointsToParticle { .. }));
 
     CompiledSystem {
         path: canonical.to_owned(),
@@ -2076,14 +2712,23 @@ fn compile_single_system(
         constant_rotation_deg,
         constant_rot_speed_deg,
         constant_sequence,
+        constant_second_sequence: kv.get("m_nConstantSequenceNumber1")
+            .and_then(KvValue::as_i64)
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as u32,
         screen_space,
         has_ropes,
-        drives_control_points,
+        drives_control_points: drives_control_points || !per_child.is_empty(),
+        authored_immediate_single_birth,
+        group: kv.get("m_nGroupID").and_then(KvValue::as_i64).unwrap_or(0) as i32,
+        per_child,
         pre_emission,
         emitters,
         initializers,
         operators,
         forces,
+        distances,
+        rope: (rope.unsupported_pin || !rope.pins.is_empty() || !rope.springs.is_empty()).then(|| Box::new(rope)),
         renderers,
         children: Vec::new(),
     }
@@ -2107,6 +2752,151 @@ fn enabled_items<'a>(kv: &'a KvValue, key: &str) -> Vec<&'a KvValue> {
         .flatten()
         .filter(|item| item.get("m_bDisableOperator").and_then(KvValue::as_bool) != Some(true))
         .collect()
+}
+
+/// A child-local temporary frame is fresh each substep, so a one-shot,
+/// phase-gated, or unrecognized inherited execution rule cannot be moved
+/// into it. Never change the existing unscoped compatibility parse.
+fn raw_stateless_scope_position_writer(item: &KvValue) -> bool {
+    let KvValue::Object(fields) = item else { return false };
+    let default_false = |name| item.get(name).is_none_or(|value| matches!(
+        value, KvValue::Bool(false) | KvValue::Int(0) | KvValue::UInt(0)
+    ));
+    fields.keys().all(|field| matches!(field.as_str(),
+        "_class" | "m_nCP1" | "m_vecCP1Pos" | "m_transformInput"
+            | "m_bSetOnce" | "m_bRunOnce" | "m_bDisableOperator" | "m_nOpEndCapState"
+    ))
+        && default_false("m_bSetOnce")
+        && default_false("m_bRunOnce")
+        && default_false("m_bDisableOperator")
+        && item.get("m_nOpEndCapState").is_none_or(|value| {
+            matches!(value, KvValue::Int(-1))
+                || value.as_string() == Some("PARTICLE_ENDCAP_ALWAYS_ON")
+        })
+}
+
+fn parse_particle_cp_writer(item: &KvValue) -> Option<OpDef> {
+    let class = item.get("_class")?.as_string()?;
+    let first_cp = item.get("m_nFirstControlPoint").and_then(KvValue::as_i64)
+        .unwrap_or(0).clamp(0, 63) as u8;
+    let num_cps = item.get("m_nNumControlPoints").and_then(KvValue::as_i64)
+        .unwrap_or(1).clamp(1, 32) as u8;
+    let set_orientation = item.get("m_bSetOrientation").and_then(KvValue::as_bool)
+        .unwrap_or(false);
+    match class {
+        "C_OP_SetChildControlPoints" => Some(OpDef::SetChildControlPoints {
+            first_cp, num_cps, set_orientation, scoped_group: raw_position_child_group(item),
+        }),
+        // This class selects self/parent/root, not a direct child's group.
+        // Keep its existing approximation; never send it down the new route
+        // just because some of its field names match the child writer.
+        "C_OP_SetControlPointsToParticle" => Some(OpDef::SetControlPointsToParticle {
+            first_cp, num_cps, set_orientation,
+        }),
+        _ => None,
+    }
+}
+
+fn raw_position_child_group(item: &KvValue) -> Option<i32> {
+    let KvValue::Object(fields) = item else { return None };
+    if !fields.keys().all(|field| matches!(
+        field.as_str(),
+        "_class" | "m_nChildGroupID" | "m_nFirstControlPoint" | "m_nNumControlPoints"
+            | "m_nFirstSourcePoint" | "m_bReverse" | "m_bSetOrientation" | "m_nOrientation"
+            | "m_nOpEndCapState" | "m_bDisableOperator"
+    )) {
+        // Unknown operator/collection gates may affect activation or order.
+        return None;
+    }
+    let raw_int = |key, default| match item.get(key) {
+        None => Some(default),
+        Some(KvValue::Int(v)) => Some(*v),
+        Some(KvValue::UInt(v)) => i64::try_from(*v).ok(),
+        _ => None,
+    };
+    let default_false = |key| item.get(key).is_none_or(|value| {
+        matches!(value, KvValue::Bool(false) | KvValue::Int(0) | KvValue::UInt(0))
+    });
+    let first = raw_int("m_nFirstControlPoint", 0)?;
+    let count = raw_int("m_nNumControlPoints", 1)?;
+    if item.get("_class").and_then(KvValue::as_string) != Some("C_OP_SetChildControlPoints")
+        || !(0..64).contains(&first)
+        || !(1..=32).contains(&count)
+        || first + count > 64
+        || !default_false("m_bReverse")
+        || !default_false("m_bSetOrientation")
+        || !default_false("m_bDisableOperator")
+        || item.get("m_nFirstSourcePoint").is_some_and(|value| {
+            !matches!(value, KvValue::Int(0) | KvValue::UInt(0))
+                && !matches!(value, KvValue::Float(v) if *v == 0.0)
+        })
+        || item.get("m_nOpEndCapState").is_some_and(|value| {
+            !matches!(value, KvValue::Int(-1 | 0 | 1) | KvValue::UInt(0 | 1))
+                && !matches!(value.as_string(), Some("PARTICLE_ENDCAP_ALWAYS_ON"
+                    | "PARTICLE_ENDCAP_ENDCAP_ON" | "PARTICLE_ENDCAP_ENDCAP_OFF"))
+        })
+    {
+        return None;
+    }
+    i32::try_from(raw_int("m_nChildGroupID", 0)?).ok()
+}
+
+fn raw_immediate_child_edge(child: &KvValue) -> bool {
+    let absent_or_false = |name| child.get(name).is_none_or(|value| {
+        matches!(value, KvValue::Bool(false) | KvValue::Int(0) | KvValue::UInt(0))
+    });
+    child.get("m_flDelay").is_none_or(|delay| {
+        matches!(delay, KvValue::Int(0) | KvValue::UInt(0))
+            || matches!(delay, KvValue::Float(value) if *value == 0.0)
+    }) && absent_or_false("m_bEndCap") && absent_or_false("m_bDisableChild")
+}
+
+fn raw_direct_scalar(value: &KvValue) -> Option<f64> {
+    fn number(value: &KvValue) -> Option<f64> {
+        let v = match value {
+            KvValue::Int(v) => *v as f64,
+            KvValue::UInt(v) => *v as f64,
+            KvValue::Float(v) => *v,
+            _ => return None,
+        };
+        v.is_finite().then_some(v)
+    }
+    if let Some(v) = number(value) {
+        return Some(v);
+    }
+    if value.get("m_nType").and_then(KvValue::as_string) != Some("PF_TYPE_LITERAL")
+        || value.get("m_nMapType").is_some_and(|map| {
+            map.as_string() != Some("PF_MAP_TYPE_DIRECT")
+        })
+        || value.get("m_bHasRandomSignFlip").is_some_and(|flag| flag.as_bool() != Some(false))
+    {
+        return None;
+    }
+    value.get("m_flLiteralValue").and_then(number)
+}
+
+fn raw_single_immediate_birth(enabled: &[&KvValue]) -> bool {
+    let [item] = enabled else { return false };
+    let KvValue::Object(fields) = *item else { return false };
+    if item.get("_class").and_then(KvValue::as_string) != Some("C_OP_InstantaneousEmitter")
+        // A provider or extra authored gate could normalize to a permissive
+        // fallback in the current parser. Do not assign a reserved birth to it.
+        || !fields.keys().all(|field| matches!(
+            field.as_str(),
+            "_class" | "m_nParticlesToEmit" | "m_flStartTime" | "m_flOpStrength"
+                | "m_nOpEndCapState" | "m_bDisableOperator"
+        ))
+        || item.get("m_bDisableOperator").is_some_and(|flag| flag.as_bool() != Some(false))
+        || item.get("m_nOpEndCapState").is_some_and(|state| {
+            state.as_i64() != Some(0)
+                && state.as_string() != Some("PARTICLE_ENDCAP_ENDCAP_OFF")
+        })
+    {
+        return false;
+    }
+    item.get("m_nParticlesToEmit").and_then(raw_direct_scalar) == Some(1.0)
+        && item.get("m_flStartTime").is_none_or(|v| raw_direct_scalar(v) == Some(0.0))
+        && item.get("m_flOpStrength").is_none_or(|v| raw_direct_scalar(v) == Some(1.0))
 }
 
 fn parse_endcap_state(item: &KvValue) -> EndCapState {
@@ -2535,4 +3325,710 @@ pub(crate) fn normalize_canonical(path: &str) -> String {
 
 fn compiled_path(canonical: &str) -> String {
     crate::vpk::compiled_path(canonical)
+}
+
+#[cfg(test)]
+mod authored_inputs {
+    use super::*;
+
+    #[test]
+    #[ignore = "mounted game: strict root-to-child D04 authoring, no demo"]
+    fn mounted_d04_headshot_trooper_sprint_root_recipes_are_exact() {
+        use crate::particles::expr::FloatSource;
+        let mut archive = VpkParticleArchive::open_default().expect("installed particle archive");
+        for (root, ordinal, child) in [
+            ("particles/generic/headshot.vpcf", 0,
+                "particles/generic/headshot_flash.vpcf"),
+            ("particles/weapon_fx/trooper/trooper_muzzle_flash.vpcf", 1,
+                "particles/dev/bullet_debug_muzzle_flash_side.vpcf"),
+        ] {
+            let root = archive.system_by_path(root).expect(root);
+            let edge = &root.children[ordinal];
+            assert_eq!(edge.system.path, child);
+            assert!(edge.authored_immediate_edge);
+            assert!(!edge.system.renderers.is_empty(), "{child} must have a compiled renderer");
+            assert!(edge.system.pre_emission.iter().any(|op| matches!(
+                op, PreEmissionDef::PointAtCp {
+                    input: 1, output: 0, amount, planar: false, avoid_pole: false,
+                    away: false, endcap: EndCapState::Always,
+                } if matches!(amount.source, FloatSource::Literal(v) if v == 1.)
+            )), "{child} must use authored CP1 to CP0 directly");
+        }
+        let root = archive.system_by_path("particles/generic/sprint.vpcf")
+            .expect("sprint root");
+        let [edge] = root.children.as_slice() else { panic!("exact sprint driver edge") };
+        assert_eq!(edge.system.path, "particles/generic/sprint_pnt.vpcf");
+        assert!(edge.authored_immediate_edge);
+        let route = &edge.system;
+        assert!(route.per_child.iter().any(|op| {
+            op.group == 0 && op.cp == 3 && op.count == Some(4) && op.velocity
+                && op.orientation == 19 && op.endcap == EndCapState::Always
+                && matches!(op.first.source, FloatSource::Literal(v) if v == 0.)
+                && matches!(op.increment.source, FloatSource::Literal(v) if v == 1.)
+        }));
+        let leaves = ["particles/generic/sprint_rope.vpcf", "particles/generic/sprint_rope_short.vpcf"];
+        assert_eq!(route.children.len(), 4);
+        for (i, child) in route.children.iter().enumerate() {
+            assert_eq!(child.system.path, leaves[i % 2]);
+            assert_eq!(child.system.group, 0);
+            assert!(child.authored_immediate_edge);
+        }
+    }
+
+    #[test]
+    fn child_scope_requires_raw_stateless_position_writer() {
+        let row = |fields: &[(&str, KvValue)]| KvValue::Object(fields.iter().map(|(key, value)| {
+            ((*key).into(), value.clone())
+        }).collect());
+        assert!(raw_stateless_scope_position_writer(&row(&[])));
+        assert!(raw_stateless_scope_position_writer(&row(&[
+            ("m_bSetOnce", KvValue::Bool(false)), ("m_bRunOnce", KvValue::Int(0)),
+            ("m_nOpEndCapState", KvValue::String("PARTICLE_ENDCAP_ALWAYS_ON".into())),
+        ])));
+        for (field, value) in [
+            ("m_bSetOnce", KvValue::Bool(true)),
+            ("m_bSetOnce", KvValue::String("false".into())),
+            ("m_bRunOnce", KvValue::Bool(true)),
+            ("m_bRunOnce", KvValue::Float(0.0)),
+            ("m_bDisableOperator", KvValue::String("false".into())),
+            ("m_nOpEndCapState", KvValue::Int(0)),
+            ("m_nOpEndCapState", KvValue::String("unknown".into())),
+            ("m_flOpStartFadeInTime", KvValue::Float(0.1)),
+        ] {
+            assert!(!raw_stateless_scope_position_writer(&row(&[(field, value)])), "{field}");
+        }
+    }
+
+    #[test]
+    fn child_cp_writers_have_different_authored_destinations_and_strict_defaults() {
+        let item = |class: &str, extra: &[(&str, KvValue)]| {
+            KvValue::Object(std::iter::once(("_class".into(), KvValue::String(class.into())))
+                .chain(extra.iter().map(|(key, value)| ((*key).into(), value.clone())))
+                .collect())
+        };
+        let group = "C_OP_SetChildControlPoints";
+        let parent = "C_OP_SetControlPointsToParticle";
+        assert!(matches!(parse_particle_cp_writer(&item(group, &[])),
+            Some(OpDef::SetChildControlPoints { first_cp: 0, num_cps: 1, scoped_group: Some(0), .. })));
+        assert!(matches!(parse_particle_cp_writer(&item(group, &[
+            ("m_nFirstControlPoint", KvValue::Int(62)),
+            ("m_nNumControlPoints", KvValue::UInt(2)),
+            ("m_nChildGroupID", KvValue::Int(7)),
+            ("m_nOpEndCapState", KvValue::String("PARTICLE_ENDCAP_ENDCAP_ON".into())),
+        ])), Some(OpDef::SetChildControlPoints { first_cp: 62, num_cps: 2, scoped_group: Some(7), .. })));
+        assert!(matches!(parse_particle_cp_writer(&item(group, &[
+            ("m_nOpEndCapState", KvValue::String("PARTICLE_ENDCAP_ALWAYS_ON".into())),
+        ])), Some(OpDef::SetChildControlPoints { scoped_group: Some(0), .. })));
+        assert!(matches!(parse_particle_cp_writer(&item(group, &[
+            ("m_nOpEndCapState", KvValue::Int(-1)),
+        ])), Some(OpDef::SetChildControlPoints { scoped_group: Some(0), .. })));
+        assert!(matches!(parse_particle_cp_writer(&item(parent, &[
+            ("m_nChildGroupID", KvValue::Int(7)),
+            ("m_nSetParent", KvValue::String("PARTICLE_SET_PARENT_IMMEDIATE".into())),
+        ])), Some(OpDef::SetControlPointsToParticle { .. })));
+        for fields in [
+            vec![("m_bSetOrientation", KvValue::Bool(true))],
+            vec![("m_bReverse", KvValue::Bool(true))],
+            vec![("m_nFirstSourcePoint", KvValue::Int(1))],
+            vec![("m_nChildGroupID", KvValue::Float(7.5))],
+            vec![("m_nFirstControlPoint", KvValue::Int(63)), ("m_nNumControlPoints", KvValue::Int(2))],
+            vec![("m_flOpStrength", KvValue::Float(0.5))],
+            vec![("m_nOpEndCapState", KvValue::String("PARTICLE_ENDCAP_UNKNOWN".into()))],
+        ] {
+            assert!(matches!(parse_particle_cp_writer(&item(group, &fields)),
+                Some(OpDef::SetChildControlPoints { scoped_group: None, .. })));
+        }
+        assert!(parse_particle_cp_writer(&item("C_OP_SetPerChildControlPoint", &[])).is_none());
+    }
+
+    #[test]
+    #[ignore = "mounted game: exact authored particle CP writer classes"]
+    fn mounted_child_cp_writers_identify_position_only_and_do_not_mix_orientation_or_parent() {
+        let mut archive = VpkParticleArchive::open_default().expect("mounted particle archive");
+        for key in [
+            "particles/generic/ability_point.vpcf",
+            "particles/generic/powerup_spawner_gained.vpcf",
+            "particles/abilities/doorman/doorman_doorway_destroy.vpcf",
+        ] {
+            let sys = archive.system_by_path(key).expect(key);
+            assert!(sys.operators.iter().any(|entry| matches!(
+                entry.op, OpDef::SetChildControlPoints { first_cp: 3, num_cps: 1,
+                    set_orientation: false, scoped_group: Some(0) }
+            )), "{key}");
+            assert!(sys.children.iter().any(|child| child.system.group == 0), "{key} has no matching child");
+        }
+        let pigeon = archive.system_by_path(
+            "particles/abilities/baba/baba_homing_pigeon_explode_track.vpcf",
+        ).expect("Pigeon track");
+        assert!(pigeon.operators.iter().any(|entry| matches!(
+            entry.op, OpDef::SetChildControlPoints { first_cp: 6, num_cps: 1,
+                set_orientation: true, scoped_group: None }
+        )));
+        // This one has the same position-only fields (other than the CP value)
+        // as a group candidate, but it does not select a direct child group.
+        let old = archive.system_by_path(
+            "particles/abilities/unicorn/unicorn_radiant_blast_track_l.vpcf",
+        ).expect("Unicorn peer writer");
+        assert!(old.operators.iter().any(|entry| matches!(
+            entry.op, OpDef::SetControlPointsToParticle { first_cp: 20, num_cps: 1, set_orientation: false }
+        )));
+        assert!(!old.operators.iter().any(|entry| matches!(
+            entry.op, OpDef::SetChildControlPoints { scoped_group: Some(_), .. }
+        )));
+    }
+
+    #[test]
+    fn projectile_bootstrap_requires_raw_zero_and_known_endcap_state() {
+        let edge = |fields: &[(&str, KvValue)]| {
+            KvValue::Object(fields.iter().map(|(name, value)| ((*name).into(), value.clone())).collect())
+        };
+        assert!(raw_immediate_child_edge(&edge(&[])));
+        assert!(raw_immediate_child_edge(&edge(&[
+            ("m_flDelay", KvValue::Float(0.0)), ("m_bEndCap", KvValue::Bool(false)),
+        ])));
+        for bad in [
+            // Both are indistinguishable from zero after the old f32/clamp normalization.
+            edge(&[("m_flDelay", KvValue::Float(-1.0))]),
+            edge(&[("m_flDelay", KvValue::Float(1.0e-100))]),
+            edge(&[("m_flDelay", KvValue::Float(f64::NAN))]),
+            edge(&[("m_flDelay", KvValue::String("0".into()))]),
+            edge(&[("m_bEndCap", KvValue::String("false".into()))]),
+            edge(&[("m_bEndCap", KvValue::Bool(true))]),
+            edge(&[("m_bDisableChild", KvValue::Bool(true))]),
+        ] {
+            assert!(!raw_immediate_child_edge(&bad), "unexpected timing proof: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn projectile_bootstrap_cache_memoizes_loaded_yes_and_no_but_not_unloaded() {
+        let mut cache = ProjectileModelBootstraps::default();
+        assert_eq!(cache.get_or_compute(10, || None), None);
+        assert!(cache.0.is_empty());
+        assert_eq!(
+            cache.get_or_compute(10, || Some(Some((4, "models/candidate.vmdl".into())))),
+            Some((4, "models/candidate.vmdl")),
+        );
+        assert_eq!(
+            cache.get_or_compute(10, || panic!("loaded positive must not walk again")),
+            Some((4, "models/candidate.vmdl")),
+        );
+        assert_eq!(cache.get_or_compute(20, || Some(None)), None);
+        assert_eq!(cache.get_or_compute(20, || panic!("loaded negative must not walk again")), None);
+        assert_eq!(cache.0.len(), 2);
+
+        cache.invalidate(10);
+        cache.invalidate(20);
+        assert_eq!(cache.get_or_compute(10, || Some(None)), None);
+        assert_eq!(
+            cache.get_or_compute(20, || Some(Some((9, "models/replacement.vmdl".into())))),
+            Some((9, "models/replacement.vmdl")),
+        );
+    }
+
+    #[test]
+    fn authored_single_birth_rejects_normalized_provider_and_gate_fallbacks() {
+        fn object(pairs: &[(&str, KvValue)]) -> KvValue {
+            KvValue::Object(pairs.iter().map(|(key, value)| ((*key).into(), value.clone())).collect())
+        }
+        let text = |s: &str| KvValue::String(s.into());
+        let provider = |kind, map, value| object(&[
+            ("m_nType", text(kind)),
+            ("m_nMapType", text(map)),
+            ("m_flLiteralValue", KvValue::Float(value)),
+        ]);
+        let lit = |x| provider("PF_TYPE_LITERAL", "PF_MAP_TYPE_DIRECT", x);
+        let source = object(&[
+            ("_class", text("C_OP_InstantaneousEmitter")),
+            ("m_nParticlesToEmit", lit(1.)),
+        ]);
+        let changed = |key: &str, value| {
+            let KvValue::Object(mut fields) = source.clone() else { unreachable!() };
+            fields.insert(key.into(), value);
+            KvValue::Object(fields)
+        };
+        assert!(raw_single_immediate_birth(&[&source]));
+        assert!(raw_single_immediate_birth(&[&changed("m_nParticlesToEmit", KvValue::Int(1))]));
+        assert!(raw_single_immediate_birth(&[&changed("m_flStartTime", lit(0.))]));
+        assert!(raw_single_immediate_birth(&[&changed("m_flOpStrength", lit(1.))]));
+        assert!(raw_single_immediate_birth(&[&changed("m_nOpEndCapState", KvValue::Int(0))]));
+        let KvValue::Object(mut signed) = lit(1.) else { unreachable!() };
+        signed.insert("m_bHasRandomSignFlip".into(), KvValue::Bool(true));
+        for item in [
+            changed("m_nParticlesToEmit", KvValue::Object(signed)),
+            changed("m_nParticlesToEmit", provider("PF_TYPE_UNAVAILABLE", "PF_MAP_TYPE_DIRECT", 1.)),
+            changed("m_nParticlesToEmit", provider("PF_TYPE_LITERAL", "PF_MAP_TYPE_UNAVAILABLE", 1.)),
+            changed("m_nParticlesToEmit", lit(0.)),
+            changed("m_nParticlesToEmit", lit(f64::NAN)),
+            changed("m_flStartTime", lit(0.03125)),
+            changed("m_flStartTime", lit(1.0e-100)),
+            changed("m_flStartTime", provider("PF_TYPE_CONTROL_POINT_COMPONENT", "PF_MAP_TYPE_DIRECT", 0.)),
+            changed("m_flOpStrength", lit(0.5)),
+            changed("m_flOpStartFadeInTime", KvValue::Float(0.03)),
+            changed("m_nOpEndCapState", text("PARTICLE_ENDCAP_ENDCAP_ON")),
+            changed("m_bDisableOperator", KvValue::Bool(true)),
+            changed("_class", text("C_OP_ContinuousEmitter")),
+        ] {
+            assert!(!raw_single_immediate_birth(&[&item]), "unexpected witness: {item:?}");
+        }
+        assert!(!raw_single_immediate_birth(&[]));
+        assert!(!raw_single_immediate_birth(&[&source, &source]));
+        let disabled = changed("m_bDisableOperator", KvValue::Bool(true));
+        let with_disabled = object(&[("m_Emitters", KvValue::Array(vec![source, disabled]))]);
+        assert!(raw_single_immediate_birth(&enabled_items(&with_disabled, "m_Emitters")));
+    }
+
+    #[test]
+    #[ignore = "mounted game: Kelvin authored model gate and cached-only lookup"]
+    fn mounted_kelvin_has_authored_immediate_single_model_birth() {
+        const ROOT: &str = "particles/abilities/kelvin/kelvin_ice_grenade_projectile.vpcf";
+        const MODEL: &str = "models/abilities/kelvin_fx_bomb_model.vmdl";
+        let id = crate::source2_resource::resource_id(ROOT);
+        let mut archive = VpkParticleArchive::open_default().expect("mounted particle archive");
+        assert!(archive.cached_system_by_id(id).is_none());
+        assert!(archive.cached_system_by_id(u64::MAX).is_none());
+        assert!(archive.projectile_model_bootstrap(id).is_none());
+        assert!(archive.projectile_bootstraps.0.is_empty());
+        let root = archive.system_by_id(id).expect("recorded Kelvin root");
+        assert!(std::ptr::eq(root.as_ref(), archive.cached_system_by_id(id).unwrap()));
+        assert!(root.per_child.is_empty());
+        assert_eq!(root.children.len(), 5);
+        let matching = root.children.iter().filter(|edge| {
+            edge.system.renderers.iter().any(|r| matches!(
+                r, RendererDef::Models { models, .. } if models.len() == 1 && models[0] == MODEL
+            ))
+        }).collect::<Vec<_>>();
+        let [child] = matching.as_slice() else { panic!("expected exactly one matching model leaf") };
+        assert_eq!(child.delay, 0.0);
+        assert!(!child.end_cap && child.system.children.is_empty());
+        assert!(child.authored_immediate_edge);
+        if !child.system.authored_immediate_single_birth {
+            let raw = archive.parse_kv3_data(&child.system.path).unwrap();
+            eprintln!("unrecognized authored Kelvin emitter: {:?}", raw.get("m_Emitters"));
+        }
+        assert!(child.system.authored_immediate_single_birth);
+        for system in std::iter::once(root.as_ref()).chain(root.children.iter().map(|c| c.system.as_ref())) {
+            assert!(!system.pre_emission.iter().any(|op| matches!(op, PreEmissionDef::StopAfterCPDuration { .. })));
+        }
+        let wanted = model_bootstrap_leaf(&root).expect("exact authored route");
+        assert_eq!(archive.projectile_model_bootstrap(id), Some(wanted));
+        assert_eq!(archive.projectile_model_bootstrap(id), Some(wanted));
+        let mut unproven = root.clone();
+        let substituted = Arc::make_mut(&mut unproven).children.iter_mut()
+            .find(|edge| edge.system.path == child.system.path).unwrap();
+        substituted.authored_immediate_edge = false;
+        // The normalized simulation fields stay exactly the same.
+        assert_eq!((substituted.delay, substituted.end_cap), (0., false));
+        archive.insert_compiled_system(id, Some(unproven));
+        assert!(archive.projectile_model_bootstrap(id).is_none());
+        assert!(archive.projectile_bootstraps.0.get(&id).is_some_and(Option::is_none));
+        archive.insert_compiled_system(id, Some(root.clone()));
+        assert_eq!(archive.projectile_model_bootstrap(id), Some(wanted));
+        archive.insert_compiled_system(id, None);
+        assert!(archive.cached_system_by_id(id).is_none());
+        assert!(archive.projectile_model_bootstrap(id).is_none());
+        assert!(!archive.projectile_bootstraps.0.contains_key(&id));
+    }
+
+    #[test]
+    #[ignore = "mounted game: exact authored model input and real named model CPU geometry"]
+    fn mounted_powerup_model_override_is_cp_driven_and_has_valid_geometry() {
+        const ROOT: &str = "particles/generic/powerup_spawner_gained.vpcf";
+        const LEAF: &str = "particles/generic/powerup_spawner_gained_model.vpcf";
+        const EXACT_MODEL: &str = "models/props_gameplay/powerup_tomes/powerup_spirit_tome.vmdl";
+
+        let archive = VpkParticleArchive::open_default().expect("installed particle archive");
+        let parent = archive.parse_kv3_data(ROOT).expect("recorded parent");
+        assert!(
+            parent.get("m_Children").and_then(KvValue::as_array).unwrap().iter().any(|child|
+                child.get("m_ChildRef").and_then(KvValue::as_string) == Some(LEAF)
+            ),
+            "model renderer must be a child of the same recorded graph"
+        );
+        let authored = archive.parse_kv3_data(LEAF).expect("mounted renderer");
+        let renderers = enabled_items(&authored, "m_Renderers");
+        let [model] = renderers.as_slice() else { panic!("expected one authored renderer") };
+        assert_eq!(model.get("_class").and_then(KvValue::as_string), Some("C_OP_RenderModels"));
+        let input = model.get("m_modelInput").expect("CP model input, not a static list");
+        let draw_in_other_pass = model.get("m_bDoNotDrawInParticlePass").and_then(KvValue::as_bool);
+        eprintln!("D11 exact renderer authored input={input:?}, do_not_draw_in_particle_pass={draw_in_other_pass:?}");
+        assert_eq!(draw_in_other_pass, Some(true), "model needs evidence for the separate render pass");
+        assert_eq!(input.get("m_nType").and_then(KvValue::as_string), Some("PM_TYPE_CONTROL_POINT"));
+        assert_eq!(input.get("m_nControlPoint").and_then(KvValue::as_i64), Some(2));
+        let list = model.get("m_ModelList").and_then(KvValue::as_array).unwrap();
+        let [default] = list else { panic!("expected one authored placeholder") };
+        assert_eq!(default.get("m_model").and_then(KvValue::as_string), Some("models/null.vmdl"));
+
+        // Decode exact named asset; no substitute sphere or actor pose is used.
+        let decoded = archive.decode_model(EXACT_MODEL).expect("CP2 exact model resource");
+        assert!(!decoded.primitives.is_empty());
+        let mut triangles = 0;
+        for primitive in &decoded.primitives {
+            assert!(primitive.positions.len() >= 9 && primitive.positions.len() % 3 == 0);
+            assert!(primitive.positions.iter().all(|n| n.is_finite()));
+            let vertices = primitive.positions.len() / 3;
+            assert!(primitive.indices.len() >= 3 && primitive.indices.len() % 3 == 0);
+            assert!(primitive.indices.iter().all(|&index| (index as usize) < vertices));
+            triangles += primitive.indices.len() / 3;
+        }
+        eprintln!("D11 exact CP2 model={EXACT_MODEL} triangles={triangles}");
+
+        // Independent static model renderer does not inherit the CP2 override.
+        let plain = archive.parse_kv3_data(
+            "particles/abilities/kelvin/kelvin_ice_grenade_projectile_model.vpcf",
+        ).expect("static control graph");
+        let renderers = enabled_items(&plain, "m_Renderers");
+        let [plain] = renderers.as_slice() else { panic!("expected one static renderer") };
+        assert_eq!(plain.get("_class").and_then(KvValue::as_string), Some("C_OP_RenderModels"));
+        assert!(plain.get("m_modelInput").is_none_or(|input| {
+            input.get("m_nType").and_then(KvValue::as_string) != Some("PM_TYPE_CONTROL_POINT")
+        }));
+    }
+
+    #[test]
+    fn mounted_light_units_and_second_sequence_are_distinct() {
+        let Some(mut archive) = VpkParticleArchive::open_default() else { return };
+        for (path, omni, expected) in [
+            ("particles/abilities/melee/melee_parry_light.vpcf", false, (0.15, 0.7, 0.0)),
+            ("particles/upgrades/spellbreaker_parry_light.vpcf", true, (3000.0, 512.0, 0.1)),
+        ] {
+            let definition = archive.parse_kv3_data(path).expect("mounted light");
+            let item = enabled_items(&definition, "m_Renderers")[0];
+            let RendererDef::Light { intensity, radius_scale, falloff, .. } = light_descriptor(item, omni)
+                else { panic!("no light") };
+            assert_eq!((intensity.eval_literal(-1.), radius_scale.eval_literal(-1.), falloff.eval_literal(-1.)), expected);
+            let system = archive.system_by_path(path).unwrap();
+            assert_eq!(system.has_visuals(), super::super::render::particle_lights_enabled());
+        }
+        let wisp = archive.system_by_path("particles/trooper/trooper_death_sn_smoke_wisp.vpcf").unwrap();
+        assert!(wisp.initializers.iter().any(|i| matches!(i,
+            InitDef::RandomSequence { min: 2, max: 2, second: false })));
+        assert!(wisp.initializers.iter().any(|i| matches!(i,
+            InitDef::RandomSequence { min: 0, max: 5, second: true })));
+    }
+}
+
+/// Reproducible, bounded inventory. This test exports dependencies only; matching
+/// a class name is not evidence that the effect executed or submitted a draw.
+#[test]
+#[ignore = "mounted game plus a new output file in DM_PARTICLE_INVENTORY"]
+fn mounted_particle_dependency_inventory() -> Result<()> {
+    use serde_json::json;
+    use std::{fs::OpenOptions, io::{BufWriter, Write}};
+
+    let destination = std::env::var_os("DM_PARTICLE_INVENTORY").context("DM_PARTICLE_INVENTORY")?;
+    let archive = VpkParticleArchive::open_default().context("missing particle archive")?;
+    let mut keys: Vec<_> = archive.resource_paths().particles.iter().collect();
+    keys.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    assert!(!keys.is_empty(), "empty particle archive");
+    let mut output = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(destination)?);
+    let mut missing = 0;
+    for &(id, path) in &keys {
+        let kv = match archive.parse_kv3_data(path) {
+            Ok(kv) => kv,
+            Err(error) => {
+                missing += 1;
+                writeln!(output, "{}", json!({"key": path, "error": error.to_string()}))?;
+                continue;
+            }
+        };
+        let mut operations = Vec::new();
+        for group in ["m_PreEmissionOperators", "m_Emitters", "m_Initializers", "m_Operators",
+                      "m_ForceGenerators", "m_Constraints", "m_Renderers"] {
+            for op in enabled_items(&kv, group) {
+                operations.push((group, op.get("_class").and_then(KvValue::as_string)));
+            }
+        }
+        let edges: Vec<_> = kv.get("m_Children").and_then(KvValue::as_array)
+            .into_iter().flatten().filter(|ch|
+                ch.get("m_bDisableChild").and_then(KvValue::as_bool) != Some(true)
+            ).map(|ch| (
+                ch.get("m_ChildRef").and_then(KvValue::as_string).map(normalize_canonical),
+                ch.get("m_flDelay").and_then(kv_f32).unwrap_or(0.0),
+                ch.get("m_bEndCap").and_then(KvValue::as_bool).unwrap_or(false)
+            )).collect();
+        writeln!(output, "{}", json!({
+            "key": path, "id": format!("{id:016x}"), "ops": operations, "edges": edges,
+        }))?;
+    }
+    output.flush()?;
+    println!("DM_PARTICLE_INVENTORY definitions={} failed={missing}", keys.len());
+    assert_eq!(missing, 0, "inventory includes parse failures");
+    Ok(())
+}
+
+#[test]
+#[cfg(test)]
+fn cable_material_never_whitewashes_a_missing_resource() {
+    let Some(archive) = VpkParticleArchive::open_default() else { return };
+    assert!(cable_material(&archive, "materials/invalid/absent_cable_probe.vmat").is_none());
+}
+
+#[test]
+#[cfg(test)]
+fn direction_remap_authored_axis_is_not_normalized() {
+    let apply = |axis, degrees, v| direction_remap_matrix(axis, degrees) * v;
+    assert!(apply(Vec3::Z, 90., Vec3::X).distance(Vec3::Y) < 1e-6);
+    assert!(apply(Vec3::ZERO, 180., Vec3::X).distance(-Vec3::X) < 1e-6);
+    assert!(apply(2. * Vec3::Z, 90., Vec3::X).distance(2. * Vec3::Y) < 1e-6);
+    assert!(apply(Vec3::splat(2.), 0., Vec3::Z).distance(Vec3::Z) < 1e-6);
+}
+
+// D08 reference geometry witness only. An expanded local box is not a posed
+// model, nor evidence that a particle should appear at the actor's current root.
+#[cfg(test)]
+mod hitbox_reference_probe {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    struct Bounds {
+        min: Vec3,
+        max: Vec3,
+    }
+
+    fn reference_bounds(raw_shape: u8, a: Vec3, b: Vec3, radius: f32) -> Option<Bounds> {
+        if !a.is_finite() || !b.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return None;
+        }
+        let r = Vec3::splat(radius);
+        let (min, max) = match raw_shape {
+            0 if a.cmple(b).all() => (a, b),
+            1 => (a - r, a + r),
+            2 => (a.min(b) - r, a.max(b) + r),
+            _ => return None,
+        };
+        (min.is_finite() && max.is_finite()).then_some(Bounds { min, max })
+    }
+
+    impl Bounds {
+        fn point(&self, fractions: Vec3) -> Option<Vec3> {
+            if !fractions.is_finite() || !fractions.cmpge(Vec3::ZERO).all()
+                || !fractions.cmple(Vec3::ONE).all()
+            {
+                return None;
+            }
+            let p = self.min + (self.max - self.min) * fractions;
+            p.is_finite().then_some(p)
+        }
+    }
+
+    #[test]
+    fn hitbox_reference_expands_ordered_capsule_endpoints_without_inventing_pose() {
+        let a = Vec3::new(8., 4., -3.);
+        let b = Vec3::new(-2., -4., 7.);
+        let capsule = reference_bounds(2, a, b, 2.).unwrap();
+        assert_eq!(capsule.min, Vec3::new(-4., -6., -5.));
+        assert_eq!(capsule.max, Vec3::new(10., 6., 9.));
+        assert_eq!(reference_bounds(2, b, a, 2.), Some(capsule));
+        let sphere = reference_bounds(1, a, b, 2.).unwrap();
+        assert_eq!(sphere.point(Vec3::splat(0.5)), Some(a));
+        assert_eq!(sphere.point(Vec3::new(0., 1., 0.5)), Some(a + Vec3::new(-2., 2., 0.)));
+        assert_eq!(sphere.point(Vec3::new(0., 1.5, 0.5)), None);
+        let bbox = reference_bounds(0, Vec3::ZERO, Vec3::new(3., 6., 9.), 0.).unwrap();
+        assert_eq!(bbox.point(Vec3::new(1., 0., 0.5)), Some(Vec3::new(3., 0., 4.5)));
+        assert!(reference_bounds(0, a, b, 2.).is_none());
+        assert!(reference_bounds(2, a, b, -4.).is_none());
+        assert!(reference_bounds(4, a, b, 0.).is_none());
+        assert!(reference_bounds(2, a, Vec3::NAN, 4.).is_none());
+        assert_eq!(bbox.point(Vec3::NAN), None);
+    }
+    fn read_raw_hitbox(data: &KvValue, index: i64) -> Result<(u8, Vec3, Vec3, f32), &'static str> {
+        let sets = data.get("m_hitboxsets").ok_or("missing m_hitboxsets")?
+            .as_array().ok_or("m_hitboxsets is not an array")?;
+        let [set] = sets else { return Err("not exactly one authored set") };
+        let boxes = set.get("value").ok_or("hitbox set missing value")?
+            .get("m_HitBoxes").ok_or("set missing m_HitBoxes")?
+            .as_array().ok_or("m_HitBoxes is not an array")?;
+        let mut rows = boxes.iter().filter(|row| {
+            row.get("m_nHitBoxIndex").and_then(KvValue::as_i64) == Some(index)
+        });
+        let row = rows.next().ok_or("no authored row for index")?;
+        if rows.next().is_some() { return Err("duplicate authored row for index") }
+        Ok((
+            row.get("m_nShapeType").and_then(KvValue::as_i64)
+                .and_then(|n| u8::try_from(n).ok()).ok_or("missing/invalid m_nShapeType")?,
+            row.get("m_vMinBounds").and_then(kv_vec3).ok_or("missing/invalid m_vMinBounds")?,
+            row.get("m_vMaxBounds").and_then(kv_vec3).ok_or("missing/invalid m_vMaxBounds")?,
+            row.get("m_flShapeRadius").and_then(kv_f32).ok_or("missing/invalid m_flShapeRadius")?,
+        ))
+    }
+
+    fn trace_hitbox_metadata(data: &KvValue, path: &str, index: i64, reason: &str) {
+        let keys = |value: &KvValue| match value {
+            KvValue::Object(fields) => fields.keys().take(32).cloned().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let sets = data.get("m_hitboxsets");
+        let Some(sets) = sets.and_then(KvValue::as_array) else {
+            eprintln!("D08 {path} index={index} cause={reason} root_keys={:?} hitbox_field_keys={:?}",
+                keys(data), sets.map(keys));
+            return;
+        };
+        eprintln!("D08 {path} index={index} cause={reason} set_count={}", sets.len());
+        for set in sets.iter().take(8) {
+            let value = set.get("value");
+            let boxes = value.and_then(|v| v.get("m_HitBoxes")).and_then(KvValue::as_array);
+            eprintln!("D08 set key={:?} name={:?} hash={:?} set_value_keys={:?} rows={:?}",
+                set.get("key"),
+                value.and_then(|v| v.get("m_name")),
+                value.and_then(|v| v.get("m_nNameHash")),
+                value.map(keys), boxes.map(<[_]>::len));
+            if let Some(boxes) = boxes {
+                let indexes = boxes.iter().take(32)
+                    .map(|r| r.get("m_nHitBoxIndex")).collect::<Vec<_>>();
+                let candidates = boxes.iter().filter(|r| {
+                    r.get("m_nHitBoxIndex").and_then(KvValue::as_i64) == Some(index)
+                }).take(3).collect::<Vec<_>>();
+                eprintln!("D08 authored indexes={indexes:?}, exact rows={candidates:?}");
+                if candidates.is_empty() {
+                    // Show field names only, never infer an ordinal from the first row.
+                    eprintln!("D08 first row field keys={:?}", boxes.first().map(keys));
+                }
+            }
+        }
+    }
+
+    fn same_kv3(a: &KvValue, b: &KvValue) -> bool {
+        match (a, b) {
+            (KvValue::Null, KvValue::Null) => true,
+            (KvValue::Bool(a), KvValue::Bool(b)) => a == b,
+            (KvValue::Int(a), KvValue::Int(b)) => a == b,
+            (KvValue::UInt(a), KvValue::UInt(b)) => a == b,
+            (KvValue::Float(a), KvValue::Float(b)) => a.to_bits() == b.to_bits(),
+            (KvValue::String(a), KvValue::String(b)) => a == b,
+            (KvValue::Binary(a), KvValue::Binary(b)) => a == b,
+            (KvValue::Array(a), KvValue::Array(b)) =>
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_kv3(a, b)),
+            (KvValue::Object(a), KvValue::Object(b)) =>
+                a.len() == b.len() && a.iter().zip(b).all(|((ak, av), (bk, bv))| ak == bk && same_kv3(av, bv)),
+            _ => false,
+        }
+    }
+
+    /// The caller is a static metadata witness, not a loaded actor or renderer.
+    /// Use validated CTRL links, not the first MDAT, and demand consensus before
+    /// selecting an authored set. The caller still rejects multiple set names.
+    fn referenced_mdat_hitboxes(archive: &VpkParticleArchive, path: &str) -> Result<KvValue> {
+        let bytes = archive.extract_entry(&compiled_path(path))?;
+        let source = S2Resource::parse(bytes)?;
+        let mut ctrls = source.blocks.iter().filter(|block| block.name == "CTRL");
+        let ctrl = ctrls.next().ok_or_else(|| anyhow!("{path}: missing CTRL"))?;
+        anyhow::ensure!(ctrls.next().is_none(), "{path}: duplicate CTRL");
+        let range = |block: &source2_model::resource::ResourceBlock| {
+            let end = block.offset.checked_add(block.size)?;
+            source.data.get(block.offset..end)
+        };
+        let raw_ctrl = range(ctrl).ok_or_else(|| anyhow!("{path}: invalid CTRL extent"))?;
+        let ctrl = decode_kv3(raw_ctrl)?;
+        let meshes = ctrl.get("embedded_meshes").and_then(KvValue::as_array)
+            .ok_or_else(|| anyhow!("{path}: CTRL missing embedded_meshes"))?;
+        anyhow::ensure!(!meshes.is_empty() && meshes.len() <= 128, "{path}: unsupported CTRL mesh count");
+        let mut seen_block = HashSet::new();
+        let mut seen_mesh = HashSet::new();
+        let mut tables = None;
+        for mesh in meshes {
+            let mesh_id = mesh.get("m_nMeshIndex").and_then(KvValue::as_u32)
+                .ok_or_else(|| anyhow!("{path}: missing authored mesh index"))?;
+            let block_id = mesh.get("m_nDataBlock").and_then(KvValue::as_u32)
+                .ok_or_else(|| anyhow!("{path} mesh {mesh_id}: missing authored MDAT index"))? as usize;
+            anyhow::ensure!(seen_mesh.insert(mesh_id) && seen_block.insert(block_id),
+                "{path} mesh {mesh_id}: ambiguous embedded link to block {block_id}");
+            let block = source.blocks.get(block_id).filter(|block| block.name == "MDAT")
+                .ok_or_else(|| anyhow!("{path} mesh {mesh_id}: CTRL block {block_id} is not MDAT"))?;
+            let raw = range(block).ok_or_else(|| anyhow!("{path} MDAT {block_id}: invalid extent"))?;
+            let mdat = decode_kv3(raw).map_err(|error| anyhow!("{path} MDAT {block_id}: {error}"))?;
+            let set = mdat.get("m_hitboxsets").filter(|set| {
+                set.as_array().is_some_and(|rows| !rows.is_empty())
+            }).ok_or_else(|| anyhow!("{path} MDAT {block_id}: missing/empty authored hitboxes"))?;
+            if let Some(first) = &tables {
+                anyhow::ensure!(same_kv3(first, set), "{path} MDAT {block_id}: conflicting authored hitbox table");
+            } else {
+                tables = Some(set.clone());
+            }
+        }
+        let mdat_count = source.blocks.iter().filter(|b| b.name == "MDAT").count();
+        anyhow::ensure!(seen_block.len() == mdat_count,
+            "{path}: {} referenced MDAT blocks vs {mdat_count} total", seen_block.len());
+        let tables = tables.ok_or_else(|| anyhow!("{path}: no MDAT hitbox table"))?;
+        eprintln!("D08 {path}: {} CTRL-linked MDAT, {} authored sets", seen_block.len(),
+            tables.as_array().unwrap().len());
+        Ok(KvValue::Object(std::collections::BTreeMap::from([("m_hitboxsets".to_owned(), tables)])))
+    }
+
+    #[test]
+    fn embedded_hitbox_consensus_rejects_changed_metadata_under_the_same_name() {
+        let make = |radius| KvValue::Array(vec![KvValue::Object(std::collections::BTreeMap::from([
+            ("key".into(), KvValue::String("default".into())),
+            ("m_flShapeRadius".into(), KvValue::Float(radius)),
+        ]))]);
+        let original = make(2.);
+        assert!(same_kv3(&original, &original.clone()));
+        assert!(!same_kv3(&original, &make(2.5)));
+        assert!(!same_kv3(&original, &KvValue::Array(Vec::new())));
+    }
+
+    #[test]
+    #[ignore = "mounted game VMDLs; static geometry only"]
+    fn mounted_hitbox_reference_checks_bebop_nurse_and_ambiguous_baba_sets() {
+        let archive = VpkParticleArchive::open_default().expect("mounted game archive");
+        let bebop_path = "models/heroes_staging/bebop/bebop.vmdl";
+        let nurse_path = "models/heroes_wip/nurse/nurse.vmdl";
+        let baba_path = "models/heroes_wip/baba/baba.vmdl";
+        for path in [bebop_path, nurse_path, baba_path] {
+            let data = archive.parse_kv3_data(path).unwrap();
+            assert!(data.get("m_hitboxsets").is_none(), "{path}: no DATA table substitution");
+            assert!(data.get("m_refPhysicsHitboxData").and_then(KvValue::as_array)
+                .is_some_and(|refs| refs.is_empty()), "{path}: unsupported external table source");
+        }
+        let bebop = referenced_mdat_hitboxes(&archive, bebop_path).unwrap();
+        let nurse = referenced_mdat_hitboxes(&archive, nurse_path).unwrap();
+        let baba = referenced_mdat_hitboxes(&archive, baba_path).unwrap();
+        let mut failures = Vec::new();
+        for (model, path, index, shape) in [
+            (&bebop, bebop_path, 0, 2), (&bebop, bebop_path, 5, 1), (&bebop, bebop_path, 12, 0),
+            (&nurse, nurse_path, 0, 2), (&nurse, nurse_path, 23, 1),
+        ] {
+            let (raw, a, b, radius) = match read_raw_hitbox(model, index) {
+                Ok(row) => row,
+                Err(reason) => {
+                    trace_hitbox_metadata(model, path, index, reason);
+                    failures.push((path, index, reason));
+                    continue;
+                }
+            };
+            eprintln!("D08 {path} index={index} shape={raw} endpoints={a:?}/{b:?} radius={radius}");
+            assert_eq!(raw, shape, "D08 {path} index={index}");
+            let bounds = reference_bounds(raw, a, b, radius).unwrap();
+            let center = bounds.point(Vec3::splat(0.5)).unwrap();
+            assert!(center.is_finite());
+            match shape {
+                2 => {
+                    let span = bounds.max - bounds.min;
+                    assert!(span.distance((b - a).abs() + Vec3::splat(2. * radius)) < 0.001);
+                    assert!(center.distance((a + b) * 0.5) < 0.001);
+                }
+                1 => {
+                    assert!(center.distance(a) < 0.001);
+                    assert!(bounds.max.distance(a + Vec3::splat(radius)) < 0.001);
+                }
+                _ => {
+                    assert_eq!((bounds.min, bounds.max), (a,b));
+                }
+            }
+        }
+        if let Ok((_, sphere, _, _)) = read_raw_hitbox(&nurse, 23) {
+            assert!(sphere.distance(Vec3::new(1.013852, 0., 3.311718)) < 0.001);
+        }
+        let no_such_index = read_raw_hitbox(&bebop, 65_535);
+        assert!(no_such_index.is_err());
+        let ambiguous = read_raw_hitbox(&baba, 0);
+        let baba_sets = baba.get("m_hitboxsets").and_then(KvValue::as_array);
+        eprintln!("D08 Baba index=0 set_count={:?} selection={ambiguous:?}", baba_sets.map(<[_]>::len));
+        assert!(
+            failures.is_empty() && no_such_index == Err("no authored row for index")
+                && baba_sets.is_some_and(|sets| sets.len() > 1)
+                && ambiguous == Err("not exactly one authored set"),
+            "D08 strict witness failures: {failures:?}; absent index={no_such_index:?}; Baba={ambiguous:?}"
+        );
+    }
 }

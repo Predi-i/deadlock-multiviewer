@@ -1,8 +1,10 @@
 mod a04_order;
+mod c04_frames;
+mod tier3_wire;
 
 use super::demo_window::{self, scan_stream};
 use crate::{
-    match_state::{Frame, ObjectiveKind, particles::is_world_particle_system_id},
+    match_state::{BossPhase, Frame, ObjectiveKind, particles::is_world_particle_system_id},
     source2_resource::resource_id,
 };
 use anyhow::{Context as _, Result};
@@ -24,6 +26,14 @@ pub(crate) fn scan_demo(
     inspect: impl FnMut(&Frame) -> bool + Send + 'static,
 ) -> Result<()> {
     demo_window::scan_demo(path, i32::MAX, inspect)
+}
+
+pub(crate) fn scan_demo_through(
+    path: &Path,
+    through: i32,
+    inspect: impl FnMut(&Frame) -> bool + Send + 'static,
+) -> Result<()> {
+    demo_window::scan_demo(path, through, inspect)
 }
 
 fn deadlock_replay(name: &str) -> Option<PathBuf> {
@@ -275,9 +285,9 @@ fn real_demo_verifies_patron_phase2_core_and_dynamo_wave_projectile() {
         s.frames += 1;
         for obj in &f.objectives {
             if obj.kind == ObjectiveKind::Patron && obj.model == Some(patron_sapphire) {
-                if obj.phase == 0 {
+                if obj.phase == BossPhase::First {
                     s.phase1 = true;
-                } else if obj.phase >= 1 {
+                } else if obj.phase == BossPhase::Second {
                     s.phase2 = true;
                 }
             }
@@ -290,7 +300,7 @@ fn real_demo_verifies_patron_phase2_core_and_dynamo_wave_projectile() {
             }
         }
         if f.projectiles.iter().any(|p| {
-            p.appearance.particle == Some(dynamo_wave)
+            p.appearance.particle.fallback() == Some(dynamo_wave)
                 && p.radius.is_some_and(|r| r > 100.0)
                 && p.width.is_some_and(|w| w > 100.0)
         }) {
@@ -303,7 +313,7 @@ fn real_demo_verifies_patron_phase2_core_and_dynamo_wave_projectile() {
     let s = seen.lock().unwrap();
     assert!(s.frames > 100);
     assert!(s.phase1, "Patron must start in Phase 1 (m_ePhase=0)");
-    assert!(s.phase2, "Patron must transition to Phase 2 (m_ePhase>=1)");
+    assert!(s.phase2, "Patron must transition to Phase 2 (m_ePhase=1)");
     assert!(
         s.core_on,
         "CNPC_Boss_Tier3Core must be ingested in Phase 2 despite hp=0/max_hp=0 and flip to core_on (mg=1)"
@@ -341,7 +351,7 @@ fn real_demo_verifies_pocket_cloak_satchel_nodraw_barrage_and_infernus_trail() {
     scan_demo(&demo, move |f| {
         let mut s = seen_cb.lock().unwrap();
         if f.projectiles.iter().any(|p| {
-            p.appearance.particle == Some(cloak_proj) && p.radius.is_some_and(|r| r > 100.0)
+            p.appearance.particle.fallback() == Some(cloak_proj) && p.radius.is_some_and(|r| r > 100.0)
         }) {
             s.cloak = true;
         }
@@ -500,8 +510,11 @@ fn benchmark_window_retains_both_recorded_kelvin_casts() {
         eprintln!("skipping benchmark window: need 115804130.dem and Deadlock VPKs");
         return;
     };
-    let (frames, slots) = crate::ingest::replay_cue_audit_window(&demo, "3740:4232", Some(1))
+    let (frames, slots) = crate::ingest::recorded_kelvin_cue_window(&demo, Some(1))
         .expect("load the full cue audit window through Kelvin's second Frost Grenade");
+    let absent = crate::ingest::recorded_kelvin_cue_window(&demo, Some(11))
+        .expect_err("the shared decode must still reject an absent Focus slot");
+    assert!(absent.to_string().contains("Requested Focus camera is absent"));
     assert_eq!(slots, 0x0ff);
     assert_eq!(frames.len(), 493);
     assert!(frames.iter().map(|f| f.tick).eq(3740..=4232));
@@ -522,7 +535,7 @@ fn benchmark_window_retains_both_recorded_kelvin_casts() {
             assert_eq!(
                 f.projectiles.iter().any(|p| {
                     p.visible_since == launch
-                        && p.appearance.particle == Some(0x343d_7aa4_58bd_6b29)
+                        && p.appearance.particle.fallback() == Some(0x343d_7aa4_58bd_6b29)
                 }),
                 f.tick < impact,
                 "t{}: unexpected Kelvin flight state",
@@ -591,7 +604,7 @@ fn real_demo_kelvin_grenade_flights_end_at_recorded_explosions() {
             let mut flights = f
                 .projectiles
                 .iter()
-                .filter(|p| p.appearance.particle == Some(FLIGHT));
+                .filter(|p| p.appearance.particle.fallback() == Some(FLIGHT));
             if !(launch..impact).contains(&tick) {
                 assert!(flights.next().is_none(), "t{tick}: flight outside cast");
                 exploded |= f.native_particles.iter().any(|p| {
@@ -662,7 +675,7 @@ fn real_demo_kelvin_grenade_flights_end_at_recorded_explosions() {
     assert!(
         !gun.projectiles
             .iter()
-            .any(|p| p.appearance.particle == Some(FLIGHT)),
+            .any(|p| p.appearance.particle.fallback() == Some(FLIGHT)),
         "t3853: ordinary fire must not spawn another grenade"
     );
 }
@@ -754,7 +767,7 @@ fn real_demo_baba_brew_replacements_preview_fire_and_barrier_before_native_burst
         let mut flights = f
             .projectiles
             .iter()
-            .filter(|p| matches!(p.appearance.particle, Some(SILENCE | FIRE | BARRIER)));
+            .filter(|p| matches!(p.appearance.particle.fallback(), Some(SILENCE | FIRE | BARRIER)));
         let age = tick - cast.launch;
         if age < 10 {
             let p = flights
@@ -763,7 +776,7 @@ fn real_demo_baba_brew_replacements_preview_fire_and_barrier_before_native_burst
             assert!(flights.next().is_none(), "t{tick}: duplicate brew preview");
             assert!(ABILITY_BULLET_INDICES.contains(&p.entity_index));
             assert_eq!(p.visible_since, cast.launch);
-            assert_eq!(p.appearance.particle, Some(cast.trail), "t{tick}");
+            assert_eq!(p.appearance.particle.fallback(), Some(cast.trail), "t{tick}");
             assert_eq!(*s.flight.get_or_insert(p.identity()), p.identity());
             let [pitch, yaw] = cast.angles;
             let horizontal = 1300.0 * pitch.to_radians().cos() * age as f32 / 64.0;
@@ -892,11 +905,12 @@ fn real_demo_holliday_barrel_tracks_the_owned_fuse_until_the_recorded_burst() {
             latest_position = Some(Vec3::from_array(p.position));
             if tick == FUSE {
                 fuse_origin = latest_position;
-                if p.appearance.particle == Some(BURN) {
-                    eprintln!(
-                        "t{tick}: projectile appearance also requests the native barrel burn"
-                    );
-                }
+                assert!(p.rotation.is_some(), "t{tick}: no exact barrel rotation; ownership is unresolved");
+                eprintln!("barrel t{tick} network rotation={:?}", p.rotation);
+            }
+            if tick >= FUSE {
+                assert!(matches!(p.appearance.particle, crate::match_state::projectiles::ProjectileParticle::Native(_)),
+                    "t{tick}: duplicate burn input or unavailable matching phase");
             }
         }
 
@@ -953,4 +967,246 @@ fn real_demo_holliday_barrel_tracks_the_owned_fuse_until_the_recorded_burst() {
     })
     .expect("inspect 90433228.dem through the barrel explosion");
     assert_eq!(*last_tick.lock().unwrap(), THROUGH);
+}
+
+#[test]
+#[ignore = "requires 104462978.dem and the mounted ability data"]
+fn recorded_chrono_preview_expires_before_later_related_damage() {
+    use crate::match_state::{EffectKind, projectiles::ABILITY_BULLET_INDICES};
+    use bevy::math::Vec3;
+    use std::sync::{Arc, Mutex};
+
+    let demo = deadlock_replay("104462978.dem").expect("mount Deadlock and replay 104462978");
+    // C12-window-9500, build 10854: t8647 net packet order 9 has UM365
+    // caster 12763223, order 16 GE450 edict 87/ability 2616/shot 222848.
+    // The t8693 packets have the same caster and ability, not a shot ID.
+    const LAUNCH: i32 = 8647;
+    const DAMAGE: i32 = 8693;
+    const OWNER: u32 = 12_763_223;
+    const FLIGHT: u64 = resource_id("particles/abilities/chrono/chrono_time_bomb_projectile.vpcf");
+    const KEY: &str = "citadel_ability_chrono_pulse_grenade";
+
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&frames);
+    demo_window::scan_demo(&demo, DAMAGE + 1, move |f| {
+        if (LAUNCH - 1..=DAMAGE + 1).contains(&f.tick) {
+            output.lock().unwrap().push(f.clone());
+        }
+        f.tick < DAMAGE + 1
+    })
+    .expect("read the bounded Chrono witness");
+    let frames = frames.lock().unwrap();
+    let launch = frames.iter().find(|f| f.tick == LAUNCH).expect("cast tick");
+    let slot = launch
+        .players
+        .iter()
+        .find(|p| p.pawn_index == 87 && p.pawn_handle == Some(OWNER))
+        .expect("recorded living caster handle")
+        .slot;
+    assert_eq!(
+        launch
+            .effects
+            .iter()
+            .filter(|e| e.slot == Some(slot) && e.ability_name.as_deref() == Some(KEY))
+            .count(),
+        1
+    );
+    let mut shots = launch.effects.iter().filter(|e| {
+        e.tick == LAUNCH
+            && e.kind == EffectKind::Ability
+            && e.ability_name.is_none()
+            && e.slot == Some(slot)
+            && e.shot.range == Some(8192.)
+    });
+    let shot = shots
+        .next()
+        .expect("recorded projected launch instead of fallback");
+    assert!(shots.next().is_none() && shot.shot.shooter.is_none());
+
+    let mut sampled = 0;
+    let mut seen = None;
+    let mut prev = None;
+    for frame in frames.iter() {
+        let tick = frame.tick;
+        let mut travel = frame.projectiles.iter().filter(|p| {
+            p.appearance.particle.fallback() == Some(FLIGHT)
+                && p.visible_since == LAUNCH
+                && ABILITY_BULLET_INDICES.contains(&p.entity_index)
+        });
+        if (LAUNCH..LAUNCH + 10).contains(&tick) {
+            let p = travel.next().expect("active bounded preview");
+            assert!(travel.next().is_none());
+            assert_eq!(p.identity(), *seen.get_or_insert(p.identity()));
+            let pos = Vec3::from_array(p.position);
+            assert!(pos.is_finite());
+            if let Some(old) = prev {
+                assert!(pos.distance(old) > 0.);
+            }
+            prev = Some(pos);
+            sampled += 1;
+        } else {
+            assert!(
+                travel.next().is_none(),
+                "t{tick}: preview leaked beyond its valid window"
+            );
+        }
+    }
+    assert!(sampled >= 2, "need actual pairs of sample ticks");
+    let frame = frames
+        .iter()
+        .find(|f| f.tick == DAMAGE)
+        .expect("later damage tick");
+    for (amount, point) in [
+        (35, Vec3::new(8054.65625, 376.71875, 128.125)),
+        (36, Vec3::new(7890.182129, 458.777496, 127.568527)),
+    ] {
+        assert_eq!(
+            frame
+                .effects
+                .iter()
+                .filter(|e| e.slot == Some(slot)
+                    && e.kind == EffectKind::Hit
+                    && e.amount == amount
+                    && Vec3::from_array(e.position).distance(point) < 0.02)
+                .count(),
+            1
+        );
+    }
+}
+
+// The historical report deliberately aggregates CREATE counts. This opt-in
+// probe keeps the first PacketEntities identity; ParticleManager alone only
+// carries the low ten serial bits and does not provide a class at that edict.
+#[test]
+#[ignore = "requires 50403789.dem; bounded historical PacketEntities prefix and mounted VData"]
+fn recorded_talon_first_packet_entity_witness() -> Result<()> {
+    use super::{abilities_vdata::lookup_ability_projectile, entities::{WorldOrigin, scene_model, world_object_drawn}};
+    use crate::source2_projectiles::{NULL_MODEL, ProjectileClasses, ability_id, particle_def};
+    use haste::{
+        demofile::DemoFile,
+        demostream::CmdHeader,
+        entities::{DeltaHeader, Entity},
+        fxhash,
+        parser::{Context, Parser, Visitor},
+    };
+
+    const THROUGH: i32 = 36_776;
+    const TRAP: &str = "CCitadelProjectile_ImmobilizeTrap";
+    const OWL: &str = "CCitadel_Projectile_Guided_Arrow";
+
+    #[derive(Debug)]
+    struct Sample {
+        tick: i32,
+        entity: i32,
+        serial: u32,
+        class: Option<&'static str>,
+        recognized: bool,
+        drawn: bool,
+        position: Option<[f32; 3]>,
+        ability: Option<u32>,
+        model_on_wire: Option<u64>,
+        particle_on_wire: Option<u64>,
+        model_after_lookup: Option<u64>,
+        particle_after_lookup: Option<u64>,
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        classes: ProjectileClasses,
+        origin: Option<WorldOrigin>,
+        first: [Option<Sample>; 2],
+        first_move: [Option<Sample>; 2],
+        first_end: [Option<(i32, i32, u32)>; 2],
+        anchors: Vec<Sample>,
+    }
+
+    impl Probe {
+        fn class(&self, entity: &Entity) -> Option<&'static str> {
+            [TRAP, OWL].into_iter().find(|class| entity.serializer_name_heq(fxhash::hash_bytes(class.as_bytes())))
+        }
+
+        fn sample(&self, tick: i32, entity: &Entity) -> Sample {
+            let model_on_wire = scene_model(entity);
+            let particle_on_wire = particle_def(entity);
+            let ability = ability_id(entity);
+            let fallback = ability.and_then(|id| lookup_ability_projectile(id, particle_on_wire));
+            Sample {
+                tick,
+                entity: entity.index(),
+                serial: entity.serial(),
+                class: self.class(entity),
+                recognized: self.classes.class(entity).is_some(),
+                drawn: world_object_drawn(entity),
+                position: self.origin.and_then(|origin| origin.position(entity)),
+                ability,
+                model_on_wire,
+                particle_on_wire,
+                model_after_lookup: model_on_wire.filter(|&model| model != NULL_MODEL)
+                    .or_else(|| fallback.and_then(|candidate| candidate.model)),
+                particle_after_lookup: particle_on_wire.or_else(|| fallback.and_then(|candidate| candidate.particle)),
+            }
+        }
+    }
+
+    impl Visitor for &mut Probe {
+        fn on_cmd(&mut self, _: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+            if header.tick > THROUGH {
+                return Err(anyhow::Error::msg(demo_window::InspectionComplete));
+            }
+            self.classes.read_command(header, data)?;
+            Ok(())
+        }
+
+        fn on_entity(&mut self, ctx: &Context, delta: DeltaHeader, entity: &Entity) -> Result<()> {
+            if delta == DeltaHeader::CREATE {
+                self.origin = self.origin.or_else(|| WorldOrigin::from_world(entity));
+            }
+            let Some(kind) = self.class(entity) else { return Ok(()) };
+            let row = usize::from(kind == OWL);
+            let now = ctx.tick();
+            if delta == DeltaHeader::CREATE && self.first[row].is_none() {
+                self.first[row] = Some(self.sample(now, entity));
+            } else if let Some(first) = self.first[row].as_ref()
+                && first.entity == entity.index() && first.serial == entity.serial()
+            {
+                if delta == DeltaHeader::DELETE {
+                    self.first_end[row] = Some((now, entity.index(), entity.serial()));
+                } else if delta == DeltaHeader::UPDATE && self.first_move[row].is_none() {
+                    let later = self.sample(now, entity);
+                    if later.position.is_some() && later.position != first.position {
+                        self.first_move[row] = Some(later);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn on_tick_end(&mut self, ctx: &Context) -> Result<()> {
+            let index = match ctx.tick() {
+                15_994 | 16_122 => 2437,
+                36_140 | 36_774 => 2121,
+                _ => return Ok(()),
+            };
+            if let Some(entity) = ctx.entities().and_then(|entities| entities.get(&index)) {
+                self.anchors.push(self.sample(ctx.tick(), entity));
+            }
+            Ok(())
+        }
+    }
+
+    let replay = deadlock_replay("50403789.dem").context("mount the exact historical replay")?;
+    let file = File::open(&replay)?;
+    assert_eq!(file.metadata()?.len(), 228_898_222, "not the archived recording length");
+    let stream = DemoFile::start_reading(BufReader::new(file))?;
+    let mut probe = Probe::default();
+    let err = Parser::from_stream_with_visitor(stream, &mut probe)?.run_to_end()
+        .expect_err("prefix ended before the explicit tick bound");
+    assert!(err.is::<demo_window::InspectionComplete>(), "{err:#}");
+    for row in 0..2 {
+        eprintln!("talon entity raw first={:#?} first_move={:#?} first_end={:?}",
+            probe.first[row], probe.first_move[row], probe.first_end[row]);
+    }
+    eprintln!("talon saved PM anchors, packet-entity lookup={:#?}", probe.anchors);
+    assert!(probe.first.iter().all(Option::is_some), "missing an exact recorded PacketEntities CREATE");
+    Ok(())
 }

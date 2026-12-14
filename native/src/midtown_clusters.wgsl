@@ -7,7 +7,13 @@
 @group(2) @binding(1) var albedo_sampler: sampler;
 @group(2) @binding(2) var lightmap_atlas: texture_2d<f32>;
 @group(2) @binding(3) var lightmap_sampler: sampler;
-@group(2) @binding(4) var<uniform> fog_range: vec4<f32>;
+struct ClusterUniform {
+    fog_range: vec4<f32>,
+#ifdef DM_PARTICLE_LIGHTS
+    lights: ViewLights,
+#endif
+}
+@group(2) @binding(4) var<uniform> scene: ClusterUniform;
 
 fn decode_pos_21(p: vec2<u32>) -> vec3<f32> {
     let qx = p.x & 0x1FFFFFu;
@@ -124,10 +130,17 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
     } else {
         illumination = sky_fill * 0.72 + vec3<f32>(0.24, 0.20, 0.17) * sun;
     }
+#ifdef DM_PARTICLE_LIGHTS
+    if in.surface.w == 0u {
+        for (var i = 0u; i < scene.lights.counts.x; i++) {
+            illumination += particle_diffuse(scene.lights.sources[i], in.world_position, n, view.exposure);
+        }
+    }
+#endif
     let linear = source.rgb * illumination;
     let view_vec = in.world_position - view.world_position;
     let distance = length(view_vec);
-    let t = clamp((distance - fog_range.x) / max(fog_range.y - fog_range.x, 0.001), 0.0, 1.0);
+    let t = clamp((distance - scene.fog_range.x) / max(scene.fog_range.y - scene.fog_range.x, 0.001), 0.0, 1.0);
     let fog = t * t * (3.0 - 2.0 * t) * 0.82;
     let sky = dusk_fog_color(view_vec);
     let shaded = deadlock_filmic(mix(linear, sky, fog));

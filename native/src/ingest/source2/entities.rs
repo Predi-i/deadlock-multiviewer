@@ -1,4 +1,4 @@
-use crate::match_state::{ObjectiveKind, Player, PlayerFlags};
+use crate::match_state::{BossPhase, ObjectiveKind, Player, PlayerFlags};
 use haste::{
     entities::{Entity, fkey_from_path},
     fieldvalue::FieldValue,
@@ -68,8 +68,6 @@ const CHANNELLING_ABILITY: u64 =
     fkey_from_path(&["m_CCitadelAbilityComponent", "m_hChannellingAbility"]);
 const CAST_DELAYING_ABILITY: u64 =
     fkey_from_path(&["m_CCitadelAbilityComponent", "m_hCastDelayingAbility"]);
-const PRED_MASK_BASE: u64 = fkey_from_path(&["m_pModifierProp", "m_bvEnabledPredictedStateMask"]);
-const ENABLED_MASK_BASE: u64 = fkey_from_path(&["m_pModifierProp", "m_bvEnabledStateMask"]);
 const CELLS: [u64; 3] = [
     fkey_from_path(&[
         "CBodyComponent",
@@ -262,8 +260,11 @@ pub(super) fn scene_mesh_group_mask(entity: &Entity) -> u64 {
     unsigned_u64(entity, MESH_GROUP_MASK).unwrap_or(u64::MAX)
 }
 
-pub(super) fn boss_phase(entity: &Entity) -> u8 {
-    unsigned_u64(entity, BOSS_PHASE).unwrap_or(0) as u8
+pub(super) fn boss_phase(entity: &Entity) -> BossPhase {
+    if !entity.serializer_name_heq(NPC_PATRON) {
+        return BossPhase::First;
+    }
+    BossPhase::from_wire(unsigned_u64(entity, BOSS_PHASE))
 }
 
 /// Source 2 `RenderMode_t`: 0=Normal, 1=TransColor, 2=TransTexture, 4=TransAlpha, 5=TransAdd, 10=None.
@@ -307,22 +308,179 @@ fn pawn_velocity(pawn: &Entity) -> [f32; 3] {
 }
 
 pub(super) fn modifier_bit(pawn: &Entity, bit: usize) -> bool {
-    let word = bit / 32;
-    let mask = 1_u32 << (bit % 32);
-    if word >= 12 {
-        return false;
+    let (predicted, enabled) = modifier_bits(pawn, bit);
+    predicted == Some(true) || enabled == Some(true)
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(super) enum ModifierPlane {
+    Enabled,
+    Disabled,
+    Predicted,
+}
+
+const RAW_MODIFIER_BASES: [u64; 3] = {
+    let mut keys = [0; 3];
+    keys[ModifierPlane::Enabled as usize] =
+        fkey_from_path(&["m_pModifierProp", "m_bvEnabledStateMask"]);
+    keys[ModifierPlane::Disabled as usize] =
+        fkey_from_path(&["m_pModifierProp", "m_bvDisabledStateMask"]);
+    keys[ModifierPlane::Predicted as usize] =
+        fkey_from_path(&["m_pModifierProp", "m_bvEnabledPredictedStateMask"]);
+    keys
+};
+
+#[derive(Clone, Copy)]
+struct ModifierBitAddress {
+    word_hash: u64,
+    bit_mask: u32,
+}
+
+impl ModifierBitAddress {
+    #[inline]
+    fn new(bit: usize) -> Option<Self> {
+        let word = bit / 32;
+        // Transport capacity, not a declaration for bits outside this build's enum.
+        (word < 12).then(|| Self {
+            word_hash: fxhash::add_u64_to_hash(0, word as u64),
+            bit_mask: 1_u32 << (bit % 32),
+        })
     }
-    let idx_hash = fxhash::add_u64_to_hash(0, word as u64);
-    let pred_val = unsigned(pawn, fxhash::add_u64_to_hash(PRED_MASK_BASE, idx_hash)).unwrap_or(0);
-    let enabled_val =
-        unsigned(pawn, fxhash::add_u64_to_hash(ENABLED_MASK_BASE, idx_hash)).unwrap_or(0);
-    ((pred_val | enabled_val) & mask) != 0
+
+    #[inline]
+    fn read(self, plane: ModifierPlane, read_word: impl FnOnce(u64) -> Option<u32>) -> Option<bool> {
+        read_word(fxhash::add_u64_to_hash(
+            RAW_MODIFIER_BASES[plane as usize],
+            self.word_hash,
+        ))
+        .map(|value| (value & self.bit_mask) != 0)
+    }
+}
+
+/// Read only the requested raw plane from a pawn resolved by the caller.
+/// An absent word is unknown, and separate planes can disagree.
+/// This is not a modifier instance, effective status, or observer grant.
+#[inline]
+pub(super) fn raw_modifier_reader(
+    pawn: &Entity,
+    bit: usize,
+) -> impl Fn(ModifierPlane) -> Option<bool> + '_ {
+    let address = ModifierBitAddress::new(bit);
+    move |plane| address?.read(plane, |key| unsigned(pawn, key))
+}
+
+/// Preserve the legacy predicted/enabled inputs and their two lookups.
+/// In particular, enabled(PARRY_DISABLED) is not the disabled mask.
+pub(super) fn modifier_bits(pawn: &Entity, bit: usize) -> (Option<bool>, Option<bool>) {
+    let read = raw_modifier_reader(pawn, bit);
+    (read(ModifierPlane::Predicted), read(ModifierPlane::Enabled))
+}
+
+#[cfg(test)]
+mod modifier_mask_tests {
+    use super::*;
+    use ModifierPlane::{Disabled, Enabled, Predicted};
+
+    fn field(name: &str, word: u64) -> u64 {
+        // Match the extractor's field paths, not the native plane enum order.
+        fxhash::add_u64_to_hash(
+            fkey_from_path(&["m_pModifierProp", name]),
+            fxhash::add_u64_to_hash(0, word),
+        )
+    }
+
+    #[test]
+    fn modifier_planes_preserve_predicted_only_and_explicit_disable_separately() {
+        let addr = ModifierBitAddress::new(14).unwrap();
+        let e = field("m_bvEnabledStateMask", 0);
+        let d = field("m_bvDisabledStateMask", 0);
+        let p = field("m_bvEnabledPredictedStateMask", 0);
+        assert!(e != d && e != p && p != d);
+        let pressed = 1 << 14;
+        // The first tuple is based on the observed B06 disarm bit at t112386.
+        // These are synthetic carrier words with only the examined bit set.
+        for (words, expected) in [
+            (
+                [Some(0), Some(0), Some(pressed)],
+                [Some(false), Some(false), Some(true)],
+            ),
+            (
+                [Some(0), None, Some(pressed)],
+                [Some(false), None, Some(true)],
+            ),
+            (
+                [Some(pressed), Some(pressed), Some(0)],
+                [Some(true), Some(true), Some(false)],
+            ),
+            (
+                [None, Some(pressed), None],
+                [None, Some(true), None],
+            ),
+        ] {
+            let read = |key| {
+                [e, d, p]
+                    .into_iter()
+                    .position(|k| k == key)
+                    .and_then(|i| words[i])
+            };
+            for (plane, raw) in [Enabled, Disabled, Predicted].into_iter().zip(expected) {
+                assert_eq!(addr.read(plane, read), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn modifier_planes_leave_old_optional_tail_and_outside_transport_unknown() {
+        let old_disabled_last = field("m_bvDisabledStateMask", 7);
+        let retained = |key| (key == old_disabled_last).then_some(1 << 31);
+        assert_eq!(
+            ModifierBitAddress::new(255).unwrap().read(Disabled, retained),
+            Some(true),
+        );
+        assert_eq!(
+            ModifierBitAddress::new(256).unwrap().read(Disabled, retained),
+            None,
+        );
+        assert_eq!(
+            ModifierBitAddress::new(255).unwrap().read(Enabled, retained),
+            None,
+        );
+        assert!(ModifierBitAddress::new(383).is_some());
+        assert!(ModifierBitAddress::new(384).is_none());
+        assert!(ModifierBitAddress::new(usize::MAX).is_none());
+    }
+}
+
+/// A demo tick is a position in the file, not a GameTime_t. Accept only the
+/// server clock carried by this exact update; never extrapolate a stale NetTick.
+/// Unlike match time, ability deadlines are not relative to game start.
+pub(super) fn server_time(
+    tick: i32,
+    net_source_tick: Option<i32>,
+    net_tick: Option<u32>,
+    interval: f32,
+    rules: Option<(f32, i32, Option<i32>)>,
+) -> Option<f32> {
+    if net_source_tick != Some(tick) || !interval.is_finite() || interval <= 0. {
+        return None;
+    }
+    let raw = i32::try_from(net_tick?).ok()?;
+    let now = match rules {
+        Some((_, _, Some(start))) if (1..=raw).contains(&start) => start,
+        Some((_, _, Some(_))) => return None,
+        // A post-pause deadline may have been rebased by the server. Keep
+        // the absolute clock distinct from the elapsed match clock.
+        _ => raw,
+    };
+    let seconds = now as f32 * interval;
+    seconds.is_finite().then_some(seconds)
 }
 
 pub(in crate::ingest) fn player_state(
     controller: &Entity,
     pawn: &Entity,
-    tick: i32,
+    now: Option<f32>,
     world: WorldOrigin,
 ) -> Option<Player> {
     let team = u8::try_from(unsigned(controller, TEAM)?).ok()?;
@@ -376,16 +534,12 @@ pub(in crate::ingest) fn player_state(
         || unsigned(pawn, CAST_DELAYING_ABILITY)
             .and_then(entity_index)
             .is_some();
-    let ult_active = modifier_bit(pawn, 128)
-        || modifier_bit(pawn, 222)
-        || modifier_bit(pawn, 227)
-        || modifier_bit(pawn, 275);
     let in_combat = pawn
         .get_value::<f32>(&IN_COMBAT_END)
-        .is_some_and(|end| end > (tick as f32 / 64.0) - 0.5);
+        .is_some_and(|end| end.is_finite() && now.is_some_and(|t| end > t - 0.5));
     let ult_trained = controller.get_value::<bool>(&ULT_TRAINED).unwrap_or(false);
-    let ult_cd_end = controller.get_value::<f32>(&ULT_CD_END).unwrap_or(0.);
-    let ult_ready = ult_trained && ult_cd_end <= (tick as f32 / 64.0);
+    let ult_ready = ult_trained && controller.get_value::<f32>(&ULT_CD_END)
+        .is_some_and(|end| end.is_finite() && now.is_some_and(|t| end <= t));
 
     let hidden = effects_nodraw(pawn);
     let scale = scene_scale(pawn).unwrap_or(1.0);
@@ -394,6 +548,9 @@ pub(in crate::ingest) fn player_state(
         slot,
         controller_index: controller.index(),
         pawn_index: pawn.index(),
+        pawn_handle: None,
+        pawn_serial: None,
+        scene_model: None,
         hero,
         team,
         name,
@@ -428,7 +585,7 @@ pub(in crate::ingest) fn player_state(
             channeling,
             in_combat,
             ult_ready,
-            ult_active,
+            ult_active: false, // Filled from the currently bound slot, never from readiness.
         },
     })
 }
@@ -455,4 +612,17 @@ fn world_cell_requires_a_complete_symmetric_zero_anchor() {
             assert!(WorldOrigin::from_cells(cells, bad_offsets).is_none());
         }
     }
+}
+
+#[test]
+fn deadlines_use_the_current_net_tick_only_and_freeze_during_pause() {
+    let now = |source, step, pause| {
+        server_time(3698, source, Some(10501), step, Some((100., 0, pause)))
+    };
+    assert_eq!(now(Some(3698), 1. / 64., None), Some(10501. / 64.));
+    assert_eq!(now(Some(3698), 1. / 64., Some(10400)), Some(162.5));
+    assert_eq!(now(Some(3698), 1. / 64., Some(10502)), None);
+    assert_eq!(now(Some(3697), 1. / 64., None), None);
+    assert_eq!(now(None, 1. / 64., None), None);
+    assert_eq!(now(Some(3698), f32::NAN, None), None);
 }

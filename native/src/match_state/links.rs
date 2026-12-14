@@ -3,11 +3,6 @@ use bevy::prelude::*;
 use super::Timeline;
 use crate::spatial::world;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinkKind {
-    LifeDrain,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinkEndpoint {
     pub(crate) handle: u32,
@@ -20,8 +15,8 @@ pub(crate) struct LinkEndpoint {
 pub(crate) struct EffectLink {
     pub(crate) index: u32,
     pub(crate) start_tick: i32,
-    pub(crate) kind: LinkKind,
-    pub(crate) bright: bool,
+    pub(crate) id: u64,
+    pub(crate) resource: u64,
     pub(crate) source: LinkEndpoint,
     pub(crate) target: LinkEndpoint,
 }
@@ -40,7 +35,7 @@ impl Timeline {
                     .binary_search_by_key(&link.index, |other| other.index)
                     .ok()?;
                 let other = &frame.links[index];
-                (other.start_tick == link.start_tick && other.kind == link.kind).then_some(other)
+                (other.id == link.id && other.resource == link.resource).then_some(other)
             });
             let sample = |from: LinkEndpoint, to: Option<LinkEndpoint>| {
                 let position = world(from.position);

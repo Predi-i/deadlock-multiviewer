@@ -4,6 +4,9 @@ struct AtlasView {
     world_position: vec4<f32>,
     fog_range: vec4<f32>,
     sky_params: vec4<f32>,
+#ifdef DM_PARTICLE_LIGHTS
+    lights: ViewLights,
+#endif
 }
 
 struct AtlasInstance {
@@ -176,6 +179,13 @@ fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
         illumination = sky_fill * 0.72 + vec3<f32>(0.24, 0.20, 0.17) * sun;
     }
 
+#ifdef DM_PARTICLE_LIGHTS
+    if in.surface.w == 0u {
+        for (var i = 0u; i < view.lights.counts.x; i++) {
+            illumination += particle_diffuse(view.lights.sources[i], in.world_position, n, view.fog_range.z);
+        }
+    }
+#endif
     let linear = source.rgb * illumination;
     let fog = fog_factor(in.world_position, view.world_position.xyz, view.fog_range);
     let fog_color = dusk_sky_color(in.world_position - view.world_position.xyz) * 0.85;
@@ -462,6 +472,8 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let m1 = m1_raw - blend_op * 16.0;
     if m1 > 0.5 {
         let t1 = textureSample(emissive_tex, emissive_samp, in.uv_1);
+        let lower_rgb = rgb;
+        let lower_alpha = a;
         var m_rgb = vec3<f32>(1.0);
         var m_a = t1.a;
         var has_rgb = false;
@@ -511,6 +523,9 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
             }
             a = a * m_a;
         }
+        let layer_weight = clamp(inst.emissive.w, 0.0, 1.0);
+        rgb = mix(lower_rgb, rgb, layer_weight);
+        a = mix(lower_alpha, a, layer_weight);
     }
     let final_rgb = rgb * in.color.rgb;
     let final_a = clamp(a * in.color.a, 0.0, 1.0);
@@ -565,7 +580,12 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     let key_ramp = mix(wrapped, smoothstep(0.14, 0.66, wrapped), 0.55);
     let hemi = n.y * 0.5 + 0.5;
     let shadow_fill = mix(vec3<f32>(0.11, 0.14, 0.20), vec3<f32>(0.23, 0.28, 0.37), hemi);
-    let key_light = vec3<f32>(0.68, 0.62, 0.56) * key_ramp;
+    var key_light = vec3<f32>(0.68, 0.62, 0.56) * key_ramp;
+#ifdef DM_PARTICLE_LIGHTS
+    for (var i = 0u; i < view.lights.counts.x; i++) {
+        key_light += particle_diffuse(view.lights.sources[i], in.world_position, n, view.fog_range.z);
+    }
+#endif
 
     // Subtle specular sheen for coats, metal trim, and armor plates.
     let half_vec = normalize(key_dir + view_dir);

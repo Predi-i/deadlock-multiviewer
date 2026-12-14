@@ -62,21 +62,6 @@ struct SceneNode {
     target_id: Option<AnimationTargetId>,
 }
 
-fn find_clip(gltf: &Gltf, names: &[&str]) -> Option<Handle<AnimationClip>> {
-    names
-        .iter()
-        .find_map(|&candidate| {
-            gltf.named_animations.get(candidate).or_else(|| {
-                gltf.named_animations
-                    .iter()
-                    .filter(|(name, _)| name.rsplit('/').next() == Some(candidate))
-                    .min_by(|(a, _), (b, _)| a.cmp(b))
-                    .map(|(_, clip)| clip)
-            })
-        })
-        .cloned()
-}
-
 fn compute_globals(locals: &[Transform], parents: &[Option<usize>]) -> Vec<Mat4> {
     let mut globals = vec![None; locals.len()];
     fn resolve(
@@ -442,43 +427,11 @@ pub(super) fn bake_gltf(
         return Some(BakedGridModel::Breakable(BakedBreakableModel { parts }));
     }
 
-    let idle_handle = find_clip(
-        gltf,
-        &[
-            "primary_idle_no_target",
-            "idle_no_target",
-            "primary_idle",
-            "boss_tier1_stand_idle",
-            "unshielded_idle",
-            "patron_sapphire_phase1_idle",
-            "turret_idle",
-            "idle",
-            "idle_01",
-            "stand_idle",
-            "bookmoth_idle",
-            "underhand_hover_idle",
-            "chinatown_bell_tower_sign_02_idle",
-        ],
-    );
-    let phase2_handle = find_clip(
-        gltf,
-        &[
-            "patron_sapphire_phase2_idle",
-            "phase_two_idle",
-            "transformed_idle",
-        ],
-    );
-    let walk_handle = find_clip(
-        gltf,
-        &[
-            "no_target_run_n",
-            "run_n",
-            "has_target_run_n",
-            "primary_run_n",
-            "walk_n",
-        ],
-    );
-
+    let super::objectives::clips::Preview {
+        idle: idle_handle,
+        walk: walk_handle,
+        phase2: phase2_handle,
+    } = super::objectives::clips::Preview::from_gltf(gltf);
     let idle_clip = idle_handle.as_ref().and_then(|h| clips.get(h));
     let phase2_clip = phase2_handle
         .as_ref()

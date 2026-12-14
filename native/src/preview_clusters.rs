@@ -1,5 +1,6 @@
 use crate::{
     director::Director,
+    particles::{NativeParticleEngine, render::lights},
     grid_material::fog_range_for,
     map_vpk::materials::{LightmapData, TextureArrayData},
     preview_clusters_format::{
@@ -49,7 +50,7 @@ use bevy::{
             TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
             TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
             TextureViewDescriptor, VertexAttribute, VertexFormat, VertexState, VertexStepMode,
-            binding_types::{sampler, texture_2d, texture_2d_array, uniform_buffer},
+            binding_types::{sampler, texture_2d, texture_2d_array, uniform_buffer_sized},
         },
         renderer::{RenderDevice, RenderQueue},
         settings::WgpuFeatures,
@@ -76,7 +77,7 @@ impl Plugin for PreviewClustersPlugin {
             app,
             CLUSTERS_SHADER,
             "midtown_clusters.wgsl",
-            Shader::from_wgsl
+            lights::receiver_shader
         );
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -259,6 +260,7 @@ pub(crate) struct ClusterExtractState {
     pub(crate) focus: bool,
     pub(crate) preview_distance: f32,
     pub(crate) fog_range: Vec4,
+    particle_lights: lights::ViewLights,
     pub(crate) cull: Option<Arc<ClusterCullData>>,
     pub(crate) upload: Option<Arc<Mutex<Option<ClusterUploadPayload>>>>,
     batches: Vec<(Entity, MainEntity, usize)>,
@@ -269,6 +271,8 @@ fn extract_preview_clusters(
     main: Extract<Option<Res<PreviewClustersMain>>>,
     grid_atlas: Extract<Option<Res<crate::cameras::GridAtlasTarget>>>,
     director: Extract<Res<Director>>,
+    particles: Extract<Option<Res<NativeParticleEngine>>>,
+    cameras: Extract<Query<(&crate::cameras::Preview, &Camera, &GlobalTransform, &Projection)>>,
     map: Extract<Res<MidtownReady>>,
     batch_q: Extract<Query<(RenderEntity, Entity, &ClusterBatchEntity)>>,
 ) {
@@ -292,6 +296,21 @@ fn extract_preview_clusters(
     };
     state.preview_distance = dist;
     state.fog_range = fog_range_for(dist);
+    // Focus has a single active 3D receiver. Never use a stale spectator or
+    // pick one Grid camera's inputs for another should the atlas be absent.
+    if lights::particle_lights_enabled() {
+        state.particle_lights = lights::ViewLights::default();
+        if state.active && state.focus
+            && let Some(engine) = particles.as_deref()
+            && let Some((_, _, gt, proj)) = cameras.iter()
+                .find(|(preview, camera, ..)| preview.slot.is_none() && camera.is_active)
+        {
+            let clip = proj.get_clip_from_view() * gt.to_matrix().inverse();
+            state.particle_lights = lights::select_lights(
+                &engine.lights, gt.translation(), &Frustum::from_clip_from_world(&clip), dist,
+            );
+        }
+    }
     state.batches.clear();
     for (re, me, b) in &batch_q {
         state.batches.push((re, MainEntity::from(me), b.0));
@@ -325,7 +344,7 @@ impl FromWorld for ClusterPipeline {
                     sampler(SamplerBindingType::Filtering),
                     texture_2d(TextureSampleType::Float { filterable: true }),
                     sampler(SamplerBindingType::Filtering),
-                    uniform_buffer::<Vec4>(false),
+                    uniform_buffer_sized(false, std::num::NonZeroU64::new(lights::uniform_size(16) as u64)),
                 ),
             ),
         );
@@ -448,6 +467,7 @@ pub(crate) struct ClusterGpuState {
     indirect_cap: usize,
     fog_buffer: Option<Buffer>,
     last_fog: Vec4,
+    last_lights: lights::ViewLights,
     material_bind_groups: Vec<BindGroup>,
     pub(crate) supports_multi_draw: bool,
     slices: HashMap<(RetainedViewEntity, usize), (u64, u32)>,
@@ -1088,25 +1108,27 @@ pub(crate) fn prepare_preview_clusters(
         return;
     }
 
-    if gpu.fog_buffer.is_none() {
-        let mut bytes = [0u8; 16];
-        for (i, f) in state.fog_range.to_array().into_iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
-        }
-        gpu.fog_buffer = Some(render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("preview_cluster_fog"),
-            contents: &bytes,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        }));
-        gpu.last_fog = state.fog_range;
-    } else if gpu.last_fog != state.fog_range
-        && let Some(buf) = &gpu.fog_buffer
+    if gpu.fog_buffer.is_none() || gpu.last_fog != state.fog_range
+        || (lights::particle_lights_enabled() && gpu.last_lights != state.particle_lights)
     {
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0u8; 16 + size_of::<lights::ViewLights>()];
         for (i, f) in state.fog_range.to_array().into_iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
         }
-        render_queue.write_buffer(buf, 0, &bytes);
+        if lights::particle_lights_enabled() {
+            bytes[16..].copy_from_slice(bytemuck::bytes_of(&state.particle_lights));
+            gpu.last_lights = state.particle_lights;
+        }
+        let contents = &bytes[..lights::uniform_size(16)];
+        if let Some(buf) = &gpu.fog_buffer {
+            render_queue.write_buffer(buf, 0, contents);
+        } else {
+            gpu.fog_buffer = Some(render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("preview_cluster_fog"),
+                contents,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            }));
+        }
         gpu.last_fog = state.fog_range;
     }
 
