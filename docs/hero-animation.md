@@ -24,6 +24,41 @@ To include the verified action metadata in the generated hero stances, dump the 
 node tools/prepare-authored-heroes.mjs "$work/hero-exports" "$work/heroes" "$dependencies" "$work/groups" --lod "$work/heroes-lod" --stances "$work/hero-stances.json" --graph-dumps "$work"
 ```
 
+## Grid skin support diagnostics
+
+The authored reduction and the in-memory Grid reduction both pin the extrema of each
+dominant joint's indexed support plus one peak for joints with only secondary weights.
+IDs are local to the primitive's skin. The second pass may retry one lost one-ring,
+but does not load a Full GLB as a fallback. Existing generated assets need a new
+offline bake to recover vertices that were already absent from Grid.
+
+Target one prepared pair at a time (Python 3.10+ and NumPy). The read limit is
+decimal MB of requested spans, not the size of the whole file. The report hashes
+the addressed spans only. Compare the same named joint ancestry and inverse binds,
+not numeric slots. A zero radius flags a degenerate dominant region, **not** proof
+of a complete limb collapse after compositing.
+
+```powershell
+python -B tools/test_check_hero_lod.py
+$env:DM_MESHOPT_SIMPLIFIER = (Resolve-Path "$dependencies/node_modules/meshoptimizer/meshopt_simplifier.js").Path
+node --test tools/hero-lod.test.mjs
+python -B tools/check-hero-lod.py native/assets 13 --max-mb 16 --probe "$work/baseline.bin"
+node tools/rebuild-hero-lod.mjs native/assets 13 "$work/candidate" 48 24
+python -B tools/check-hero-lod.py native/assets 13 --max-mb 18 --lod-dir "$work/candidate" --probe "$work/candidate.bin"
+```
+
+Use new paths, outside the asset search tree. The one-model tool expects matching
+prepared files; it rejects different part layouts, incompatible shared binds and
+more than 10% growth in skinned triangles. It leaves Grid clip and texture data
+untouched. This diagnostic is not an asset installer.
+
+The probe contains only positions, joint rows, UV0 and indices for eligible
+primitives; the report lists any omitted by the 2 MB cap. Run the separate native
+A/B on each probe from `native/` with `DM_LOD_PROBE` set to the absolute path:
+`cargo test --bins measured_grid_skin_support -- --ignored --nocapture --test-threads=1`.
+It compares retained vertex rows, protected pins and triangle counts. These checks
+do not establish live AG2, atlas pose selection, GPU timing or rendered parity.
+
 ## Authored examples
 
 The installed build 6899 resolves these variants of the shared AnimGraph 2 hero graph.

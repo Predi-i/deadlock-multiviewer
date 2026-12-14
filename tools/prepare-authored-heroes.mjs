@@ -7,6 +7,7 @@ import { proceduralLegClothNodes } from './hero-procedural-cloth.mjs';
 import { attachHeroSockets } from './hero-attachments.mjs';
 import { readActionLayers } from './hero-action-layers.mjs';
 import { prepareHeroPoseBasis } from './hero-pose-basis.mjs';
+import { simplifySkin } from './hero-lod.mjs';
 
 const args = process.argv.slice(2);
 let lodDir = null;
@@ -355,7 +356,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
     });
   }
 
-  function simplifyIndices(primitive, vertexCount, scale = 1) {
+  function simplifyIndices(primitive, vertexCount, influence, scale = 1) {
     const rawIndices = primitive.indices == null
       ? Uint32Array.from({ length: vertexCount }, (_, i) => i)
       : (() => {
@@ -376,11 +377,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
       pos[i * 3 + 1] = posTable.value(i, 1);
       pos[i * 3 + 2] = posTable.value(i, 2);
     }
-    let [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.025, ['LockBorder']);
-    if (simplified.length > targetCount * 1.35) {
-      [simplified] = MeshoptSimplifier.simplify(rawIndices, pos, 3, targetCount, 0.05, ['LockBorder']);
-    }
-    return simplified;
+    return simplifySkin(MeshoptSimplifier, rawIndices, pos, influence, targetCount);
   }
 
   function batches(primitive, influence, overrideIndices = null) {
@@ -493,7 +490,7 @@ async function prepare(file, data, { lod = false, actions = {} } = {}) {
       if (/border_jitter|^viscous_outline$/i.test(doc.materials[primitive.material]?.name)) continue;
       const vertexCount = originalAccessors[primitive.attributes.POSITION].count;
       const influence = influenceTables(primitive.attributes, vertexCount, skin.joints.length);
-      const overrideIndices = lod ? simplifyIndices(primitive, vertexCount, heroLodScale) : null;
+      const overrideIndices = lod ? simplifyIndices(primitive, vertexCount, influence, heroLodScale) : null;
       for (const batch of batches(primitive, influence, overrideIndices)) {
         appendPart(node, primitive, skin, influence, batch);
       }

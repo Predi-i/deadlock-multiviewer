@@ -204,11 +204,127 @@ fn mesh_needs_grid_compaction(mesh: &Mesh) -> bool {
     matches!(indices, Indices::U32(_)) && mesh.count_vertices() <= u16::MAX as usize
 }
 
+/// A flat patch in bind pose can become an entire moving extremity after
+/// skinning. Geometry and UV error alone cannot see that change. Pin the
+/// dominant joints' extrema plus one peak for each secondary-only joint,
+/// at import time (the same rule as tools/hero-lod.mjs).
+/// A palette slot is local to this mesh, never shared across LODs.
+fn skin_support_locks(mesh: &Mesh, positions: &[[f32; 3]], indices: &[u32]) -> Vec<bool> {
+    let mut locks = vec![false; positions.len()];
+    let (
+        Some(VertexAttributeValues::Uint16x4(joints)),
+        Some(VertexAttributeValues::Float32x4(weights)),
+    ) = (
+        mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX),
+        mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+    )
+    else {
+        return locks;
+    };
+    #[derive(Default)]
+    struct Support {
+        peak: f32,
+        row: usize,
+        extremes: Option<[usize; 6]>,
+    }
+    let mut supports = std::collections::HashMap::<u16, Support>::new();
+    for &index in indices {
+        let i = index as usize;
+        if locks[i] {
+            continue;
+        }
+        locks[i] = true; // temporary visited set
+        let mut lane = 0;
+        for k in 0..4 {
+            let weight = weights[i][k];
+            if weight <= 0.0 || !weight.is_finite() {
+                continue;
+            }
+            let support = supports.entry(joints[i][k]).or_default();
+            if weight > support.peak {
+                support.peak = weight;
+                support.row = i;
+            }
+            if weights[i][k] > weights[i][lane] {
+                lane = k;
+            }
+        }
+        let Some(support) = supports.get_mut(&joints[i][lane]) else {
+            continue;
+        };
+        let bounds = support.extremes.get_or_insert([i; 6]);
+        for axis in 0..3 {
+            if positions[i][axis] < positions[bounds[axis]][axis] {
+                bounds[axis] = i;
+            }
+            if positions[i][axis] > positions[bounds[3 + axis]][axis] {
+                bounds[3 + axis] = i;
+            }
+        }
+    }
+    locks.fill(false);
+    if supports.len() > 1 {
+        for support in supports.into_values() {
+            if let Some(bounds) = support.extremes {
+                for i in bounds {
+                    locks[i] = true;
+                }
+            } else {
+                locks[support.row] = true;
+            }
+        }
+    }
+    locks
+}
+
+/// Locking a vertex prevents its collapse but not the removal of its final
+/// triangle. Retry at most once with just those missing one-rings pinned.
+fn reduce_supported(
+    indices: &[u32],
+    locks: &[bool],
+    reduce: impl Fn(&[bool]) -> Vec<u32>,
+) -> Vec<u32> {
+    let first = reduce(locks);
+    if first.len() * 10 >= indices.len() * 9 || !locks.contains(&true) {
+        return first;
+    }
+    let mut missing = locks.to_vec();
+    for &i in &first {
+        missing[i as usize] = false;
+    }
+    if !missing.contains(&true) {
+        return first;
+    }
+    let mut ring = locks.to_vec();
+    for triangle in indices.chunks_exact(3) {
+        if triangle.iter().any(|&i| missing[i as usize]) {
+            for &i in triangle {
+                ring[i as usize] = true;
+            }
+        }
+    }
+    let retry = reduce(&ring);
+    missing.copy_from_slice(locks);
+    for &i in &retry {
+        missing[i as usize] = false;
+    }
+    if missing.contains(&true) {
+        // Keep the prepared Grid mesh. Do not fetch a more expensive model.
+        Vec::new()
+    } else {
+        retry
+    }
+}
+
 /// Strips unused `TANGENT` attributes (16 B/vert), simplifies ultra-dense GLB character/trooper/
 /// boss meshes (`> 3000` tris) for Grid tile sizes (`384x240`..`512x320`), compacts unused vertices
 /// across all attributes (preserving skinning joints/weights), and shrinks `U32` indices to `U16`
 /// when `vertex_count <= 65535`. Never touches S2 particle meshes (`ATTRIBUTE_UV_1`).
 pub(crate) fn compact_grid_mesh(mesh: &mut Mesh) -> bool {
+    compact_grid_mesh_impl::<true>(mesh)
+}
+
+fn compact_grid_mesh_impl<const PROTECT_SKIN: bool>(mesh: &mut Mesh) -> bool {
     if !mesh_needs_grid_compaction(mesh) {
         return false;
     }
@@ -230,6 +346,8 @@ pub(crate) fn compact_grid_mesh(mesh: &mut Mesh) -> bool {
         && let Some(VertexAttributeValues::Float32x3(positions)) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)
         && positions.len() == old_vcount
+        && indices.len().is_multiple_of(3)
+        && indices.iter().all(|&i| (i as usize) < old_vcount)
     {
         let tris = indices.len() / 3;
         let target_tris = (tris * 35 / 100).max(GRID_SIMPLIFY_FLOOR_TRIS);
@@ -240,6 +358,11 @@ pub(crate) fn compact_grid_mesh(mesh: &mut Mesh) -> bool {
             )
         };
         if let Ok(adapter) = meshopt::VertexDataAdapter::new(pos_bytes, 12, 0) {
+            let locks = if PROTECT_SKIN {
+                skin_support_locks(mesh, positions, &indices)
+            } else {
+                vec![false; old_vcount]
+            };
             let simplified = if let Some(VertexAttributeValues::Float32x2(uvs)) =
                 mesh.attribute(Mesh::ATTRIBUTE_UV_0)
                 && uvs.len() == old_vcount
@@ -248,28 +371,32 @@ pub(crate) fn compact_grid_mesh(mesh: &mut Mesh) -> bool {
                 for uv in uvs {
                     attrs.extend_from_slice(uv);
                 }
-                let locks = vec![false; old_vcount];
-                meshopt::simplify_with_attributes_and_locks(
-                    &indices,
-                    &adapter,
-                    &attrs,
-                    &[0.5, 0.5],
-                    8,
-                    &locks,
-                    target_tris * 3,
-                    0.015,
-                    meshopt::SimplifyOptions::LockBorder,
-                    None,
-                )
+                reduce_supported(&indices, &locks, |held| {
+                    meshopt::simplify_with_attributes_and_locks(
+                        &indices,
+                        &adapter,
+                        &attrs,
+                        &[0.5, 0.5],
+                        8,
+                        held,
+                        target_tris * 3,
+                        0.015,
+                        meshopt::SimplifyOptions::LockBorder,
+                        None,
+                    )
+                })
             } else {
-                meshopt::simplify(
-                    &indices,
-                    &adapter,
-                    target_tris * 3,
-                    0.015,
-                    meshopt::SimplifyOptions::LockBorder,
-                    None,
-                )
+                reduce_supported(&indices, &locks, |held| {
+                    meshopt::simplify_with_locks(
+                        &indices,
+                        &adapter,
+                        held,
+                        target_tris * 3,
+                        0.015,
+                        meshopt::SimplifyOptions::LockBorder,
+                        None,
+                    )
+                })
             };
             if simplified.len() >= 3 && simplified.len() * 10 < indices.len() * 9 {
                 let mut old_to_new = vec![u32::MAX; old_vcount];
@@ -479,6 +606,96 @@ mod tests {
     }
 
     #[test]
+    fn missing_anchor_retries_only_its_incident_faces_or_declines_the_reduction() {
+        let ids = [0, 1, 2, 1, 2, 3, 3, 4, 5];
+        let locks = [true, false, false, false, false, true];
+        let calls = std::cell::Cell::new(0);
+        let out = reduce_supported(&ids, &locks, |held| {
+            calls.set(calls.get() + 1);
+            if held == locks {
+                return vec![0, 1, 2];
+            }
+            assert_eq!(held, [true, false, false, true, true, true]);
+            vec![0, 1, 2, 3, 4, 5]
+        });
+        assert_eq!(out, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(calls.get(), 2);
+        assert!(reduce_supported(&ids, &locks, |_| vec![0, 1, 2]).is_empty());
+    }
+
+    #[test]
+    fn grid_reduction_preserves_independently_moving_islands_with_and_without_uvs() {
+        // All positions and UVs are planar. In bind pose a reducer has no
+        // geometric reason to preserve the two small interior patches.
+        let side = 64u32;
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        let mut joints = Vec::new();
+        for y in 0..=side {
+            for x in 0..=side {
+                positions.push([x as f32, 0.0, y as f32]);
+                let slot: u16 = match (x, y) {
+                    (9..=12, 31..=34) => 51,
+                    (52..=55, 31..=34) => 7,
+                    _ => 0,
+                };
+                joints.push([0, slot, 0, 0]);
+                if x < side && y < side {
+                    let a = y * (side + 1) + x;
+                    let b = a + side + 1;
+                    indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+                }
+            }
+        }
+        for uv in [false, true] {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_JOINT_INDEX,
+                VertexAttributeValues::Uint16x4(joints.clone()),
+            );
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_JOINT_WEIGHT,
+                vec![[0.25f32, 0.75, 0.0, 0.0]; positions.len()],
+            );
+            if uv {
+                let uvs: Vec<_> = positions.iter().map(|p| [p[0] / 64., p[2] / 64.]).collect();
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            }
+            mesh.insert_indices(Indices::U32(indices.clone()));
+            assert!(compact_grid_mesh(&mut mesh));
+            assert!(mesh.indices().unwrap().len() < indices.len() / 2);
+            let Some(VertexAttributeValues::Float32x3(p)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("missing positions")
+            };
+            let Some(VertexAttributeValues::Uint16x4(j)) =
+                mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
+            else {
+                panic!("missing joints")
+            };
+            for (slot, lo, hi) in [(51, 9.0, 12.0), (7, 52.0, 55.0)] {
+                let rows = p
+                    .iter()
+                    .zip(j)
+                    .filter_map(|(p, j)| (j[1] == slot).then_some(*p));
+                let min = rows
+                    .clone()
+                    .map(Vec3::from_array)
+                    .reduce(Vec3::min)
+                    .unwrap();
+                let max = rows.map(Vec3::from_array).reduce(Vec3::max).unwrap();
+                assert_eq!(min.to_array(), [lo, 0.0, 31.0]);
+                assert_eq!(max.to_array(), [hi, 0.0, 34.0]);
+            }
+        }
+    }
+
+    #[test]
     fn compact_grid_mesh_strips_tangent_simplifies_skinned_and_preserves_s2_particles() {
         // 1. S2 particle mesh (has UV_1 + TANGENT) must remain completely untouched.
         let mut s2 = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
@@ -548,5 +765,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod grid_skin_probe;
 #[cfg(test)]
 mod ice_footprint_scene_probe;
