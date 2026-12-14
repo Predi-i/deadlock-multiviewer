@@ -34,7 +34,7 @@ fn mix_apac_grid() -> anyhow::Result<()> {
                 let font = TextFont::default();
                 rehearsal::controls(root, &font);
                 for i in 0..crate::SLOT_COUNT {
-                    camera_tile(root, i, default(), None, &font, Node::default());
+                    camera_tile(root, i, default(), None, &font, true, Node::default());
                 }
             });
         })
@@ -65,28 +65,46 @@ fn mix_apac_grid() -> anyhow::Result<()> {
         let desk = w.resource::<Desk>();
         assert_eq!(desk.program(), Some(9));
         let cue = desk.cue().map(|(slot, _)| slot);
-        let mut frames = 0;
-        for (frame, node, color) in w.query::<(&TileFrame, &Node, &BorderColor)>().iter(w) {
-            frames += 1;
-            let marked = cue == Some(frame.0);
-            assert_eq!(node.border == UiRect::all(px(4)), marked, "width at {tick}");
-            assert_eq!(
-                *color == BorderColor::all(TAKE_AMBER),
-                marked,
-                "border at {tick}"
-            );
+        for (tile, node) in w.query::<(&TileFrame, &Node)>().iter(w) {
+            let width = if tile.0 == 9 { 2 } else { 1 };
+            assert_eq!(node.border, UiRect::all(px(width)), "tile size at {tick}");
         }
-        assert_eq!(frames, 12);
-        let mut bars = 0;
-        for (bar, node, vis) in w.query::<(&TileTimerBar, &Node, &Visibility)>().iter(w) {
-            bars += 1;
+        let mut signals = 0;
+        for (s, node, color, vis, bg, focus) in w
+            .query::<(
+                &rehearsal::Signal,
+                &Node,
+                &BorderColor,
+                &Visibility,
+                &BackgroundColor,
+                &FocusPolicy,
+            )>()
+            .iter(w)
+        {
+            signals += 1;
             assert_eq!(
                 *vis == Visibility::Inherited,
-                cue == Some(bar.0),
-                "timer at {tick}"
+                cue == Some(s.0),
+                "rim at {tick}"
             );
+            assert_eq!(node.border, UiRect::all(px(7)));
+            assert_eq!(*color, BorderColor::all(rehearsal::SIGNAL_GOLD));
+            assert_eq!(*focus, FocusPolicy::Pass);
+            if cue == Some(s.0) {
+                let age = runs[lap]
+                    .last()
+                    .filter(|_| active == cue)
+                    .map_or(0, |r| r.2);
+                assert_eq!(bg.0.alpha() > 0., age < 15, "pulse age {age}");
+            }
+        }
+        assert_eq!(signals, 12);
+        let mut bars = 0;
+        for (bar, node) in w.query::<(&rehearsal::ResponseBar, &Node)>().iter(w) {
+            bars += 1;
             if cue == Some(bar.0) {
-                assert!(matches!(node.width,Val::Percent(p) if p>0. && p<=100.));
+                let left = w.resource::<Desk>().cue().unwrap().1;
+                assert_eq!(node.width, percent(50. * left), "timer at {tick}");
             }
         }
         assert_eq!(bars, 12);

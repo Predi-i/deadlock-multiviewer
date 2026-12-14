@@ -96,6 +96,7 @@ pub(crate) fn setup(
                         focus,
                         None,
                         &semibold,
+                        false,
                         Node {
                             max_width: px(1152),
                             aspect_ratio: Some(16. / 9.),
@@ -165,6 +166,7 @@ pub(crate) fn setup(
                                         atlas.clone(),
                                         tile_rect,
                                         &semibold,
+                                        desk.is_some(),
                                         Node {
                                             height: percent(100),
                                             ..default()
@@ -346,6 +348,7 @@ fn camera_tile(
     image: Handle<Image>,
     rect: Option<Rect>,
     font: &TextFont,
+    trial: bool,
     mut frame: Node,
 ) {
     frame.width = percent(100);
@@ -382,7 +385,10 @@ fn camera_tile(
                 ..default()
             },
         ));
-        // Compact LIVE tag in top-left (only when Deadlock client is spectating this slot).
+        if trial {
+            rehearsal::signal(frame, slot);
+        }
+        // Keep the camera label and player caption above any transient tint.
         frame
             .spawn((
                 FocusPolicy::Pass,

@@ -364,7 +364,6 @@ pub(super) fn refresh_tiles(
             )
     });
     let desk = desk.as_deref().filter(|d| rehearsal::active(&director, d));
-    let suggestion = desk.and_then(|d| rehearsal::suggestion(&director, d));
     let (cues, on_air) = if let Some(desk) = desk {
         let cues = if desk.mode() == Mode::Alerts {
             desk.legacy()
@@ -396,7 +395,6 @@ pub(super) fn refresh_tiles(
     for (TileFrame(slot), mut node, mut border) in &mut tiles {
         let (width, color) = match cues.get(*slot).copied().flatten() {
             _ if on_air == Some(*slot) => (2.0, ON_AIR_BLUE),
-            _ if suggestion.is_some_and(|cue| cue.slot == *slot) => (4.0, TAKE_AMBER),
             Some(TakePhase::Now { flash: true }) => (4.0, TAKE_FLASH),
             Some(TakePhase::Now { flash: false }) => (4.0, TAKE_RED),
             _ => (1.0, EDGE),
@@ -409,13 +407,7 @@ pub(super) fn refresh_tiles(
     }
 
     for (TileTimerBar(slot), mut visibility, mut node) in &mut timer_bars {
-        let progress = match (suggestion, cues.get(*slot).copied().flatten()) {
-            // Remaining response window, not a countdown to the outcome.
-            (Some(cue), _) if cue.slot == *slot => Some((cue.seconds / 2.).min(1.)),
-            (_, Some(TakePhase::Countdown(progress))) => Some(progress),
-            _ => None,
-        };
-        if let Some(progress) = progress {
+        if let Some(TakePhase::Countdown(progress)) = cues.get(*slot).copied().flatten() {
             visibility.set_if_neq(Visibility::Inherited);
             let width = percent(100.0 * progress.max(0.03));
             if node.width != width {

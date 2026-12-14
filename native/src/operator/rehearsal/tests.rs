@@ -94,7 +94,11 @@ fn cue_never_becomes_program_and_skip_has_no_camera_effect() {
         .id();
     let bar = app
         .world_mut()
-        .spawn((TileTimerBar(10), Node::default(), Visibility::Hidden))
+        .spawn((ResponseBar(10), Node::default()))
+        .id();
+    let rim = app
+        .world_mut()
+        .spawn((Signal(10), BackgroundColor::default(), Visibility::Hidden))
         .id();
     app.update();
     let world = app.world_mut();
@@ -105,6 +109,7 @@ fn cue_never_becomes_program_and_skip_has_no_camera_effect() {
     );
     assert_eq!(world.get::<Visibility>(proposed), Some(&Visibility::Hidden));
     assert_eq!(world.get::<Node>(bar).unwrap().width, percent(62.5));
+    assert_eq!(world.get::<Visibility>(rim), Some(&Visibility::Inherited));
     assert_eq!(status(world), "#11 Player11 1.3s");
     let skip = world
         .query::<(Entity, &Control)>()
@@ -117,9 +122,26 @@ fn cue_never_becomes_program_and_skip_has_no_camera_effect() {
     assert!(desk.cue().is_none());
     assert_eq!(desk.program(), Some(1));
     assert_eq!(
-        app.world().get::<Visibility>(bar),
+        app.world().get::<Visibility>(rim),
         Some(&Visibility::Hidden)
     );
+}
+
+#[test]
+fn strong_rim_and_a_single_soft_pulse_no_flashing() {
+    fn luminance(c: Color) -> f32 {
+        let c = c.to_linear();
+        0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue
+    }
+    assert!((luminance(SIGNAL_GOLD) + 0.05) / (luminance(KEYLINE) + 0.05) > 10.);
+    assert!(wash(2.) > 0.22 && wash(2.) <= 0.25);
+    assert_eq!(wash(1.5), 0.);
+    let mut before = wash(2.);
+    for n in 1..=128 {
+        let now = wash(2. - n as f32 / 64.);
+        assert!((0.0..=before).contains(&now));
+        before = now;
+    }
 }
 
 #[test]
