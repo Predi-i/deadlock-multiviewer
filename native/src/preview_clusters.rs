@@ -368,6 +368,9 @@ impl SpecializedRenderPipeline for ClusterPipeline {
         } else {
             Vec::new()
         };
+        if key.render_kind == ClusterRenderKind::Overlay && !key.mask {
+            frag_defs.push("DIRECTOR_OVERLAY_FADE".into());
+        }
         if key.mask {
             frag_defs.push("DIRECTOR_MASK".into());
         }
@@ -1456,6 +1459,48 @@ mod tests {
         assert_eq!(sample(overlay, 0.5, 0.25, 1.0, 0.3, 0.5), (0.75, 0.25));
         assert_eq!(sample(flagged, 0.5, 0.25, 1.0, 0.3, 0.5), (0.75, 0.3));
         assert_eq!(sample(overlay, 0.5, 0.45, 1.0, 0.3, 0.5), (0.5, 0.45));
+    }
+
+    #[test]
+    fn color_overlay_fades_before_cluster_cull_in_grid_and_focus() {
+        // Real nearest-vertex point of a colour-only overlay and the minimum
+        // Z of its owning cluster in Midtown's fresh v14 importer output.
+        let z = 83.436_62_f32;
+        let aabb_min_z = 79.675_896_f32;
+        let alpha = |near: f32, vertex: f32, fades: bool| {
+            if near > 34.0 {
+                return 0.0;
+            }
+            if !fades {
+                return 0.8;
+            }
+            let t = ((vertex.powi(2) - 900.0) / (1156.0 - 900.0)).clamp(0.0, 1.0);
+            0.8 * (1.0 - t * t * (3.0 - 2.0 * t))
+        };
+        let samples = [25.0, 26.0, 31.0, 33.0, 33.99, 34.0, 34.01, 35.0];
+        let fade = |near| alpha(near, near + z - aabb_min_z, true);
+        let forward = samples.map(fade);
+        let backward: Vec<_> = samples.into_iter().rev().map(fade).collect();
+        assert_eq!(forward.into_iter().rev().collect::<Vec<_>>(), backward);
+        assert!(forward.windows(2).all(|p| p[0] >= p[1]));
+        assert_eq!(forward[0], 0.8);
+        assert_eq!(forward[5..], [0.0, 0.0, 0.0]);
+        // The limiting point can coincide with the cluster AABB boundary.
+        assert!((alpha(33.99, 33.99, true) - alpha(34.01, 34.01, true)).abs() < 0.0001);
+        assert_eq!(alpha(33.99, 33.99, false), 0.8);
+        // Fades must not soften coverage thresholds or remove a depth-writing
+        // fragment. Identical threshold and pipeline gating in both views.
+        let focus = include_str!("midtown_clusters.wgsl");
+        let grid = include_str!("grid_atlas.wgsl");
+        for (src, prefix) in [(focus, "DIRECTOR"), (grid, "ATLAS")] {
+            assert!(src.contains(&format!("#ifdef {prefix}_OVERLAY_FADE")));
+            assert!(src.contains("overlay_alpha *= 1.0 - smoothstep(900.0, 1156.0"));
+            assert!(src.contains("if overlay_alpha <= 0.0"));
+            assert!(src.contains("if source.a < (f32(in.surface.y) / 63.0)"));
+        }
+        for rust in [include_str!("preview_clusters.rs"), include_str!("grid_atlas.rs")] {
+            assert!(rust.contains("if key.render_kind == ClusterRenderKind::Overlay && !key.mask"));
+        }
     }
 
     #[test]

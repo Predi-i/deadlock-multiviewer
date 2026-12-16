@@ -2512,6 +2512,43 @@ mod tests {
             .split_once("#endif").unwrap().0;
         assert_eq!(body(grid),body(focus));
         assert!(body(grid).contains("768.0 / 2097151.0"));
+        assert!(body(grid).contains("shift_along_ray * clamp(clip.w * inv_ray_length"));
+        // A second Park Wall / Drip triangle, near the side of the view
+        // rather than normal to the camera. The unprojected lift peeks
+        // through a separate foreground test plane 0.7 mm nearer.
+        use bevy::prelude::Vec3;
+        let edge = [
+            [30.189037, 0.16000004, 4.2102885],
+            [30.111137, 0.16000004, 4.1323867],
+            [30.016832, 0.16290462, 4.046331],
+        ].map(quantized);
+        let edge_normals = [
+            [0.3134351, 0.89208436, -0.3254903],
+            [0.3134351, 0.89208436, -0.3254903],
+            [0.7015172, 0.0, -0.71265244],
+        ].map(raw);
+        let surface = Vec3::new(0.32339194, 0.88928926, -0.3233918).normalize();
+        let receiver = point(edge);
+        let eye = receiver + surface;
+        let theta = 40_f32.to_radians();
+        let axis = -theta.cos()*surface + theta.sin()*surface.cross(Vec3::Z).normalize();
+        let clip_w = (receiver-eye).dot(axis);
+        let old_depth = 0.1 / clip_w;
+        let relative = |project: bool| {
+            let weighted_lift = edge.iter().zip(edge_normals).zip([0.9,0.05,0.05])
+                .map(|((&p,n),weight)| {
+                    let ray=p-eye;
+                    let w=ray.dot(axis);
+                    let inc=ray.normalize().dot(n).abs();
+                    let radial=(768. / 2097151. * n.abs().element_sum() / inc.max(0.1)).min(0.002);
+                    let shift=if project { radial * (w/ray.length()).clamp(0.0,1.0) } else { radial };
+                    weight * 0.1 * shift / (w-shift).max(0.1)
+                }).sum::<f32>();
+            (0.1 + weighted_lift)/clip_w
+        };
+        let nearer = 0.1 / (receiver + 0.0007*surface - eye).dot(axis);
+        assert!(relative(false) > nearer);
+        assert!(relative(true) < nearer && relative(true) > old_depth);
         for (src, pass) in [(grid,"ATLAS_OVERLAY"),(focus,"DIRECTOR_OVERLAY")] {
             assert_eq!(src.matches("out.clip_position.z =").count(), 1);
             let mut lines = src.lines().map(str::trim).rev();

@@ -66,9 +66,12 @@ fn overlay_clip_z(clip: vec4<f32>, n: vec3<f32>, ray: vec3<f32>) -> f32 {
         return clip.z;
     }
     let radius = (768.0 / 2097151.0) * (a.x + a.y + a.z);
-    let incidence = abs(dot(n, ray)) * inverseSqrt(max(1e-8, dot(ray, ray)));
-    let shift = min(0.002, radius / max(0.1, incidence));
+    let inv_ray_length = inverseSqrt(max(1e-8, dot(ray, ray)));
+    let incidence = abs(dot(n, ray)) * inv_ray_length;
+    let shift_along_ray = min(0.002, radius / max(0.1, incidence));
     // Infinite reversed Z: clip.z is near, clip.w is forward distance.
+    // Forward displacement is the ray shift projected onto the view axis.
+    let shift = shift_along_ray * clamp(clip.w * inv_ray_length, 0.0, 1.0);
     return min(clip.w, clip.z + clip.z * shift / max(clip.w - shift, clip.z));
 }
 #endif
@@ -127,7 +130,14 @@ fn deadlock_filmic(hdr: vec3<f32>) -> vec3<f32> {
 fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let source = textureSample(albedo_atlas, albedo_sampler, in.albedo_uv, i32(in.surface.x)) * in.tint;
 #ifdef DIRECTOR_OVERLAY
-    if source.a <= 0.0 {
+    var overlay_alpha = source.a;
+#ifdef DIRECTOR_OVERLAY_FADE
+    // The CPU retires the whole overlay cluster when its nearest point
+    // exceeds 34 m. Ensure colour has already faded at that boundary.
+    let overlay_ray = in.world_position - view.world_position;
+    overlay_alpha *= 1.0 - smoothstep(900.0, 1156.0, dot(overlay_ray, overlay_ray));
+#endif
+    if overlay_alpha <= 0.0 {
         discard;
     }
 #endif
@@ -166,7 +176,7 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let sky = dusk_fog_color(view_vec);
     let shaded = deadlock_filmic(mix(linear, sky, fog));
 #ifdef DIRECTOR_OVERLAY
-    return vec4<f32>(shaded, source.a);
+    return vec4<f32>(shaded, overlay_alpha);
 #else
     return vec4<f32>(shaded, 1.0);
 #endif

@@ -918,6 +918,9 @@ impl SpecializedRenderPipeline for AtlasClusterPipeline {
             v_defs.push("ATLAS_OVERLAY".into());
             f_defs.push("ATLAS_OVERLAY".into());
         }
+        if key.render_kind == ClusterRenderKind::Overlay && !key.mask {
+            f_defs.push("ATLAS_OVERLAY_FADE".into());
+        }
         if key.mask {
             f_defs.push("ATLAS_MASK".into());
         }
