@@ -25,11 +25,37 @@ use std::{
     fs::File,
     io::BufReader,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
 };
 
 const MAX_END_TICK: i32 = 16_384;
 const MAX_FRAMES: i32 = 1_024;
+
+#[derive(Clone)]
+pub(crate) struct DemoReadControl {
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl DemoReadControl {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled.load(Ordering::Relaxed), "Replay loading cancelled.");
+        ensure!(Instant::now() < self.deadline, "Reading this replay took too long. Try an earlier section or a shorter recording.");
+        Ok(())
+    }
+}
 
 // Haste propagates visitor errors. Only this marker means the inspector asked to stop.
 #[derive(Debug)]
@@ -59,7 +85,18 @@ pub(super) fn scan_stream(
 }
 
 fn scan_with_sink(path: &Path, stream: impl DemoStream, sink: FrameSink) -> Result<FrameSink> {
-    let visitor = RefCell::new(MatchVisitor::new(sink));
+    scan_with_control(path, stream, sink, None)
+}
+
+fn scan_with_control(
+    path: &Path,
+    stream: impl DemoStream,
+    sink: FrameSink,
+    control: Option<DemoReadControl>,
+) -> Result<FrameSink> {
+    let mut visitor = MatchVisitor::new(sink);
+    visitor.read_control = control;
+    let visitor = RefCell::new(visitor);
     let mut parser = match_parser(stream, &visitor)
         .with_context(|| format!("Creating parser for {}", path.display()))?;
     let result = parser
@@ -81,7 +118,17 @@ pub(super) fn scan_demo(
     scan_stream(path, open_demo(path)?, through, inspect)
 }
 
-fn open_demo(path: &Path) -> Result<DemoFile<BufReader<File>>> {
+pub(super) fn scan_demo_controlled(
+    path: &Path,
+    through: i32,
+    control: DemoReadControl,
+    inspect: impl FnMut(&Frame) -> bool + Send + 'static,
+) -> Result<()> {
+    scan_with_control(path, open_demo(path)?, FrameSink::Inspect { through, inspect: Box::new(inspect) }, Some(control))
+        .map(|_| ())
+}
+
+pub(super) fn open_demo(path: &Path) -> Result<DemoFile<BufReader<File>>> {
     let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     DemoFile::start_reading(BufReader::new(file))
         .with_context(|| format!("Reading demo header for {}", path.display()))
@@ -205,7 +252,17 @@ impl CombatWindow {
 }
 
 /// Separate opt-in budget. Existing DM_DEMO_WINDOW limits still apply to benchmarks.
-pub(crate) fn scan_combat_window(path: &Path, start: i32, end: i32) -> Result<CombatWindow> {
+#[cfg(test)]
+fn scan_combat_window(path: &Path, start: i32, end: i32) -> Result<CombatWindow> {
+    scan_combat_window_controlled(path, start, end, None)
+}
+
+pub(crate) fn scan_combat_window_controlled(
+    path: &Path,
+    start: i32,
+    end: i32,
+    control: Option<DemoReadControl>,
+) -> Result<CombatWindow> {
     ensure!(
         start > 0 && start % 16 == 1 && start <= end && end - start < 120 * 64,
         "Expected an inclusive 1+16k demo window of at most 120 seconds"
@@ -226,7 +283,7 @@ pub(crate) fn scan_combat_window(path: &Path, start: i32, end: i32) -> Result<Co
         through: end,
         window,
     };
-    let FrameSink::Combat { window, .. } = scan_with_sink(path, open_demo(path)?, sink)? else {
+    let FrameSink::Combat { window, .. } = scan_with_control(path, open_demo(path)?, sink, control)? else {
         unreachable!("the parser does not replace its sink");
     };
     ensure!(

@@ -3,7 +3,7 @@
 use super::planner::{Hit, Kill};
 use crate::{
     SLOT_COUNT,
-    ingest::{CombatKind, CombatPacket, PawnId, scan_combat_window},
+    ingest::{CombatKind, CombatPacket, DemoReadControl, PawnId, scan_combat_window_controlled},
     match_state::{Frame, Objective, ObjectiveKind, Player, pickups::UrnPhase},
     spatial::world,
 };
@@ -29,8 +29,13 @@ pub(crate) struct Events {
     pub net_worth: Vec<(i32, [Option<i32>; SLOT_COUNT])>,
 }
 
-pub(crate) fn load(path: &Path, start: i32, end: i32) -> Result<(Vec<Frame>, Events)> {
-    let window = scan_combat_window(path, start, end)?;
+pub(crate) fn load(
+    path: &Path,
+    start: i32,
+    end: i32,
+    control: Option<DemoReadControl>,
+) -> Result<(Vec<Frame>, Events)> {
+    let window = scan_combat_window_controlled(path, start, end, control)?;
     let mut events = Events {
         net_worth: window.net_worth,
         ..Default::default()

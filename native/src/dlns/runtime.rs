@@ -34,7 +34,7 @@ struct Offer {
 #[derive(Resource)]
 pub(crate) struct Desk {
     recording: Recording,
-    match_id: u64,
+    match_id: Option<u64>,
     mode: Mode,
     program: Option<usize>,
     lead: i32,
@@ -82,7 +82,7 @@ impl Desk {
     }
 
     fn from_recording(
-        match_id: u64,
+        match_id: Option<u64>,
         mode: Mode,
         program: Option<usize>,
         lead: i32,
@@ -112,7 +112,7 @@ impl Desk {
     #[cfg(test)]
     pub(crate) fn for_test(mode: Mode, program: Option<usize>, cue: Option<(usize, f32)>) -> Self {
         let mut d = Self::from_recording(
-            1,
+            Some(1),
             mode,
             program,
             1280,
@@ -152,7 +152,7 @@ impl Desk {
 
     fn write(&mut self, mut row: serde_json::Value) {
         if let Some(log) = &mut self.log {
-            row["match_id"] = self.match_id.into();
+            row["match_id"] = json!(self.match_id);
             row["mode"] = self.mode.label().into();
             row["confirmed_slot"] = external(self.program).into();
             row["display_tick"] = self.display.into();
@@ -288,14 +288,14 @@ impl Desk {
         let lead = (received - index) as f64 / 64.;
         let legacy = &mut self.legacy;
         for f in &frames[legacy.next..=received] {
-            legacy.director.ingest_live_frame(f, Some(self.match_id));
+            legacy.director.ingest_live_frame(f, self.match_id);
         }
         legacy.next = received + 1;
         legacy.director.update_lead_from_client(lead, 0.);
         if self.mode == Mode::Alerts {
             legacy.grid = legacy.state.update_for_display(
                 &legacy.director,
-                Some(self.match_id),
+                self.match_id,
                 (Some(display as f64), display as f64),
                 self.program,
                 &available,

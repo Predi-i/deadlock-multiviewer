@@ -75,6 +75,22 @@ impl SceneWarmup {
         self.ready_modes[usize::from(director.focus)]
     }
 
+    #[cfg(windows)]
+    pub(crate) fn restart_for_local_rehearsal(&mut self) {
+        self.ready_modes = [false; 2];
+        self.requested = false;
+        self.launched_at = Instant::now();
+        self.initial_ready = false;
+        self.main_at = None;
+        self.map_at = None;
+        self.request_at = None;
+        self.gpu_at = None;
+        self.timeout_at = None;
+        self.frames.clear();
+        self.max_pending = 0;
+        *self.render.0.lock().unwrap() = Work::default();
+    }
+
     pub(crate) fn report(&self) -> serde_json::Value {
         let mut frames = self.frames.clone();
         frames.sort_by(f32::total_cmp);

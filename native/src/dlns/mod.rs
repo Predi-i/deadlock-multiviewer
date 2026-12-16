@@ -6,6 +6,8 @@ mod ingest;
 mod parity;
 mod planner;
 mod runtime;
+#[cfg(windows)]
+pub(crate) mod selection;
 mod window;
 
 use crate::{SLOT_COUNT, match_state::Frame};
@@ -39,7 +41,7 @@ pub(crate) struct Options {
 }
 
 pub(crate) struct Config {
-    match_id: u64,
+    match_id: Option<u64>,
     pov: Option<usize>,
     mode: Mode,
     lead: i32,
@@ -94,9 +96,6 @@ impl Options {
     }
 
     pub(crate) fn load(self, path: Option<&Path>) -> Result<(Vec<Frame>, Config)> {
-        let (start, end) = self
-            .window
-            .context("DLNS requires --dlns-window START:END ticks")?;
         let path = path.context("DLNS requires --replay-file <match-id.dem>")?;
         let match_id = path
             .file_stem()
@@ -104,7 +103,42 @@ impl Options {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&id| id != 0)
             .context("Use a numbered replay file, e.g. 123456789.dem")?;
-        let (frames, events) = ingest::load(path, start, end)?;
+        self.load_recording(path, Some(match_id), None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn load_local(
+        path: &Path,
+        span: selection::Span,
+        pov: Option<usize>,
+        control: crate::ingest::DemoReadControl,
+    ) -> Result<(Vec<Frame>, Config)> {
+        let pov = pov.and_then(|slot| slot.checked_sub(1)).filter(|&slot| slot < SLOT_COUNT);
+        let id = local_match_id(path);
+        Self {
+            window: Some((span.start, span.end)),
+            pov,
+            mode: Some(Mode::Mix),
+            ..Self::default()
+        }
+        .load_recording(path, id, Some(control))
+        .map(|(frames, mut config)| {
+            config.pov = config.pov.filter(|&wanted| {
+                frames.first().is_some_and(|frame|
+                    frame.players.iter().any(|p| usize::from(p.slot) == wanted + 1))
+            });
+            (frames, config)
+        })
+    }
+
+    fn load_recording(
+        self,
+        path: &Path,
+        match_id: Option<u64>,
+        control: Option<crate::ingest::DemoReadControl>,
+    ) -> Result<(Vec<Frame>, Config)> {
+        let (start, end) = self.window.context("DLNS requires --dlns-window START:END ticks")?;
+        let (frames, events) = ingest::load(path, start, end, control)?;
         let log = self
             .log
             .map(|path| {
@@ -124,6 +158,15 @@ impl Options {
             },
         ))
     }
+}
+
+#[cfg(windows)]
+fn local_match_id(path: &Path) -> Option<u64> {
+    let label = path.file_stem()?.to_str()?;
+    if !label.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    label.parse().ok().filter(|&id| id != 0)
 }
 
 /// Reserve on issue, never on a hypothetical acceptance. The left edge

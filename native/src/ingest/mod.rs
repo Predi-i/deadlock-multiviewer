@@ -7,11 +7,15 @@ pub(crate) mod watch_log;
 
 pub(crate) use live::{Relay, resolve_relay, run_live};
 pub(crate) use rehearsal::replay_frames;
+#[cfg(windows)]
+pub(crate) use source2::local_replay::{ReplayInfo, inspect_local_replay};
+#[cfg(all(test, windows))]
+pub(crate) use source2::local_replay::ReplayPlayer;
 #[cfg(test)]
 pub(crate) use source2::demo_window::tests::sparse_frame as sparse_demo_frame;
 pub(crate) use source2::demo_window::{
-    CombatKind, CombatPacket, PawnId, replay_cue_audit_window, replay_demo_window,
-    scan_combat_window,
+    CombatKind, CombatPacket, DemoReadControl, PawnId, replay_cue_audit_window,
+    replay_demo_window, scan_combat_window_controlled,
 };
 #[cfg(test)]
 pub(crate) use source2::{

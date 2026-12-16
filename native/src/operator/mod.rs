@@ -2,6 +2,8 @@ mod hud;
 mod input;
 mod layout;
 mod rehearsal;
+#[cfg(windows)]
+mod replay_picker;
 mod watch;
 
 pub(crate) use watch::register as register_watch;
@@ -26,7 +28,17 @@ const TAKE_AMBER: Color = Color::srgb_u8(245, 158, 11);
 const TAKE_RED: Color = Color::srgb_u8(239, 34, 49);
 const TAKE_FLASH: Color = Color::srgb_u8(255, 115, 115);
 
-pub(crate) fn register(app: &mut App) {
+pub(crate) fn register(app: &mut App, allow_local_mix: bool) {
+    #[cfg(windows)]
+    if allow_local_mix {
+        app.insert_non_send_resource(replay_picker::WindowThread);
+        app.init_resource::<replay_picker::Picker>().add_systems(
+            Update,
+            (replay_picker::update, replay_picker::refresh).chain().after(input::input).before(crate::dlns::update).before(warmup::progress),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = allow_local_mix;
     app.init_resource::<bevy::input_focus::InputFocus>()
         .init_resource::<input::Search>()
         .init_resource::<input::FpsInput>()

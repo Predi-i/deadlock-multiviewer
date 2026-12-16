@@ -10,6 +10,7 @@ pub(crate) fn setup(
     mut commands: Commands,
     director: Res<Director>,
     desk: Option<Res<crate::dlns::Desk>>,
+    #[cfg(windows)] picker: Option<Res<super::replay_picker::Picker>>,
     perf: Res<PerformanceSettings>,
     mut search: ResMut<input::Search>,
     mut fps_input: ResMut<input::FpsInput>,
@@ -35,6 +36,11 @@ pub(crate) fn setup(
         search.relay = director.active_relay.clone();
     }
     fps_input.sync_from_cap(perf.fps_cap);
+    #[cfg(windows)]
+    let show_picker = picker.is_some();
+    #[cfg(not(windows))]
+    let show_picker = false;
+    let rehearsal_ui = desk.is_some() || show_picker;
 
     commands
         .spawn((
@@ -64,7 +70,7 @@ pub(crate) fn setup(
                     text(crate::APP_NAME, &semibold, 26., TEXT),
                     AccessibilityNode(title),
                 ));
-                if desk.is_some() && !director.focus {
+                if rehearsal_ui && !director.focus {
                     rehearsal::controls(header, &semibold);
                 }
                 header
@@ -79,8 +85,17 @@ pub(crate) fn setup(
                         }
                         fps_limiter(controls, &regular, perf.fps_cap);
                         match_search(controls, &regular);
+                        #[cfg(windows)]
+                        if show_picker && !director.focus {
+                            super::replay_picker::button(controls, &regular);
+                        }
                     });
             });
+
+            #[cfg(windows)]
+            if show_picker && !director.focus {
+                super::replay_picker::panel(root, &regular);
+            }
 
             if director.focus {
                 root.spawn(Node {
@@ -166,7 +181,7 @@ pub(crate) fn setup(
                                         atlas.clone(),
                                         tile_rect,
                                         &semibold,
-                                        desk.is_some(),
+                                        rehearsal_ui,
                                         Node {
                                             height: percent(100),
                                             ..default()

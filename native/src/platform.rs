@@ -153,3 +153,40 @@ impl Drop for HighResSleeper {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn pick_rehearsal_demo() -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::{
+        Controls::Dialogs::{
+            CommDlgExtendedError, GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER,
+            OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        },
+        Input::KeyboardAndMouse::GetActiveWindow,
+    };
+
+    let filter: Vec<u16> = "Deadlock replay (*.dem)\0*.dem\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Choose a local replay for Mix\0".encode_utf16().collect();
+    let mut file = vec![0u16; 32_768];
+    let mut options = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: filter.as_ptr(),
+        lpstrTitle: title.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    // These buffers are owned by this thread and outlive the modal picker.
+    if unsafe {
+        options.hwndOwner = GetActiveWindow();
+        GetOpenFileNameW(&mut options)
+    } == 0 {
+        let code = unsafe { CommDlgExtendedError() };
+        anyhow::ensure!(code == 0, "Replay file dialog returned error {code}.");
+        return Ok(None);
+    }
+    let end = file.iter().position(|&value| value == 0).unwrap_or(file.len());
+    Ok(Some(OsString::from_wide(&file[..end]).into()))
+}

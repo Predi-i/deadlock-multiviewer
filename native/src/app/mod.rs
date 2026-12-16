@@ -71,6 +71,9 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         focus_slot,
         seconds,
     } = options::Options::parse()?;
+    let allow_local_mix = replay_file.is_none() && live.is_none() && relay.is_none()
+        && !follow_watch && !rehearsal.requested() && focus_slot.is_none()
+        && report.is_none() && screenshot.is_none();
     let explicit_replay = replay_file.is_some() && live.is_none() && relay.is_none();
     let allow_no_focus = follow_watch || explicit_replay || report.is_some();
     let no_focus = std::env::var("DM_NO_FOCUS").ok();
@@ -214,9 +217,10 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
 
     let mut app = App::new();
     if let Some(desk) = desk {
-        app.insert_resource(desk)
-            .add_systems(Update, crate::dlns::update.after(bridge::poll_bridge));
+        app.insert_resource(desk);
     }
+    app.add_systems(Update, crate::dlns::update.after(bridge::poll_bridge)
+        .run_if(resource_exists::<crate::dlns::Desk>));
     if demo_window.is_some() {
         app.insert_resource(BoundedDemo { cue_audit });
     }
@@ -314,7 +318,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     scene::register(&mut app);
     scene::warmup::register(&mut app, launched_at, report.is_some());
     animation::register(&mut app);
-    operator::register(&mut app);
+    operator::register(&mut app, allow_local_mix);
     if follow_watch {
         operator::register_watch(&mut app, ingest::watch_log::path()?);
     }

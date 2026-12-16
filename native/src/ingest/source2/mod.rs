@@ -2,6 +2,7 @@ pub(crate) mod abilities_vdata;
 mod animation;
 mod bullet_travel;
 mod carried_souls;
+pub(super) mod local_replay;
 pub(super) mod demo_window;
 pub(super) mod entities;
 pub(super) mod events;
@@ -100,6 +101,7 @@ impl FrameSink {
 
 pub(super) struct MatchVisitor {
     sink: FrameSink,
+    read_control: Option<demo_window::DemoReadControl>,
     world_origin: WorldOrigin,
     controllers: BTreeSet<i32>,
     world_entities: world_entities::WorldEntities,
@@ -128,6 +130,7 @@ impl MatchVisitor {
     pub(in crate::ingest) fn new(sink: FrameSink) -> Self {
         Self {
             sink,
+            read_control: None,
             world_origin: WorldOrigin::default(),
             controllers: BTreeSet::new(),
             world_entities: world_entities::WorldEntities::default(),
@@ -155,6 +158,9 @@ impl MatchVisitor {
 
 impl Visitor for MatchVisitor {
     fn on_cmd(&mut self, ctx: &Context, header: &CmdHeader, data: &[u8]) -> Result<()> {
+        if let Some(control) = &self.read_control {
+            control.check()?;
+        }
         // Haste has read the next header, but has not applied its body yet.
         // Its entity tables here still describe the tick we are sealing.
         if let Some(tick) = self.tick_close.before(header.tick) {
