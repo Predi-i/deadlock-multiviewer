@@ -9,8 +9,8 @@ pub(in crate::ingest) const CONTROLLER: u64 = fxhash::hash_bytes(b"CCitadelPlaye
 pub(in crate::ingest) const PAWN: u64 = fxhash::hash_bytes(b"CCitadelPlayerPawn");
 const WORLD: u64 = fxhash::hash_bytes(b"CWorld");
 const CELL_WIDTH: f32 = 512.0;
-const NPC_GUARDIAN: u64 = fxhash::hash_bytes(b"CNPC_TrooperBoss");
-const NPC_BARRACK_BOSS: u64 = fxhash::hash_bytes(b"CNPC_BarrackBoss");
+pub(super) const NPC_GUARDIAN: u64 = fxhash::hash_bytes(b"CNPC_TrooperBoss");
+pub(super) const NPC_BARRACK_BOSS: u64 = fxhash::hash_bytes(b"CNPC_BarrackBoss");
 const NPC_BASE_SENTRY: u64 = fxhash::hash_bytes(b"CNPC_BaseDefenseSentry");
 const NPC_SHIELDED_SENTRY: u64 = fxhash::hash_bytes(b"CNPC_ShieldedSentry");
 const NPC_WALKER: u64 = fxhash::hash_bytes(b"CNPC_Boss_Tier2");
@@ -222,6 +222,20 @@ impl WorldOrigin {
     }
 }
 
+/// A legitimate zero angle is distinct from a missing view. The renderer
+/// may keep its fallback; a forecast must never award that invented view.
+pub(super) fn has_observer_pose(controller: &Entity, pawn: &Entity, active: bool) -> bool {
+    let Some(health) = signed(controller, GLOBAL_HP).or_else(|| signed(pawn, HP)) else {
+        return false;
+    };
+    !active
+        || health <= 0
+        || [CAMERA_ANGLES, EYE_ANGLES].iter().any(|key| {
+            pawn.get_value::<[f32; 3]>(key)
+                .is_some_and(|angles| angles[0].is_finite() && angles[1].is_finite())
+        })
+}
+
 pub(in crate::ingest) fn pawn_angles(pawn: &Entity, first: u64, fallback: u64) -> [f32; 2] {
     let read = |key| {
         pawn.get_value::<[f32; 3]>(&key)
@@ -349,7 +363,11 @@ impl ModifierBitAddress {
     }
 
     #[inline]
-    fn read(self, plane: ModifierPlane, read_word: impl FnOnce(u64) -> Option<u32>) -> Option<bool> {
+    fn read(
+        self,
+        plane: ModifierPlane,
+        read_word: impl FnOnce(u64) -> Option<u32>,
+    ) -> Option<bool> {
         read_word(fxhash::add_u64_to_hash(
             RAW_MODIFIER_BASES[plane as usize],
             self.word_hash,
@@ -413,10 +431,7 @@ mod modifier_mask_tests {
                 [Some(pressed), Some(pressed), Some(0)],
                 [Some(true), Some(true), Some(false)],
             ),
-            (
-                [None, Some(pressed), None],
-                [None, Some(true), None],
-            ),
+            ([None, Some(pressed), None], [None, Some(true), None]),
         ] {
             let read = |key| {
                 [e, d, p]
@@ -435,15 +450,21 @@ mod modifier_mask_tests {
         let old_disabled_last = field("m_bvDisabledStateMask", 7);
         let retained = |key| (key == old_disabled_last).then_some(1 << 31);
         assert_eq!(
-            ModifierBitAddress::new(255).unwrap().read(Disabled, retained),
+            ModifierBitAddress::new(255)
+                .unwrap()
+                .read(Disabled, retained),
             Some(true),
         );
         assert_eq!(
-            ModifierBitAddress::new(256).unwrap().read(Disabled, retained),
+            ModifierBitAddress::new(256)
+                .unwrap()
+                .read(Disabled, retained),
             None,
         );
         assert_eq!(
-            ModifierBitAddress::new(255).unwrap().read(Enabled, retained),
+            ModifierBitAddress::new(255)
+                .unwrap()
+                .read(Enabled, retained),
             None,
         );
         assert!(ModifierBitAddress::new(383).is_some());
@@ -538,8 +559,10 @@ pub(in crate::ingest) fn player_state(
         .get_value::<f32>(&IN_COMBAT_END)
         .is_some_and(|end| end.is_finite() && now.is_some_and(|t| end > t - 0.5));
     let ult_trained = controller.get_value::<bool>(&ULT_TRAINED).unwrap_or(false);
-    let ult_ready = ult_trained && controller.get_value::<f32>(&ULT_CD_END)
-        .is_some_and(|end| end.is_finite() && now.is_some_and(|t| end <= t));
+    let ult_ready = ult_trained
+        && controller
+            .get_value::<f32>(&ULT_CD_END)
+            .is_some_and(|end| end.is_finite() && now.is_some_and(|t| end <= t));
 
     let hidden = effects_nodraw(pawn);
     let scale = scene_scale(pawn).unwrap_or(1.0);
@@ -616,9 +639,8 @@ fn world_cell_requires_a_complete_symmetric_zero_anchor() {
 
 #[test]
 fn deadlines_use_the_current_net_tick_only_and_freeze_during_pause() {
-    let now = |source, step, pause| {
-        server_time(3698, source, Some(10501), step, Some((100., 0, pause)))
-    };
+    let now =
+        |source, step, pause| server_time(3698, source, Some(10501), step, Some((100., 0, pause)));
     assert_eq!(now(Some(3698), 1. / 64., None), Some(10501. / 64.));
     assert_eq!(now(Some(3698), 1. / 64., Some(10400)), Some(162.5));
     assert_eq!(now(Some(3698), 1. / 64., Some(10502)), None);

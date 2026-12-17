@@ -19,6 +19,7 @@ pub(crate) enum Mode {
     Alerts,
     Window,
     Mix,
+    Scenes,
     Muted,
 }
 
@@ -239,6 +240,7 @@ pub(crate) fn decide(
 ) -> Decision {
     let (exchange_weight, base_cost) = match mode {
         Mode::Alerts => return Decision::abstain("legacy_alerts"),
+        Mode::Scenes => return Decision::abstain("history_required"),
         Mode::Window => (0.0, 6.0),
         Mode::Mix => (6.0, 8.0),
         Mode::Muted => (5.0, 7.0),

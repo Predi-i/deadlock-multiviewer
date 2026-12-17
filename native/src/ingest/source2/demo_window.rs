@@ -25,7 +25,10 @@ use std::{
     fs::File,
     io::BufReader,
     path::Path,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -51,8 +54,14 @@ impl DemoReadControl {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        ensure!(!self.cancelled.load(Ordering::Relaxed), "Replay loading cancelled.");
-        ensure!(Instant::now() < self.deadline, "Reading this replay took too long. Try an earlier section or a shorter recording.");
+        ensure!(
+            !self.cancelled.load(Ordering::Relaxed),
+            "Replay loading cancelled."
+        );
+        ensure!(
+            Instant::now() < self.deadline,
+            "Reading this replay took too long. Try an earlier section or a shorter recording."
+        );
         Ok(())
     }
 }
@@ -124,8 +133,16 @@ pub(super) fn scan_demo_controlled(
     control: DemoReadControl,
     inspect: impl FnMut(&Frame) -> bool + Send + 'static,
 ) -> Result<()> {
-    scan_with_control(path, open_demo(path)?, FrameSink::Inspect { through, inspect: Box::new(inspect) }, Some(control))
-        .map(|_| ())
+    scan_with_control(
+        path,
+        open_demo(path)?,
+        FrameSink::Inspect {
+            through,
+            inspect: Box::new(inspect),
+        },
+        Some(control),
+    )
+    .map(|_| ())
 }
 
 pub(super) fn open_demo(path: &Path) -> Result<DemoFile<BufReader<File>>> {
@@ -146,6 +163,7 @@ pub(crate) enum CombatKind {
     Kill,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CombatPacket {
     pub tick: i32,
     pub attacker: PawnId,
@@ -160,6 +178,8 @@ pub(crate) struct CombatWindow {
     pub frames: Vec<Frame>,
     pub packets: Vec<CombatPacket>,
     pub prior_objectives: Vec<Objective>,
+    pub lane_guardians: Vec<(i32, Vec<PawnId>)>,
+    pub barracks: Vec<(i32, Vec<PawnId>)>,
     pub net_worth: Vec<(i32, [Option<i32>; SLOT_COUNT])>,
 }
 
@@ -195,6 +215,59 @@ fn combat_fields(kind: u32, data: &[u8]) -> Result<Option<(i32, i32, CombatKind)
     Ok((a != v && (1..16383).contains(&a) && (1..16383).contains(&v)).then_some((a, v, event)))
 }
 
+/// Shared, time-local extraction for replay and SourceTV. Entity indices
+/// alone are not identities. Resolve both serials at the packet, then verify
+/// again against the sealed tick and the most recent complete 4 Hz sample.
+pub(super) fn packet_at_impact(
+    ctx: &Context,
+    kind: u32,
+    data: &[u8],
+    visible: &HashSet<i32>,
+) -> Result<Option<CombatPacket>> {
+    let Some((a, v, kind)) = combat_fields(kind, data)? else {
+        return Ok(None);
+    };
+    let pawn = |index| {
+        let entity = ctx.entities()?.get(&index)?;
+        (visible.contains(&index) && entity.serializer_name_heq(PAWN)).then_some(PawnId {
+            index,
+            serial: entity.serial(),
+        })
+    };
+    Ok(pawn(a).zip(pawn(v)).map(|(attacker, victim)| CombatPacket {
+        tick: ctx.tick(),
+        attacker,
+        victim,
+        kind,
+    }))
+}
+
+/// Only classify a tower when the same generation and both health
+/// fields really exist. The general renderer also labels other sentries
+/// as Guardians and substitutes values for missing network properties.
+fn objective_ids(frame: &Frame, ctx: &Context, class: u64) -> Vec<PawnId> {
+    use super::entities::{HP, MAX_HP};
+    use crate::match_state::ObjectiveKind;
+    frame
+        .objectives
+        .iter()
+        .filter_map(|obj| {
+            if obj.kind != ObjectiveKind::Guardian {
+                return None;
+            }
+            let e = ctx.entities()?.get(&obj.entity_index)?;
+            (e.serial() == obj.serial
+                && e.serializer_name_heq(class)
+                && signed(e, HP) == Some(obj.hp)
+                && signed(e, MAX_HP) == Some(obj.max_hp))
+            .then_some(PawnId {
+                index: obj.entity_index,
+                serial: obj.serial,
+            })
+        })
+        .collect()
+}
+
 impl CombatWindow {
     pub(super) fn packet(
         &mut self,
@@ -206,23 +279,8 @@ impl CombatWindow {
         if ctx.tick() < self.start {
             return Ok(());
         }
-        let Some((a, v, kind)) = combat_fields(kind, data)? else {
-            return Ok(());
-        };
-        let pawn = |index| {
-            let entity = ctx.entities()?.get(&index)?;
-            (visible.contains(&index) && entity.serializer_name_heq(PAWN)).then_some(PawnId {
-                index,
-                serial: entity.serial(),
-            })
-        };
-        if let (Some(attacker), Some(victim)) = (pawn(a), pawn(v)) {
-            self.packets.push(CombatPacket {
-                tick: ctx.tick(),
-                attacker,
-                victim,
-                kind,
-            });
+        if let Some(packet) = packet_at_impact(ctx, kind, data, visible)? {
+            self.packets.push(packet);
         }
         Ok(())
     }
@@ -236,6 +294,11 @@ impl CombatWindow {
             return;
         }
         if frame.tick % 16 == 1 {
+            use super::entities::{NPC_BARRACK_BOSS, NPC_GUARDIAN};
+            self.lane_guardians
+                .push((frame.tick, objective_ids(&frame, ctx, NPC_GUARDIAN)));
+            self.barracks
+                .push((frame.tick, objective_ids(&frame, ctx, NPC_BARRACK_BOSS)));
             let mut values = [None; SLOT_COUNT];
             for player in &frame.players {
                 if let Some(ctrl) = ctx.entities().and_then(|e| e.get(&player.controller_index))
@@ -254,19 +317,29 @@ impl CombatWindow {
 /// Separate opt-in budget. Existing DM_DEMO_WINDOW limits still apply to benchmarks.
 #[cfg(test)]
 fn scan_combat_window(path: &Path, start: i32, end: i32) -> Result<CombatWindow> {
-    scan_combat_window_controlled(path, start, end, None)
+    scan_combat_window_controlled(path, start, end, end, None)
+}
+
+fn validate_preview(start: i32, display_end: i32, end: i32) -> Result<()> {
+    ensure!(
+        start > 0 && start % 16 == 1 && start <= display_end && display_end - start < 120 * 64,
+        "Expected an inclusive 1+16k demo window of at most 120 seconds"
+    );
+    ensure!(
+        end >= display_end && end - display_end <= 20 * 64,
+        "The read-ahead must not exceed 20 seconds"
+    );
+    Ok(())
 }
 
 pub(crate) fn scan_combat_window_controlled(
     path: &Path,
     start: i32,
+    display_end: i32,
     end: i32,
     control: Option<DemoReadControl>,
 ) -> Result<CombatWindow> {
-    ensure!(
-        start > 0 && start % 16 == 1 && start <= end && end - start < 120 * 64,
-        "Expected an inclusive 1+16k demo window of at most 120 seconds"
-    );
+    validate_preview(start, display_end, end)?;
     ensure!(
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dem")),
@@ -277,13 +350,17 @@ pub(crate) fn scan_combat_window_controlled(
         frames: Vec::with_capacity((end - start + 1) as usize),
         packets: Vec::new(),
         prior_objectives: Vec::new(),
+        lane_guardians: Vec::new(),
+        barracks: Vec::new(),
         net_worth: Vec::new(),
     });
     let sink = FrameSink::Combat {
         through: end,
         window,
     };
-    let FrameSink::Combat { window, .. } = scan_with_control(path, open_demo(path)?, sink, control)? else {
+    let FrameSink::Combat { window, .. } =
+        scan_with_control(path, open_demo(path)?, sink, control)?
+    else {
         unreachable!("the parser does not replace its sink");
     };
     ensure!(
@@ -403,12 +480,18 @@ pub(crate) fn recorded_kelvin_cue_window(
     path: &Path,
     focus_slot: Option<usize>,
 ) -> Result<(&'static [Frame], u16)> {
-    use std::{path::PathBuf, sync::OnceLock, time::{Instant, SystemTime}};
+    use std::{
+        path::PathBuf,
+        sync::OnceLock,
+        time::{Instant, SystemTime},
+    };
 
     type Identity = (PathBuf, u64, SystemTime);
     type Window = (Identity, std::result::Result<Vec<Frame>, String>);
     static FIXTURE: OnceLock<Window> = OnceLock::new();
-    let canonical = path.canonicalize().context("Resolve recorded Kelvin fixture")?;
+    let canonical = path
+        .canonicalize()
+        .context("Resolve recorded Kelvin fixture")?;
     let metadata = std::fs::metadata(&canonical)?;
     let wanted = (canonical, metadata.len(), metadata.modified()?);
     let (observed, result) = FIXTURE.get_or_init(|| {
@@ -417,13 +500,19 @@ pub(crate) fn recorded_kelvin_cue_window(
         if let Ok(frames) = &data {
             eprintln!(
                 "recorded Kelvin fixture decoded once: frames={} elapsed_ms={}",
-                frames.len(), start.elapsed().as_millis()
+                frames.len(),
+                start.elapsed().as_millis()
             );
         }
         (wanted.clone(), data.map_err(|error| format!("{error:#}")))
     });
-    ensure!(observed == &wanted, "Recorded Kelvin fixture identity changed");
-    let frames = result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    ensure!(
+        observed == &wanted,
+        "Recorded Kelvin fixture identity changed"
+    );
+    let frames = result
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok((frames, audit_slots(frames, focus_slot)?))
 }
 
@@ -694,7 +783,11 @@ mod seal_witness {
         (input[..pos].to_vec(), split)
     }
 
-    type Projection = (i32, Vec<(u8, Option<u32>)>, Vec<(i32, Option<u8>, Option<String>)>);
+    type Projection = (
+        i32,
+        Vec<(u8, Option<u32>)>,
+        Vec<(i32, Option<u8>, Option<String>)>,
+    );
 
     fn capture(path: &Path, bytes: Vec<u8>, target: i32) -> Vec<Projection> {
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -705,15 +798,23 @@ mod seal_witness {
             target,
             move |frame| {
                 if frame.tick + 1 >= target {
-                    let roster = frame.players.iter().map(|p| (p.slot, p.pawn_serial)).collect();
-                    let ultimates = frame.effects.iter()
+                    let roster = frame
+                        .players
+                        .iter()
+                        .map(|p| (p.slot, p.pawn_serial))
+                        .collect();
+                    let ultimates = frame
+                        .effects
+                        .iter()
                         .filter(|e| e.kind == EffectKind::Ultimate)
-                        .map(|e| (e.tick, e.slot, e.ability_name.as_deref().map(str::to_owned))).collect();
+                        .map(|e| (e.tick, e.slot, e.ability_name.as_deref().map(str::to_owned)))
+                        .collect();
                     rows.lock().unwrap().push((frame.tick, roster, ultimates));
                 }
                 true
             },
-        ).unwrap();
+        )
+        .unwrap();
         Arc::try_unwrap(captured).unwrap().into_inner().unwrap()
     }
 
@@ -721,7 +822,9 @@ mod seal_witness {
     fn recorded_ultimate_in_second_outer_command_stays_with_its_tick_and_eof() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin");
         assert_eq!(
-            std::fs::metadata(&path).expect("packaged broadcast required").len(),
+            std::fs::metadata(&path)
+                .expect("packaged broadcast required")
+                .len(),
             6_389_803,
             "fixture must match the pinned byte bound",
         );
@@ -733,10 +836,29 @@ mod seal_witness {
         assert_eq!(a, b);
         assert_eq!(b.iter().filter(|(t, _, _)| *t == tick).count(), 1);
         assert_eq!(
-            b.iter().flat_map(|(_, _, effects)| effects.iter())
-                .filter(|(t, slot, name)| *t == tick && slot.is_some() && name.is_some()).count(),
+            b.iter()
+                .flat_map(|(_, _, effects)| effects.iter())
+                .filter(|(t, slot, name)| *t == tick && slot.is_some() && name.is_some())
+                .count(),
             1,
             "a known recorded use must stay on the original tick, not on the next one",
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_bounds {
+    use super::validate_preview;
+
+    #[test]
+    fn read_ahead_does_not_increase_playable_window() {
+        let start = 1;
+        let end = 120 * 64;
+        assert!(validate_preview(start, end, end + 1280).is_ok());
+        assert!(validate_preview(start, end + 1, end + 1).is_err());
+        assert!(validate_preview(start, end, end + 1281).is_err());
+        assert!(validate_preview(start, end, end - 1).is_err());
+        assert!(validate_preview(i32::MIN, i32::MAX, i32::MAX).is_err());
+        assert!(validate_preview(i32::MAX - 14, i32::MAX, i32::MAX).is_ok());
     }
 }

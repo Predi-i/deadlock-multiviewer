@@ -1,5 +1,6 @@
 use super::{
-    Budget, Config, Mode,
+    Budget, Config, Mode, SceneContext,
+    policy_context::DeskContext,
     window::{RESERVE, Recording},
 };
 #[cfg(test)]
@@ -14,6 +15,89 @@ use crate::{
 use bevy::prelude::{Res, ResMut, Resource};
 use serde_json::json;
 use std::{fs::File, io::Write, time::Instant};
+
+/// Presentation state describes the last evaluated offer, not just the raw
+/// planner verdict. None means the replay clock/coverage was not verified.
+/// This is local playback lead, never a measurement of program output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Indication {
+    pub(crate) phase: Phase,
+    pub(crate) usable_lead_s: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Phase {
+    Warming,
+    AwaitPov,
+    LostSync,
+    Stalled,
+    ShortLead,
+    ShortWindow,
+    Monitoring,
+    Cooldown,
+    TooLate,
+    NoTarget,
+    Alerts,
+    ClipEnd,
+}
+
+impl Indication {
+    fn blocked(phase: Phase) -> Self {
+        Self {
+            phase,
+            usable_lead_s: None,
+        }
+    }
+
+    fn evaluated(
+        action: &str,
+        horizon: Option<usize>,
+        frames: &[Frame],
+        index: usize,
+        cutoff: usize,
+    ) -> Self {
+        let phase = match action {
+            "no_confirmed_camera" => return Self::blocked(Phase::AwaitPov),
+            "warming_up" => return Self::blocked(Phase::Warming),
+            "unsynced_clock" => {
+                let current = frames[index].match_time_secs.filter(|s| s.is_finite());
+                let frozen = current.is_some()
+                    && index >= 32
+                    && frames[index - 32..=index]
+                        .iter()
+                        .all(|f| f.match_time_secs == current);
+                return Self::blocked(if frozen {
+                    Phase::Stalled
+                } else {
+                    Phase::LostSync
+                });
+            }
+            "late_playhead" | "late_decision" => return Self::blocked(Phase::TooLate),
+            "clip_ending" => return Self::blocked(Phase::ClipEnd),
+            "insufficient_lead" => Phase::ShortLead,
+            "budget" => Phase::Cooldown,
+            "unavailable" | "no_valid_camera" | "inactive_current" => Phase::NoTarget,
+            "invalid_event" | "invalid_lineup" | "discontinuous_samples" => {
+                return Self::blocked(Phase::LostSync);
+            }
+            _ if horizon == Some(40) => Phase::Monitoring,
+            _ if matches!(horizon, Some(28 | 16 | 0)) => Phase::ShortWindow,
+            _ => return Self::blocked(Phase::LostSync),
+        };
+        // Count only a verified prefix. A short-window fallback may have
+        // rejected distant data despite plenty of buffered source ticks.
+        let usable_lead_s = horizon.map(|h| {
+            let last = index / 16 * 16 + (h + 39) * 16;
+            last.min(cutoff.saturating_sub(RESERVE as usize))
+                .saturating_sub(index) as f32
+                / 64.
+        });
+        Self {
+            phase,
+            usable_lead_s,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Legacy {
@@ -46,7 +130,12 @@ pub(crate) struct Desk {
     display: Option<i32>,
     last_progress: Instant,
     start: Instant,
-    status: &'static str,
+    indication: Indication,
+    tracker: DeskContext,
+    approach: super::approach::Tracker,
+    context: SceneContext,
+    selected_since: Option<i32>,
+    stats: Option<(super::StatsReply, i32, Instant)>,
     enabled: bool,
     match_seconds: Option<f64>,
 }
@@ -81,6 +170,49 @@ impl Desk {
         Ok(desk)
     }
 
+    /// Play exactly the selected section. The planner may inspect a bounded
+    /// suffix from the same file, never another match or the next replay loop.
+    #[cfg(windows)]
+    pub(crate) fn open_local(
+        file: &std::path::Path,
+        span: super::selection::Span,
+        last: i32,
+        pov: Option<usize>,
+        guard: crate::ingest::DemoReadControl,
+        clip: &CameraClip,
+    ) -> anyhow::Result<(Vec<Frame>, Self)> {
+        use super::Options;
+        guard.check()?;
+        anyhow::ensure!(
+            span.end <= last,
+            "Recording no longer covers the selected section"
+        );
+        let through = span.end.saturating_add(20 * 64).min(last);
+        let (mut frames, config) = if through == span.end {
+            Options::load_local(file, span, pov, guard.clone())?
+        } else {
+            // A corrupt optional suffix must not invalidate an otherwise
+            // readable selection. Never retry a cancelled or timed-out load.
+            match Options::load_local_prefix(file, span, through, pov, guard.clone()) {
+                Ok(data) => data,
+                Err(_) => {
+                    guard.check()?;
+                    Options::load_local(file, span, pov, guard.clone())?
+                }
+            }
+        };
+        guard.check()?;
+        let mut desk = Self::new(config, &frames, clip)?;
+        let visible = span.len() as usize;
+        desk.recording.tail_clock = frames[visible..]
+            .iter()
+            .map(|frame| frame.match_time_secs)
+            .collect();
+        frames.truncate(visible);
+        guard.check()?;
+        Ok((frames, desk))
+    }
+
     fn from_recording(
         match_id: Option<u64>,
         mode: Mode,
@@ -103,7 +235,12 @@ impl Desk {
             display: None,
             last_progress: Instant::now(),
             start: Instant::now(),
-            status: "Waiting for playback",
+            indication: Indication::blocked(Phase::Warming),
+            tracker: DeskContext::default(),
+            approach: super::approach::Tracker::default(),
+            context: SceneContext::default(),
+            selected_since: None,
+            stats: None,
             enabled: true,
             match_seconds: None,
         }
@@ -120,6 +257,8 @@ impl Desk {
             Recording {
                 events: Default::default(),
                 samples: Vec::new(),
+                lineups: Vec::new(),
+                tail_clock: Vec::new(),
             },
         );
         d.offer = cue.map(|(slot, remaining)| Offer {
@@ -137,9 +276,96 @@ impl Desk {
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
-    pub(crate) fn status(&self) -> &'static str {
-        self.status
+    pub(crate) fn indication(&self) -> Indication {
+        self.indication
     }
+    pub(crate) fn recent_approach(&self) -> Option<usize> {
+        self.approach.current()
+    }
+    pub(crate) fn context(&self) -> SceneContext {
+        self.context
+    }
+
+    /// Strictly a current observation. Never predict a collapse or use
+    /// the context as an invitation to switch.
+    pub(crate) fn tower(&self) -> Option<u8> {
+        self.context.current?;
+        let i = self.last_step? / 16;
+        let tick = self.recording.samples.get(i)?.as_ref()?.tick;
+        let pulses = &self.recording.events.towers;
+        let pos = pulses.binary_search_by_key(&tick, |(t, _)| *t).ok()?;
+        pulses[pos].1.team
+    }
+
+    pub(crate) fn selected_secs(&self) -> Option<f32> {
+        self.program?;
+        let elapsed = self.display?.checked_sub(self.selected_since?)?;
+        (elapsed >= 0).then_some(elapsed as f32 / 64.)
+    }
+
+    pub(crate) fn check_stats(&mut self, frames: &[Frame], tick: i32) {
+        use super::StatsReply;
+        // A second click must not silently extend the previous assessment.
+        if self.stats_reply().is_some()
+            && self
+                .stats
+                .is_some_and(|(_, at, _)| tick >= at && tick - at < 64)
+        {
+            return;
+        }
+        self.stats = None;
+        if !self.enabled || self.mode != Mode::Scenes || self.offer.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let status = (|| {
+            let previous = self.display?;
+            if self.program.is_none()
+                || !matches!(
+                    self.indication.phase,
+                    Phase::Monitoring | Phase::ShortWindow | Phase::Cooldown
+                )
+                || !self.indication.usable_lead_s.is_some_and(|lead| lead >= 7.)
+            {
+                return None;
+            }
+            if !matches!(tick.checked_sub(previous), Some(0..=32))
+                || self.last_progress.elapsed().as_secs_f32() > 0.5
+            {
+                return None;
+            }
+            let index = usize::try_from(tick.checked_sub(frames.first()?.tick)?).ok()?;
+            if frames.get(index)?.tick != tick {
+                return None;
+            }
+            let cap = index
+                .saturating_add(self.lead as usize)
+                .min(frames.len() - 1);
+            Some(self.recording.stats(frames, index, cap))
+        })()
+        .unwrap_or(StatsReply::Unknown);
+        self.stats = Some((status, tick, now));
+    }
+
+    pub(crate) fn stats_reply(&self) -> Option<super::StatsReply> {
+        let (status, tick, when) = self.stats?;
+        let elapsed = self.display?.checked_sub(tick)?;
+        (self.enabled
+            && self.mode == Mode::Scenes
+            && self.offer.is_none()
+            && (0..64).contains(&elapsed)
+            && when.elapsed().as_secs_f32() < 1.
+            && self.last_progress.elapsed().as_secs_f32() <= 0.5)
+            .then_some(status)
+    }
+
+    fn clear_context(&mut self) {
+        self.stats = None;
+        self.approach.clear();
+        self.tracker.reset();
+        self.context = SceneContext::default();
+    }
+
     pub(crate) fn program(&self) -> Option<usize> {
         self.program
     }
@@ -194,8 +420,9 @@ impl Desk {
         if self.enabled && self.mode != mode {
             self.end_offer("mode_change");
             self.mode = mode;
+            self.clear_context();
             self.legacy.grid.fill(None);
-            self.status = "Ready";
+            self.indication = Indication::blocked(Phase::Warming);
             self.write(json!({"event":"mode"}));
         }
     }
@@ -206,6 +433,7 @@ impl Desk {
         if !self.enabled || slot >= SLOT_COUNT {
             return;
         }
+        self.stats = None;
         let accepted = self
             .offer
             .is_some_and(|o| o.slot == slot && o.start.elapsed().as_secs_f32() < 2.);
@@ -214,7 +442,12 @@ impl Desk {
         } else {
             "manual_override"
         });
+        if self.program != Some(slot) {
+            self.clear_context();
+            self.selected_since = self.display;
+        }
         self.program = Some(slot);
+        self.indication = Indication::blocked(Phase::Warming);
         self.legacy.grid.fill(None);
         self.write(json!({"event":"confirm_sim","accepted":accepted}));
     }
@@ -224,15 +457,25 @@ impl Desk {
     }
 
     fn hold(&mut self, reason: &'static str) {
-        if self.status != "Waiting for data" && self.offer.is_none() {
+        self.clear_context();
+        self.selected_since = None;
+        let phase = if reason == "stalled" {
+            Phase::Stalled
+        } else {
+            Phase::LostSync
+        };
+        if self.indication.phase != phase && self.offer.is_none() {
             self.write(json!({"event":"hold","reason":reason}));
         }
         self.end_offer(reason);
         self.legacy.grid.fill(None);
-        self.status = "Waiting for data";
+        self.indication = Indication::blocked(phase);
     }
 
     fn restart(&mut self) {
+        self.clear_context();
+        self.selected_since = None;
+        self.approach = super::approach::Tracker::default();
         self.end_offer("rewind");
         self.legacy = Legacy::default();
         self.budget = Budget::default();
@@ -258,6 +501,18 @@ impl Desk {
         if self.display.is_some_and(|t| display < t) {
             self.restart();
         }
+        // The displayed pawn can disappear between two 4 Hz snapshots.
+        // Never feed that older observation back into a fresh decision.
+        let current_ready = self
+            .program
+            .is_some_and(|slot| available.get(slot) == Some(&true));
+        if !current_ready {
+            self.clear_context();
+        }
+        if self.offer.is_some_and(|o| !available[o.slot]) {
+            self.end_offer("unavailable");
+        }
+        self.approach.available(available);
         if self.display == Some(display) {
             if self.last_progress.elapsed().as_secs_f32() > 0.5 {
                 self.hold("stalled");
@@ -273,13 +528,14 @@ impl Desk {
         if stale {
             self.hold("playhead_jump");
         }
+        if self.program.is_some() && self.selected_since.is_none() && !stale {
+            self.selected_since = Some(display);
+        }
         if let Some(o) = &mut self.offer {
             o.remaining =
                 (2. - (display - o.tick) as f32 / 64.).min(2. - o.start.elapsed().as_secs_f32());
             if o.remaining <= 0. {
                 self.end_offer("expired");
-            } else if !available[o.slot] {
-                self.end_offer("unavailable");
             }
         }
         // Give the unchanged control policy the same simulated ingress. Never
@@ -301,7 +557,7 @@ impl Desk {
                 &available,
                 self.start.elapsed().as_secs_f64(),
             );
-            self.status = "Alerts";
+            self.indication = Indication::blocked(Phase::Alerts);
             return;
         }
         // One evaluation per distinct displayed 4 Hz snapshot, not per render.
@@ -312,24 +568,44 @@ impl Desk {
         self.last_step = Some(base);
         let t = frames[base].tick;
         let started = Instant::now();
+        // Legacy alerts consume only full frames. Extra read-ahead belongs
+        // to the planning policies alone and cannot enter rendering or OBS.
+        let received =
+            (index + self.lead as usize).min(frames.len() - 1 + self.recording.tail_clock.len());
         let cap = received.min(base + self.lead as usize);
+        let lead = (received - index) as f64 / 64.;
+        if self.mode == Mode::Scenes && current_ready && !stale && index - base < RESERVE as usize {
+            self.context = self
+                .recording
+                .observe(frames, base, self.program, &mut self.tracker);
+            self.approach
+                .observe(&self.recording, frames, base, self.context.current);
+            self.approach.available(available);
+        } else {
+            self.clear_context();
+        }
         let result = if stale || index - base >= RESERVE as usize {
             Err("late_playhead")
         } else if let Some(slot) = self.program {
-            self.recording.evaluate(frames, base, cap, slot, self.mode)
+            if self.mode == Mode::Scenes && !current_ready {
+                Err("inactive_current")
+            } else if !self.recording.tail_clock.is_empty() && frames.len() - index <= 128 {
+                Err("clip_ending")
+            } else {
+                self.recording.evaluate(frames, base, cap, slot, self.mode)
+            }
         } else {
             Err("no_confirmed_camera")
         };
         let elapsed = started.elapsed();
         let mut action = result.as_ref().map_or_else(|e| *e, |(d, _)| d.reason);
-        self.status = match &result {
-            Ok((_, 40)) => "Ready",
-            Ok(_) => "Short window",
-            Err("warming_up") => "Warming up",
-            Err("insufficient_lead") => "Short lead",
-            _ => "Waiting for data",
-        };
         if let Ok((decision, _)) = &result {
+            if matches!(
+                decision.reason,
+                "inactive_current" | "invalid_event" | "no_valid_camera" | "discontinuous_samples"
+            ) {
+                self.end_offer(decision.reason);
+            }
             if let Some(slot) = decision.slot {
                 if !available[slot] {
                     action = "unavailable";
@@ -340,6 +616,7 @@ impl Desk {
                 } else if !self.budget.allow(t) {
                     action = "budget";
                 } else {
+                    self.stats = None;
                     self.offer = Some(Offer {
                         slot,
                         tick: t,
@@ -348,9 +625,16 @@ impl Desk {
                     });
                 }
             }
-        } else {
+        } else if action != "clip_ending" {
             self.end_offer(action);
         }
+        self.indication = Indication::evaluated(
+            action,
+            result.as_ref().ok().map(|(_, horizon)| *horizon),
+            frames,
+            index,
+            cap,
+        );
         if self.log.is_some() {
             let wealth = self
                 .recording
@@ -361,8 +645,8 @@ impl Desk {
                 .map(|p| p.1);
             let decision = result.as_ref().ok().map(|(d, _)| d);
             self.write(
-                json!({"event":"step","sample_tick":t,"ingress_tick":frames[received].tick,
-                "planner_cutoff":frames[cap].tick,
+                json!({"event":"step","sample_tick":t,"ingress_tick":first.tick + received as i32,
+                "planner_cutoff":first.tick + cap as i32,
                 "available_lead_seconds":lead,"horizon":result.as_ref().ok().map(|(_,h)|*h),
                 "decision":decision,"recommended_slot":external(decision.and_then(|d|d.slot)),
                 "action":action,"offer_slot":external(self.offer.map(|o|o.slot)),

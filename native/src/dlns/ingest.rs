@@ -22,6 +22,8 @@ pub(super) fn check_apac(events: &Events) {
 pub(crate) struct Events {
     pub hits: Vec<Hit>,
     pub kills: Vec<Kill>,
+    /// Separate data, not a feature of the frozen comparison policies.
+    pub towers: Vec<(i32, super::guardian::Pulse)>,
     /// Sparse, undilated 4 Hz objective pulses. Apply +/-8 only within the
     /// caller's measured ingress horizon, never over the entire recording.
     pub objectives: Vec<(i32, [bool; SLOT_COUNT])>,
@@ -33,21 +35,48 @@ pub(crate) fn load(
     path: &Path,
     start: i32,
     end: i32,
+    preview_end: i32,
     control: Option<DemoReadControl>,
 ) -> Result<(Vec<Frame>, Events)> {
-    let window = scan_combat_window_controlled(path, start, end, control)?;
+    let window = scan_combat_window_controlled(path, start, end, preview_end, control)?;
     let mut events = Events {
         net_worth: window.net_worth,
         ..Default::default()
     };
-    for packet in window.packets {
+    // The operator cannot see an outcome after the last displayed tick.
+    // Read-ahead supplies geometry, clock and continuity, not off-screen scores.
+    for packet in window.packets.into_iter().take_while(|p| p.tick <= end) {
         events.record(&window.frames, packet);
     }
+    events.net_worth.retain(|(tick, _)| *tick <= end);
     let mut history = ObjectiveHistory::default();
     for objective in &window.prior_objectives {
         history.damaged(objective);
     }
-    for frame in window.frames.iter().step_by(16) {
+    let mut watch = super::guardian::Pressure::default();
+    for (i, frame) in window
+        .frames
+        .iter()
+        .step_by(16)
+        .take_while(|f| f.tick <= end)
+        .enumerate()
+    {
+        let lane = window
+            .lane_guardians
+            .get(i)
+            .filter(|(tick, _)| *tick == frame.tick)
+            .map_or(&[] as &[PawnId], |(_, ids)| ids.as_slice());
+        let uninterrupted =
+            i > 0 && super::window::clock_ok(&window.frames, &[], i * 16 - 16, i * 16);
+        let barracks = window
+            .barracks
+            .get(i)
+            .filter(|(tick, _)| *tick == frame.tick)
+            .map_or(&[] as &[PawnId], |(_, ids)| ids.as_slice());
+        let tower = watch.observe(frame, lane, barracks, uninterrupted);
+        if tower.team.is_some() || tower.recent_hit {
+            events.towers.push((frame.tick, tower));
+        }
         let mask = history.sample(frame);
         if mask.iter().any(|&active| active) {
             events.objectives.push((frame.tick, mask));
@@ -56,15 +85,24 @@ pub(crate) fn load(
     Ok((window.frames, events))
 }
 
-fn owner(frame: &Frame, id: PawnId) -> Option<&Player> {
-    let mut matches = frame.players.iter().filter(|p| p.pawn_index == id.index);
+fn owner(players: &[Player], id: PawnId) -> Option<&Player> {
+    let mut matches = players.iter().filter(|p| p.pawn_index == id.index);
     let p = matches.next()?;
     (matches.next().is_none()
         && p.pawn_serial == Some(id.serial)
         && (1..=SLOT_COUNT as u8).contains(&p.slot)
-        && frame.players.iter().filter(|q| q.slot == p.slot).count() == 1
+        && players.iter().filter(|q| q.slot == p.slot).count() == 1
         && matches!(p.team, 2 | 3))
     .then_some(p)
+}
+
+/// Only unresolved direct pawn evidence invalidates a sealed source tick.
+/// Non-PvP input is expected and must not interrupt a valid observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Attribution {
+    Recorded,
+    NonPvp,
+    Unresolved,
 }
 
 impl Events {
@@ -84,19 +122,31 @@ impl Events {
             return;
         };
         let sample = &frames[i / 16 * 16];
+        self.record_sealed(&sample.players, at, packet);
+    }
+
+    pub(super) fn record_sealed(
+        &mut self,
+        sample: &[Player],
+        at: &Frame,
+        packet: CombatPacket,
+    ) -> Attribution {
+        if at.tick != packet.tick {
+            return Attribution::Unresolved;
+        }
         let resolve = |pawn| {
             let p = owner(sample, pawn)?;
-            let current = owner(at, pawn)?;
+            let current = owner(&at.players, pawn)?;
             (p.same_pawn(current) && p.controller_index == current.controller_index)
                 .then_some((usize::from(p.slot - 1), p.team))
         };
         let (Some((attacker, a)), Some((victim, b))) =
             (resolve(packet.attacker), resolve(packet.victim))
         else {
-            return;
+            return Attribution::Unresolved;
         };
         if a == b || attacker == victim {
-            return;
+            return Attribution::NonPvp;
         }
         let tick = packet.tick;
         match packet.kind {
@@ -115,11 +165,12 @@ impl Events {
                 victim,
             }),
         }
+        Attribution::Recorded
     }
 }
 
 #[derive(Default)]
-struct ObjectiveHistory(HashMap<i32, (u32, ObjectiveKind, i32)>);
+pub(super) struct ObjectiveHistory(HashMap<i32, (u32, ObjectiveKind, i32)>);
 
 impl ObjectiveHistory {
     fn damaged(&mut self, o: &Objective) -> bool {
@@ -136,7 +187,7 @@ impl ObjectiveHistory {
             })
     }
 
-    fn sample(&mut self, frame: &Frame) -> [bool; SLOT_COUNT] {
+    pub(super) fn sample(&mut self, frame: &Frame) -> [bool; SLOT_COUNT] {
         let mut mask = [false; SLOT_COUNT];
         let mut mark = |position, metres| {
             let point = world(position);

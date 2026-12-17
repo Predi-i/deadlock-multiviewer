@@ -230,3 +230,31 @@ fn urn_origin_tracks_carrier_or_picker_by_handle_otherwise_uses_world_position()
     };
     assert_eq!(h.sample(&f), ground);
 }
+
+#[test]
+fn sealed_pvp_distinguishes_reused_pawns_from_irrelevant_messages() {
+    let source = frame(1);
+    let mut at = frame(8);
+    let mut e = Events::default();
+    let mut event = packet(8, CombatKind::Kill);
+    assert_eq!(
+        e.record_sealed(&source.players, &at, event),
+        Attribution::Recorded
+    );
+    event.victim = event.attacker;
+    assert_eq!(
+        e.record_sealed(&source.players, &at, event),
+        Attribution::NonPvp
+    );
+    event = packet(8, CombatKind::Kill);
+    at.players
+        .iter_mut()
+        .find(|p| p.pawn_index == 112)
+        .unwrap()
+        .pawn_serial = Some(8);
+    assert_eq!(
+        e.record_sealed(&source.players, &at, event),
+        Attribution::Unresolved
+    );
+    assert_eq!(e.kills.len(), 1);
+}

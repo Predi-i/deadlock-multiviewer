@@ -1,19 +1,29 @@
 //! Opt-in local rehearsal. No input from the operator's future camera path,
 //! no external commands, no changes to the live alert director.
+mod approach;
 mod geometry;
+mod guardian;
 mod ingest;
+pub(crate) mod live;
 #[cfg(test)]
 mod parity;
 mod planner;
+mod policy;
+#[cfg(test)]
+mod policy_alerts;
+mod policy_context;
 mod runtime;
 #[cfg(windows)]
 pub(crate) mod selection;
+mod stats;
 mod window;
+pub(crate) use stats::StatsReply;
 
 use crate::{SLOT_COUNT, match_state::Frame};
 use anyhow::{Context, Result, ensure};
 pub(crate) use planner::Mode;
-pub(crate) use runtime::{Desk, update};
+pub(crate) use policy_context::{Context as SceneContext, Scene};
+pub(crate) use runtime::{Desk, Indication, Phase, update};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -26,6 +36,7 @@ impl Mode {
             Self::Alerts => "Alerts",
             Self::Window => "Window",
             Self::Mix => "Mix",
+            Self::Scenes => "Scenes",
             Self::Muted => "Muted",
         }
     }
@@ -72,8 +83,9 @@ impl Options {
                     "alerts" => Mode::Alerts,
                     "window" => Mode::Window,
                     "mix" => Mode::Mix,
+                    "scenes" => Mode::Scenes,
                     "muted" => Mode::Muted,
-                    _ => anyhow::bail!("Use --dlns-mode alerts, window, mix or muted"),
+                    _ => anyhow::bail!("Use --dlns-mode alerts, window, mix, scenes or muted"),
                 });
             }
             "--dlns-pov" => {
@@ -103,7 +115,7 @@ impl Options {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&id| id != 0)
             .context("Use a numbered replay file, e.g. 123456789.dem")?;
-        self.load_recording(path, Some(match_id), None)
+        self.load_recording(path, Some(match_id), None, None)
     }
 
     #[cfg(windows)]
@@ -113,7 +125,20 @@ impl Options {
         pov: Option<usize>,
         control: crate::ingest::DemoReadControl,
     ) -> Result<(Vec<Frame>, Config)> {
-        let pov = pov.and_then(|slot| slot.checked_sub(1)).filter(|&slot| slot < SLOT_COUNT);
+        Self::load_local_prefix(path, span, span.end, pov, control)
+    }
+
+    #[cfg(windows)]
+    fn load_local_prefix(
+        path: &Path,
+        span: selection::Span,
+        through: i32,
+        pov: Option<usize>,
+        control: crate::ingest::DemoReadControl,
+    ) -> Result<(Vec<Frame>, Config)> {
+        let pov = pov
+            .and_then(|slot| slot.checked_sub(1))
+            .filter(|&slot| slot < SLOT_COUNT);
         let id = local_match_id(path);
         Self {
             window: Some((span.start, span.end)),
@@ -121,11 +146,15 @@ impl Options {
             mode: Some(Mode::Mix),
             ..Self::default()
         }
-        .load_recording(path, id, Some(control))
+        .load_recording(path, id, Some(control), Some(through))
         .map(|(frames, mut config)| {
             config.pov = config.pov.filter(|&wanted| {
-                frames.first().is_some_and(|frame|
-                    frame.players.iter().any(|p| usize::from(p.slot) == wanted + 1))
+                frames.first().is_some_and(|frame| {
+                    frame
+                        .players
+                        .iter()
+                        .any(|p| usize::from(p.slot) == wanted + 1)
+                })
             });
             (frames, config)
         })
@@ -136,9 +165,12 @@ impl Options {
         path: &Path,
         match_id: Option<u64>,
         control: Option<crate::ingest::DemoReadControl>,
+        preview_end: Option<i32>,
     ) -> Result<(Vec<Frame>, Config)> {
-        let (start, end) = self.window.context("DLNS requires --dlns-window START:END ticks")?;
-        let (frames, events) = ingest::load(path, start, end, control)?;
+        let (start, end) = self
+            .window
+            .context("DLNS requires --dlns-window START:END ticks")?;
+        let (frames, events) = ingest::load(path, start, end, preview_end.unwrap_or(end), control)?;
         let log = self
             .log
             .map(|path| {
