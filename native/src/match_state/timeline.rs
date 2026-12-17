@@ -378,9 +378,8 @@ impl Timeline {
                 };
                 if !map_ready {
                     if self.last_tick.is_none() {
-                        let frame = first.clone();
-                        self.clock = f64::from(frame.tick);
-                        self.latch(&frame);
+                        self.clock = f64::from(first.tick);
+                        self.latch_from_replay(0);
                         self.replay_index = 1;
                     }
                     return;
@@ -396,13 +395,12 @@ impl Timeline {
                 } else {
                     self.clock += delta_seconds * TICKS_PER_SECOND;
                 }
-                while let Some(frame) = self
+                while self
                     .replay
                     .get(self.replay_index)
-                    .filter(|f| f64::from(f.tick) <= self.clock)
+                    .is_some_and(|f| f64::from(f.tick) <= self.clock)
                 {
-                    let frame = frame.clone();
-                    self.latch(&frame);
+                    self.latch_from_replay(self.replay_index);
                     self.replay_index += 1;
                 }
             }
@@ -499,6 +497,14 @@ impl Timeline {
                 self.effects.push(effect);
             }
         }
+    }
+
+    fn latch_from_replay(&mut self, index: usize) {
+        // Like the live queue, detach the owner for the duration of the borrow.
+        // latch only mutates presentation state and already reuses its own buffers.
+        let frames = std::mem::take(&mut self.replay);
+        self.latch(&frames[index]);
+        self.replay = frames;
     }
 
     pub(crate) fn latch(&mut self, frame: &Frame) {
@@ -727,6 +733,33 @@ mod tests {
             rifts: Vec::new(),
             match_time_secs: Some(secs),
         }
+    }
+
+    #[test]
+    fn demo_holds_first_tick_then_catches_up_and_rewinds_without_losing_frames() {
+        let frames = (101..=104)
+            .map(|tick| frame(tick, f64::from(tick) / 64.))
+            .collect::<Vec<_>>();
+        let owner = frames.as_ptr();
+        let mut t = Timeline::new(frames);
+        for _ in 0..3 {
+            t.advance(0.5, false);
+            assert_eq!(t.last_tick, Some(101));
+            assert_eq!(t.particle_latch, 1);
+            assert_eq!(t.next_frame().map(|f| f.tick), Some(102));
+            assert_eq!(t.replay.as_ptr(), owner);
+        }
+        t.advance(3. / 64., true);
+        assert_eq!(t.last_tick, Some(104));
+        assert_eq!(t.particle_latch, 4);
+        assert!(t.next_frame().is_none());
+        t.advance(1. / 64., true);
+        t.advance(0., true);
+        assert_eq!(t.last_tick, Some(101));
+        assert_eq!(t.particle_latch, 5);
+        assert_eq!(t.next_frame().map(|f| f.tick), Some(102));
+        assert_eq!(t.replay.len(), 4);
+        assert_eq!(t.replay.as_ptr(), owner);
     }
 
     fn phase_fixture(end: i32, stride: usize) -> Timeline {

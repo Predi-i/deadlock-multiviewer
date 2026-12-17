@@ -53,20 +53,23 @@ impl Stores {
     }
 }
 
-fn one_lap(frames: &[Frame], copy: bool) -> (u64, Vec<u64>) {
-    let mut scene = Timeline::new(Vec::new());
+fn one_lap(frames: Vec<Frame>, copy: bool) -> (u64, Vec<u64>, Vec<Frame>) {
+    let mut scene = Timeline::new(frames);
     let mut observed = DefaultHasher::new();
-    let mut times = Vec::with_capacity(frames.len());
-    for frame in frames {
+    let mut times = Vec::with_capacity(scene.replay.len());
+    for index in 0..scene.replay.len() {
         let start = Instant::now();
         if copy {
-            let item = std::hint::black_box(frame.clone());
+            let item = std::hint::black_box(scene.replay[index].clone());
             scene.latch(&item);
         } else {
-            scene.latch(frame);
+            // Measure the exact production borrow, including move out and restore.
+            scene.latch_from_replay(index);
         }
         times.push(start.elapsed().as_nanos() as u64);
+        assert_eq!(scene.last_tick, Some(scene.replay[index].tick));
         scene.last_tick.hash(&mut observed);
+        scene.pending_effects.len().hash(&mut observed);
         scene
             .match_time_sample
             .map(|(t, s)| (t, s.to_bits()))
@@ -83,7 +86,7 @@ fn one_lap(frames: &[Frame], copy: bool) -> (u64, Vec<u64>) {
         scene.drain_effects().count().hash(&mut observed);
         scene.drain_combat_events().count().hash(&mut observed);
     }
-    (observed.finish(), times)
+    (observed.finish(), times, scene.replay)
 }
 
 fn report(which: &str, values: &mut [u64]) {
@@ -105,7 +108,7 @@ fn report(which: &str, values: &mut [u64]) {
 fn compare_latch_on_the_same_recording() -> anyhow::Result<()> {
     for (name, start, end) in [
         ("DM_MIX_KNOWN_REPLAY", 19361, 24481),
-        ("DM_MIX_SECOND_REPLAY", 769, 5888),
+        ("DM_MIX_UNPROFILED_REPLAY", 769, 5888),
     ] {
         let path = PathBuf::from(std::env::var_os(name).expect("provide the local demo"));
         let (frames, _) = Options::load_local(
@@ -134,8 +137,12 @@ fn compare_latch_on_the_same_recording() -> anyhow::Result<()> {
         );
         let mut times = [Vec::new(), Vec::new()];
         let mut expected = None;
+        let mut frames = frames;
+        let owner = frames.as_ptr();
         for copy in [true, false, false, true] {
-            let (digest, samples) = one_lap(&frames, copy);
+            let (digest, samples, retained) = one_lap(frames, copy);
+            assert_eq!(retained.as_ptr(), owner, "replay backing store changed");
+            frames = retained;
             assert_eq!(digest, *expected.get_or_insert(digest));
             times[usize::from(copy)].extend(samples);
         }

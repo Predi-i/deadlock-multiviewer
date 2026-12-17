@@ -663,10 +663,13 @@ mod tests {
             let handoff = received.elapsed();
             assert_eq!(timeline.rehearsal_frames()[0].tick, info.span.start);
             let dropping = Instant::now();
-            drop((timeline, desk));
+            drop(timeline);
+            let scene_drop = dropping.elapsed();
+            let desk_start = Instant::now();
+            drop(desk);
             println!(
-                "open {lap}: worker {:?}; timeline handoff {:?}; dispose {:?}",
-                received.duration_since(started), handoff, dropping.elapsed()
+                "open {lap}: worker {:?}; timeline handoff {:?}; scene_drop {:?}; desk_drop {:?}",
+                received.duration_since(started), handoff, scene_drop, desk_start.elapsed()
             );
         }
         Ok(())
@@ -750,6 +753,173 @@ mod tests {
         });
         app.update();
         check(app.world_mut(), false);
+    }
+
+    #[test]
+    #[ignore = "unprofiled 144525386.dem and matching collision.bin; no GPU or game"]
+    fn real_picker_five_minutes_then_play_has_movement_in_all_slots() -> Result<()> {
+        use std::{io::BufReader, time::Instant};
+
+        fn await_reply(app: &mut App, seconds: u64) -> Duration {
+            let start = Instant::now();
+            let mut timings = Vec::new();
+            while app.world().resource::<Picker>().worker.is_some() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(seconds),
+                    "loader stalled"
+                );
+                let update_started = Instant::now();
+                app.update();
+                timings.push(update_started.elapsed().as_micros());
+                if app.world().resource::<Picker>().worker.is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let elapsed = start.elapsed();
+            timings.sort_unstable();
+            let n = timings.len();
+            assert!(n > 0);
+            println!(
+                "picker {n} update calls (us) p50={} p95={} p99={} max={}",
+                timings[n / 2],
+                timings[n * 95 / 100],
+                timings[n * 99 / 100],
+                timings[n - 1]
+            );
+            assert_eq!(app.world().resource::<Picker>().note, None);
+            elapsed
+        }
+        fn check_setup(world: &mut World, span: Span, time: &str) {
+            let setup = world.resource::<Picker>().setup.as_ref().unwrap();
+            assert!(!setup.preset_used);
+            assert_eq!(setup.choices.len(), SLOT_COUNT);
+            assert_eq!(setup.pov, Some(1));
+            assert_eq!(setup.span, span);
+            let summary = world
+                .query_filtered::<&Text, With<MixSummary>>()
+                .single(world)
+                .unwrap();
+            assert!(summary.0.contains(time));
+            assert!(summary.0.contains("SIM #1 "));
+            assert!(
+                summary
+                    .0
+                    .contains(&format!("Ticks {}-{}", span.start, span.end))
+            );
+        }
+        fn press(app: &mut App, matches: fn(&Action) -> bool) {
+            let world = app.world_mut();
+            let mut buttons = world.query::<(Entity, &Action, &Visibility, &mut Interaction)>();
+            let mut matching = buttons
+                .iter_mut(world)
+                .filter(|(_, action, _, _)| matches(action));
+            let (button, _, visibility, mut action) = matching.next().unwrap();
+            assert_ne!(*visibility, Visibility::Hidden);
+            *action = Interaction::Pressed;
+            assert!(matching.next().is_none());
+            app.update();
+            *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::None;
+        }
+
+        let file =
+            PathBuf::from(std::env::var_os("DM_MIX_SECOND_REPLAY").context("Missing DEM")?);
+        ensure!(
+            !file.with_extension("dlns.json").exists(),
+            "unexpected preset"
+        );
+        let collision = std::env::var_os("DM_MIX_COLLISION").context("Missing collision.bin")?;
+        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(collision)?);
+        let clip =
+            CameraClip::from_triangles(crate::map_vpk::physics::read_collision_cache(&mut reader)?);
+
+        // Build the real warmup state without running the renderer or touching a window.
+        let warmup = {
+            let mut init = App::new();
+            init.insert_sub_app(bevy::render::RenderApp, bevy::app::SubApp::new());
+            crate::scene::warmup::register(&mut init, Instant::now(), false);
+            init.world_mut().remove_resource::<SceneWarmup>().unwrap()
+        };
+        let mut app = App::new();
+        app.insert_non_send_resource(WindowThread)
+            .insert_resource(Director::new(PathBuf::new(), Vec::new(), None))
+            .insert_resource(DeadlockBridge::disconnected_for_test())
+            .insert_resource(clip)
+            .insert_resource(warmup)
+            .init_resource::<Picker>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands.spawn(Node::default()).with_children(|root| {
+                    panel(root, &TextFont::default());
+                });
+            })
+            .add_systems(Update, (update, refresh).chain());
+        assert!(can_rehearse(
+            app.world().resource::<Director>(),
+            app.world().resource::<DeadlockBridge>(),
+        ));
+        // Supply only a local path instead of starting the native Open dialog.
+        let worker = start_worker(true, move |guard| {
+            inspect(&file, Path::new("no-global-profiles-in-this-test"), &guard).map(Reply::Inspect)
+        })?;
+        app.world_mut().resource_mut::<Picker>().worker = Some(worker);
+        let inspected = await_reply(&mut app, 45);
+        check_setup(
+            app.world_mut(),
+            Span {
+                start: 769,
+                end: 5888,
+            },
+            "00:12",
+        );
+        press(&mut app, |action| matches!(action, Action::Later(300)));
+        let span = Span {
+            start: 19969,
+            end: 25088,
+        };
+        check_setup(app.world_mut(), span, "05:12");
+        assert!(app.world().resource::<Picker>().worker.is_none());
+        press(&mut app, |action| matches!(action, Action::Play));
+        assert!(app.world().resource::<Picker>().worker.is_some());
+        assert!(!app.world().contains_resource::<Desk>());
+        // The extra time only bounds the harness. start_worker still enforces 100s.
+        let loaded = await_reply(&mut app, 110);
+        assert!(app.world().resource::<Picker>().setup.is_none());
+        assert!(
+            app.world()
+                .resource::<SceneWarmup>()
+                .hold_initial_rehearsal()
+        );
+        let desk = app.world().resource::<Desk>();
+        assert!(desk.enabled());
+        assert_eq!(desk.mode(), crate::dlns::Mode::Mix);
+        assert_eq!(desk.program(), Some(0));
+
+        // Measure the latched live-player positions, not the mere existence of frames.
+        let mut director = app.world_mut().resource_mut::<Director>();
+        let timeline = &mut director.timeline;
+        assert_eq!(timeline.source, crate::match_state::Source::Demo);
+        assert_eq!(timeline.rehearsal_frames().len(), span.len() as usize);
+        let mut previous: [Option<Vec3>; SLOT_COUNT] = [None; SLOT_COUNT];
+        let mut moved = [0usize; SLOT_COUNT];
+        for tick in span.start..=span.end {
+            timeline.advance(1.0 / f64::from(TICKS_PER_SEC), tick != span.start);
+            assert_eq!(timeline.last_tick, Some(tick));
+            for (slot, player) in timeline.shown.iter().enumerate() {
+                let current = player
+                    .as_ref()
+                    .filter(|player| player.alive() && !player.hidden)
+                    .map(|player| crate::spatial::world(player.position));
+                if let (Some(a), Some(b)) = (previous[slot], current) {
+                    // Ignore noise, respawns and large jumps.
+                    moved[slot] += usize::from((0.03..2.0).contains(&a.distance(b)));
+                }
+                previous[slot] = current;
+            }
+        }
+        println!(
+            "picker inspect {inspected:?}, play {loaded:?}, SIM #1, {span:?}, moved {moved:?}"
+        );
+        assert!(moved.iter().all(|&count| count >= 16), "motion: {moved:?}");
+        Ok(())
     }
 
     #[test]
