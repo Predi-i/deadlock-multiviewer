@@ -43,6 +43,8 @@ const DROPPED_SOUL_AMBER: u64 =
 const DROPPED_SOUL_SAPPHIRE: u64 =
     resource_id("particles/environment/spirit_orb_dropped_ambient_enemy.vpcf");
 mod batch_audit;
+pub(crate) mod replay_warmup;
+use replay_warmup::Dependencies;
 mod model_owners;
 pub(crate) use model_owners::{ModelOwnerFrame, ModelOwnerPart};
 #[cfg(test)]
@@ -512,7 +514,7 @@ pub(crate) struct NativeParticleEngine {
     override_mats: HashMap<String, CachedOverrideMat>,
     model_mats: HashMap<ModelMatKey, Handle<StandardMaterial>>,
     model_pool: Vec<Entity>,
-    prewarmed: bool,
+    loading_replay: bool,
 }
 
 impl Default for NativeParticleEngine {
@@ -540,7 +542,7 @@ impl Default for NativeParticleEngine {
             override_mats: HashMap::new(),
             model_mats: HashMap::new(),
             model_pool: Vec::new(),
-            prewarmed: false,
+            loading_replay: false,
         }
     }
 }
@@ -584,33 +586,43 @@ impl NativeParticleEngine {
         self.archive.is_some()
     }
 
-    /// Precompile and decode all particle systems, textures, and 3D particle models
-    /// referenced by the loaded replay during initial warmup to eliminate playback stutters.
-    pub(crate) fn prewarm_replay(
-        &mut self,
-        resources: impl Iterator<Item = u64>,
-        meshes: &mut Assets<Mesh>,
-        images: &mut Assets<Image>,
-    ) -> Vec<AssetId<Image>> {
-        if self.prewarmed || self.archive.is_none() {
-            return Vec::new();
+    fn cancel_replay_work(&mut self, meshes: &mut Assets<Mesh>, images: &mut Assets<Image>) {
+        if !std::mem::take(&mut self.loading_replay) {
+            return;
         }
-        self.prewarmed = true;
-        let mut unique: std::collections::HashSet<u64> = resources.collect();
-        unique.extend([
-            SOUL_ORB_AMBER,
-            SOUL_ORB_SAPPHIRE,
-            DROPPED_SOUL_AMBER,
-            DROPPED_SOUL_SAPPHIRE,
-        ]);
+        // Keep already delivered results (including earlier Live assets).
+        // If a second caller arrives after Live reopens the worker, the
+        // loading flag above prevents dropping Live's new queue.
+        self.drain_async_responses(meshes, images);
+        let started = (cfg!(test) || crate::perf::dm_profile_enabled()).then(std::time::Instant::now);
+        // Never join the decoder on Update. Disconnect the old channels and
+        // discard only unresolved work; immutable uploaded assets remain valid.
+        self.async_worker = None;
+        self.pending_systems.clear();
+        self.pending_textures.clear();
+        self.pending_models.clear();
+        self.pending_overrides.clear();
+        self.deferred_overrides.clear();
+        if let Some(now) = started {
+            eprintln!("[DM_PREP] worker_drop_us={}", now.elapsed().as_micros());
+        }
+    }
 
+    fn replay_dependencies(&mut self, roots: &[u64]) -> Dependencies {
         let mut tex_queue: Vec<(String, Option<Vec<GradientStop>>, bool)> = Vec::new();
         let mut model_queue: Vec<String> = Vec::new();
         let mut override_queue: Vec<String> = Vec::new();
+        let mut unknown_systems = 0;
+        let mut failed_systems = 0;
 
         if let Some(archive) = self.archive.as_mut() {
-            for id in unique {
+            for &id in roots {
                 let Some(root) = archive.system_by_id(id) else {
+                    if archive.path_for_id(id).is_some() {
+                        failed_systems += 1;
+                    } else {
+                        unknown_systems += 1;
+                    }
                     continue;
                 };
                 let mut stack = vec![root];
@@ -657,6 +669,33 @@ impl NativeParticleEngine {
             }
         }
 
+        Dependencies {
+            textures: tex_queue,
+            models: model_queue,
+            overrides: override_queue,
+            unknown_systems,
+            failed_systems,
+        }
+    }
+
+    /// Synchronous fallback for a stopped worker and reference path for tests.
+    /// No engine-global completion bit: each recording adds different resources.
+    pub(crate) fn prewarm_replay(
+        &mut self,
+        resources: impl Iterator<Item = u64>,
+        meshes: &mut Assets<Mesh>,
+        images: &mut Assets<Image>,
+    ) -> Vec<AssetId<Image>> {
+        if self.archive.is_none() {
+            return Vec::new();
+        }
+        let roots = replay_warmup::roots(resources);
+        let Dependencies {
+            textures: tex_queue,
+            models: model_queue,
+            overrides: override_queue,
+            ..
+        } = self.replay_dependencies(&roots);
         let mut unlimited = usize::MAX;
         for (path, stops, repeat) in tex_queue {
             let _ = self.ensure_texture_or_gradient(
@@ -674,6 +713,10 @@ impl NativeParticleEngine {
             let _ = self.get_override_mat(&path, images, &mut unlimited);
         }
 
+        self.replay_image_ids()
+    }
+
+    pub(crate) fn replay_image_ids(&self) -> Vec<AssetId<Image>> {
         self.tex_slots
             .iter()
             .flatten()
@@ -1260,6 +1303,7 @@ fn update_native_particles(
     mut commands: Commands,
     director: Res<Director>,
     perf: Option<Res<crate::perf::PerformanceSettings>>,
+    warmup: Option<Res<crate::scene::warmup::SceneWarmup>>,
     mut engine: ResMut<NativeParticleEngine>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<S2ParticleMaterial>>,
@@ -1284,11 +1328,20 @@ fn update_native_particles(
         return;
     }
 
-    let drained_async = engine.drain_async_responses(&mut meshes, &mut images);
-
     let focus = director.focus;
     let timeline = &director.timeline;
     let use_async_vpk = timeline.source == director::Source::Live;
+    if use_async_vpk {
+        // Stop old demo scheduling before issuing the first live request.
+        engine.cancel_replay_work(&mut meshes, &mut images);
+    }
+    let drained_async = engine.drain_async_responses(&mut meshes, &mut images);
+    // Always drain the worker. Before the hidden initial DEM frame is ready,
+    // rendering its effects would synchronously decode the exact same assets.
+    // The first complete frame is still latched before playback advances.
+    if !use_async_vpk && warmup.as_deref().is_some_and(|w| w.waiting_for_replay_effects()) {
+        return;
+    }
     let next_frame = timeline.next_frame();
     let blend = timeline.blend();
     let min_step = if focus {
