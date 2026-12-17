@@ -1199,6 +1199,19 @@ mod hero_override_tests {
 
     #[test]
     fn hero_override_handoff_keeps_explicit_hide_and_corpse_rules() {
+        // Slot one's background and fill remain useful over a visible
+        // replacement, but neither may reveal an explicitly hidden pawn.
+        fn health_parts(app: &mut App) -> usize {
+            let world = app.world_mut();
+            let hp = RenderLayers::layer(1 + crate::SLOT_COUNT);
+            let mut meshes =
+                world.query_filtered::<(&InheritedVisibility, &RenderLayers), With<Mesh3d>>();
+            meshes
+                .iter(world)
+                .filter(|(visible, layers)| visible.get() && layers.intersects(&hp))
+                .count()
+        }
+
         let (mut app, _requests, responses) = viewer();
         responses.send(decoded(41, 1)).unwrap();
         let hidden = Player {
@@ -1206,10 +1219,17 @@ mod hero_override_tests {
             ..player(Some(41))
         };
         assert_eq!(step(&mut app, 1, vec![hidden.clone()]), [0, 0]);
+        assert_eq!(health_parts(&mut app), 0);
         assert_eq!(step(&mut app, 2, vec![player(Some(41))]), [0, 1]);
+        assert_eq!(health_parts(&mut app), 2);
         assert_eq!(step(&mut app, 3, vec![hidden.clone()]), [0, 0]);
+        assert_eq!(health_parts(&mut app), 0);
         let dead = Player { hp: 0, ..hidden };
         assert_eq!(step(&mut app, 4, vec![dead.clone()]), [1, 0]);
+        assert_eq!(health_parts(&mut app), 0);
         assert_eq!(step(&mut app, 1000, vec![dead]), [0, 0]);
+        assert_eq!(health_parts(&mut app), 0);
+        assert_eq!(step(&mut app, 1001, vec![player(None)]), [1, 0]);
+        assert_eq!(health_parts(&mut app), 2);
     }
 }

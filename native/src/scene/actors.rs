@@ -162,6 +162,7 @@ pub(crate) fn update_actors(
     mut child_visibility: Query<&mut Visibility, Without<Actor>>,
     motions: Query<&crate::animation::Motion>,
 ) {
+    let _timing_scope = crate::perf::Phase::Actors.enter();
     for (entity, mut actor, mut transform, mut visibility) in &mut actors {
         let player = director.timeline.shown[actor.slot].as_ref();
         // Replacement roots start hidden. Commit both sides of the handoff here, after
@@ -195,7 +196,7 @@ pub(crate) fn update_actors(
         });
         for bar in [actor.hp_fill, actor.hp_root].into_iter().flatten() {
             if let Ok(mut visibility) = child_visibility.get_mut(bar) {
-                visibility.set_if_neq(if alive {
+                visibility.set_if_neq(if alive && !p.hidden {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
