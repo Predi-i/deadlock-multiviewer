@@ -111,6 +111,12 @@ pub(crate) struct CameraEpoch {
     generation: u64,
 }
 
+impl CameraEpoch {
+    pub(crate) fn agrees_with(self, proof: &crate::dlns::live::Verified<'_>) -> bool {
+        proof.matches_actor(self.slot, self.controller, self.hero)
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct DeadlockBridge {
     cmd_tx: broadcast::Sender<String>,
@@ -997,6 +1003,10 @@ const BRIDGE_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+#[cfg(test)]
+#[path = "bridge_off_air.rs"]
+mod off_air;
+
 /// Join the same transport, HUD parser and observer state used by the
 /// application, without a socket, game client or external commands. The
 /// captured feed arrival and the simulated spectator clock are distinct.
@@ -1010,7 +1020,9 @@ pub(crate) fn verify_recorded_handoff(
     let mut director = Director::new(Default::default(), Vec::new(), None);
     director.timeline = timeline;
     director.observations = monitor;
-    director.opened_at = Some(Instant::now());
+    // Keep the simulated source opening before both measured and
+    // simulated receipt times, even on a particularly slow debug build.
+    director.opened_at = Some(Instant::now().min(arrived));
     director.active_match = Some(147950421); // recording identity, never sent to the game
     let mut app = App::new();
     let (tx, mut commands) = broadcast::channel(8);
@@ -1033,6 +1045,8 @@ pub(crate) fn verify_recorded_handoff(
         (clock, cursor, choices)
     };
     assert!(choices.len() >= 2, "recorded relay should expose at least two playable cameras");
+    use off_air::{Gesture, Practice, Status};
+    let mut practice = Practice::default();
     let mut source = None;
     let mut old = None;
     let report = |hero| {
@@ -1063,7 +1077,21 @@ pub(crate) fn verify_recorded_handoff(
         assert_eq!(tick, cursor);
         let checked = d.observations.verify(tick, Some(epoch.slot), arrived).unwrap();
         assert_eq!(checked.slot(),slot);
+        assert!(epoch.agrees_with(&checked), "client and captured roster");
+        assert!(!(CameraEpoch { hero: u32::MAX, ..epoch }).agrees_with(&checked));
+        assert!(!(CameraEpoch { controller: 0, ..epoch }).agrees_with(&checked));
         assert!(checked.verified_secs() >= 16.);
+        let mut step = |gesture| {
+            practice.observe(gesture, Some(epoch), Some(&checked), arrived)
+        };
+        if slot == choices[0].0 {
+            assert_eq!(step(Gesture::Observe), Status::CheckMatchAndHero);
+            assert_eq!(step(Gesture::PressCheck), Status::CheckMatchAndHero);
+            assert_eq!(step(Gesture::ReleaseCheck), Status::OperatorChecked);
+        } else {
+            // A new angle can inherit the manually checked source only.
+            assert_eq!(step(Gesture::Observe), Status::MatchOnly);
+        }
         assert!(bridge.take_client_match_time(d.active_match,
             received + Duration::from_secs(2)).is_none());
     }
@@ -1076,6 +1104,25 @@ pub(crate) fn verify_recorded_handoff(
     report(choices[0].1);
     app.update();
     assert_ne!(Some(key(&app).unwrap().source),source);
+    let joined = key(&app).unwrap();
+    let d = app.world().resource::<Director>();
+    let fresh = d.observations.verify(cursor, Some(joined.slot), arrived).unwrap();
+    assert_eq!(
+        practice.observe(Gesture::Observe, Some(joined), Some(&fresh), arrived),
+        Status::CheckMatchAndHero
+    );
+    assert_eq!(
+        practice.observe(Gesture::PressCheck, Some(joined), Some(&fresh), arrived),
+        Status::CheckMatchAndHero
+    );
+    assert_eq!(
+        practice.observe(Gesture::ReleaseCheck, Some(joined), None, arrived),
+        Status::Unavailable
+    );
+    assert_eq!(
+        practice.observe(Gesture::ReleaseCheck, Some(joined), Some(&fresh), arrived),
+        Status::CheckMatchAndHero
+    );
     assert!(matches!(commands.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
     println!("captured relay + simulated HUD: {} camera identities, reconnect invalidated, commands=0", choices.len());
 }

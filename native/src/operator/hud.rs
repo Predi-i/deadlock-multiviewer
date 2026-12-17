@@ -340,12 +340,16 @@ fn feed_summary(director: &Director, bridge: &DeadlockBridge, now: std::time::In
     let Some(cursor) = timeline.live_cue_tick_at(seconds) else {
         return "Clock received: buffering match".into();
     };
-    let pov = bridge.camera_epoch(director).map(|key|key.slot);
+    let camera = bridge.camera_epoch(director);
+    let pov = camera.map(|key| key.slot);
     let Some(head) = timeline.live_head_time() else {
         return "Waiting for a SourceTV clock".into();
     };
     let raw = head - seconds;
     match director.observations.verify(cursor, pov, now) {
+        Ok(proof) if !camera.is_some_and(|key| key.agrees_with(&proof)) => {
+            "POV mismatch: check game camera".into()
+        }
         Ok(proof) => format!("Feed +{raw:.1}s | #{} {:.1}s checked | ID?", proof.slot()+1, proof.verified_secs()),
         Err(reason) => format!("Feed +{raw:.1}s | {}", reason.description()),
     }

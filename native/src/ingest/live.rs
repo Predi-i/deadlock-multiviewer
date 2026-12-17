@@ -333,6 +333,7 @@ mod replayed_relay {
         let mut total_hits = 0;
         let mut total_kills = 0;
         let begin = Instant::now();
+        let mut schedule = Vec::new();
         for (index, end) in ends.into_iter().enumerate() {
             {
                 let mut stream = reader.0.lock().unwrap();
@@ -367,6 +368,7 @@ mod replayed_relay {
                 monitor.push(data);
                 timeline.push_live(frame);
             }
+            schedule.push((at, parsed, latest));
             let mut diagnostic = None;
             if let Some(head) = timeline.live_head_time() {
                 if let Some(tick) = timeline.live_cue_tick_at(head - 20.) {
@@ -448,6 +450,7 @@ mod replayed_relay {
         assert!(total_hits > 0);
         assert_eq!(total_kills, 1);
         assert!(complete > 0 && checked > 0);
+        monitor.audit_publication(&schedule);
         crate::bridge::verify_recorded_handoff(
             timeline,monitor,begin + Duration::from_secs(3 * (ends.len()-3) as u64),
         );

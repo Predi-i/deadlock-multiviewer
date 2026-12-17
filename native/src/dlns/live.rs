@@ -23,6 +23,8 @@ const MAX_TICKS: usize = (LIVE_HISTORY_SECS * 64.) as usize + 1;
 const STALE: Duration = Duration::from_secs(6);
 const BURST_CAP: usize = 1024;
 
+type ActorKeys = [(i32, u32); SLOT_COUNT];
+
 /// Lives on the existing decode worker. No second decoder or copy of the map.
 pub(crate) struct Tap {
     clip: CameraClip,
@@ -42,6 +44,9 @@ pub(crate) struct Observation {
     valid: bool,
     eligible: u16,
     grid: Option<Box<Sample>>,
+    // The operator's presented roster may lag the actual observation.
+    // Bind the controller and hero only at the reference samples.
+    actor_keys: Option<Box<ActorKeys>>,
     hits: Vec<Hit>,
     kills: Vec<Kill>,
 }
@@ -80,6 +85,7 @@ impl Tap {
         self.previous = Some(tick);
         let mut valid = !std::mem::take(&mut self.bad);
         let mut grid = None;
+        let mut actor_keys = None;
         if tick.rem_euclid(STEP) == 1 {
             // Roster changes break the semantic continuity of any advice.
             // Respawns may legitimately replace a pawn, but not a player.
@@ -93,7 +99,8 @@ impl Tap {
             }
             self.actors.clone_from(&frame.players);
             let pulse = self.history.sample(frame);
-            if pose_known && super::window::lineup(frame).is_some() {
+            if pose_known && let Some(ids) = super::window::lineup(frame) {
+                actor_keys = Some(Box::new(ids.map(|(controller, hero, _)| (controller, hero))));
                 grid = geometry::sample(frame, &self.clip).map(|mut row| {
                     row.objective = pulse; // raw, not yet dilated
                     Box::new(row)
@@ -113,6 +120,7 @@ impl Tap {
             valid,
             eligible: eligible_slots(&self.actors, &frame.players),
             grid,
+            actor_keys,
             hits: events.hits,
             kills: events.kills,
         }
@@ -300,6 +308,22 @@ impl Verified<'_> {
         self.slot
     }
 
+    #[cfg(test)]
+    pub(crate) fn spectator_tick(&self) -> f64 {
+        self.cursor
+    }
+
+    pub(crate) fn matches_actor(&self, slot: usize, controller: i32, hero: u32) -> bool {
+        slot == self.slot
+            && controller > 0
+            && hero > 0
+            && self.rows[self.begin + HISTORY as usize]
+                .actor_keys
+                .as_ref()
+                .and_then(|keys| keys.get(slot))
+                == Some(&(controller, hero))
+    }
+
     pub(crate) fn verified_secs(&self) -> f64 {
         (f64::from(self.rows[self.last].tick) - self.cursor) / 64.
     }
@@ -371,6 +395,144 @@ impl Verified<'_> {
 }
 
 #[cfg(test)]
+impl Monitor {
+    /// Re-deliver only the prefix made available by a serial decoder. Keep
+    /// arrival and publication time separate. This is a timing experiment
+    /// over recorded ticks, not a live spectator or a count of operator cues.
+    pub(crate) fn audit_publication(&self, schedule: &[(Instant, Duration, Option<i32>)]) {
+        let start = schedule[0].0;
+        let reference = schedule.iter().find_map(|r| r.2).unwrap();
+        for (label, lead, measured, stall) in [
+            ("instant", 20, false, false),
+            ("serial", 20, true, false),
+            ("serial", 25, true, false),
+            ("instant_stall", 20, false, true),
+            ("serial_stall", 20, true, true),
+        ] {
+            let mut available = start;
+            let mut publications = VecDeque::new();
+            for &(at, cost, last) in schedule {
+                available = available.max(at);
+                if stall && at - start == Duration::from_secs(24) {
+                    available += Duration::from_secs(6);
+                }
+                if measured {
+                    available += cost;
+                }
+                if let Some(head) = last {
+                    publications.push_back((available, head));
+                }
+            }
+            let mut published = Monitor::default();
+            let mut next = self.observations.iter().peekable();
+            let mut tiers = [0usize; 4];
+            let mut stale = 0;
+            let mut phases = [0usize; STEP as usize];
+            let mut phase_eligible = phases;
+            let mut attempts = phases;
+            let mut no_history = 0;
+            let mut no_camera = 0;
+            let mut other_block = 0;
+            let mut recovered = false;
+            let mut blocked = false;
+            // Each offset is an independent hypothetical 4 Hz display.
+            // Process one 64 Hz stream, with no reset of that display clock
+            // when a late batch arrives or the cursor loses its history.
+            for elapsed in 0..36 * 64 {
+                let now = start + Duration::from_micros(elapsed as u64 * 15625);
+                while let Some(&(stamp, latest)) = publications.front() {
+                    if stamp > now {
+                        break;
+                    }
+                    publications.pop_front();
+                    while let Some(row) = next.next_if(|row| row.tick <= latest) {
+                        assert!(row.arrived.is_some_and(|arrival| arrival <= now));
+                        published.push(row.clone());
+                    }
+                    assert_eq!(published.observations.back().unwrap().tick, latest);
+                }
+                let tick = reference + elapsed - lead * 64;
+                let phase = (tick - 1).rem_euclid(STEP) as usize;
+                attempts[phase] += 1;
+                let rows = &published.observations;
+                let Some(head) = rows.back() else {
+                    no_history += 1;
+                    continue;
+                };
+                let Some(current) = usize::try_from(tick - rows[0].tick)
+                    .ok()
+                    .and_then(|index| rows.get(index))
+                else {
+                    no_history += 1;
+                    continue;
+                };
+                // Any available viewpoint suffices for this timing assay.
+                // Do not assume a camera remains alive in future snapshots.
+                let Some(slot) = (0..SLOT_COUNT).find(|&s| current.eligible & (1u16 << s) != 0)
+                else {
+                    no_camera += 1;
+                    continue;
+                };
+                let proof = match published.verify(f64::from(tick), Some(slot), now) {
+                    Ok(p) => p,
+                    Err(Block::WaitingForFeed) => {
+                        assert!(now.duration_since(head.arrived.unwrap()) >= STALE);
+                        blocked = true;
+                        stale += 1;
+                        continue;
+                    }
+                    Err(reason) => {
+                        match reason {
+                            Block::Buffering => no_history += 1,
+                            Block::UnknownCamera => no_camera += 1,
+                            _ => other_block += 1,
+                        }
+                        continue;
+                    }
+                };
+                assert!(now.duration_since(head.arrived.unwrap()) < STALE);
+                recovered |= blocked;
+                let base = tick - (tick - 1).rem_euclid(STEP);
+                let last = proof.rows[proof.last].tick;
+                assert!(last + RESERVE <= head.tick);
+                let depth = (last - base) / STEP;
+                let tier = [39, 55, 67, 79].iter().position(|&n| n == depth).unwrap();
+                assert_eq!(phase, (tick - base) as usize);
+                phases[phase] += 1;
+                if phase == 0 {
+                    tiers[tier] += 1;
+                }
+                let verdict = proof.decide(super::Mode::Scenes);
+                assert_eq!(verdict.is_some(), phase < RESERVE as usize);
+                if let Some(d) = verdict {
+                    assert!(d.gain.is_finite());
+                    phase_eligible[phase] += 1;
+                }
+            }
+            println!(
+                "publication={label} lead={lead} grid_39_55_67_79={tiers:?} stale_ticks={stale} \
+                missing_history={no_history} no_camera={no_camera} other={other_block} \
+                phases={phases:?} phase_eligible={phase_eligible:?}"
+            );
+            assert_eq!(attempts, [144; STEP as usize]);
+            let proofs = phases.iter().sum::<usize>();
+            assert_eq!(proofs + stale + no_history + no_camera + other_block, 2304);
+            assert!(proofs > 0, "no verified data after {label} delivery");
+            // A long decode can publish the final batch outside this
+            // 36-second exercise. Never count that batch as shown on time.
+            println!("published_in_time={} retained={}", published.observations.len(), self.observations.len());
+            assert_eq!(self.observations.len(), 2304);
+            if !measured {
+                assert_eq!(published.observations.len(), self.observations.len());
+                assert!(phases.iter().all(|n| *n > 0));
+                assert_eq!(stale > 0, stall);
+                assert_eq!(recovered, stall);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 impl Observation {
     pub(crate) fn audit(&self, tick: i32) -> (usize, usize, bool) {
         assert_eq!(self.tick, tick);
@@ -391,6 +553,9 @@ mod tests {
             arrived: Some(now),
             valid: true,
             eligible: 0xfff,
+            actor_keys: (i % 16 == 1).then(|| Box::new(std::array::from_fn(|s| {
+                (s as i32 + 11, s as u32 + 31)
+            }))),
             grid: (i % 16 == 1).then(|| {
                 Box::new(Sample {
                     tick: i,
@@ -512,6 +677,20 @@ mod tests {
             m.verify(136.99, Some(0), now).unwrap().decide(Mode::Scenes),
             Some(before)
         );
+    }
+
+    #[test]
+    fn client_identity_must_match_the_measured_roster_not_a_newer_shown_frame() {
+        let now = Instant::now();
+        let mut m = trace(now, 2000);
+        let proof = m.verify(132., Some(0), now).unwrap();
+        assert!(proof.matches_actor(0, 11, 31));
+        assert!(!proof.matches_actor(1, 12, 32));
+        assert!(!proof.matches_actor(0, 11, 32));
+        assert!(!proof.matches_actor(0, 12, 31));
+        // A missing actor map must not turn a slot into an identity.
+        m.observations[128].actor_keys = None;
+        assert!(!m.verify(132., Some(0), now).unwrap().matches_actor(0, 11, 31));
     }
 
     #[test]
