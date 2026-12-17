@@ -12,10 +12,12 @@ struct BvhNode {
     count: u32,
 }
 
-#[derive(Resource, Default)]
+/// Immutable after construction. A replay worker shares the existing geometry; cloning
+/// a clip must never duplicate the map's triangle array or rebuild its spatial index.
+#[derive(Resource, Default, Clone)]
 pub(super) struct CameraClip {
-    triangles: Vec<[Vec3; 3]>,
-    nodes: Vec<BvhNode>,
+    triangles: std::sync::Arc<Vec<[Vec3; 3]>>,
+    nodes: std::sync::Arc<Vec<BvhNode>>,
 }
 
 /// A geometric sample of the mounted static proxy, in scene coordinates
@@ -60,7 +62,10 @@ impl CameraClip {
         }
         let mut nodes = Vec::with_capacity(triangles.len() / 2 + 16);
         build_bvh(&mut triangles, 0, &mut nodes);
-        Self { triangles, nodes }
+        Self {
+            triangles: triangles.into(),
+            nodes: nodes.into(),
+        }
     }
 
     #[cfg(test)]
@@ -506,6 +511,18 @@ fn hit_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_worker_shares_bvh_without_duplicating_or_invalidating_it() {
+        let clip = CameraClip::from_triangles(vec![[Vec3::ZERO, Vec3::X, Vec3::Z]]);
+        let worker = clip.clone();
+        assert!(std::sync::Arc::ptr_eq(&clip.nodes, &worker.nodes));
+        assert!(std::sync::Arc::ptr_eq(&clip.triangles, &worker.triangles));
+        drop(clip);
+        let hit = worker.static_contact(Vec3::Y, -Vec3::Y).unwrap();
+        assert_eq!(hit.distance, 1.);
+        assert!(!CameraClip::default().clone().has_geometry());
+    }
 
     #[test]
     fn static_contact_selects_nearest_floor_and_orients_wall_or_ramp() {
