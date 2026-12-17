@@ -19,6 +19,7 @@ pub(crate) fn read_feed(
     mut alerts: ResMut<AlertDirector>,
     bridge: Res<DeadlockBridge>,
 ) {
+    let _timing_scope = crate::perf::Phase::Feed.enter();
     let d = &mut *director;
     let mut disconnected = false;
     if let Some(receiver) = &mut d.receiver {
@@ -40,13 +41,19 @@ pub(crate) fn read_feed(
                     d.active_relay = Some(relay);
                 }
                 Message::ResolvedRelay(_) => {}
-                Message::Frame(frame) => {
+                Message::Frame(frame, observation) => {
                     if d.last_ingress_tick.is_none_or(|last| last < frame.tick) {
                         if d.last_ingress_tick.is_none() {
                             alerts.clear();
                         }
                         d.last_ingress_tick = Some(frame.tick);
-                        d.last_arrival = Some(Instant::now());
+                        if let Some(observation) = observation {
+                            d.last_arrival = observation.arrived;
+                            d.observations.push(observation);
+                        } else {
+                            d.last_arrival = Some(Instant::now());
+                            d.observations.clear();
+                        }
                         alerts.ingest_live_frame(&frame, d.active_match);
                         d.timeline.push_live(frame);
                     }
@@ -58,6 +65,7 @@ pub(crate) fn read_feed(
         d.receiver = None;
         d.last_arrival = None;
         d.timeline.reset(super::Source::Live);
+        d.observations.clear();
         alerts.clear();
     }
     let mut delta = time.delta_secs_f64();

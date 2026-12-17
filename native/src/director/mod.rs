@@ -23,6 +23,8 @@ use std::{
 #[derive(Resource)]
 pub(crate) struct Director {
     pub(crate) timeline: Timeline,
+    pub(crate) observations: crate::dlns::live::Monitor,
+    pub(crate) observer_clip: Option<crate::camera_clip::CameraClip>,
     pub(crate) assets: PathBuf,
     pub(crate) capture_tick: Option<i32>,
     labels: Labels,
@@ -32,6 +34,8 @@ pub(crate) struct Director {
     last_arrival: Option<Instant>,
     last_ingress_tick: Option<i32>,
     pub(crate) active_match: Option<u64>,
+    // A feed can reopen the same match ID on a different relay.
+    pub(crate) opened_at: Option<Instant>,
     pub(crate) active_relay: Option<ingest::Relay>,
     pub(crate) focus: bool,
     pub(crate) preview_distance: f32,
@@ -42,6 +46,8 @@ impl Director {
     pub(crate) fn new(assets: PathBuf, replay: Vec<Frame>, replay_error: Option<String>) -> Self {
         Self {
             timeline: Timeline::new(replay),
+            observations: Default::default(),
+            observer_clip: None,
             labels: Labels::load(&assets),
             assets,
             capture_tick: None,
@@ -51,6 +57,7 @@ impl Director {
             last_arrival: None,
             last_ingress_tick: None,
             active_match: None,
+            opened_at: None,
             active_relay: None,
             focus: false,
             preview_distance: 95.,
@@ -85,9 +92,11 @@ impl Director {
             stop.store(true, Ordering::Relaxed);
         }
         self.timeline.reset(Source::Live);
+        self.observations.clear();
         self.last_arrival = None;
         self.last_ingress_tick = None;
         self.active_match = Some(match_id);
+        self.opened_at = Some(Instant::now());
         self.active_relay = relay.clone();
         let (tx, rx) = mpsc::sync_channel(512);
         self.receiver = Some(Mutex::new(rx));
@@ -98,9 +107,10 @@ impl Director {
         } else {
             format!("Looking up SourceTV for match {match_id}…")
         };
+        let clip = self.observer_clip.clone();
         thread::spawn(move || {
             let status =
-                match ingest::run_live(match_id, relay, tx.clone(), Arc::clone(&stop)) {
+                match ingest::run_observed(match_id, relay, tx.clone(), Arc::clone(&stop), clip) {
                     Err(error) => {
                         let message = error.to_string();
                         bevy::log::warn!("Match {match_id}: {error:#}");

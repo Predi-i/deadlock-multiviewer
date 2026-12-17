@@ -65,6 +65,7 @@ enum InboundMessage {
 enum BridgeEvent {
     ClientCount(usize),
     Sync {
+        received: Instant,
         match_secs: Option<f64>,
         spectating: Option<String>,
         spectating_hero: Option<String>,
@@ -91,6 +92,25 @@ impl ClientClock {
     }
 }
 
+/// Local identities for a manual check, NOT a game-supplied match ID.
+/// Compare the full value on press/release, the source after acceptance,
+/// and the full value again for a pending recommendation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SourceEpoch {
+    pub(crate) selected_match: u64,
+    opened_at: Instant,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CameraEpoch {
+    pub(crate) source: SourceEpoch,
+    pub(crate) slot: usize,
+    pub(crate) hero: u32,
+    controller: i32,
+    generation: u64,
+}
+
 #[derive(Resource)]
 pub(crate) struct DeadlockBridge {
     cmd_tx: broadcast::Sender<String>,
@@ -103,6 +123,9 @@ pub(crate) struct DeadlockBridge {
     pub(crate) spectating_hero_id: Option<u32>,
     client_clock: Option<ClientClock>,
     active_match: Option<u64>,
+    opened_at: Option<Instant>,
+    source_generation:u64,
+    camera_generation:u64,
     pending_switch: Option<(usize, u32, Instant)>,
     switch_notice: Option<(Instant, String)>,
     pub(crate) last_heartbeat: Option<Instant>,
@@ -134,6 +157,11 @@ impl DeadlockBridge {
 
     #[cfg(test)]
     pub(crate) fn disconnected_for_test() -> Self {
+        Self::detached()
+    }
+
+    /// Explicit offline benchmarks need no socket, listener or game client.
+    pub(crate) fn detached() -> Self {
         let (cmd_tx, _) = broadcast::channel(1);
         let (_, evt_rx) = mpsc::channel();
         Self::new(cmd_tx, evt_rx)
@@ -151,6 +179,9 @@ impl DeadlockBridge {
             spectating_hero_id: None,
             client_clock: None,
             active_match: None,
+            opened_at: None,
+            source_generation:0,
+            camera_generation:0,
             pending_switch: None,
             switch_notice: None,
             last_heartbeat: None,
@@ -158,12 +189,23 @@ impl DeadlockBridge {
         }
     }
 
+    fn invalidate_observer(&mut self) {
+        // No switch in an earlier connection or clock epoch can be
+        // acknowledged by a later sync, even if it reports the same hero.
+        self.pending_switch = None;
+        self.last_switched = None;
+        self.source_generation=self.source_generation.wrapping_add(1);
+        self.camera_generation=self.camera_generation.wrapping_add(1);
+    }
+
     fn clear_live_state(&mut self) {
+        self.invalidate_observer();
         self.is_spectator = false;
         self.spectating_name = None;
         self.spectating_hero = None;
         self.spectating_hero_id = None;
         self.client_clock = None;
+        self.last_heartbeat = None;
         self.pending_switch = None;
         self.last_switched = None;
     }
@@ -174,6 +216,10 @@ impl DeadlockBridge {
             let message = "Deadlock bridge is offline. Load the Panorama mod in the game.";
             self.switch_notice = Some((now, message.into()));
             bevy::log::warn!("Camera {}: {message}", slot + 1);
+            return;
+        }
+        if self.client_count > 1 {
+            self.switch_notice = Some((now, "Several clients connected; camera unchanged".into()));
             return;
         }
         if player.pawn_index <= 0 || player.hero == 0 {
@@ -196,6 +242,7 @@ impl DeadlockBridge {
         if let Ok(json) = serde_json::to_string(&cmd)
             && self.cmd_tx.send(json).is_ok()
         {
+            self.camera_generation=self.camera_generation.wrapping_add(1);
             self.pending_switch = Some((slot, player.hero, now));
             self.switch_notice = Some((now, format!("Switching to camera {}…", slot + 1)));
             bevy::log::info!(
@@ -204,6 +251,12 @@ impl DeadlockBridge {
                 player.pawn_index
             );
         }
+    }
+
+    /// Identifies a local two-click gesture. It is not a match
+    /// attestation and it never sends a command by itself.
+    pub(crate) fn gesture_generation(&self) -> u64 {
+        self.camera_generation
     }
 
     pub(crate) fn switch_notice(&self) -> Option<&str> {
@@ -240,6 +293,48 @@ impl DeadlockBridge {
         // Keep the presentation's clamped pause clock unchanged. A take
         // needs recent progress, not just a still-connected bridge.
         self.client_match_time(match_id, now)
+    }
+
+    /// Camera telemetry is a separate condition from a connected clock.
+    /// This is a match selected in the viewer, not a match ID attested by
+    /// the game: the current Panorama protocol carries no match identifier.
+    pub(crate) fn has_single_source(&self, director: &Director) -> bool {
+        self.connected
+            && self.client_count == 1
+            && self.is_spectator
+            && self.active_match.is_some()
+            && self.active_match == director.active_match
+            && self.opened_at == director.opened_at
+            && self.pending_switch.is_none()
+    }
+
+    /// The bridge may report localized labels as well as a numeric ID.
+    /// A missing label is not a contradiction. An exact label belonging
+    /// solely to a *different* player in this roster is.
+    fn unique_target(&self,director:&Director) -> Option<usize> {
+        let roster=&director.timeline.shown;
+        let mut matched=roster.iter().enumerate().filter_map(|(slot, p)|{
+            let p=p.as_ref()?;
+            self.is_spectating(p,director.hero_name(p)).then_some(slot)
+        });
+        let slot=matched.next()?;
+        if matched.next().is_some() {return None;}
+        if let Some(name)=self.spectating_name.as_deref().map(str::trim).filter(|s|!s.is_empty()) {
+            let named=|p:&Player|p.name.trim().eq_ignore_ascii_case(name);
+            if !named(roster[slot].as_ref()?) && roster.iter().flatten().any(named) {return None;}
+        }
+        Some(slot)
+    }
+
+    pub(crate) fn camera_epoch(&self,director:&Director) -> Option<CameraEpoch> {
+        if !self.has_single_source(director) {return None;}
+        let slot=self.unique_target(director)?;
+        let p=director.timeline.shown[slot].as_ref()?;
+        if p.hero==0 || p.controller_index<=0 || usize::from(p.slot) != slot+1 {return None;}
+        Some(CameraEpoch {
+            source:SourceEpoch {selected_match:self.active_match?,opened_at:self.opened_at?,generation:self.source_generation},
+            slot,hero:p.hero,controller:p.controller_index,generation:self.camera_generation
+        })
     }
 
     pub(crate) fn is_spectating(&self, player: &Player, hero_name: &str) -> bool {
@@ -303,9 +398,13 @@ impl DeadlockBridge {
                 "Deadlock did not confirm the requested POV for camera {}",
                 slot + 1
             );
-        } else if let Some(player) = director.timeline.shown[slot].as_ref()
+        } else if self.client_count == 1
+            && self
+                .last_heartbeat
+                .is_some_and(|at| at >= started && at <= now)
+            && let Some(player) = director.timeline.shown[slot].as_ref()
             && player.hero == hero
-            && self.is_spectating(player, director.hero_name(player))
+            && self.unique_target(director) == Some(slot)
         {
             self.pending_switch = None;
             self.switch_notice = None;
@@ -321,9 +420,12 @@ pub(crate) fn poll_bridge(
     mut alerts: ResMut<AlertDirector>,
 ) {
     let now = Instant::now();
-    if director.active_match != bridge.active_match {
+    if director.active_match != bridge.active_match || director.opened_at != bridge.opened_at {
         bridge.active_match = director.active_match;
+        bridge.opened_at = director.opened_at;
         bridge.clear_live_state();
+        bridge.switch_notice = None;
+        alerts.clear_client_sync();
     }
     {
         let rx = bridge
@@ -337,24 +439,51 @@ pub(crate) fn poll_bridge(
         for evt in pending {
             match evt {
                 BridgeEvent::ClientCount(count) => {
-                    bridge.client_count = count;
-                    if count == 0 {
+                    if bridge.client_count != count {
+                        // A return from two clients to one needs a new Sync.
+                        // Do not keep the client that happened to speak last.
+                        bridge.client_count = count;
                         bridge.connected = false;
                         bridge.clear_live_state();
                         alerts.clear_client_sync();
                     }
                 }
                 BridgeEvent::Sync {
+                    received,
                     match_secs,
                     spectating,
                     spectating_hero,
                     spectating_hero_id,
                     is_spectator,
                 } => {
+                    if bridge.client_count != 1
+                        || bridge.opened_at.is_some_and(|start| received < start)
+                        || bridge.last_heartbeat.is_some_and(|at| received < at)
+                    {
+                        continue;
+                    }
+                    // Count intervening transitions even when several syncs
+                    // are drained together (A -> B -> A in one UI frame).
+                    let discontinuity=bridge.client_clock.is_some_and(|prior| {
+                        let elapsed=received.saturating_duration_since(prior.changed_at).as_secs_f64();
+                        match_secs.is_none_or(|s| !s.is_finite() || s<=0. || s < prior.seconds
+                            || s > prior.seconds + elapsed + 2.)
+                    }) || bridge.last_heartbeat.is_some_and(|at|
+                        received.saturating_duration_since(at).as_secs_f32() > HEARTBEAT_TIMEOUT_SECS);
+                    if discontinuity || bridge.is_spectator != is_spectator {
+                        bridge.invalidate_observer();
+                    } else if bridge.spectating_hero_id != spectating_hero_id.filter(|&id|id>0)
+                        || bridge.spectating_name.as_deref() != spectating.as_deref().filter(|s|!s.is_empty())
+                        || bridge.spectating_hero.as_deref()!=spectating_hero.as_deref().filter(|s|!s.is_empty())
+                    {
+                        bridge.camera_generation=bridge.camera_generation.wrapping_add(1);
+                    }
                     bridge.connected = true;
                     bridge.is_spectator = is_spectator;
-                    bridge.last_heartbeat = Some(now);
-                    bridge.record_client_clock(match_secs, now);
+                    // Preserve receive time: a blocked renderer may drain
+                    // several seconds of obsolete heartbeats in one update.
+                    bridge.last_heartbeat = Some(received);
+                    bridge.record_client_clock(match_secs, received);
                     if is_spectator {
                         bridge.spectating_name = spectating.filter(|s| !s.is_empty());
                         bridge.spectating_hero = spectating_hero.filter(|s| !s.is_empty());
@@ -650,6 +779,7 @@ fn handle_ws_text(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>) {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .or_else(|| clock_text.as_deref().and_then(parse_clock_text));
             let _ = evt_tx.send(BridgeEvent::Sync {
+                received: Instant::now(),
                 match_secs,
                 spectating: spectating.map(|s| s.trim().to_owned()),
                 spectating_hero: spectating_hero.map(|s| s.trim().to_owned()),
@@ -867,6 +997,89 @@ const BRIDGE_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+/// Join the same transport, HUD parser and observer state used by the
+/// application, without a socket, game client or external commands. The
+/// captured feed arrival and the simulated spectator clock are distinct.
+#[cfg(test)]
+pub(crate) fn verify_recorded_handoff(
+    timeline: crate::match_state::Timeline,
+    monitor: crate::dlns::live::Monitor,
+    arrived: Instant,
+) {
+    use std::time::Duration;
+    let mut director = Director::new(Default::default(), Vec::new(), None);
+    director.timeline = timeline;
+    director.observations = monitor;
+    director.opened_at = Some(Instant::now());
+    director.active_match = Some(147950421); // recording identity, never sent to the game
+    let mut app = App::new();
+    let (tx, mut commands) = broadcast::channel(8);
+    let (events, rx) = mpsc::channel();
+    app.insert_resource(director)
+        .insert_resource(DeadlockBridge::new(tx, rx))
+        .insert_resource(AlertDirector::default())
+        .add_systems(Update, poll_bridge);
+
+    let (clock, cursor, choices) = {
+        let mut d = app.world_mut().resource_mut::<Director>();
+        let head = d.timeline.live_head_time().unwrap();
+        let clock = (head - 20.).floor();
+        let cursor = d.timeline.live_cue_tick_at(clock).unwrap();
+        d.timeline.advance_with_client_clock(0., true, Some(clock));
+        let choices = (0..crate::SLOT_COUNT)
+            .filter(|&s| d.observations.verify(cursor, Some(s), arrived).is_ok())
+            .map(|s| (s, d.timeline.shown[s].as_ref().unwrap().hero))
+            .collect::<Vec<_>>();
+        (clock, cursor, choices)
+    };
+    assert!(choices.len() >= 2, "recorded relay should expose at least two playable cameras");
+    let mut source = None;
+    let mut old = None;
+    let report = |hero| {
+        let payload = serde_json::json!({
+            "type":"sync",
+            "clock_text": format!("{}:{:02}", clock as u64 / 60, clock as u64 % 60),
+            "is_spectator":true, "spectating_hero_id":hero
+        });
+        handle_ws_text(payload.to_string().as_bytes(), &events);
+    };
+    events.send(BridgeEvent::ClientCount(1)).unwrap();
+    for &(slot,hero) in &choices {
+        report(hero);
+        app.update();
+        let bridge = app.world().resource::<DeadlockBridge>();
+        let d = app.world().resource::<Director>();
+        let epoch = bridge.camera_epoch(d).expect("reported camera must map to this roster");
+        assert_eq!(epoch.slot, slot);
+        assert_eq!(epoch.hero, hero);
+        assert_eq!(*source.get_or_insert(epoch.source), epoch.source);
+        assert_ne!(old, Some(epoch), "manual moves must revoke any previous offer");
+        old = Some(epoch);
+        let received = bridge.last_heartbeat.unwrap();
+        let secs = bridge.take_client_match_time(d.active_match, received).unwrap();
+        // Repeated reports of one whole second stay in that second.
+        assert!((clock..=clock+1.).contains(&secs));
+        let tick = d.timeline.live_cue_tick_at(clock).unwrap();
+        assert_eq!(tick, cursor);
+        let checked = d.observations.verify(tick, Some(epoch.slot), arrived).unwrap();
+        assert_eq!(checked.slot(),slot);
+        assert!(checked.verified_secs() >= 16.);
+        assert!(bridge.take_client_match_time(d.active_match,
+            received + Duration::from_secs(2)).is_none());
+    }
+    events.send(BridgeEvent::ClientCount(2)).unwrap();
+    report(choices[0].1);
+    events.send(BridgeEvent::ClientCount(1)).unwrap();
+    app.update();
+    let key = |a:&App| a.world().resource::<DeadlockBridge>().camera_epoch(a.world().resource::<Director>());
+    assert_eq!(key(&app),None);
+    report(choices[0].1);
+    app.update();
+    assert_ne!(Some(key(&app).unwrap().source),source);
+    assert!(matches!(commands.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    println!("captured relay + simulated HUD: {} camera identities, reconnect invalidated, commands=0", choices.len());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,6 +1147,12 @@ mod tests {
         let player = test_player(1, 11, 245, 14, "PlayerA");
         bridge.spectate_player(0, &player, "Paradox");
         assert!(rx.try_recv().is_err());
+        bridge.client_count = 2;
+        bridge.spectate_player(0, &player, "Paradox");
+        assert!(
+            rx.try_recv().is_err(),
+            "never broadcast a manual request to several clients"
+        );
         bridge.client_count = 1;
         let mut invalid_player = player.clone();
         invalid_player.pawn_index = 0;
@@ -957,6 +1176,14 @@ mod tests {
         bridge.confirm_switch(&director, Instant::now());
         assert!(bridge.last_switched.is_none());
         bridge.spectating_hero_id = Some(14);
+        let sent = bridge.pending_switch.unwrap().2;
+        bridge.last_heartbeat = sent.checked_sub(std::time::Duration::from_secs(1));
+        bridge.confirm_switch(&director, Instant::now());
+        assert!(
+            bridge.last_switched.is_none(),
+            "prior telemetry must not confirm a new request"
+        );
+        bridge.last_heartbeat = Some(Instant::now());
         bridge.confirm_switch(&director, Instant::now());
         assert_eq!(bridge.last_switched.map(|(slot, _)| slot), Some(0));
         assert!(bridge.pending_switch.is_none());
@@ -1056,18 +1283,159 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_single_client_can_confirm_a_new_feed_epoch() {
+        use std::time::Duration;
+        let mut app = App::new();
+        let mut d = Director::new(Default::default(), Vec::new(), None);
+        d.timeline.reset(Source::Live);
+        d.active_match = Some(7);
+        let origin = Instant::now();
+        d.opened_at = Some(origin);
+        let (tx, mut commands) = broadcast::channel(8);
+        let (feed, rx) = mpsc::channel();
+        app.insert_resource(d)
+            .insert_resource(DeadlockBridge::new(tx, rx))
+            .insert_resource(AlertDirector::default())
+            .add_systems(Update, poll_bridge);
+        let packet = |at| BridgeEvent::Sync {
+            received: at,
+            match_secs: Some(100.),
+            spectating: None,
+            spectating_hero: None,
+            spectating_hero_id: Some(10),
+            is_spectator: true,
+        };
+        let observed = |app: &App| {
+            let b = app.world().resource::<DeadlockBridge>();
+            b.has_single_source(app.world().resource::<Director>())
+                && b.take_client_match_time(Some(7), Instant::now()).is_some()
+        };
+        feed.send(BridgeEvent::ClientCount(1)).unwrap();
+        feed.send(packet(origin - Duration::from_millis(1)))
+            .unwrap();
+        app.update();
+        assert!(!observed(&app));
+        feed.send(packet(origin)).unwrap();
+        app.update();
+        assert!(observed(&app));
+        feed.send(BridgeEvent::ClientCount(2)).unwrap();
+        feed.send(packet(Instant::now())).unwrap();
+        feed.send(BridgeEvent::ClientCount(1)).unwrap();
+        app.update();
+        assert!(!observed(&app));
+        feed.send(packet(Instant::now())).unwrap();
+        app.update();
+        assert!(observed(&app));
+        let epoch = Instant::now();
+        app.world_mut().resource_mut::<Director>().opened_at = Some(epoch);
+        feed.send(packet(epoch - Duration::from_millis(1))).unwrap();
+        app.update();
+        assert!(!observed(&app), "same match on a reopened relay");
+        feed.send(packet(Instant::now())).unwrap();
+        app.update();
+        assert!(observed(&app));
+        assert!(
+            commands.try_recv().is_err(),
+            "an observation cannot issue a command"
+        );
+    }
+
+    #[test]
+    fn identical_names_and_heroes_cannot_carry_an_old_manual_check_into_a_new_feed() {
+        let mut app=App::new();
+        let mut d=Director::new(Default::default(),Vec::new(),None);
+        d.timeline.reset(Source::Live);
+        d.active_match=Some(100);
+        d.opened_at=Some(Instant::now());
+        d.timeline.shown[0]=Some(test_player(1,11,245,14,"Alpha"));
+        d.timeline.shown[1]=Some(test_player(2,12,246,6,"Beta"));
+        let (commands, mut rx)=broadcast::channel(8);
+        let (tx,feed)=mpsc::channel();
+        app.insert_resource(d)
+            .insert_resource(DeadlockBridge::new(commands,feed))
+            .insert_resource(AlertDirector::default())
+            .add_systems(Update,poll_bridge);
+        let sync=|id,name:Option<&str>,seconds,is_spectator|BridgeEvent::Sync{
+            received:Instant::now(), match_secs:Some(seconds), spectating:name.map(str::to_string),
+            spectating_hero:None,spectating_hero_id:Some(id),is_spectator
+        };
+        let key=|a:&App| a.world().resource::<DeadlockBridge>().camera_epoch(a.world().resource::<Director>());
+        tx.send(BridgeEvent::ClientCount(1)).unwrap();
+        tx.send(sync(14,Some("Alpha"),120.,true)).unwrap();
+        app.update();
+        let first=key(&app).unwrap();
+        tx.send(sync(14,Some("Alpha"),120.,true)).unwrap();
+        app.update();
+        assert_eq!(key(&app),Some(first),"a heartbeat is not a cut");
+        tx.send(sync(6,Some("Beta"),120.,true)).unwrap();
+        tx.send(sync(14,Some("Alpha"),120.,true)).unwrap();
+        app.update();
+        let same=key(&app).unwrap();
+        assert_eq!(first.source,same.source);
+        assert_ne!(first,same,"manual move and back inside one UI frame");
+        tx.send(sync(6,Some("Alpha"),120.,true)).unwrap();
+        app.update();
+        assert!(key(&app).is_none(),"two labels point at different players");
+        tx.send(sync(6,None,120.,true)).unwrap();
+        app.update();
+        let manual=key(&app).unwrap();
+        assert_eq!(manual.source,same.source);
+        assert_eq!(manual.slot,1);
+        tx.send(BridgeEvent::ClientCount(2)).unwrap();
+        tx.send(BridgeEvent::ClientCount(1)).unwrap();
+        tx.send(sync(6,None,120.,true)).unwrap();
+        app.update();
+        let rejoined=key(&app).unwrap();
+        assert_ne!(rejoined.source,manual.source);
+        app.world_mut().resource_mut::<DeadlockBridge>().pending_switch =
+            Some((1,6,Instant::now()));
+        tx.send(sync(6,None,120.,false)).unwrap();
+        tx.send(sync(6,None,120.,true)).unwrap();
+        app.update();
+        let spec=key(&app).unwrap();
+        assert_ne!(spec.source,rejoined.source);
+        assert!(app.world().resource::<DeadlockBridge>().last_switched.is_none(),
+            "a switch requested in a previous spectator session cannot be confirmed");
+        tx.send(sync(6,None,30.,true)).unwrap();
+        app.update();
+        let rewound=key(&app).unwrap();
+        assert_ne!(rewound.source,spec.source);
+        tx.send(sync(6,None,120.,true)).unwrap();
+        app.update();
+        let jumped=key(&app).unwrap();
+        assert_ne!(jumped.source,rewound.source);
+        {
+            let mut d=app.world_mut().resource_mut::<Director>();
+            d.active_match=Some(101);
+            d.opened_at=Some(Instant::now());
+        }
+        assert!(key(&app).is_none());
+        tx.send(sync(6,None,120.,true)).unwrap();
+        app.update();
+        let next=key(&app).unwrap();
+        assert_ne!(next.source,jumped.source);
+        assert_eq!((next.hero,next.slot),(manual.hero,manual.slot));
+        assert_eq!(next.source.selected_match,101);
+        app.world_mut().resource_mut::<Director>().timeline.shown[2]=Some(test_player(3,13,247,6,"Beta"));
+        assert!(key(&app).is_none(),"even an identical new hero ID must map to exactly one camera");
+        assert!(rx.try_recv().is_err(),"no outbound command during observation");
+    }
+
+    #[test]
     fn inbound_sync_parses_hero_id_and_clock_from_ws_payload() {
         let (tx, rx) = mpsc::channel();
         let json = br#"{"type":"sync","clock_text":"17:00","spectating":"Mllxz","spectating_hero":null,"spectating_hero_id":17,"is_spectator":true}"#;
         handle_ws_text(json, &tx);
         match rx.try_recv().expect("sync event") {
             BridgeEvent::Sync {
+                received,
                 match_secs,
                 spectating,
                 spectating_hero,
                 spectating_hero_id,
                 is_spectator,
             } => {
+                assert!(received <= Instant::now());
                 assert_eq!(match_secs, Some(1020.0));
                 assert_eq!(spectating.as_deref(), Some("Mllxz"));
                 assert_eq!(spectating_hero, None);

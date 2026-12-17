@@ -31,6 +31,10 @@ fn no_focus_requested(eligible: bool, flag: Option<&str>) -> bool {
     eligible && flag == Some("1")
 }
 
+fn detached_benchmark(report: bool, explicit_replay: bool, follow_watch: bool) -> bool {
+    report && explicit_replay && !follow_watch
+}
+
 // Startup may fail before Options::parse returns.
 pub(crate) fn skip_startup_dialog(arg: &str, flag: Option<&str>) -> bool {
     arg == "--benchmark"
@@ -97,6 +101,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
                 .then_some(default_replay)
         })
     };
+    perf::phase::checkpoint("options", launched_at);
     let mut cue_audit = None;
     let mut trial = None;
     let (replay, replay_error) = if rehearsal.requested() {
@@ -159,9 +164,13 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
             "Screenshot tick is outside the rehearsal"
         );
     }
+    perf::phase::checkpoint("replay", launched_at);
     let loaded_map = map_vpk::load_or_build_map(&assets)?;
+    perf::phase::checkpoint("map", launched_at);
     let camera_clip = camera_clip::CameraClip::from_triangles(loaded_map.collision_tris);
+    perf::phase::checkpoint("bvh", launched_at);
     let desk = trial.map(|config| crate::dlns::Desk::new(config, &replay, &camera_clip)).transpose()?;
+    perf::phase::checkpoint("desk", launched_at);
     let pending_map = map::PendingMapData(Some(map::PendingMapPayload {
         clusters: loaded_map.clusters,
         vis: loaded_map.vis,
@@ -171,6 +180,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     }));
     let hero_stances = animation::HeroStances::load(&assets);
     let mut director = Director::new(assets.clone(), replay, replay_error);
+    director.observer_clip = Some(camera_clip.clone());
     director.capture_tick = capture_tick;
     director.focus = focus_slot.is_some();
     director.preview_distance = preview_distance;
@@ -291,7 +301,13 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     .insert_resource(hero_stances)
     .insert_resource(director)
     .init_resource::<AlertDirector>()
-    .insert_resource(DeadlockBridge::start())
+    // No bridge port, commands or client state for an offline benchmark.
+    // Keep the normal viewer and watched/live benchmarks unchanged.
+    .insert_resource(if detached_benchmark(report.is_some(), explicit_replay, follow_watch) {
+        DeadlockBridge::detached()
+    } else {
+        DeadlockBridge::start()
+    })
     .add_systems(
         Update,
         (
@@ -323,12 +339,27 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         operator::register_watch(&mut app, ingest::watch_log::path()?);
     }
     diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);
+    perf::phase::checkpoint("plugins", launched_at);
     Ok(app.run())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_offline_replay_benchmarks_skip_the_bridge() {
+        for report in [false, true] {
+            for replay in [false, true] {
+                for watch in [false, true] {
+                    assert_eq!(
+                        detached_benchmark(report, replay, watch),
+                        (report, replay, watch) == (true, true, false)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_opted_in_test_windows_skip_focus_and_maximization() {

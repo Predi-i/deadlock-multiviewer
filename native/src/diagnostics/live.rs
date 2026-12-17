@@ -50,7 +50,7 @@ fn trace(id: u64) -> Result<()> {
         match message {
             Message::Status(status) => println!("{now} {status}"),
             Message::ResolvedRelay(_) => {}
-            Message::Frame(frame) if latest_tick.is_none_or(|last| frame.tick > last) => {
+            Message::Frame(frame, _) if latest_tick.is_none_or(|last| frame.tick > last) => {
                 if latest_tick.is_none() {
                     println!("{now} first SourceTV tick {}", frame.tick);
                 }
@@ -79,7 +79,7 @@ fn trace(id: u64) -> Result<()> {
                 }
                 previous = current;
             }
-            Message::Frame(_) => {}
+            Message::Frame(..) => {}
         }
     }
     worker

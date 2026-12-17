@@ -17,13 +17,21 @@ pub(super) struct PerfHudQueries<'w, 's> {
     fps_field: Query<
         'w,
         's,
-        (Entity, &'static mut BorderColor, &'static mut AccessibilityNode),
+        (
+            Entity,
+            &'static mut BorderColor,
+            &'static mut AccessibilityNode,
+        ),
         (With<FpsField>, Without<MatchField>, Without<MatchStatus>),
     >,
     fps_value: Query<
         'w,
         's,
-        (&'static mut Text, &'static mut TextColor, &'static mut BackgroundColor),
+        (
+            &'static mut Text,
+            &'static mut TextColor,
+            &'static mut BackgroundColor,
+        ),
         (
             With<FpsValue>,
             Without<MatchValue>,
@@ -47,7 +55,11 @@ pub(super) struct PerfHudQueries<'w, 's> {
     cadence_buttons: Query<
         'w,
         's,
-        (&'static CadencePreset, &'static Children, &'static mut BackgroundColor),
+        (
+            &'static CadencePreset,
+            &'static Children,
+            &'static mut BackgroundColor,
+        ),
         (Without<MatchValue>, Without<FpsValue>),
     >,
     cadence_status: Query<
@@ -104,8 +116,8 @@ pub(super) fn refresh(
     } = perf_hud;
 
     let now = std::time::Instant::now();
-    let fps_due = last_fps_paint
-        .is_none_or(|prev| now.saturating_duration_since(prev).as_millis() >= 250);
+    let fps_due =
+        last_fps_paint.is_none_or(|prev| now.saturating_duration_since(prev).as_millis() >= 250);
     let perf_ui_changed = *last_perf_state != Some((perf.cadence, perf.fps_cap));
     let any_ui_dirty = perf_ui_changed
         || director.is_changed()
@@ -162,7 +174,11 @@ pub(super) fn refresh(
     // FPS limiter field
     if let Ok((fps_entity, mut fps_edge, mut fps_a11y)) = fps_field.single_mut() {
         let fps_focused = focus.0 == Some(fps_entity);
-        fps_edge.set_if_neq(BorderColor::all(if fps_focused { TEXT } else { INPUT_EDGE }));
+        fps_edge.set_if_neq(BorderColor::all(if fps_focused {
+            TEXT
+        } else {
+            INPUT_EDGE
+        }));
         if fps_input.is_changed() {
             fps_a11y.0.set_value(fps_input.value.as_str());
         }
@@ -232,15 +248,11 @@ pub(super) fn refresh(
         notice
     } else if director.active_match.is_some() {
         let bridge = bridge.as_deref();
-        if let Some(client_secs) = bridge.and_then(|bridge| bridge.client_match_time(director.active_match, now)) {
-            if let Some(head_secs) = director.timeline.live_head_time()
-                && director.timeline.live_tick_at(client_secs).is_some()
-            {
-                sync_status = format!("Deadlock synced · feed {:+.1}s", head_secs - client_secs);
-                &sync_status
-            } else {
-                "Deadlock clock received · buffering match"
-            }
+        if bridge.is_some_and(|b| b.client_count > 1) {
+            "Multiple clients: POV uncertain"
+        } else if let Some(bridge) = bridge.filter(|b| b.client_count > 0 && b.connected) {
+            sync_status = feed_summary(&director, bridge, now);
+            &sync_status
         } else if bridge.is_some_and(|bridge| bridge.client_count > 0) {
             "Deadlock bridge connected · waiting for match clock"
         } else {
@@ -259,8 +271,12 @@ pub(super) fn refresh(
     };
     let (mut text, mut announcement) = status.into_inner();
     if text.0 != status_text {
+        // A live region must not repeat a 10 Hz countdown. Report the
+        // state transition, not every change in the fractional lead.
+        if spoken_status(&text.0) != spoken_status(status_text) {
+            announcement.0.set_label(spoken_status(status_text));
+        }
         text.0 = status_text.to_owned();
-        announcement.0.set_label(status_text);
     }
 
     for (PreviewImage(slot), mut visibility) in &mut feeds {
@@ -286,6 +302,73 @@ pub(super) fn refresh(
             name.0 = hero.to_owned();
         }
     }
+}
+
+fn spoken_status(status: &str) -> &str {
+    if let Some((_, reason)) = status.strip_prefix("Feed +").and_then(|s|s.split_once(" | ")) {
+        if reason.starts_with('#') && reason.ends_with("checked | ID?") {
+            "Camera and feed checked. Match ID not verified by game."
+        } else {
+            reason
+        }
+    } else {
+        status
+    }
+}
+
+#[test]
+fn live_announcements_follow_status_changes_not_the_relay_sawtooth() {
+    assert_eq!(spoken_status("Feed +20.0s | #2 19.7s checked | ID?"),
+        spoken_status("Feed +17.1s | #10 16.7s checked | ID?"));
+    assert_eq!(spoken_status("Feed +16.2s | Short lead"), "Short lead");
+    assert_eq!(spoken_status("POV unconfirmed"), "POV unconfirmed");
+}
+
+/// Read-only status: only one bridge may supply a camera identity. Its
+/// playhead is a game clock estimate, not the output of an OBS scene.
+fn feed_summary(director: &Director, bridge: &DeadlockBridge, now: std::time::Instant) -> String {
+    if !bridge.is_spectator {
+        return "Waiting for spectator mode".into();
+    }
+    if !bridge.has_single_source(director) {
+        return "Waiting for camera confirmation".into();
+    }
+    let Some(seconds) = bridge.take_client_match_time(director.active_match, now) else {
+        return "Waiting for a moving client clock".into();
+    };
+    let timeline = &director.timeline;
+    let Some(cursor) = timeline.live_cue_tick_at(seconds) else {
+        return "Clock received: buffering match".into();
+    };
+    let pov = bridge.camera_epoch(director).map(|key|key.slot);
+    let Some(head) = timeline.live_head_time() else {
+        return "Waiting for a SourceTV clock".into();
+    };
+    let raw = head - seconds;
+    match director.observations.verify(cursor, pov, now) {
+        Ok(proof) => format!("Feed +{raw:.1}s | #{} {:.1}s checked | ID?", proof.slot()+1, proof.verified_secs()),
+        Err(reason) => format!("Feed +{raw:.1}s | {}", reason.description()),
+    }
+}
+
+fn confirmed_live_pov(director: &Director, bridge: &DeadlockBridge) -> Option<usize> {
+    let camera=bridge.camera_epoch(director)?;
+    let timeline = &director.timeline;
+    unique_live_slot(
+        timeline.source,
+        director.active_match,
+        director.signal_ok(),
+        timeline
+            .shown
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, player)| {
+                let player = player.as_ref()?;
+                bridge
+                    .is_spectating(player, director.hero_name(player))
+                    .then_some(slot)
+            }),
+    ).filter(|&slot| slot == camera.slot)
 }
 
 fn unique_live_slot(
@@ -323,23 +406,9 @@ pub(super) fn refresh_tiles(
     >,
 ) {
     let timeline = &director.timeline;
-    let confirmed_pov = bridge.as_deref().and_then(|bridge| {
-        unique_live_slot(
-            timeline.source,
-            director.active_match,
-            director.signal_ok(),
-            timeline
-                .shown
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, player)| {
-                    let player = player.as_ref()?;
-                    bridge
-                        .is_spectating(player, director.hero_name(player))
-                        .then_some(slot)
-                }),
-        )
-    });
+    let confirmed_pov = bridge
+        .as_deref()
+        .and_then(|bridge| confirmed_live_pov(&director, bridge));
     let client_tick = bridge.as_deref().and_then(|bridge| {
         let reports_target = bridge.spectating_name.is_some()
             || bridge.spectating_hero_id.is_some()
@@ -347,7 +416,7 @@ pub(super) fn refresh_tiles(
         if timeline.source != Source::Live
             || director.active_match.is_none()
             || !director.signal_ok()
-            || !bridge.is_spectator
+            || !bridge.has_single_source(&director)
             || (reports_target && confirmed_pov.is_none())
         {
             return None;

@@ -100,6 +100,16 @@ pub fn run_live(
     tx: SyncSender<Message>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    run_observed(match_id, relay, tx, stop, None)
+}
+
+pub(crate) fn run_observed(
+    match_id: u64,
+    relay: Option<Relay>,
+    tx: SyncSender<Message>,
+    stop: Arc<AtomicBool>,
+    clip: Option<crate::camera_clip::CameraClip>,
+) -> Result<()> {
     let relay = match relay {
         Some(relay) => relay,
         None => {
@@ -155,6 +165,7 @@ pub fn run_live(
             let visitor = RefCell::new(MatchVisitor::new(FrameSink::Channel {
                 tx,
                 stop: stop.clone(),
+                tap: clip.map(|c| Box::new(crate::dlns::live::Tap::new(c))),
             }));
             let mut parser = match_parser(stream, &visitor)
                 .context("Could not initialize the SourceTV decoder.")?;
@@ -165,6 +176,9 @@ pub fn run_live(
                 }
                 match packet {
                     Some(Ok(_)) => {
+                        visitor
+                            .borrow_mut()
+                            .received_fragment(std::time::Instant::now());
                         if let Err(error) = parser.run_to_end() {
                             if stop.load(Ordering::Relaxed) {
                                 break;
@@ -246,5 +260,197 @@ mod tests {
             assert!(message.contains("Valve SourceTV"));
             assert!(message.contains(&format!("HTTP {}", status.as_u16())));
         }
+    }
+}
+
+#[cfg(test)]
+mod replayed_relay {
+    use super::*;
+    use crate::{
+        camera_clip::CameraClip,
+        dlns::live::{Monitor, Tap},
+        match_state::Timeline,
+    };
+    use haste::broadcast::BroadcastFile;
+    use std::{
+        io::{BufReader, Cursor, Read, Seek, SeekFrom},
+        path::Path,
+        sync::{Mutex, mpsc},
+        time::Instant,
+    };
+
+    #[derive(Clone, Default)]
+    struct Growing(Arc<Mutex<Cursor<Vec<u8>>>>);
+
+    impl Read for Growing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().read(buf)
+        }
+    }
+
+    impl Seek for Growing {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.lock().unwrap().seek(pos)
+        }
+    }
+
+    // Recorded start, full and 12 SourceTV deltas. Only append the bytes of
+    // one physical fragment at a time; the parser cannot read into the next.
+    // The spectator clock below is explicitly simulated, not a measured lead.
+    #[test]
+    #[ignore = "recorded SourceTV transport with an explicitly provided Midtown collision mesh"]
+    fn recorded_source_tv_decodes_in_bursts_without_seeing_the_future() -> Result<()> {
+        let mut bytes = std::fs::File::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/broadcast.bin"),
+        )?;
+        let path = std::env::var_os("DM_MIX_COLLISION").context("DM_MIX_COLLISION")?;
+        let mut collision = BufReader::with_capacity(4 * 1024 * 1024, std::fs::File::open(path)?);
+        let clip = CameraClip::from_triangles(crate::map_vpk::physics::read_collision_cache(
+            &mut collision,
+        )?);
+        let (tx, rx) = mpsc::sync_channel(512);
+        let visitor = RefCell::new(MatchVisitor::new(FrameSink::Channel {
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            tap: Some(Box::new(Tap::new(clip))),
+        }));
+        let reader = Growing::default();
+        let mut parser = match_parser(BroadcastFile::start_reading(reader.clone()), &visitor)?;
+        let mut monitor = Monitor::default();
+        let mut timeline = Timeline::new(Vec::new());
+        timeline.reset(crate::match_state::Source::Live);
+        let ends = [
+            393274, 769092, 1294916, 1813898, 2266884, 2694171, 3129767, 3558772, 3990306, 4454259,
+            4986699, 5432939, 5898832, 6389803,
+        ];
+        let mut count = 0;
+        let mut latest = None;
+        let mut checked = 0;
+        let mut actual_steps = [0usize; 4];
+        let mut scene_steps = 0;
+        let mut active_offers = 0;
+        let mut complete = 0;
+        let mut total_hits = 0;
+        let mut total_kills = 0;
+        let begin = Instant::now();
+        for (index, end) in ends.into_iter().enumerate() {
+            {
+                let mut stream = reader.0.lock().unwrap();
+                let pos = stream.get_ref().len();
+                stream.get_mut().resize(end, 0);
+                bytes.read_exact(&mut stream.get_mut()[pos..])?;
+            }
+            let at = begin + Duration::from_secs(index.saturating_sub(2) as u64 * 3);
+            visitor.borrow_mut().received_fragment(at);
+            let parse_begin = Instant::now();
+            parser.run_to_end()?;
+            if index + 1 == ends.len() {
+                visitor.borrow_mut().seal_pending(parser.context())?;
+            }
+            let parsed = parse_begin.elapsed();
+            let mut delta = 0;
+            while let Ok(message) = rx.try_recv() {
+                let Message::Frame(frame, Some(data)) = message else {
+                    panic!("missing observations")
+                };
+                if let Some(last) = latest {
+                    assert_eq!(frame.tick, last + 1);
+                }
+                latest = Some(frame.tick);
+                assert_eq!(data.arrived, Some(at));
+                let (hits, kills, grid) = data.audit(frame.tick);
+                total_hits += hits;
+                total_kills += kills;
+                complete += usize::from(grid);
+                count += 1;
+                delta += 1;
+                monitor.push(data);
+                timeline.push_live(frame);
+            }
+            let mut diagnostic = None;
+            if let Some(head) = timeline.live_head_time() {
+                if let Some(tick) = timeline.live_cue_tick_at(head - 20.) {
+                    let active = timeline.newest_live_player(0).map(|_| 0);
+                    assert!(monitor.verify(tick, None, at).is_err());
+                    assert!(
+                        monitor
+                            .verify(tick, active, at + Duration::from_secs(8))
+                            .is_err()
+                    );
+                    for slot in 0..crate::SLOT_COUNT {
+                        match monitor.verify(tick, Some(slot), at) {
+                            Ok(proof) => {
+                                if let Some(d) = proof.decide(crate::dlns::Mode::Mix) {
+                                    checked += 1;
+                                    assert!(d.gain.is_finite());
+                                    diagnostic = Some(format!(
+                                        "lead {:.2} {}",
+                                        proof.verified_secs(),
+                                        d.reason
+                                    ));
+                                }
+                            }
+                            Err(block) if diagnostic.is_none() => {
+                                diagnostic = Some(format!("{block:?}"))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(head) = timeline.live_head_time() {
+                // Three seconds of 4 Hz display progress between real network
+                // fragments. These are counterfactual spectator clocks, not
+                // a claim of measured live lead or human response.
+                for (band, lead) in [20., 17., 14., 10.].into_iter().enumerate() {
+                    for q in 0..12 {
+                        let stamp = at + Duration::from_millis(250 * q);
+                        let Some(tick) = timeline.live_cue_tick_at(head - lead + q as f64 / 4.)
+                        else {
+                            continue;
+                        };
+                        for slot in 0..crate::SLOT_COUNT {
+                            let Ok(proof) = monitor.verify(tick, Some(slot), stamp) else {
+                                continue;
+                            };
+                            if let Some(d) = proof.decide(crate::dlns::Mode::Scenes) {
+                                assert!(d.gain.is_finite());
+                                assert!(proof.verified_secs() <= lead - q as f64 / 4.);
+                                assert!(!matches!(
+                                    d.reason,
+                                    "invalid_event"
+                                        | "invalid_horizon"
+                                        | "insufficient_lead"
+                                        | "inactive_current"
+                                ));
+                                scene_steps += 1;
+                                actual_steps[band] += 1;
+                                active_offers += usize::from(d.slot.is_some());
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "part={index} frames={delta} latest={latest:?} elapsed_ms={:.1} verdict={diagnostic:?}",
+                parsed.as_secs_f64() * 1000.
+            );
+        }
+        println!(
+            "ticks={count} samples={complete} hits={total_hits} kills={total_kills} proven={checked}"
+        );
+        println!(
+            "scenes steps={scene_steps} by_simulated_lead_20_17_14_10={actual_steps:?} raw_proposals={active_offers}"
+        );
+        assert!(actual_steps.iter().all(|n| *n > 0));
+        assert_eq!(count, 2304);
+        assert_eq!(latest, Some(114246));
+        assert!(total_hits > 0);
+        assert_eq!(total_kills, 1);
+        assert!(complete > 0 && checked > 0);
+        crate::bridge::verify_recorded_handoff(
+            timeline,monitor,begin + Duration::from_secs(3 * (ends.len()-3) as u64),
+        );
+        Ok(())
     }
 }

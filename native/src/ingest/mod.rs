@@ -5,7 +5,7 @@ mod source2;
 mod steam;
 pub(crate) mod watch_log;
 
-pub(crate) use live::{Relay, resolve_relay, run_live};
+pub(crate) use live::{Relay, resolve_relay, run_live, run_observed};
 pub(crate) use rehearsal::replay_frames;
 #[cfg(windows)]
 pub(crate) use source2::local_replay::{ReplayInfo, inspect_local_replay};
@@ -38,7 +38,7 @@ const SAMPLE_INTERVAL: i32 = 1;
 pub enum Message {
     Status(String),
     ResolvedRelay(Relay),
-    Frame(Frame),
+    Frame(Frame, Option<crate::dlns::live::Observation>),
 }
 
 // Keep the subset needed by the preview from Valve's CMsgFireBullets.
