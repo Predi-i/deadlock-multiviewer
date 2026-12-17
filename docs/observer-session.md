@@ -34,7 +34,10 @@ program output of OBS are different things.
    guarantee. **Busy (estimate)** does not predict a kill. **Estimate
    unavailable** means the check cannot support a conclusion. The answer
    expires in one second or less. Check again if you delayed the insert.
-   The button is intentionally unavailable during an active suggestion.
+   The button is intentionally unavailable during an active suggestion,
+   without the 4 Hz history or when the **visible** clip cannot accommodate
+   all seven seconds plus delivery reserve. A valid answer already shown
+   can finish its original lifetime; another click cannot extend it.
 
 **Replay comparison.** Start each run with the same file, section, initial
 POV and manual responses. For the independent control `144508467.dem`,
@@ -44,6 +47,13 @@ that camera throughout, legacy Mix has a known no-click control: #9 about
 from opening the file includes loading and warmup. Different manual choices
 change later suggestions. Changing modes in place preserves the quota, so
 reopen the recording before comparing counts.
+
+**Static start.** On an unprofiled copy of `144525386.dem`, a start at
+00:12 is before play. The game clock holds at 9.5 s, including while replay
+ticks progress. Use **+5 min** once to set 05:12 and select #1 before
+**Play Mix**. This 80 s section covers ticks 19969–25088. A later start is
+specific to this recording, not an instruction to skip five minutes on
+every file. A missing preset is not a missing camera.
 
 An ordinary early lane clip can legitimately have no suggestions. Use
 `141230379.dem` if available, ticks 769 through 5888, starting #1. With
@@ -60,13 +70,22 @@ nor a simple cue counter is a measure of operator preference.
   field of view, not all players on the map.
 - A quiet secondary label such as `#8: P4 vs P10` describes a candidate
   angle and the participants. **P** numbers are player slots, not the
-  direction of damage. Two angles sharing a participant can suppress
+  direction of damage. A label such as `#8: P4 vs P8+P10` is an angle
+  on recent interactions of P4 with each of P8 and P10, not a claim that
+  they happened simultaneously. On very narrow layouts this can be
+  abbreviated to `#8 P4vP8,10`. Under **Past hits**, a proven trio can
+  briefly remain while the same camera keeps all three in view and still
+  covers one of its pairs. A group of four does not establish pairings.
+  Two angles sharing a participant can suppress
   each other. The panel can miss overlapping action and lag a short trade.
   Do not hide the twelve fixed manual sources.
 - **HK Guardian hit** or **AM Guardian hit** refers to a recent nearby hit on
   a low-health lane Guardian on that side. It does not assert that a tower
   will fall. A quiet line can also mean that data did not support a label.
-- **Warming up**, **Clock out of sync**, **Playback stalled**,
+- **Game clock still** means the file is advancing but the reported game
+  time is not. Try a later start if appropriate. **Playback stalled** means
+  the playhead itself stopped advancing. Neither means the map is safe.
+- **Warming up**, **Clock out of sync**,
   **Lead too short**, **Clip ending**, **Late decision**, **Target out**
   and **Cooldown** are different from monitoring a usable feed and choosing
   not to offer a switch. Always check the selected camera.
@@ -93,8 +112,10 @@ eight ticks of reserve allow shorter horizons than the original Mix.
 Context uses the past and present. Requests for a five-second statistics
 insert use a separate bounded seven-second check, including the sample
 sealing the last fraction, with coverage and identity checks. Nearby
-exchanges, selected objective pressure and changes in raw life state are
-reasons to decline. The result is deliberately not a detailed forecast.
+exchanges, selected objective pressure, delivered anonymous evidence of
+objective losses and changes in raw life state are reasons to decline.
+An undecodable loss notification in the query window makes it unknown.
+It does not stop playback or score a camera. The result is deliberately not a detailed forecast.
 Approaches, objectives, protected angles and statistical overlays remain
 research hypotheses. Frame visibility is modelled using static collision
 and camera geometry, not extracted from the broadcast.
@@ -125,7 +146,18 @@ asset set:
   Do not show the trace on air.
 - Run `cargo test --bins recorded_source_tv_decodes_in_bursts_without_seeing_the_future -- --ignored --nocapture`
   with the same collision file. It incrementally exposes bytes of a recorded
-  relay, then uses a simulated spectator. It is not a network or OBS test.
+  relay, then uses a simulated spectator. The timing sweep includes
+  optimistic immediate publication, serial decode cost and forced stalls
+  over all 16 tick phases. A verified phase is not a wall-clock latency
+  measurement of issuing the suggestion. OFF AIR manual confirmation is
+  a test fixture only, not a control in the connected application. It is
+  not a network or OBS test.
+- On Windows, supply `DM_MIX_SECOND_REPLAY` as the unprofiled recording
+  above and run `cargo test --bins real_picker_five_minutes_then_play_has_movement_in_all_slots -- --ignored --nocapture`
+  with the same collision geometry. This drives app controls without
+  opening the OS file chooser or validating what the GPU shows.
+- See [the production rehearsal checklist](observer-readiness.md) for
+  independent comparisons and known failure cases.
 - For comparable timing and memory checks, see [performance protocol](observer-perf.md).
 
 Report the file, tick range, initial camera, mode, action taken, what was
