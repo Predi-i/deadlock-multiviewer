@@ -78,6 +78,34 @@ impl FpsInput {
     }
 }
 
+/// The two halves of a manual take must refer to the same source,
+/// session and player, even if a reconnect was drained in one update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TilePress {
+    source: Source,
+    slot: usize,
+    session: Option<(Option<u64>, Option<Instant>, Option<u64>)>,
+    player: Option<(i32, u32, u8)>,
+}
+
+impl TilePress {
+    fn at(director: &Director, bridge: Option<&DeadlockBridge>, slot: usize) -> Self {
+        let source = director.timeline.source;
+        Self {
+            source,
+            slot,
+            session: (source == Source::Live).then(|| (
+                director.active_match,
+                director.opened_at,
+                bridge.map(DeadlockBridge::gesture_generation),
+            )),
+            player: director.timeline.shown[slot]
+                .as_ref()
+                .map(|p| (p.controller_index, p.hero, p.team)),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn input(
     mut director: ResMut<Director>,
@@ -99,7 +127,7 @@ pub(super) fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
-    mut last_tile_click: Local<Option<(usize, Source, Instant)>>,
+    mut last_tile_click: Local<Option<(TilePress, Instant)>>,
     mut desk: Option<ResMut<Desk>>,
     controls: Query<(&rehearsal::Control, &Interaction)>,
 ) {
@@ -127,6 +155,11 @@ pub(super) fn input(
                 }
                 match *control {
                     rehearsal::Control::Mode(mode) if mode != desk.mode() => desk.set_mode(mode),
+                    rehearsal::Control::Stats if rehearsal::stats_enabled(&director, desk) => {
+                        if let Some(tick) = rehearsal_tick.filter(|_| desk.stats_reply().is_none()) {
+                            desk.check_stats(timeline.rehearsal_frames(), tick);
+                        }
+                    }
                     rehearsal::Control::Skip
                         if rehearsal_tick.is_some() && rehearsal::suggestion(&director, desk).is_some() =>
                     {
@@ -153,18 +186,18 @@ pub(super) fn input(
                 if *interaction == Interaction::Pressed {
                     clicked_tile = true;
                     let now = Instant::now();
-                    let source = director.timeline.source;
-                    let is_double =
-                        last_tile_click.is_some_and(|(prev_slot, prev_source, prev_at)| {
-                            prev_slot == *slot
-                                && prev_source == source
-                                && now.saturating_duration_since(prev_at).as_millis() <= 380
-                        });
+                    let press = TilePress::at(&director, bridge.as_deref(), *slot);
+                    let is_double = last_tile_click.is_some_and(|(previous, prev_at)| {
+                        previous == press
+                            && now.saturating_duration_since(prev_at).as_millis() <= 380
+                    });
                     if is_double {
                         *last_tile_click = None;
-                        if let Some(desk) = desk.as_deref_mut().filter(|_| source == Source::Demo) {
-                            // Never send a rehearsal click to a connected game, even during teardown.
-                            if rehearsal_tick.is_some()
+                        if press.source == Source::Demo {
+                            // Never send a recording click to a game, not even
+                            // while the rehearsal desk is absent or detaching.
+                            if let Some(desk) = desk.as_deref_mut()
+                                && rehearsal_tick.is_some()
                                 && rehearsal::target(&director, *slot).is_some()
                             {
                                 desk.take(*slot);
@@ -181,7 +214,7 @@ pub(super) fn input(
                             bridge.spectate_player(*slot, target, director.hero_name(target));
                         }
                     } else {
-                        *last_tile_click = Some((*slot, source, now));
+                        *last_tile_click = Some((press, now));
                     }
                     break;
                 }

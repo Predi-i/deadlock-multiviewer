@@ -148,6 +148,9 @@ pub(crate) fn setup(
                                 text(name, &semibold, 20., TEXT),
                                 AccessibilityNode(heading),
                             ));
+                            if rehearsal_ui {
+                                rehearsal::context_strip(bank, &semibold, team == 0);
+                            }
                             bank.spawn((
                                 CameraGrid,
                                 Node {
@@ -401,7 +404,7 @@ fn camera_tile(
             },
         ));
         if trial {
-            rehearsal::signal(frame, slot);
+            rehearsal::signal(frame, slot, font);
         }
         // Keep the camera label and player caption above any transient tint.
         frame
@@ -423,7 +426,7 @@ fn camera_tile(
                 tag.spawn((
                     FocusPolicy::Pass,
                     rehearsal::Label::Program,
-                    text("LIVE", font, 12., FEED),
+                    text("GAME", font, 12., FEED),
                 ));
             });
         frame

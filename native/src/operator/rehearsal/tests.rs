@@ -45,9 +45,15 @@ fn app(program: Option<usize>, cue: Option<(usize, f32)>) -> App {
         .insert_resource(Desk::for_test(Mode::Mix, program, cue))
         .add_message::<KeyboardInput>()
         .add_systems(Startup, |mut commands: Commands| {
-            commands
-                .spawn(Node::default())
-                .with_children(|header| controls(header, &TextFont::default()));
+            commands.spawn(Node::default()).with_children(|header| {
+                let font = TextFont::default();
+                controls(header, &font);
+                context_strip(header, &font, true);
+                context_strip(header, &font, false);
+                for slot in 0..crate::SLOT_COUNT {
+                    signal(header, slot, &font);
+                }
+            });
         })
         .add_systems(Update, (input::input, hud::refresh_tiles, refresh).chain());
     app.world_mut().spawn((MatchField, Interaction::None));
@@ -82,7 +88,7 @@ fn cue_never_becomes_program_and_skip_has_no_camera_effect() {
     let mut app = app(Some(1), Some((10, 1.25)));
     let sim = app
         .world_mut()
-        .spawn((Label::Program, Text::new("LIVE")))
+        .spawn((Label::Program, Text::new("GAME")))
         .id();
     let current = app
         .world_mut()
@@ -110,7 +116,7 @@ fn cue_never_becomes_program_and_skip_has_no_camera_effect() {
     assert_eq!(world.get::<Visibility>(proposed), Some(&Visibility::Hidden));
     assert_eq!(world.get::<Node>(bar).unwrap().width, percent(62.5));
     assert_eq!(world.get::<Visibility>(rim), Some(&Visibility::Inherited));
-    assert_eq!(status(world), "#11 Player11 1.3s");
+    assert_eq!(status(world), "#11 Player11 | Decide: 1.2s");
     let skip = world
         .query::<(Entity, &Control)>()
         .iter(world)
@@ -125,6 +131,12 @@ fn cue_never_becomes_program_and_skip_has_no_camera_effect() {
         app.world().get::<Visibility>(rim),
         Some(&Visibility::Hidden)
     );
+    app.world_mut().resource_mut::<Director>().timeline.source = Source::Live;
+    app.update();
+    assert_eq!(app.world().get::<Text>(sim).unwrap().0, "GAME");
+    app.world_mut().resource_mut::<Director>().timeline.source = Source::Demo;
+    app.update();
+    assert_eq!(app.world().get::<Text>(sim).unwrap().0, "SIM");
 }
 
 #[test]
@@ -145,9 +157,15 @@ fn strong_rim_and_a_single_soft_pulse_no_flashing() {
 }
 
 #[test]
-fn all_four_modes_are_session_local_and_need_manual_selection() {
+fn all_five_modes_are_session_local_and_need_manual_selection() {
     let mut app = app(None, None);
-    for mode in [Mode::Window, Mode::Muted, Mode::Alerts, Mode::Mix] {
+    for mode in [
+        Mode::Window,
+        Mode::Muted,
+        Mode::Alerts,
+        Mode::Scenes,
+        Mode::Mix,
+    ] {
         let world = app.world_mut();
         let button = world
             .query::<(Entity, &Control)>()
@@ -203,4 +221,520 @@ fn only_a_deliberate_double_click_takes_the_slot_and_never_uses_the_bridge() {
             .switch_notice()
             .is_some()
     );
+}
+
+#[test]
+fn tile_gestures_cannot_cross_match_or_player_boundaries() {
+    use std::time::{Duration, Instant};
+    let mut app = app(Some(3), None);
+    let tile = app.world_mut().spawn((TileFrame(10), Interaction::None)).id();
+    // A disconnected bridge produces a notice on any attempted command.
+    let silent = |a: &App| a.world().resource::<DeadlockBridge>().switch_notice().is_none();
+    app.world_mut().remove_resource::<Desk>();
+    click(&mut app, tile);
+    click(&mut app, tile);
+    assert!(silent(&app), "no desk does not make a recording live");
+    let origin = Instant::now();
+    {
+        let mut d = app.world_mut().resource_mut::<Director>();
+        d.timeline.source = Source::Live;
+        d.active_match = Some(10);
+        d.opened_at = Some(origin);
+    }
+    click(&mut app, tile);
+    app.world_mut().resource_mut::<Director>().active_match = Some(11);
+    click(&mut app, tile);
+    assert!(silent(&app), "same hero and name, different match");
+    app.world_mut().resource_mut::<Director>().opened_at =
+        Some(origin + Duration::from_millis(1));
+    click(&mut app, tile);
+    assert!(silent(&app), "same match reopened");
+    app.world_mut().resource_mut::<Director>().timeline.shown[10]
+        .as_mut().unwrap().controller_index += 1;
+    click(&mut app, tile);
+    assert!(silent(&app), "different player occupying this tile");
+    click(&mut app, tile);
+    assert!(!silent(&app), "one valid double-click reaches the manual control");
+}
+
+#[test]
+fn unavailable_current_pov_does_not_hide_a_valid_way_out() {
+    let mut app = app(Some(1), Some((10, 0.01)));
+    app.world_mut().resource_mut::<Director>().timeline.shown[1]
+        .as_mut()
+        .unwrap()
+        .hp = 0;
+    app.update();
+    assert_eq!(status(app.world_mut()), "#11 | #2 out | Decide: <0.1s");
+    app.world_mut().resource_mut::<Director>().timeline.shown[10]
+        .as_mut()
+        .unwrap()
+        .hidden = true;
+    app.update();
+    assert!(!status(app.world_mut()).contains("Decide"));
+    let world = app.world_mut();
+    let (_, skip) = world
+        .query::<(&Control, &Node)>()
+        .iter(world)
+        .find(|(ctrl, _)| matches!(ctrl, Control::Skip))
+        .unwrap();
+    assert_eq!(skip.display, Display::None);
+}
+
+#[test]
+fn monitoring_silence_is_not_a_promise_or_a_fault() {
+    let app = app(Some(2), None);
+    let mut p = target(app.world().resource::<Director>(), 2)
+        .unwrap()
+        .clone();
+    let mut message = String::new();
+    let mut show = |phase: Phase, lead, player: Option<&Player>| {
+        let color = write_status(
+            &mut message,
+            Indication {
+                phase,
+                usable_lead_s: lead,
+            },
+            Some(2),
+            player,
+            None,
+        );
+        assert_ne!(color, SIGNAL_GOLD);
+        message.clone()
+    };
+    for (phase, expected) in [
+        (Phase::Warming, "Warming up"),
+        (Phase::AwaitPov, "Double-click a POV"),
+        (Phase::LostSync, "Clock out of sync"),
+        (Phase::Stalled, "Playback stalled"),
+        (Phase::ShortLead, "Lead too short"),
+        (Phase::ClipEnd, "Clip ending"),
+        (Phase::TooLate, "Late decision"),
+        (Phase::Alerts, "Alerts"),
+    ] {
+        // Never repeat a previous good horizon in an ineligible state.
+        assert_eq!(
+            show(phase, Some(19.75), Some(&p)),
+            format!("SIM #3 | {expected}")
+        );
+    }
+    for (phase, expected) in [
+        (Phase::Monitoring, "Monitoring"),
+        (Phase::ShortWindow, "Short window"),
+        (Phase::Cooldown, "Cooldown"),
+        (Phase::NoTarget, "Target out"),
+    ] {
+        assert_eq!(
+            show(phase, Some(16.754), Some(&p)),
+            format!("SIM #3 | Lead 16.75s | {expected}")
+        );
+    }
+    for lead in [None, Some(f32::NAN), Some(f32::INFINITY), Some(-1.)] {
+        assert_eq!(
+            show(Phase::Monitoring, lead, Some(&p)),
+            "SIM #3 | Monitoring"
+        );
+    }
+    assert_eq!(
+        show(Phase::Monitoring, Some(19.75), None),
+        "SIM #3 | Out: choose another POV"
+    );
+    p.flags.ziplining = true;
+    assert!(show(Phase::Monitoring, None, Some(&p)).ends_with("On zipline"));
+    p.flags.in_combat = true;
+    assert!(show(Phase::Monitoring, None, Some(&p)).ends_with("In combat"));
+    p.flags.ult_active = true;
+    assert!(show(Phase::Monitoring, None, Some(&p)).ends_with("Ult active"));
+    assert!(show(Phase::Stalled, None, Some(&p)).ends_with("Playback stalled"));
+}
+
+#[test]
+fn decision_label_is_slot_first_and_bounded_even_for_odd_aliases() {
+    let app = app(Some(2), None);
+    let player = target(app.world().resource::<Director>(), 2);
+    let mut out = String::new();
+    for (name, expected) in [
+        (" \n ", "POV"),
+        ("\u{202e}Ник", "POV"),
+        ("123456789012345", "12345678901"),
+        ("V\nie\tw", "View"),
+    ] {
+        let color = write_status(
+            &mut out,
+            Indication {
+                phase: Phase::Cooldown,
+                usable_lead_s: Some(19.75),
+            },
+            Some(2),
+            player,
+            Some(Suggestion {
+                slot: 9,
+                seconds: 2.,
+                name,
+            }),
+        );
+        assert_eq!(color, SIGNAL_GOLD);
+        assert_eq!(out, format!("#10 {expected} | Decide: 2.0s"));
+    }
+}
+
+#[test]
+fn emphasis_only_changes_the_badge_of_the_proposed_tile() {
+    fn check(world: &mut World, visible: bool, emphasis: bool) {
+        let mut count = 0;
+        for (control, node, bg, focus) in world
+            .query::<(&Control, &Node, &BackgroundColor, &FocusPolicy)>()
+            .iter(world)
+        {
+            let Control::Number(slot) = control else {
+                continue;
+            };
+            count += 1;
+            assert_eq!(node.position_type, PositionType::Absolute);
+            assert_eq!((node.top, node.right), (px(21), px(10)));
+            assert_eq!(node.display == Display::Flex, visible);
+            assert_eq!(*focus, FocusPolicy::Pass);
+            assert_eq!(bg.0 == SIGNAL_GOLD, emphasis && *slot == 10);
+        }
+        assert_eq!(count, crate::SLOT_COUNT);
+        let mut numbers = 0;
+        for (label, text, ink, focus) in world
+            .query::<(&Label, &Text, &TextColor, &FocusPolicy)>()
+            .iter(world)
+        {
+            let Label::Number { slot, .. } = label else {
+                continue;
+            };
+            numbers += 1;
+            assert_eq!(*focus, FocusPolicy::Pass);
+            if *slot == 10 && emphasis {
+                assert_eq!(text.0, "Decide: 1.2s  #11");
+                assert_eq!(ink.0, KEYLINE);
+            } else {
+                assert_eq!(text.0, format!("#{}", slot + 1));
+            }
+        }
+        assert_eq!(numbers, crate::SLOT_COUNT);
+    }
+    let mut app = app(Some(1), Some((10, 1.25)));
+    let world = app.world_mut();
+    check(world, true, true);
+    let toggle = world
+        .query::<(Entity, &Control)>()
+        .iter(world)
+        .find(|(_, control)| matches!(control, Control::Emphasis))
+        .unwrap()
+        .0;
+    let before = status(world);
+    click(&mut app, toggle);
+    check(app.world_mut(), true, false);
+    assert_eq!(status(app.world_mut()), before);
+    click(&mut app, toggle);
+    check(app.world_mut(), true, true);
+    assert_eq!(app.world().resource::<Desk>().cue(), Some((10, 1.25)));
+    assert_eq!(app.world().resource::<Desk>().program(), Some(1));
+    assert!(
+        app.world()
+            .resource::<DeadlockBridge>()
+            .switch_notice()
+            .is_none()
+    );
+    app.world_mut().resource_mut::<Director>().timeline.source = Source::Live;
+    app.update();
+    check(app.world_mut(), false, false);
+    assert_eq!(status(app.world_mut()), "");
+}
+
+#[test]
+fn scene_lanes_are_passive_and_never_part_of_grid_sizing() {
+    fn panels(world: &mut World, visible: bool) {
+        let mut count = 0;
+        for (c, node, policy) in world.query::<(&Control, &Node, &FocusPolicy)>().iter(world) {
+            if !matches!(c, Control::ScenePanel) {
+                continue;
+            }
+            count += 1;
+            assert_eq!(node.position_type, PositionType::Absolute);
+            assert!(node.left == px(122) && node.right == px(0));
+            assert_eq!(node.height, px(24));
+            assert_eq!(node.display == Display::Flex, visible);
+            assert_eq!(*policy, FocusPolicy::Pass);
+        }
+        assert_eq!(count, 2);
+    }
+    let mut app = app(Some(6), None);
+    let w = app.world_mut();
+    panels(w, false);
+    let id = w
+        .query::<(Entity, &Control)>()
+        .iter(w)
+        .find(|(_, c)| matches!(c, Control::Mode(Mode::Scenes)))
+        .unwrap()
+        .0;
+    click(&mut app, id);
+    panels(app.world_mut(), true);
+    let desk = app.world().resource::<Desk>();
+    assert!(desk.mode() == Mode::Scenes);
+    assert_eq!(desk.program(), Some(6));
+    assert!(desk.cue().is_none());
+    assert!(
+        app.world()
+            .resource::<DeadlockBridge>()
+            .switch_notice()
+            .is_none()
+    );
+    app.world_mut().resource_mut::<Director>().timeline.source = Source::Live;
+    app.update();
+    panels(app.world_mut(), false);
+}
+
+#[test]
+fn historical_hits_never_become_live_orders_or_follow_the_operator() {
+    use crate::dlns::{Scene, SceneContext};
+    use scene_strip::Observed;
+    let mut lines = scene_strip::Lines::default();
+    let scene = |slot: usize, pair: u16, tick: i32| Scene {
+        slot,
+        visible: pair | (1 << slot),
+        participants: pair,
+        last_seen_tick: tick,
+        since_tick: tick,
+        id: 1,
+    };
+    let context = |t, slot, mask| SceneContext {
+        current: Some(scene(slot, mask, t)),
+        alternatives: [
+            Some(scene(2, 0b100000100, t)),
+            Some(scene(3, 0b100001000, t)),
+        ],
+    };
+    let observe = |lines: &mut scene_strip::Lines, t, slot, mask, phase| {
+        lines.describe(
+            t,
+            Some(slot),
+            Observed::default(),
+            phase,
+            0xfff,
+            context(t, slot, mask),
+        );
+    };
+    let pair = 0b1000001;
+    observe(&mut lines, 1, 0, pair, Phase::ShortLead);
+    assert_eq!(lines.current, "SIM #1  |  Hits: #1, #7");
+    assert_eq!(lines.other[0], "#3: P3 vs P9");
+    assert_eq!(lines.other[1], "-"); // shares #9 with slot 3
+    for t in (17..=129).step_by(16) {
+        observe(&mut lines, t, 0, 0, Phase::Monitoring);
+    }
+    assert!(lines.current.ends_with("Contact 2s ago"));
+    observe(&mut lines, 145, 3, 0, Phase::Monitoring);
+    assert_eq!(lines.current, "SIM #4  |  Solo view");
+    observe(&mut lines, 161, 0, pair, Phase::Monitoring);
+    observe(&mut lines, 177, 0, 0, Phase::Stalled);
+    assert_eq!(lines.current, "No confirmed view");
+    assert_eq!(lines.other, ["-", "-"]);
+    observe(&mut lines, 193, 0, 0, Phase::Monitoring);
+    assert_eq!(lines.current, "SIM #1  |  Solo view");
+    observe(&mut lines, 209, 0, pair, Phase::Monitoring);
+    observe(&mut lines, 17, 0, 0, Phase::Monitoring);
+    assert_eq!(lines.current, "SIM #1  |  Solo view");
+
+    let mut at = context(33, 0, 0);
+    at.alternatives = [Some(scene(12, pair, 33)), Some(scene(5, pair, 34))];
+    lines.describe(
+        33,
+        Some(0),
+        Observed {
+            selected: Some(7.99),
+            ..default()
+        },
+        Phase::Monitoring,
+        0xfff,
+        at,
+    );
+    assert_eq!(lines.current, "SIM #1  |  Selected 7s  |  Solo view");
+    for (team, label) in [
+        (2, "HK Guardian hit"),
+        (3, "AM Guardian hit"),
+        (0, "Selected 7s"),
+    ] {
+        lines.describe(
+            33,
+            Some(0),
+            Observed {
+                selected: Some(7.99),
+                tower: Some(team),
+                ..default()
+            },
+            Phase::Monitoring,
+            0xfff,
+            at,
+        );
+        assert!(lines.current.contains(label));
+    }
+    lines.describe(
+        33,
+        None,
+        Observed {
+            selected: Some(7.99),
+            tower: Some(3),
+            ..default()
+        },
+        Phase::AwaitPov,
+        0xfff,
+        at,
+    );
+    assert_eq!(lines.current, "No confirmed view");
+    assert_eq!(lines.other, ["-", "-"]);
+
+    // The camera is distinct from the contact. Do not invent pairs in a group.
+    let mut group = context(49, 0, 0);
+    group.alternatives = [
+        Some(scene(7, (1 << 3) | (1 << 9), 49)),
+        Some(scene(11, (1 << 1) | (1 << 6) | (1 << 7), 49)),
+    ];
+    lines.describe(
+        49,
+        Some(0),
+        Observed::default(),
+        Phase::Monitoring,
+        0xfff,
+        group,
+    );
+    assert_eq!(lines.other, ["#8: P4 vs P10", "#12: 3 players"]);
+    group.alternatives = [
+        Some(scene(7, (1 << 3) | (1 << 5), 49)),
+        Some(scene(11, (1 << 1) | (1 << 7), 49)),
+    ];
+    lines.describe(
+        49,
+        Some(0),
+        Observed::default(),
+        Phase::Monitoring,
+        0xf7f,
+        group,
+    );
+    assert_eq!(lines.other, ["-", "-"]);
+
+    let approach = |slot| Observed {
+        approach: Some(slot),
+        ..default()
+    };
+    for (available, other, expected) in [
+        (0xfff, 6, true),
+        (0xfbf, 6, false),
+        (0xfff, 0, false),
+        (0xfff, 3, false),
+        (0xfff, 12, false),
+    ] {
+        lines.describe(
+            49,
+            Some(0),
+            approach(other),
+            Phase::Monitoring,
+            available,
+            context(49, 0, 0),
+        );
+        assert_eq!(lines.current.ends_with("Just closed in"), expected);
+    }
+    for t in (65..=385).step_by(16) {
+        let mask = if t == 65 { pair } else { 0 };
+        lines.describe(
+            t,
+            Some(0),
+            approach(6),
+            Phase::Monitoring,
+            0xfff,
+            context(t, 0, mask),
+        );
+        assert_eq!(lines.current.ends_with("Just closed in"), t == 385);
+    }
+    lines.describe(
+        401,
+        Some(0),
+        approach(6),
+        Phase::LostSync,
+        0xfff,
+        context(401, 0, 0),
+    );
+    assert_eq!(lines.current, "No confirmed view");
+}
+
+#[test]
+fn stats_estimate_is_advisory_and_does_not_override_a_cue_or_switch_camera() {
+    use crate::dlns::StatsReply;
+    assert_eq!(scene_strip::estimate(None), "");
+    assert_eq!(
+        scene_strip::estimate(Some(StatsReply::Low)),
+        "Low pressure (estimate)"
+    );
+    assert_eq!(
+        scene_strip::estimate(Some(StatsReply::Busy)),
+        "Busy (estimate)"
+    );
+    assert_eq!(
+        scene_strip::estimate(Some(StatsReply::Unknown)),
+        "Estimate unavailable"
+    );
+    let ready = |phase, lead| {
+        stats_coverage(Indication {
+            phase,
+            usable_lead_s: lead,
+        })
+    };
+    assert!(ready(Phase::Monitoring, Some(19.75)));
+    assert!(ready(Phase::ShortWindow, Some(7.)));
+    assert!(ready(Phase::Cooldown, Some(10.)));
+    for phase in [
+        Phase::Warming,
+        Phase::Stalled,
+        Phase::TooLate,
+        Phase::ShortLead,
+        Phase::NoTarget,
+        Phase::AwaitPov,
+        Phase::LostSync,
+        Phase::Alerts,
+        Phase::ClipEnd,
+    ] {
+        assert!(!ready(phase, Some(19.75)));
+    }
+    for lead in [None, Some(6.99), Some(f32::NAN), Some(f32::INFINITY)] {
+        assert!(!ready(Phase::Monitoring, lead));
+    }
+    let mut app = app(Some(3), None);
+    let world = app.world_mut();
+    let id = world
+        .query::<(Entity, &Control)>()
+        .iter(world)
+        .find(|(_, c)| matches!(c, Control::Stats))
+        .unwrap()
+        .0;
+    assert_eq!(world.get::<Node>(id).unwrap().display, Display::None);
+    for (mode, cue, visible) in [
+        (Mode::Scenes, None, false), // warming: no verified signal
+        (Mode::Scenes, Some((8, 1.25)), false),
+        (Mode::Mix, None, false),
+    ] {
+        app.insert_resource(Desk::for_test(mode, Some(3), cue));
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(id).unwrap().display == Display::Flex,
+            visible
+        );
+        click(&mut app, id);
+        let desk = app.world().resource::<Desk>();
+        assert!(desk.mode() == mode);
+        assert_eq!(desk.program(), Some(3));
+        assert_eq!(desk.cue(), cue);
+        assert!(
+            app.world()
+                .resource::<DeadlockBridge>()
+                .switch_notice()
+                .is_none()
+        );
+    }
+    app.insert_resource(Desk::for_test(Mode::Scenes, Some(3), None));
+    app.world_mut().resource_mut::<Director>().timeline.source = Source::Live;
+    app.update();
+    assert_eq!(app.world().get::<Node>(id).unwrap().display, Display::None);
 }

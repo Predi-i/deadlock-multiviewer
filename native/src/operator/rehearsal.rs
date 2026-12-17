@@ -2,10 +2,12 @@
 use super::{layout::text, *};
 use crate::{
     director::{Director, Source},
-    dlns::{Desk, Mode},
+    dlns::{Desk, Indication, Mode, Phase},
     match_state::Player,
 };
 use bevy::{a11y::AccessibilityNode, ui::FocusPolicy};
+
+mod scene_strip;
 
 #[cfg(test)]
 mod tests;
@@ -14,7 +16,13 @@ mod tests;
 pub(super) enum Control {
     Title,
     Panel,
+    ScenePanel,
+    OtherPanel,
+    StatsMessage,
+    Stats,
     Mode(Mode),
+    Emphasis,
+    Number(usize),
     Skip,
 }
 
@@ -22,6 +30,10 @@ pub(super) enum Control {
 pub(super) enum Label {
     Program,
     Status,
+    Current,
+    Other(usize),
+    Reply,
+    Number { slot: usize, plain: String },
 }
 
 pub(super) fn active(director: &Director, desk: &Desk) -> bool {
@@ -54,8 +66,38 @@ pub(super) fn suggestion<'a>(director: &'a Director, desk: &Desk) -> Option<Sugg
     Some(Suggestion {
         slot,
         seconds,
-        name: &target(director, slot)?.name,
+        name: director.hero_name(target(director, slot)?),
     })
+}
+
+fn stats_coverage(indication: Indication) -> bool {
+    matches!(
+        indication.phase,
+        Phase::Monitoring | Phase::Cooldown | Phase::ShortWindow
+    ) && indication
+        .usable_lead_s
+        .is_some_and(|s| s.is_finite() && s >= 7.)
+}
+
+// Use one gate for hit testing, presentation and response visibility, so an
+// offer, a clock discontinuity or a mode change wins over a prior estimate.
+pub(super) fn stats_enabled(director: &Director, desk: &Desk) -> bool {
+    let timeline = &director.timeline;
+    active(director, desk)
+        && desk.mode() == Mode::Scenes
+        && desk.cue().is_none()
+        && timeline.roster_valid
+        && timeline
+            .last_tick
+            .is_some_and(|t| (timeline.clock - t as f64).abs() <= 2.)
+        && stats_coverage(desk.indication())
+        && desk
+            .program()
+            .is_some_and(|slot| target(director, slot).is_some())
+}
+
+pub(super) fn context_strip(bank: &mut ChildSpawnerCommands, font: &TextFont, first: bool) {
+    scene_strip::spawn(bank, font, first);
 }
 
 pub(super) fn controls(header: &mut ChildSpawnerCommands, font: &TextFont) {
@@ -72,25 +114,32 @@ pub(super) fn controls(header: &mut ChildSpawnerCommands, font: &TextFont) {
         .with_children(|panel| {
             panel
                 .spawn(Node {
-                    height: px(36),
-                    column_gap: px(2),
+                    height: px(32),
+                    column_gap: px(1),
                     ..default()
                 })
                 .with_children(|row| {
-                    for mode in [Mode::Alerts, Mode::Window, Mode::Mix, Mode::Muted] {
+                    for mode in [
+                        Mode::Alerts,
+                        Mode::Window,
+                        Mode::Mix,
+                        Mode::Muted,
+                        Mode::Scenes,
+                    ] {
                         button(row, Control::Mode(mode), mode.label(), font);
                     }
+                    button(row, Control::Emphasis, "Cue+", font);
+                    button(row, Control::Skip, "Skip", font);
                 });
             panel
                 .spawn(Node {
-                    height: px(18),
+                    height: px(22),
                     align_items: AlignItems::Center,
                     column_gap: px(6),
                     ..default()
                 })
                 .with_children(|row| {
-                    button(row, Control::Skip, "Skip", font);
-                    row.spawn((Label::Status, text("", font, 14., TEXT)));
+                    row.spawn((Label::Status, text("", font, 15., TEXT)));
                 });
         });
 }
@@ -98,13 +147,18 @@ pub(super) fn controls(header: &mut ChildSpawnerCommands, font: &TextFont) {
 fn button(row: &mut ChildSpawnerCommands, control: Control, name: &str, font: &TextFont) {
     let mut button = accesskit::Node::new(accesskit::Role::Button);
     button.set_label(name);
+    if matches!(control, Control::Emphasis) {
+        button.set_description("Show the response deadline on the suggested camera.");
+    } else if matches!(control, Control::Mode(Mode::Scenes)) {
+        button.set_description("Show current contacts separately from a possible camera change.");
+    }
     row.spawn((
         control,
         Interaction::None,
         AccessibilityNode(button),
         Node {
             height: percent(100),
-            padding: UiRect::horizontal(px(4)),
+            padding: UiRect::horizontal(px(2)),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(3)),
             align_items: AlignItems::Center,
@@ -114,7 +168,7 @@ fn button(row: &mut ChildSpawnerCommands, control: Control, name: &str, font: &T
         BackgroundColor(FEED),
     ))
     .with_children(|btn| {
-        btn.spawn((FocusPolicy::Pass, text(name, font, 12., TEXT)));
+        btn.spawn((FocusPolicy::Pass, text(name, font, 12.5, TEXT)));
     });
 }
 
@@ -136,7 +190,7 @@ fn wash(seconds: f32) -> f32 {
     0.24 * t * t * (3. - 2. * t)
 }
 
-pub(super) fn signal(tile: &mut ChildSpawnerCommands, slot: usize) {
+pub(super) fn signal(tile: &mut ChildSpawnerCommands, slot: usize, font: &TextFont) {
     tile.spawn((
         Signal(slot),
         FocusPolicy::Pass,
@@ -192,19 +246,163 @@ pub(super) fn signal(tile: &mut ChildSpawnerCommands, slot: usize) {
                 });
         });
     });
+    // Pin the number at the right edge, out of the way of the SIM tally.
+    // The optional deadline grows toward the left, never resizing the camera.
+    let plain = format!("#{}", slot + 1);
+    tile.spawn((
+        Control::Number(slot),
+        FocusPolicy::Pass,
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            right: px(10),
+            top: px(21),
+            padding: UiRect::axes(px(5), px(2)),
+            border_radius: BorderRadius::all(px(2)),
+            ..default()
+        },
+        BackgroundColor(KEYLINE),
+    ))
+    .with_children(|badge| {
+        badge.spawn((
+            FocusPolicy::Pass,
+            text(&plain, font, 14., TEXT),
+            Label::Number { slot, plain },
+        ));
+    });
 }
 
+fn deadline(out: &mut String, seconds: f32) {
+    use std::fmt::Write;
+    if seconds < 0.1 {
+        out.push_str("Decide: <0.1s");
+    } else {
+        // Never round up a decision interval the operator no longer has.
+        let left = (seconds * 10.).floor() / 10.;
+        let _ = write!(out, "Decide: {left:.1}s");
+    }
+}
+
+// The same compact strip serves a short second-monitor glance and a first
+// launch. Report only display-time player flags, not future events or an OBS
+// tally. A missing confirmed slot differs from a *known* unavailable POV.
+fn write_status(
+    out: &mut String,
+    indication: Indication,
+    program: Option<usize>,
+    player: Option<&Player>,
+    cue: Option<Suggestion<'_>>,
+) -> Color {
+    use std::fmt::Write;
+
+    out.clear();
+    let Some(program) = program else {
+        out.push_str("Double-click a POV");
+        return TEXT;
+    };
+    if let Some(Suggestion {
+        slot,
+        name,
+        seconds,
+    }) = cue
+    {
+        let _ = write!(out, "#{} ", slot + 1);
+        if player.is_none() {
+            let _ = write!(out, "| #{} out", program + 1);
+        } else {
+            // Hero name matches the tile. The slot is authoritative if only
+            // an unsupported, empty or very long player alias is available.
+            let start = out.len();
+            out.extend(
+                name.trim()
+                    .chars()
+                    .take(11)
+                    .filter(|c| c.is_ascii_graphic() || *c == ' '),
+            );
+            if out[start..].trim().is_empty() {
+                out.truncate(start);
+                out.push_str("POV");
+            }
+        }
+        out.push_str(" | ");
+        deadline(out, seconds);
+        return SIGNAL_GOLD;
+    }
+    let _ = write!(out, "SIM #{} | ", program + 1);
+    let status = match indication.phase {
+        Phase::Warming => "Warming up",
+        Phase::AwaitPov => "Double-click a POV",
+        Phase::LostSync => "Clock out of sync",
+        Phase::Stalled => "Playback stalled",
+        Phase::ShortLead => "Lead too short",
+        Phase::ClipEnd => "Clip ending",
+        Phase::TooLate => "Late decision",
+        Phase::Alerts => "Alerts",
+        _ if player.is_none() => "Out: choose another POV",
+        Phase::Monitoring | Phase::ShortWindow | Phase::Cooldown | Phase::NoTarget => {
+            if let Some(lead) = indication
+                .usable_lead_s
+                .filter(|s| s.is_finite() && *s >= 0.)
+            {
+                // Truncate rather than round up an unconfirmed horizon.
+                let _ = write!(out, "Lead {:.2}s | ", (lead * 100.).floor() / 100.);
+            }
+            match indication.phase {
+                Phase::ShortWindow => "Short window",
+                Phase::Cooldown => "Cooldown",
+                Phase::NoTarget => "Target out",
+                _ if player.is_some_and(|p| p.flags.ult_active) => "Ult active",
+                _ if player.is_some_and(|p| p.flags.in_combat) => "In combat",
+                _ if player.is_some_and(|p| p.flags.ziplining) => "On zipline",
+                _ => "Monitoring",
+            }
+        }
+    };
+    out.push_str(status);
+    if matches!(
+        indication.phase,
+        Phase::LostSync | Phase::Stalled | Phase::ShortLead | Phase::TooLate
+    ) {
+        Color::srgb_u8(220, 192, 255)
+    } else {
+        TEXT
+    }
+}
+
+// Presentation only. Never change strategy, slots, the replay, or preferences.
+#[derive(Default)]
+pub(super) struct Strip {
+    compact: bool,
+    status: String,
+    badge: String,
+    lines: scene_strip::Lines,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refresh(
     director: Res<Director>,
     desk: Option<Res<Desk>>,
     mut controls: Query<(&Control, &mut Node, Option<&mut BackgroundColor>)>,
-    mut labels: Query<(&Label, &mut Text)>,
+    mut labels: Query<(&Label, &mut Text, Option<&mut TextColor>)>,
+    mut strip: Local<Strip>,
+    presses: Query<(&Control, &Interaction), Changed<Interaction>>,
     mut signals: Query<(&Signal, &mut Visibility, &mut BackgroundColor), Without<Control>>,
     mut bars: Query<(&ResponseBar, &mut Node), Without<Control>>,
 ) {
     let Some(desk) = desk.as_deref() else { return };
     let enabled = active(&director, desk);
+    let scenes = enabled && desk.mode() == Mode::Scenes;
     let cue = suggestion(&director, desk).filter(|_| enabled);
+    let ask_stats = stats_enabled(&director, desk);
+    let reply = desk.stats_reply().filter(|_| ask_stats);
+    if enabled
+        && presses.iter().any(|(control, interaction)| {
+            matches!(control, Control::Emphasis) && *interaction == Interaction::Pressed
+        })
+    {
+        strip.compact = !strip.compact;
+    }
+    let emphasized = cue.filter(|_| !strip.compact).map(|c| c.slot);
     for (signal, mut visibility, mut bg) in &mut signals {
         if let Some(c) = cue.filter(|c| c.slot == signal.0) {
             visibility.set_if_neq(Visibility::Inherited);
@@ -227,10 +425,28 @@ pub(super) fn refresh(
         let show = match *control {
             Control::Title => !enabled,
             Control::Panel => enabled,
+            Control::ScenePanel => scenes,
+            Control::OtherPanel => scenes && reply.is_none(),
+            Control::StatsMessage => reply.is_some(),
+            Control::Stats => ask_stats && reply.is_none(),
             Control::Skip => cue.is_some(),
-            Control::Mode(mode) => {
+            Control::Number(slot) => {
                 if let Some(mut bg) = background {
-                    bg.set_if_neq(BackgroundColor(if mode == desk.mode() {
+                    bg.set_if_neq(BackgroundColor(if emphasized == Some(slot) {
+                        SIGNAL_GOLD
+                    } else {
+                        KEYLINE
+                    }));
+                }
+                enabled
+            }
+            Control::Mode(_) | Control::Emphasis => {
+                let active_button = match *control {
+                    Control::Mode(mode) => mode == desk.mode(),
+                    _ => !strip.compact,
+                };
+                if let Some(mut bg) = background {
+                    bg.set_if_neq(BackgroundColor(if active_button {
                         ACTIVE_CHIP
                     } else {
                         FEED
@@ -245,27 +461,65 @@ pub(super) fn refresh(
         }
     }
 
-    for (label, mut text) in &mut labels {
-        let line;
+    let Strip {
+        status,
+        badge,
+        lines,
+        ..
+    } = &mut *strip;
+    if scenes {
+        lines.update(&director, desk);
+    } else {
+        lines.clear();
+    }
+    badge.clear();
+    if let Some(c) = cue.filter(|c| emphasized == Some(c.slot)) {
+        use std::fmt::Write;
+        deadline(badge, c.seconds);
+        let _ = write!(badge, "  #{}", c.slot + 1);
+    }
+    let color = if enabled {
+        write_status(
+            status,
+            desk.indication(),
+            desk.program(),
+            desk.program().and_then(|i| target(&director, i)),
+            cue,
+        )
+    } else {
+        status.clear();
+        TEXT
+    };
+    for (label, mut text, ink) in &mut labels {
         let value = match label {
             Label::Program if enabled => "SIM",
-            Label::Program => "LIVE",
-            Label::Status if !enabled => "",
-            Label::Status if desk.program().is_none() => "Double-click a POV",
-            Label::Status => {
-                if let Some(Suggestion {
-                    slot,
-                    name,
-                    seconds,
-                }) = cue
-                {
-                    let name: String = name.chars().filter(|c| !c.is_control()).take(10).collect();
-                    let left = (seconds * 10.).ceil() / 10.;
-                    line = format!("#{} {name} {left:.1}s", slot + 1);
-                    &line
-                } else {
-                    desk.status()
+            Label::Program => "GAME",
+            Label::Current => lines.current.as_str(),
+            Label::Other(index) => lines.other[*index].as_str(),
+            Label::Reply => scene_strip::estimate(reply),
+            Label::Number { slot, plain } => {
+                let bright = emphasized == Some(*slot);
+                if let Some(mut ink) = ink {
+                    let shade = if bright {
+                        KEYLINE
+                    } else if target(&director, *slot).is_some() {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
+                    ink.set_if_neq(TextColor(shade));
                 }
+                if bright {
+                    badge.as_str()
+                } else {
+                    plain.as_str()
+                }
+            }
+            Label::Status => {
+                if let Some(mut ink) = ink {
+                    ink.set_if_neq(TextColor(color));
+                }
+                status.as_str()
             }
         };
         if text.0 != value {
