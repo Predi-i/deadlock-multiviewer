@@ -320,6 +320,13 @@ impl Visitor for MatchVisitor {
             }
             return Ok(());
         }
+        // Objective destruction has no pair of visible hero pawns. Restrict
+        // this passive timestamp to locally recorded graphics checks.
+        if kind == demo_window::BOSS_KILLED_MSG
+            && let FrameSink::Combat { window, .. } = &mut self.sink
+        {
+            window.boss_notice(tick, data);
+        }
         // The visual effects below require a renderable position, discard the
         // damage denominator and can still see the previous tick's slot map.
         if matches!(kind, DAMAGE_MSG | HERO_KILLED_MSG) {

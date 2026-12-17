@@ -24,6 +24,8 @@ pub(crate) struct Events {
     pub kills: Vec<Kill>,
     /// Separate data, not a feature of the frozen comparison policies.
     pub towers: Vec<(i32, super::guardian::Pulse)>,
+    /// Anonymous event tick and validity. Never used to score a camera.
+    pub(super) boss_stamps: Vec<(i32, bool)>,
     /// Sparse, undilated 4 Hz objective pulses. Apply +/-8 only within the
     /// caller's measured ingress horizon, never over the entire recording.
     pub objectives: Vec<(i32, [bool; SLOT_COUNT])>,
@@ -41,6 +43,7 @@ pub(crate) fn load(
     let window = scan_combat_window_controlled(path, start, end, preview_end, control)?;
     let mut events = Events {
         net_worth: window.net_worth,
+        boss_stamps: window.boss_stamps,
         ..Default::default()
     };
     // The operator cannot see an outcome after the last displayed tick.

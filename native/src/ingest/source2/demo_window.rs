@@ -175,6 +175,9 @@ pub(crate) struct CombatPacket {
 // recorded/live wire format needs to acquire any planner-specific fields.
 pub(crate) struct CombatWindow {
     start: i32,
+    display_end: i32,
+    /// Tick and well-formedness only, for the explicit graphics check.
+    pub boss_stamps: Vec<(i32, bool)>,
     pub frames: Vec<Frame>,
     pub packets: Vec<CombatPacket>,
     pub prior_objectives: Vec<Objective>,
@@ -268,7 +271,50 @@ fn objective_ids(frame: &Frame, ctx: &Context, class: u64) -> Vec<PawnId> {
         .collect()
 }
 
+pub(super) const BOSS_KILLED_MSG: u32 =
+    haste::valveprotos::deadlock::CitadelUserMessageIds::KEUserMsgBossKilled as u32;
+
+// Use presence-aware equivalents of the required fields. A truncated
+// message must not pass because a generated scalar defaulted to zero.
+// No attacker's identity, objective side or match-clock timestamp is kept.
+#[derive(Clone, PartialEq, prost::Message)]
+struct BossNotice {
+    #[prost(uint32, optional, tag = "3")]
+    handle: Option<u32>,
+    #[prost(int32, optional, tag = "4")]
+    class: Option<i32>,
+    // Presence only. An unknown killer sentinel is allowed.
+    #[prost(uint32, optional, tag = "5")]
+    killer: Option<u32>,
+    #[prost(float, optional, tag = "6")]
+    game_time: Option<f32>,
+}
+
+fn stamp_boss_event(stamps: &mut Vec<(i32, bool)>, tick: i32, data: &[u8]) {
+    let valid = BossNotice::decode(data).is_ok_and(|msg| {
+        msg.handle
+            .and_then(super::entities::entity_index)
+            .is_some_and(|id| (1..0x3fff).contains(&id))
+            && msg.class.is_some_and(|class| class > 0)
+            && msg.killer.is_some()
+            && msg.game_time.is_some_and(f32::is_finite)
+    });
+    if let Some((last, ok)) = stamps.last_mut()
+        && *last == tick
+    {
+        *ok &= valid;
+    } else {
+        stamps.push((tick, valid));
+    }
+}
+
 impl CombatWindow {
+    pub(super) fn boss_notice(&mut self, tick: i32, data: &[u8]) {
+        if (self.start..=self.display_end).contains(&tick) {
+            stamp_boss_event(&mut self.boss_stamps, tick, data);
+        }
+    }
+
     pub(super) fn packet(
         &mut self,
         ctx: &Context,
@@ -347,6 +393,8 @@ pub(crate) fn scan_combat_window_controlled(
     );
     let window = Box::new(CombatWindow {
         start,
+        display_end,
+        boss_stamps: Vec::new(),
         frames: Vec::with_capacity((end - start + 1) as usize),
         packets: Vec::new(),
         prior_objectives: Vec::new(),
@@ -562,6 +610,43 @@ fn audit_slots(frames: &[Frame], focus_slot: Option<usize>) -> Result<u16> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn boss_events_use_parse_ticks_and_never_promote_missing_fields() {
+        assert_eq!(BOSS_KILLED_MSG, 347);
+        let full = BossNotice {
+            handle: Some((2 << 14) | 1795),
+            class: Some(30),
+            killer: Some(0x00ff_ffff),
+            game_time: Some(1941.390625),
+        };
+        let mut stamps = Vec::new();
+        let data = full.encode_to_vec();
+        stamp_boss_event(&mut stamps, 135684, &data);
+        stamp_boss_event(&mut stamps, 135684, &data);
+        assert_eq!(stamps, [(135684, true)]);
+        stamp_boss_event(&mut stamps, 135684, &[0xff]);
+        stamp_boss_event(&mut stamps, 135684, &data);
+        assert_eq!(stamps, [(135684, false)]);
+        let mut bad = vec![
+            BossNotice { class: None, ..full.clone() },
+            BossNotice { class: Some(0), ..full.clone() },
+            BossNotice { killer: None, ..full.clone() },
+            BossNotice { game_time: None, ..full.clone() },
+            BossNotice { game_time: Some(f32::NAN), ..full.clone() },
+        ];
+        for handle in [None, Some(0), Some(0x3fff), Some(0x00ff_ffff), Some(u32::MAX)] {
+            bad.push(BossNotice { handle, ..full.clone() });
+        }
+        for (i, notice) in bad.into_iter().enumerate() {
+            stamp_boss_event(&mut stamps, 135685 + i as i32, &notice.encode_to_vec());
+            assert!(!stamps.last().unwrap().1);
+        }
+        // Zero, when actually present, is a valid game-clock value.
+        let zero = BossNotice { game_time: Some(0.), ..full };
+        stamp_boss_event(&mut stamps, 135854, &zero.encode_to_vec());
+        assert_eq!(stamps.last(), Some(&(135854, true)));
+    }
 
     #[test]
     fn demo_window_bounds_are_inclusive_and_limit_prefix_and_storage() {

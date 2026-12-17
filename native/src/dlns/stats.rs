@@ -21,23 +21,32 @@ const HISTORY: usize = 17 * GRID;
 // the production controls. The graphics insert itself lasts five seconds.
 const FUTURE: usize = 28 * GRID;
 
+/// Require the full lead *inside* the displayed clip; unseen availability
+/// from the picker tail cannot attest events omitted from that tail.
+pub(super) fn stats_bounds(
+    len: usize,
+    index: usize,
+    received: usize,
+) -> Option<(usize, usize, usize)> {
+    if index >= len {
+        return None;
+    }
+    // A click can fall just after a sample. Round up the far boundary,
+    // never the elapsed time available to the operator.
+    let anchor = index.checked_next_multiple_of(GRID)?;
+    let first = anchor.checked_sub(HISTORY)?;
+    let end = anchor.checked_add(FUTURE)?;
+    let seal = end.checked_add(RESERVE as usize)?;
+    (seal < len && seal <= received).then_some((first, anchor, end))
+}
+
 impl Recording {
     pub(super) fn stats(&self, frames: &[Frame], index: usize, received: usize) -> StatsReply {
         use StatsReply::*;
-        if index >= frames.len() {
-            return Unknown;
-        }
-        // Never shorten the operator's 2 s response + 5 s insert because
-        // the button was pressed just after a sample.
-        let anchor = index.next_multiple_of(GRID);
-        let Some(first) = anchor.checked_sub(HISTORY) else {
+        let Some((first, anchor, end)) = stats_bounds(frames.len(), index, received) else {
             return Unknown;
         };
-        let end = anchor + FUTURE;
-        if end >= frames.len()
-            || end + RESERVE as usize > received
-            || !clock_ok(frames, &[], first, end)
-        {
+        if !clock_ok(frames, &[], first, end) {
             return Unknown;
         }
         let Some(identity) = lineup(&frames[anchor]) else {
@@ -58,6 +67,23 @@ impl Recording {
         }
         let t = frames[anchor].tick;
         let display = frames[index].tick;
+        let upper = frames[end].tick;
+        // A base guardian can disappear between two snapshots without a
+        // low-health sample. Use only a delivered anonymous timestamp, in
+        // addition to pressure. Disappearance by itself is not a destruction.
+        let range = display.saturating_sub(128)..=upper;
+        let mut interrupted = false;
+        for &(tick, valid) in &self.events.boss_stamps {
+            if range.contains(&tick) {
+                if !valid {
+                    return Unknown;
+                }
+                interrupted = true;
+            }
+        }
+        if interrupted {
+            return Busy;
+        }
         // No post-match kills or future winner/loser IDs. A raw loss of
         // life in either team is also a reason not to cover the play, even
         // if the hit arrived in the same display bin as the final HP drop.
@@ -84,7 +110,6 @@ impl Recording {
         {
             return Busy;
         }
-        let upper = frames[end].tick;
         if self.events.towers.iter().any(|(tick, pulse)| {
             (t.saturating_sub(15 * 16)..=upper).contains(tick) && pulse.recent_hit
         }) {
@@ -204,6 +229,58 @@ mod tests {
             tail_clock: Vec::new(),
         };
         (frames, r)
+    }
+
+    #[test]
+    #[ignore = "real delayed double base destruction and collision geometry"]
+    fn anonymous_objective_notice_covers_a_missed_pressure_window() -> anyhow::Result<()> {
+        use crate::camera_clip::CameraClip;
+        use std::{fs::File, io::BufReader, path::PathBuf};
+        let path = PathBuf::from(std::env::var("DM_MIX_KNOWN_REPLAY")?);
+        let mut reader = BufReader::with_capacity(
+            4 * 1024 * 1024,
+            File::open(std::env::var("DM_MIX_COLLISION")?)?,
+        );
+        let clip = CameraClip::from_triangles(crate::map_vpk::physics::read_collision_cache(
+            &mut reader,
+        )?);
+        let first = 135425 - HISTORY as i32;
+        let end = 135425 + FUTURE as i32 + RESERVE;
+        let (frames, events) = crate::dlns::ingest::load(&path, first, end, end, None)?;
+        assert_eq!(frames[HISTORY].tick, 135425);
+        for at in [135684, 135854] {
+            assert!(events.boss_stamps.contains(&(at, true)), "missing {at}");
+        }
+        let mut r = Recording::new(&frames, events, &clip);
+        assert_eq!(r.stats(&frames, HISTORY, frames.len() - 1), StatsReply::Busy);
+        r.events.boss_stamps.clear();
+        println!("same window without notices: {:?}", r.stats(&frames, HISTORY, frames.len() - 1));
+        Ok(())
+    }
+
+    #[test]
+    fn graphics_check_uses_only_visible_delivered_objective_events() {
+        use StatsReply::*;
+        let (f, mut r) = example();
+        let now = HISTORY;
+        let min = now + FUTURE + RESERVE as usize;
+        let lo = f[now].tick - 128;
+        let hi = f[now + FUTURE].tick;
+        r.events.boss_stamps = vec![(lo - 1, false), (hi + 1, true)];
+        assert_eq!(r.stats(&f, now, min), Low);
+        for at in [lo, lo + 1, hi - 1, hi] {
+            r.events.boss_stamps = vec![(at, true)];
+            assert_eq!(r.stats(&f, now, min - 1), Unknown);
+            assert_eq!(r.stats(&f, now, min), Busy);
+            r.events.boss_stamps.push((at, false));
+            assert_eq!(r.stats(&f, now, min), Unknown);
+        }
+        r.events.boss_stamps = vec![(lo, false), (hi + 1, true)];
+        // Between 4 Hz snapshots, use the button time for the lower bound,
+        // and seal the entire insert with the next snapshot at the far end.
+        assert_eq!(r.stats(&f, now + 1, min + GRID), Busy);
+        r.events.boss_stamps.clear();
+        assert_eq!(r.stats(&f, now + 1, min + GRID), Low);
     }
 
     #[test]
