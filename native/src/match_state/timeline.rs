@@ -703,6 +703,9 @@ impl Timeline {
     }
 }
 
+#[cfg(all(test, windows))]
+mod replay_measure;
+
 #[cfg(test)]
 mod tests {
     use super::*;

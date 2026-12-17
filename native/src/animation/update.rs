@@ -121,6 +121,7 @@ pub(super) fn animate(
     mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
+    let _timing_scope = crate::perf::Phase::Animate.enter();
     let RigHierarchy {
         children,
         names,

@@ -56,6 +56,7 @@ pub(crate) fn register(
             selected_zipline_frames: 0,
             previous_pose: [[None; 4]; SLOT_COUNT],
             animated_pose_frames: [0; SLOT_COUNT],
+            profile: crate::perf::dm_profile_enabled().then(RigCoverage::default),
         })
         .add_systems(Update, benchmark.after(warmup::progress));
     } else if let Some(path) = screenshot {
@@ -90,6 +91,13 @@ struct Benchmark {
     selected_zipline_frames: u32,
     previous_pose: [[Option<(Entity, Quat)>; 4]; SLOT_COUNT],
     animated_pose_frames: [u32; SLOT_COUNT],
+    profile: Option<RigCoverage>,
+}
+
+#[derive(Default)]
+struct RigCoverage {
+    alive: [u32; SLOT_COUNT],
+    sampled_joints: [u32; SLOT_COUNT],
 }
 
 #[derive(Resource)]
@@ -236,11 +244,26 @@ fn benchmark(
         if benchmark.first_tick.is_none() {
             benchmark.first_tick = director.timeline.last_tick;
         }
+        if benchmark.profile.is_some() {
+            if benchmark.frames.is_empty() {
+                crate::perf::phase::start();
+            }
+            if time.delta_secs() > 1. / 30. {
+                eprintln!(
+                    "[DM_FRAME_GAP] previous_ms={:.3} display_tick={:?} index={}",
+                    time.delta_secs() * 1000.,
+                    director.timeline.last_tick, benchmark.frames.len()
+                );
+            }
+        }
         benchmark.frames.push(time.delta_secs() * 1000.);
         for actor in &actors {
             if !actor.flags.alive || (director.focus && actor.slot != director.selected) {
                 benchmark.previous_pose[actor.slot] = [None; 4];
                 continue;
+            }
+            if let Some(profile) = &mut benchmark.profile {
+                profile.alive[actor.slot] += 1;
             }
             let Some(rig) = actor.appearance.and_then(|entity| rigs.get(entity).ok()) else {
                 benchmark.previous_pose[actor.slot] = [None; 4];
@@ -253,6 +276,9 @@ fn benchmark(
                     .ok()
                     .map(|transform| (entity, transform.rotation))
             });
+            if let Some(profile) = &mut benchmark.profile {
+                profile.sampled_joints[actor.slot] += pose.iter().flatten().count() as u32;
+            }
             if pose
                 .iter()
                 .zip(benchmark.previous_pose[actor.slot])
@@ -308,6 +334,13 @@ fn benchmark(
     }
     benchmark.frames.sort_by(f32::total_cmp);
     let sample = &benchmark.frames;
+    if let Some(profile) = &benchmark.profile {
+        crate::perf::phase::finish(sample);
+        eprintln!(
+            "[DM_RIG_COVERAGE] alive={:?} sampled_joints={:?}",
+            profile.alive, profile.sampled_joints
+        );
+    }
     let p95 = sample.get(sample.len() * 95 / 100).copied();
     let p50 = sample.get(sample.len() / 2).copied();
     let p99 = sample.get(sample.len() * 99 / 100).copied();

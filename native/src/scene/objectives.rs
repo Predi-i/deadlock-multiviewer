@@ -365,6 +365,7 @@ pub(crate) fn update_objectives(
     mut players: Query<(&mut AnimationPlayer, Option<&mut AnimationTransitions>)>,
     obj_assets: ObjectiveAssets,
 ) {
+    let _timing_scope = crate::perf::Phase::Objectives.enter();
     let ObjectiveAssets {
         nodes: _,
         gltf_meshes,

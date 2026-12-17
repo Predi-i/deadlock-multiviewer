@@ -1,3 +1,6 @@
+pub(crate) mod phase;
+pub(crate) use phase::Phase;
+
 use crate::{SLOT_COUNT, platform::HighResSleeper};
 use bevy::{
     camera::visibility::VisibilitySystems,
@@ -232,6 +235,7 @@ struct FramePacer {
     anim_end: Instant,
     xform_end: Instant,
     vis_end: Instant,
+    timings: phase::Trace,
     prof_frames: u32,
     prof_update_us: u64,
     prof_anim_us: u64,
@@ -253,6 +257,7 @@ impl Default for FramePacer {
             anim_end: now,
             xform_end: now,
             vis_end: now,
+            timings: phase::Trace::default(),
             prof_frames: 0,
             prof_update_us: 0,
             prof_anim_us: 0,
@@ -367,6 +372,15 @@ fn pace_frame(mut settings: ResMut<PerformanceSettings>, mut pacer: ResMut<Frame
     let dt = dt_dur.as_secs_f32();
     pacer.last_frame = finished;
     if profile {
+        pacer.timings.record([
+            update_us,
+            anim_us,
+            xform_us,
+            vis_us,
+            late_us,
+            finished.saturating_duration_since(now).as_micros() as u64,
+            dt_dur.as_micros() as u64,
+        ]);
         pacer.prof_frames += 1;
         pacer.prof_update_us += update_us;
         pacer.prof_anim_us += anim_us;

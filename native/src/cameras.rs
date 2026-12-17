@@ -379,6 +379,7 @@ pub(crate) fn update_cameras(
         Option<&mut AtlasSlotActive>,
     )>,
 ) {
+    let _timing_scope = crate::perf::Phase::Cameras.enter();
     let use_atlas = grid_atlas.is_some() && !director.focus;
     if let Some(perf) = perf.as_deref_mut() {
         perf.advance_cadence(!use_atlas || !map.ready());

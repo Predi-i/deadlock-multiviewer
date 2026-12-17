@@ -44,6 +44,14 @@ struct Request {
 #[derive(Resource, Clone, Default)]
 struct RenderWarmup(Arc<Mutex<Work>>);
 
+impl RenderWarmup {
+    fn work(&self) -> std::sync::MutexGuard<'_, Work> {
+        // Time acquisition only, not the work performed under the lock.
+        let _acquire = crate::perf::Phase::UploadLock.enter();
+        self.0.lock().unwrap()
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct SceneWarmup {
     render: RenderWarmup,
@@ -88,7 +96,7 @@ impl SceneWarmup {
         self.timeout_at = None;
         self.frames.clear();
         self.max_pending = 0;
-        *self.render.0.lock().unwrap() = Work::default();
+        *self.render.work() = Work::default();
     }
 
     pub(crate) fn report(&self) -> serde_json::Value {
@@ -160,7 +168,7 @@ pub(crate) fn progress(
     if state.mode != mode {
         state.mode = mode;
         state.requested = false;
-        *state.render.0.lock().unwrap() = Work::default();
+        *state.render.work() = Work::default();
     }
     if state.ready_modes[mode] {
         return;
@@ -189,6 +197,7 @@ pub(crate) fn progress(
     if !state.requested {
         let mut required_images: Vec<AssetId<Image>> = map.required_images().collect();
         if let Some(engine) = particle_engine.as_deref_mut() {
+            let _warmup_timing = crate::perf::Phase::Warmup.enter();
             let particle_imgs = engine.prewarm_replay(
                 director.timeline.all_replay_particles(),
                 &mut mesh_assets,
@@ -201,7 +210,7 @@ pub(crate) fn progress(
         let mut ids: Vec<_> = meshes.iter().map(|mesh| mesh.0.clone()).collect();
         ids.sort_unstable_by_key(Handle::id);
         ids.dedup_by_key(|mesh| mesh.id());
-        let mut work = state.render.0.lock().unwrap();
+        let mut work = state.render.work();
         *work = Work {
             request: Some(Request {
                 images: required_images,
@@ -215,7 +224,7 @@ pub(crate) fn progress(
         return;
     }
     let (rendered_frames, pending) = {
-        let work = state.render.0.lock().unwrap();
+        let work = state.render.work();
         (work.rendered_frames, work.pending_pipelines)
     };
     state.max_pending = state.max_pending.max(pending);
@@ -223,12 +232,12 @@ pub(crate) fn progress(
         state.initial_ready = true;
         state.ready_modes[mode] = true;
         state.gpu_at.get_or_insert(now);
-        state.render.0.lock().unwrap().request = None;
+        state.render.work().request = None;
     } else if now - state.request_at.unwrap_or(now) >= 20. {
         state.timeout_at.get_or_insert(now);
         state.initial_ready = true;
         state.ready_modes[mode] = true;
-        let mut work = state.render.0.lock().unwrap();
+        let mut work = state.render.work();
         work.request = None;
         warn!(
             missing_images = work.missing_images,
@@ -265,7 +274,7 @@ fn render_progress(
     pipelines: Res<PipelineCache>,
     upload: Res<RenderAssetBytesPerFrameLimiter>,
 ) {
-    let mut work = shared.0.lock().unwrap();
+    let mut work = shared.work();
     let Some(request) = work.request.as_ref() else {
         return;
     };

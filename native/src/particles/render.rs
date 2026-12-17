@@ -1279,6 +1279,7 @@ fn update_native_particles(
         (With<NativeParticleModel>, Without<NativeParticleBatch>),
     >,
 ) {
+    let _timing_scope = crate::perf::Phase::Particles.enter();
     if !engine.is_available() {
         return;
     }
@@ -3174,6 +3175,9 @@ fn eval_particle_rgba(
 
 #[cfg(test)]
 mod batch_visibility_tests;
+
+#[cfg(all(test, windows))]
+mod effect_test;
 
 #[cfg(test)]
 mod bullet_visibility_tests;
