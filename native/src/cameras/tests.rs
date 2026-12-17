@@ -918,3 +918,16 @@ fn mounted_recorded_camera_window_grid_low_and_focus() {
         "chest frustum or collision failures; see per-slot counts"
     );
 }
+
+#[test]
+fn hero_health_layers_omit_exactly_the_watched_player() {
+    for own in 0..SLOT_COUNT {
+        for hide_mesh in [false, true] {
+            let layers = preview_layers(Some(own), hide_mesh);
+            for slot in 0..SLOT_COUNT {
+                let hp = RenderLayers::layer(slot + 1 + SLOT_COUNT);
+                assert_eq!(layers.intersects(&hp), own != slot);
+            }
+        }
+    }
+}

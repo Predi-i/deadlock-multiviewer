@@ -18,7 +18,7 @@ use crate::{
         compute_pvs_words,
         cull_material_clusters, cull_material_clusters_candidates,
     },
-    scene::{map::MidtownReady, particle_material::ParticleMaterial},
+    scene::{actors::health::Bar as HealthBar, map::MidtownReady, particle_material::ParticleMaterial},
     spatial::{SCALE, world},
 };
 use bevy::{
@@ -235,6 +235,7 @@ struct ExtractMeshItem {
     world_pos: Vec3,
     aabb: Option<Aabb>,
     skin_margin: f32,
+    health_bar: Option<HealthBar>,
     layers_mask: u32,
     base_color: [f32; 4],
     emissive_cutoff: [f32; 4],
@@ -470,6 +471,7 @@ type AtlasExtractQueries = (
             &'static Mesh3d,
             &'static MeshMaterial3d<StandardMaterial>,
             Entity,
+            Option<&'static HealthBar>,
             Option<&'static RenderLayers>,
             &'static InheritedVisibility,
             Option<&'static Aabb>,
@@ -671,6 +673,7 @@ fn extract_grid_atlas(
             world_pos: gt.translation(),
             aabb: aabb.copied(),
             skin_margin: 1.5,
+            health_bar: None,
             layers_mask: layers_to_mask(layers),
             base_color: mat.uniforms.base_color.to_array(),
             emissive_cutoff: mat.uniforms.emissive.to_array(),
@@ -712,6 +715,7 @@ fn extract_grid_atlas(
             world_pos,
             aabb: aabb.copied(),
             skin_margin: 0.0,
+            health_bar: None,
             layers_mask: layers_to_mask(layers),
             base_color: mat.uniforms.base_color.to_array(),
             emissive_cutoff: mat.uniforms.emissive.to_array(),
@@ -741,6 +745,7 @@ fn extract_grid_atlas(
                 world_pos: gt.translation(),
                 aabb: aabb.copied(),
                 skin_margin: 0.5,
+                health_bar: None,
                 layers_mask: layers_to_mask(layers),
                 base_color: mat.uniforms.base_color.to_array(),
                 emissive_cutoff: mat.uniforms.emissive.to_array(),
@@ -756,7 +761,7 @@ fn extract_grid_atlas(
         }
 
     let audit_model_items = state.cue_audit.model_key().is_some();
-    for (gt, mesh3d, mat_h, entity, layers, vis, aabb) in solids {
+    for (gt, mesh3d, mat_h, entity, bar, layers, vis, aabb) in solids {
         if !vis.get() {
             continue;
         }
@@ -777,6 +782,7 @@ fn extract_grid_atlas(
             world_pos: gt.translation(),
             aabb: aabb.copied(),
             skin_margin: 0.0,
+            health_bar: bar.copied(),
             layers_mask: layers_to_mask(layers),
             base_color: base,
             emissive_cutoff: [em[0], em[1], em[2], cutoff],
@@ -813,6 +819,7 @@ fn extract_grid_atlas(
                 world_pos: gt.translation(),
                 aabb: aabb.copied(),
                 skin_margin: 0.0,
+                health_bar: None,
                 layers_mask: layers_to_mask(layers),
                 base_color: base,
                 emissive_cutoff: [em[0], em[1], em[2], cutoff],
@@ -846,6 +853,7 @@ fn extract_grid_atlas(
             world_pos: gt.translation(),
             aabb: aabb.copied(),
             skin_margin: 0.0,
+            health_bar: None,
             layers_mask: layers_to_mask(layers),
             base_color: [1.0; 4],
             emissive_cutoff: mat.uniforms.size_params.to_array(),
@@ -2812,12 +2820,17 @@ fn prepare_grid_atlas(
         // Keep heroes, big objectives, ziplines, and large effects at full preview_distance (95m),
         // while culling sub-pixel distant troopers/breakables/small particle batches past ~50m.
         let bounds_pre = item.aabb.map(|aabb| {
-            let world_center = Vec3::from(item.world_affine.transform_point3a(aabb.center));
-            let radius = (item.world_affine.matrix3.x_axis.abs() * aabb.half_extents.x
-                + item.world_affine.matrix3.y_axis.abs() * aabb.half_extents.y
-                + item.world_affine.matrix3.z_axis.abs() * aabb.half_extents.z)
-                .length()
-                + item.skin_margin;
+            let (world_center, radius) = if let Some(part) = item.health_bar {
+                part.range_bounds(&item.world_from_local)
+            } else {
+                let center = Vec3::from(item.world_affine.transform_point3a(aabb.center));
+                let radius = (item.world_affine.matrix3.x_axis.abs() * aabb.half_extents.x
+                    + item.world_affine.matrix3.y_axis.abs() * aabb.half_extents.y
+                    + item.world_affine.matrix3.z_axis.abs() * aabb.half_extents.z)
+                    .length()
+                    + item.skin_margin;
+                (center, radius)
+            };
             let item_dist = match item.mode {
                 MODE_SKINNED_LIT => state.preview_distance,
                 MODE_BAKED_UNIT_LIT if radius <= 1.6 => state.preview_distance.min(42.0),
@@ -2850,6 +2863,21 @@ fn prepare_grid_atlas(
             if (effective_mask & (1u16 << s)) == 0 || (slot.layers_mask & item.layers_mask) == 0 {
                 continue;
             }
+            // Only the two HP children per actor are view-dependent. Keep the
+            // usual instance sharing and precomputed bounds for all other meshes.
+            let rotated;
+            let rotated_affine;
+            let (world, affine) = if let Some(part) = item.health_bar {
+                rotated = part.for_view(
+                    &item.world_from_local,
+                    &slot.world_from_view,
+                    slot.sky_params.x,
+                );
+                rotated_affine = Affine3A::from_mat4(rotated);
+                (&rotated, &rotated_affine)
+            } else {
+                (&item.world_from_local, &item.world_affine)
+            };
             if let Some((world_center, radius, max_d2, test_aabb)) = bounds_pre {
                 if world_center.distance_squared(slot.pos) > max_d2 {
                     continue;
@@ -2870,16 +2898,13 @@ fn prepare_grid_atlas(
                 if sphere_outside {
                     continue;
                 }
-                if !slot
-                    .frustum
-                    .intersects_obb(&test_aabb, &item.world_affine, true, false)
-                {
+                if !slot.frustum.intersects_obb(&test_aabb, affine, true, false) {
                     continue;
                 }
             }
 
-            if !pushed_instance {
-                gpu.inst_bytes.extend_from_slice(bytes_of(&item.world_from_local));
+            if !pushed_instance || item.health_bar.is_some() {
+                gpu.inst_bytes.extend_from_slice(bytes_of(world));
                 gpu.inst_bytes.extend_from_slice(bytes_of(&item.base_color));
                 gpu.inst_bytes.extend_from_slice(bytes_of(&item.emissive_cutoff));
                 gpu.inst_bytes.extend_from_slice(bytes_of(&item.extra));

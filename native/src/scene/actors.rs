@@ -1,3 +1,5 @@
+pub(crate) mod health;
+
 use super::{AMBER, BLUE, TeamGlow, hero_bounds::HeroPoseBounds};
 use crate::{
     SLOT_COUNT,
@@ -100,7 +102,11 @@ pub(super) fn spawn(
             ..default()
         }),
     };
-    let bar_mesh = meshes.add(Cuboid::new(0.56, 0.055, 0.055));
+    let bar_mesh = meshes.add(Cuboid::new(
+        2. * health::HALF_WIDTH,
+        2. * health::HALF_DEPTH,
+        2. * health::HALF_DEPTH,
+    ));
     let hp_bg = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(20, 24, 30),
         unlit: true,
@@ -111,7 +117,8 @@ pub(super) fn spawn(
             .spawn((
                 Mesh3d(bar_mesh.clone()),
                 MeshMaterial3d(hp_bg.clone()),
-                Transform::from_xyz(0., 0.92, 0.).with_scale(Vec3::new(1.06, 1.25, 1.06)),
+                health::Bar::Background,
+                health::Bar::Background.local(health::BACKGROUND, Quat::IDENTITY),
                 RenderLayers::layer(slot + 1 + SLOT_COUNT),
             ))
             .id();
@@ -119,7 +126,8 @@ pub(super) fn spawn(
             .spawn((
                 Mesh3d(bar_mesh.clone()),
                 MeshMaterial3d(glow.amber.clone()),
-                Transform::from_xyz(0., 0.92, 0.).with_scale(Vec3::new(1.0, 1.0, 1.12)),
+                health::Bar::Fill,
+                health::Bar::Fill.local(health::FILL, Quat::IDENTITY),
                 RenderLayers::layer(slot + 1 + SLOT_COUNT),
             ))
             .id();
@@ -357,9 +365,9 @@ pub(crate) fn update_actors(
         if let Some(hp_fill) = actor.hp_fill
             && let Ok(mut bar_tf) = child_transforms.get_mut(hp_fill)
         {
-            let mut bar = *bar_tf;
-            bar.scale.x = hp_frac;
-            bar.translation.x = -0.28 * (1.0 - hp_frac);
+            let mut scale = bar_tf.scale;
+            scale.x = hp_frac * scale.y;
+            let bar = health::Bar::Fill.local(scale, bar_tf.rotation);
             bar_tf.set_if_neq(bar);
         }
     }

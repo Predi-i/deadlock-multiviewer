@@ -40,6 +40,7 @@ pub(crate) fn register(app: &mut App) {
         PostUpdate,
         (shrink_grid_textures, shrink_grid_meshes).after(bevy::asset::AssetEventSystems),
     );
+    actors::health::register(app);
     hero_bounds::register(app);
     crate::particles::register(app);
     pickup_visuals::register(app);
