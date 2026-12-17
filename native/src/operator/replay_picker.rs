@@ -7,7 +7,7 @@ use crate::{
     camera_clip::CameraClip,
     director::Director,
     dlns::{
-        Desk, Options,
+        Desk,
         selection::{MAX_WINDOW, ReplayRange, Span, TICKS_PER_SEC},
     },
     ingest::{DemoReadControl, ReplayInfo, inspect_local_replay},
@@ -62,11 +62,12 @@ struct Profile {
     pov: Option<usize>,
 }
 
-type Recording = (Vec<Frame>, crate::dlns::Config);
+// Do not pass a large Desk by value through the channel or across Bevy's update stack.
+type Prepared = (Vec<Frame>, Box<Desk>);
 
 enum Reply {
     Inspect(Setup),
-    Play(Recording),
+    Play(Result<Prepared>),
 }
 
 struct Worker {
@@ -87,7 +88,7 @@ struct Setup {
 }
 
 pub(super) fn button(row: &mut ChildSpawnerCommands, font: &TextFont) {
-    add_button(row, OpenMix, "Open Mix…", font);
+    add_button(row, OpenMix, "Open Mix…", font, false);
 }
 
 pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
@@ -115,16 +116,16 @@ pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
             })
             .with_children(|row| {
                 for (action, label) in [
+                    (Action::Play, "Play Mix"),
                     (Action::Earlier(300), "-5 min"),
                     (Action::Earlier(30), "-30 s"),
                     (Action::Later(30), "+30 s"),
                     (Action::Later(300), "+5 min"),
                     (Action::Length, "Length"),
                     (Action::Pov, "Change POV"),
-                    (Action::Play, "Play Mix"),
                     (Action::Cancel, "Cancel"),
                 ] {
-                    add_button(row, action, label, font);
+                    add_button(row, action, label, font, matches!(action, Action::Play));
                 }
             });
     });
@@ -135,6 +136,7 @@ fn add_button(
     action: impl Component,
     label: &str,
     font: &TextFont,
+    primary: bool,
 ) {
     let mut accessibility = accesskit::Node::new(accesskit::Role::Button);
     accessibility.set_label(label);
@@ -144,17 +146,19 @@ fn add_button(
         AccessibilityNode(accessibility),
         Node {
             height: px(32),
-            padding: UiRect::horizontal(px(7)),
+            padding: UiRect::horizontal(px(if primary { 14 } else { 7 })),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(3)),
             align_items: AlignItems::Center,
             ..default()
         },
         BorderColor::all(INPUT_EDGE),
-        BackgroundColor(FEED),
+        BackgroundColor(if primary { TEXT } else { FEED }),
     ))
     .with_children(|node| {
-        node.spawn((FocusPolicy::Pass, text(label, font, 13., TEXT)));
+        let ink = if primary { FEED } else { TEXT };
+        let size = if primary { 16. } else { 13. };
+        node.spawn((FocusPolicy::Pass, text(label, font, size, ink)));
     });
 }
 
@@ -193,6 +197,24 @@ fn start_worker(
     })
 }
 
+fn prepare_play(
+    file: &Path,
+    span: Span,
+    last: i32,
+    pov: Option<usize>,
+    guard: DemoReadControl,
+    clip: CameraClip,
+) -> Result<Reply> {
+    guard.check()?;
+    // Building the 4 Hz snapshots traces the whole chosen interval through Midtown.
+    // Keep this on the file worker, not inside the window's Update schedule. The
+    // worker holds no ECS resources, and publication still goes through can_rehearse.
+    let ready = Desk::open_local(file, span, last, pov, guard.clone(), &clip)
+        .map(|(frames, desk)| (frames, Box::new(desk)));
+    guard.check()?;
+    Ok(Reply::Play(ready))
+}
+
 pub(super) fn update(
     _thread: NonSend<WindowThread>,
     mut commands: Commands,
@@ -228,8 +250,8 @@ pub(super) fn update(
         picker.worker = None;
         match reply {
             Ok(Reply::Inspect(setup)) => picker.setup = Some(setup),
-            Ok(Reply::Play((frames, config))) => match Desk::new(config, &frames, &clip) {
-                Ok(desk) => {
+            Ok(Reply::Play(ready)) => match ready {
+                Ok((frames, desk)) => {
                     bevy::log::info!(
                         "Opened local Mix replay: ticks {}..{}, {} frames",
                         frames[0].tick,
@@ -239,7 +261,7 @@ pub(super) fn update(
                     director.timeline = Timeline::new(frames);
                     director.status.clear();
                     warmup.restart_for_local_rehearsal();
-                    commands.insert_resource(desk);
+                    commands.insert_resource(*desk);
                     picker.setup = None;
                 }
                 Err(error) => {
@@ -309,8 +331,10 @@ pub(super) fn update(
         }
         Action::Play => {
             let (file, span, pov) = (setup.file.clone(), setup.span, setup.pov);
+            let last = setup.range.last;
+            let clip = (*clip).clone();
             match start_worker(false, move |guard| {
-                Options::load_local(&file, span, pov, guard).map(Reply::Play)
+                prepare_play(&file, span, last, pov, guard, clip)
             }) {
                 Ok(worker) => picker.worker = Some(worker),
                 Err(_) => picker.note = Some("Could not start the replay loader."),
@@ -323,10 +347,52 @@ pub(super) fn update(
     picker.note = None;
 }
 
+// File and player labels are untrusted. They must never insert another line
+// into the prompt, reorder a slot number, or push Play off the right edge.
+fn display_name(name: &str, limit: usize) -> String {
+    name.chars()
+        .filter(|&c| !c.is_control() && !matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+        ))
+        .take(limit)
+        .collect()
+}
+
+fn selection_summary(setup: &Setup, note: Option<&str>) -> String {
+    let pov = setup
+        .pov
+        .and_then(|p| setup.choices.iter().find(|(slot, _)| *slot == p))
+        .map_or_else(
+            || "manual POV".to_owned(),
+            |(slot, name)| format!("#{slot} {}", display_name(name, 18)),
+        );
+    let time = |tick| {
+        let seconds = (tick - setup.first) / TICKS_PER_SEC;
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    };
+    let filename = display_name(
+        &setup.file.file_name().unwrap_or_default().to_string_lossy(),
+        28,
+    );
+    format!(
+        "{} | {} - {} | SIM {}\n{} | Total {} | Ticks {}-{}{} | Double-click a camera to switch locally.",
+        note.unwrap_or("Press Play Mix to start"),
+        time(setup.span.start),
+        time(setup.span.end),
+        pov,
+        filename,
+        time(setup.range.last),
+        setup.span.start,
+        setup.span.end,
+        if setup.preset_used { " | Preset" } else { "" },
+    )
+}
+
 pub(super) fn refresh(
     picker: Res<Picker>,
     mut panel: Query<&mut Node, With<MixPanel>>,
     mut summary: Query<&mut Text, With<MixSummary>>,
+    mut actions: Query<(&Action, &mut Visibility)>,
 ) {
     if !picker.is_changed() {
         return;
@@ -338,6 +404,16 @@ pub(super) fn refresh(
             node.display = display;
         }
     }
+    // Preserve button geometry: a click on Play must not become Cancel as
+    // loading starts. Hidden controls are not bogus active-looking choices.
+    let ready = picker.worker.is_none() && picker.setup.is_some();
+    for (action, mut visibility) in &mut actions {
+        visibility.set_if_neq(if ready || matches!(action, Action::Cancel) {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
     let status = if let Some(worker) = &picker.worker {
         if worker.inspecting {
             "Reading recording and players…".into()
@@ -345,41 +421,7 @@ pub(super) fn refresh(
             "Loading the selected section…".into()
         }
     } else if let Some(setup) = &picker.setup {
-        let pov = setup
-            .pov
-            .and_then(|p| setup.choices.iter().find(|(slot, _)| *slot == p))
-            .map_or_else(
-                || "manual".to_owned(),
-                |(slot, name)| format!("#{slot} {name}"),
-            );
-        let time = |tick| {
-            let seconds = (tick - setup.first) / TICKS_PER_SEC;
-            format!("{:02}:{:02}", seconds / 60, seconds % 60)
-        };
-        let filename: String = setup
-            .file
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
-        format!(
-            "{} | recording {} – {} | Play {} – {} (ticks {}–{}) | POV {}{}\n{}",
-            filename,
-            time(setup.first),
-            time(setup.range.last),
-            time(setup.span.start),
-            time(setup.span.end),
-            setup.span.start,
-            setup.span.end,
-            pov,
-            if setup.preset_used { " | preset" } else { "" },
-            picker.note.unwrap_or(
-                "Move the start, choose length/POV, then Play Mix. Cues need usable combat data."
-            )
-        )
+        selection_summary(setup, picker.note)
     } else {
         picker.note.unwrap_or("").into()
     };
@@ -484,7 +526,7 @@ fn read_preset(file: &Path, profiles: &Path, range: ReplayRange) -> Option<(Span
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::ReplayPlayer;
+    use crate::{dlns::Options, ingest::ReplayPlayer};
 
     #[test]
     fn anonymous_local_clip_has_default_window_and_a_recorded_pov() {
@@ -547,6 +589,167 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn cancelled_play_never_touches_the_file_or_publishes_a_desk() {
+        let guard = DemoReadControl::new(Duration::from_secs(10));
+        guard.cancel();
+        let reply = prepare_play(
+            Path::new("missing.dem"),
+            Span { start: 1, end: 65 },
+            65,
+            None,
+            guard,
+            CameraClip::default(),
+        );
+        assert!(reply.err().unwrap().to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn cancelling_and_replacing_a_picker_disconnects_the_old_worker() {
+        let (ready, gate) = mpsc::sync_channel(0);
+        let (sent, received) = mpsc::channel();
+        let old = start_worker(false, move |guard| {
+            gate.recv().unwrap();
+            sent.send(guard.check().is_err()).unwrap();
+            Ok(Reply::Play(Err(anyhow::anyhow!("obsolete"))))
+        })
+        .unwrap();
+        old.control.cancel();
+        drop(old);
+        let replacement = start_worker(false, |_| {
+            Ok(Reply::Play(Err(anyhow::anyhow!("current"))))
+        })
+        .unwrap();
+        ready.send(()).unwrap();
+        let timeout = Duration::from_secs(5);
+        assert!(received.recv_timeout(timeout).unwrap());
+        let reply = replacement.result.lock().unwrap().recv_timeout(timeout).unwrap();
+        assert!(matches!(reply, Ok(Reply::Play(Err(error))) if error.to_string() == "current"));
+    }
+
+    #[test]
+    #[ignore = "caller-supplied DEM and matching collision.bin; no GPU or game"]
+    fn repeated_real_play_prepares_geometry_on_the_worker() -> Result<()> {
+        use std::{io::BufReader, time::Instant};
+        let path = PathBuf::from(std::env::var_os("DM_MIX_KNOWN_REPLAY").context("Missing DEM")?);
+        let collision = std::env::var_os("DM_MIX_COLLISION").context("Missing collision.bin")?;
+        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(collision)?);
+        let clip = CameraClip::from_triangles(
+            crate::map_vpk::physics::read_collision_cache(&mut reader)?,
+        );
+        let info = inspect(
+            &path,
+            Path::new("no-global-profiles-in-this-test"),
+            &DemoReadControl::new(Duration::from_secs(40)),
+        )?;
+        let caller = std::thread::current().id();
+        for lap in 1..=2 {
+            let copy = clip.clone();
+            let setup = info.clone();
+            let started = Instant::now();
+            let worker = start_worker(false, move |guard| {
+                assert_ne!(std::thread::current().id(), caller);
+                prepare_play(&setup.file, setup.span, setup.range.last, setup.pov, guard, copy)
+            })?;
+            let reply = worker.result.lock().unwrap().recv_timeout(Duration::from_secs(110))??;
+            let received = Instant::now();
+            let Reply::Play(ready) = reply else { panic!("unexpected inspection") };
+            let (frames, desk) = ready?;
+            assert_eq!(frames.len(), info.span.len() as usize);
+            assert_eq!(desk.program().map(|slot| slot + 1), info.pov);
+            let timeline = Timeline::new(frames);
+            let handoff = received.elapsed();
+            assert_eq!(timeline.rehearsal_frames()[0].tick, info.span.start);
+            let dropping = Instant::now();
+            drop((timeline, desk));
+            println!(
+                "open {lap}: worker {:?}; timeline handoff {:?}; dispose {:?}",
+                received.duration_since(started), handoff, dropping.elapsed()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_prompt_names_the_next_step_and_cannot_be_spoofed_by_a_newline() {
+        let range = ReplayRange::new(1, 200_001).unwrap();
+        let mut setup = Setup {
+            file: PathBuf::from("Demo\u{202e}\nArchive.dem"),
+            first: 1,
+            span: range.window(769, 5120),
+            range,
+            pov: Some(12),
+            choices: vec![(12, "\u{2028}Player\r\nOne".into())],
+            preset_used: false,
+        };
+        let summary = selection_summary(&setup, None);
+        assert!(
+            summary.starts_with("Press Play Mix to start | 00:12 - 01:31 | SIM #12 PlayerOne\n")
+        );
+        assert!(summary.contains("DemoArchive.dem | Total 52:05 | Ticks 769-5888"));
+        assert_eq!(summary.lines().count(), 2);
+        setup.preset_used = true;
+        setup.pov = None;
+        let error = selection_summary(&setup, Some("Try another section."));
+        assert!(error.starts_with("Try another section."));
+        assert!(!error.contains("Press Play Mix"));
+        assert!(error.contains("manual POV"));
+        assert!(error.contains("Preset"));
+    }
+
+    #[test]
+    fn primary_play_only_appears_for_a_selectable_section() {
+        let mut app = App::new();
+        app.init_resource::<Picker>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands.spawn(Node::default()).with_children(|root| {
+                    panel(root, &TextFont::default());
+                });
+            })
+            .add_systems(Update, refresh);
+        app.world_mut().resource_mut::<Picker>().note = Some("Read error");
+        app.update();
+        let check = |world: &mut World, ready: bool| {
+            let mut buttons = 0;
+            for (action, visibility, color) in world
+                .query::<(&Action, &Visibility, &BackgroundColor)>()
+                .iter(world)
+            {
+                buttons += 1;
+                assert_eq!(
+                    *visibility != Visibility::Hidden,
+                    ready || matches!(action, Action::Cancel)
+                );
+                assert_eq!(color.0 == TEXT, matches!(action, Action::Play));
+            }
+            assert_eq!(buttons, 8);
+        };
+        check(app.world_mut(), false);
+        let range = ReplayRange::new(1, 9000).unwrap();
+        app.world_mut().insert_resource(Picker {
+            setup: Some(Setup {
+                file: PathBuf::from("recording.dem"),
+                first: 1,
+                range,
+                span: range.default_span(),
+                pov: None,
+                choices: Vec::new(),
+                preset_used: false,
+            }),
+            ..default()
+        });
+        app.update();
+        check(app.world_mut(), true);
+        let (_tx, rx) = mpsc::sync_channel(1);
+        app.world_mut().resource_mut::<Picker>().worker = Some(Worker {
+            result: Mutex::new(rx),
+            control: DemoReadControl::new(Duration::from_secs(30)),
+            inspecting: false,
+        });
+        app.update();
+        check(app.world_mut(), false);
     }
 
     #[test]
