@@ -1,7 +1,7 @@
 use crate::{
     director::Director,
     particles::{NativeParticleEngine, render::lights},
-    grid_material::fog_range_for,
+    grid_material::{fog_range_for, specialize_view_color},
     map_vpk::materials::{LightmapData, TextureArrayData},
     preview_clusters_format::{
         ClusterEntry, ClusterMacroBlock, ClusterMaterialDesc, PreviewClustersRaw, VisWordMask,
@@ -184,6 +184,29 @@ pub(crate) struct ClusterCullData {
     pub(crate) vis: VoxelVisibility,
 }
 
+// An empty child span means visibility is unknown (see vis_intersects).
+// The archive's union of non-empty masks cannot disprove visibility of
+// such a child. Relax only its parent's PVS gate, once, in memory. Both
+// draw paths still check each child's PVS, frustum, distance and cone.
+fn preserve_unmasked_children(blocks: &mut [ClusterMacroBlock], clusters: &[ClusterEntry]) {
+    for block in blocks {
+        if block.vis_count == 0 {
+            continue;
+        }
+        let first = block.cluster_start as usize;
+        let end = first + block.cluster_count as usize;
+        if clusters
+            .get(first..end)
+            .is_some_and(|children| children.iter().any(|child| child.vis_count == 0))
+        {
+            block.vis_count = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pvs_tests;
+
 pub(crate) struct ClusterUploadPayload {
     pub(crate) vertex_bytes: Vec<u8>,
     pub(crate) index_bytes: Vec<u8>,
@@ -236,10 +259,12 @@ pub(crate) fn load_clusters_from_vpk(
         commands.spawn((ClusterBatchEntity(mat_idx), SyncToRenderWorld));
     }
 
+    let mut macro_blocks = archive.macro_blocks;
+    preserve_unmasked_children(&mut macro_blocks, &archive.clusters);
     commands.insert_resource(PreviewClustersMain {
         cull: Arc::new(ClusterCullData {
             materials,
-            macro_blocks: archive.macro_blocks,
+            macro_blocks,
             clusters: archive.clusters,
             vis_masks: archive.vis_masks,
             vis,
@@ -374,6 +399,7 @@ impl SpecializedRenderPipeline for ClusterPipeline {
         if key.mask {
             frag_defs.push("DIRECTOR_MASK".into());
         }
+        specialize_view_color(key.view_key, &mut frag_defs);
         let format = if key.view_key.contains(MeshPipelineKey::HDR) {
             ViewTarget::TEXTURE_FORMAT_HDR
         } else {

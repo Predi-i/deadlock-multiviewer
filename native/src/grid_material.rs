@@ -1,7 +1,7 @@
 use bevy::{
     asset::{Asset, load_internal_asset, uuid_handle},
     mesh::MeshVertexBufferLayoutRef,
-    pbr::{MaterialPipeline, MaterialPipelineKey},
+    pbr::{MaterialPipeline, MaterialPipelineKey, MeshPipelineKey},
     prelude::*,
     render::{
         render_resource::{
@@ -10,7 +10,7 @@ use bevy::{
         },
         storage::ShaderStorageBuffer,
     },
-    shader::{Shader, ShaderRef},
+    shader::{Shader, ShaderDefVal, ShaderRef},
 };
 
 const GRID_ACTOR_SHADER: Handle<Shader> = uuid_handle!("8c1e7130-4f7c-414b-9e87-9f9df8e80101");
@@ -71,12 +71,23 @@ fn uniforms_from_standard(material: &StandardMaterial, fog_range: Vec4) -> GridM
     }
 }
 
+// The HDR view composites lights, transparent draws and Bloom before Bevy
+// applies ACES. Only a direct LDR target needs the per-material filmic curve.
+// The Grid atlas has its own post-process and does not use this pipeline.
+pub(crate) fn specialize_view_color(key: MeshPipelineKey, defs: &mut Vec<ShaderDefVal>) {
+    if key.contains(MeshPipelineKey::HDR) {
+        defs.push("DIRECTOR_LINEAR_HDR".into());
+    }
+}
+
 fn specialize_common(
     descriptor: &mut RenderPipelineDescriptor,
     key: GridPipelineKey,
+    mesh_key: MeshPipelineKey,
 ) {
     descriptor.primitive.cull_mode = key.cull;
     if let Some(fragment) = &mut descriptor.fragment {
+        specialize_view_color(mesh_key, &mut fragment.shader_defs);
         if key.mask {
             fragment.shader_defs.push("DIRECTOR_MASK".into());
         }
@@ -146,7 +157,7 @@ impl Material for GridActorMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        specialize_common(descriptor, key.bind_group_data);
+        specialize_common(descriptor, key.bind_group_data, key.mesh_key);
         Ok(())
     }
 }
@@ -226,12 +237,62 @@ impl Material for GridUnitMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        specialize_common(descriptor, key.bind_group_data);
+        specialize_common(descriptor, key.bind_group_data, key.mesh_key);
         // Entities using GridUnitMaterial omit SkinnedMesh and read baked bone matrices
         // from the material storage buffer, so bind group 2 uses the unskinned model layout.
         if descriptor.layout.len() > 2 {
             descriptor.layout[2] = pipeline.mesh_pipeline.mesh_layouts.model_only.clone();
         }
         Ok(())
+    }
+}
+
+// Exercise the actual preprocessed conversion in each shader without a GPU.
+// A linear identity has just its input argument in Naga's expression arena:
+// no filmic curve, clamping, or premature conversion before alpha blending.
+#[test]
+fn hdr_targets_keep_scene_radiance_until_postprocessing() {
+    use bevy::{
+        asset::AssetId,
+        render::render_resource::{DownlevelFlags, WgpuFeatures},
+        shader::{ShaderCache, ShaderCacheSource},
+    };
+    for (name, src) in [
+        ("midtown_clusters", include_str!("midtown_clusters.wgsl")),
+        ("grid_actor", include_str!("grid_actor.wgsl")),
+        ("grid_unit", include_str!("grid_unit.wgsl")),
+    ] {
+        let start = src.find("fn hable_partial").unwrap();
+        let (curve, fragment) = src[start..].split_once("@fragment").unwrap();
+        assert!(fragment.contains("scene_to_target(mix(linear, sky, fog))"));
+        let probe = format!(
+            "{curve}\n@fragment fn fs(@location(0) x: vec3<f32>) -> @location(0) vec4<f32> {{
+                return vec4<f32>(scene_to_target(x), 1.0);
+            }}"
+        );
+        let mut cache = ShaderCache::new(
+            WgpuFeatures::empty(),
+            DownlevelFlags::empty(),
+            |_: &(), source, _| {
+                let ShaderCacheSource::Naga(module) = source else {
+                    panic!("expected Bevy's WGSL module");
+                };
+                let (_, convert) = module
+                    .functions
+                    .iter()
+                    .find(|(_, f)| f.name.as_deref() == Some("scene_to_target"))
+                    .unwrap();
+                assert_eq!(convert.arguments.len(), 1);
+                Ok(convert.expressions.len())
+            },
+        );
+        let id = AssetId::default();
+        cache.set_shader(id, Shader::from_wgsl(probe, format!("{name}_probe.wgsl")));
+        for hdr in [false, true] {
+            let mut defs = Vec::new();
+            specialize_view_color(MeshPipelineKey::from_hdr(hdr), &mut defs);
+            let operations = cache.get(&(), 0, id, &defs).unwrap();
+            assert_eq!(*operations == 1, hdr, "{name}, HDR={hdr}");
+        }
     }
 }

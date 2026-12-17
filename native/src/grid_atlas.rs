@@ -1636,8 +1636,8 @@ fn make_param_buf(render_device: &RenderDevice, label: &'static str, params: [f3
 
 #[derive(Clone)]
 struct CachedSlotPvs {
-    valid: bool,
-    cell: [i32; 3],
+    source: std::sync::Weak<crate::preview_clusters::ClusterCullData>,
+    position: Vec3,
     forward: Vec3,
     has_pvs: bool,
     words: [u32; 128],
@@ -1646,11 +1646,93 @@ struct CachedSlotPvs {
 impl Default for CachedSlotPvs {
     fn default() -> Self {
         Self {
-            valid: false,
-            cell: [i32::MIN; 3],
+            source: std::sync::Weak::new(),
+            position: Vec3::ZERO,
             forward: Vec3::ZERO,
             has_pvs: false,
-            words: [0u32; 128],
+            words: [0; 128],
+        }
+    }
+}
+
+impl CachedSlotPvs {
+    fn update(
+        &mut self,
+        cull: &Arc<crate::preview_clusters::ClusterCullData>,
+        position: Vec3,
+        forward: Vec3,
+    ) {
+        // Any of the five probes can cross a voxel boundary with a small
+        // motion or turn. A half-metre cell is not a visibility key.
+        if self.source.as_ptr() != Arc::as_ptr(cull) {
+            self.source = Arc::downgrade(cull);
+        } else if self.position == position && self.forward == forward {
+            return;
+        }
+        self.has_pvs = compute_pvs_words(cull, position, forward, &mut self.words);
+        self.position = position;
+        self.forward = forward;
+    }
+}
+
+#[test]
+fn atlas_visibility_matches_fresh_queries_on_small_moves_turns_and_seeks() {
+    use crate::voxel_vis::{VisNode, VisRegion, VoxelVisibility, create_axis_masks};
+
+    // One leaf, split vertically at x = 25 cm. The two sides have unrelated
+    // visibility, though both camera poses round down to the same 0.5 m cell.
+    let map = |rows| {
+        let masks = create_axis_masks(1);
+        Arc::new(crate::preview_clusters::ClusterCullData {
+            materials: vec![],
+            macro_blocks: vec![],
+            clusters: vec![],
+            vis_masks: vec![],
+            vis: VoxelVisibility::from_parts(
+                2,
+                1,
+                [-103., -128., -128.],
+                [153., 128., 128.],
+                64.,
+                vec![VisNode {
+                    first: 1,
+                    second: 2,
+                }],
+                vec![
+                    VisRegion { value: 0 },
+                    VisRegion {
+                        value: (1 << 40) | 1,
+                    },
+                ],
+                vec![],
+                vec![],
+                vec![masks[0b0011], masks[0b1100]],
+                rows,
+            ),
+        })
+    };
+    let mut cache = CachedSlotPvs::default();
+    let front = Vec3::NEG_Z;
+    let slight_turn = Vec3::new(0.05, 0., -1.).normalize();
+    assert!(front.dot(slight_turn) > 0.96);
+    for (scene, left, right) in [(map(vec![1, 2]), 1, 2), (map(vec![2, 1]), 2, 1)] {
+        for (x, forward, expected) in [
+            (0.24, front, left),
+            (0.24, front, left),
+            (0.26, front, right),
+            (0.24, front, left),
+            (0.24, slight_turn, left | right),
+            (0.24, front, left),
+            (3.0, front, 0),
+            (0.24, front, left),
+        ] {
+            let pos = Vec3::X * x;
+            let mut reference = [0; 128];
+            let has = compute_pvs_words(&scene, pos, forward, &mut reference);
+            assert_eq!(reference[0], expected);
+            cache.update(&scene, pos, forward);
+            assert_eq!(cache.has_pvs, has);
+            assert_eq!(cache.words, reference);
         }
     }
 }
@@ -2238,22 +2320,9 @@ fn prepare_grid_atlas(
     let max_dist_sq = (state.preview_distance + 1.5).powi(2);
     let mut total_drawn = 0usize;
 
-    // Update cached PVS words only when a camera moves to a new 0.5m cell or turns >16 deg.
     for (s, slot) in state.slots.iter().enumerate() {
-        if (effective_mask & (1u16 << s)) == 0 {
-            continue;
-        }
-        let cell = [
-            (slot.pos.x * 2.0).floor() as i32,
-            (slot.pos.y * 2.0).floor() as i32,
-            (slot.pos.z * 2.0).floor() as i32,
-        ];
-        let cache = &mut gpu.slot_pvs[s];
-        if !cache.valid || cache.cell != cell || cache.forward.dot(slot.forward) < 0.96 {
-            cache.has_pvs = compute_pvs_words(cull, slot.pos, slot.forward, &mut cache.words);
-            cache.cell = cell;
-            cache.forward = slot.forward;
-            cache.valid = true;
+        if effective_mask & (1u16 << s) != 0 {
+            gpu.slot_pvs[s].update(cull, slot.pos, slot.forward);
         }
     }
 

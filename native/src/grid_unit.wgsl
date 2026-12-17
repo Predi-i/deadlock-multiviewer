@@ -77,11 +77,15 @@ fn hable_partial(x: vec3<f32>) -> vec3<f32> {
     return (x * (A * x + vec3<f32>(C * B))) / (x * (A * x + vec3<f32>(B)) + vec3<f32>(D * F));
 }
 
-fn deadlock_filmic(hdr: vec3<f32>) -> vec3<f32> {
+fn scene_to_target(hdr: vec3<f32>) -> vec3<f32> {
+#ifdef DIRECTOR_LINEAR_HDR
+    return hdr;
+#else
     let white_point = 3.9996;
     let scaled = min(max(hdr, vec3<f32>(0.0)) * (2.8 * 0.8992), vec3<f32>(white_point));
     let white_scale = vec3<f32>(1.0) / hable_partial(vec3<f32>(white_point));
     return clamp(hable_partial(scaled) * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+#endif
 }
 
 @fragment
@@ -124,7 +128,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let t = clamp((dist - uniforms.fog_range.x) / max(uniforms.fog_range.y - uniforms.fog_range.x, 0.001), 0.0, 1.0);
     let fog = t * t * (3.0 - 2.0 * t) * 0.82;
     let sky = vec3<f32>(0.068, 0.105, 0.165);
-    let lit = deadlock_filmic(mix(linear, sky, fog));
+    let lit = scene_to_target(mix(linear, sky, fog));
 #ifdef DIRECTOR_OPAQUE
     return vec4<f32>(lit, 1.0);
 #else
