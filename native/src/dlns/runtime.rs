@@ -30,6 +30,9 @@ pub(crate) enum Phase {
     Warming,
     AwaitPov,
     LostSync,
+    // Source ticks advance but the game's reported clock stands still.
+    // The operator can try a later clip; playback itself has not stopped.
+    StaticClock,
     Stalled,
     ShortLead,
     ShortWindow,
@@ -67,7 +70,7 @@ impl Indication {
                         .iter()
                         .all(|f| f.match_time_secs == current);
                 return Self::blocked(if frozen {
-                    Phase::Stalled
+                    Phase::StaticClock
                 } else {
                     Phase::LostSync
                 });
@@ -303,6 +306,23 @@ impl Desk {
         (elapsed >= 0).then_some(elapsed as f32 / 64.)
     }
 
+    fn stats_cursor(&self, frames: &[Frame], tick: i32) -> Option<(usize, usize)> {
+        let index = usize::try_from(tick.checked_sub(frames.first()?.tick)?).ok()?;
+        if frames.get(index)?.tick != tick {
+            return None;
+        }
+        let cap = index
+            .saturating_add(usize::try_from(self.lead).ok()?)
+            .min(frames.len() - 1);
+        Some((index, cap))
+    }
+
+    pub(crate) fn stats_window_available(&self, frames: &[Frame], tick: i32) -> bool {
+        self.stats_cursor(frames, tick).is_some_and(|(index, cap)| {
+            super::stats::stats_bounds(frames.len(), index, cap).is_some()
+        })
+    }
+
     pub(crate) fn check_stats(&mut self, frames: &[Frame], tick: i32) {
         use super::StatsReply;
         // A second click must not silently extend the previous assessment.
@@ -334,13 +354,7 @@ impl Desk {
             {
                 return None;
             }
-            let index = usize::try_from(tick.checked_sub(frames.first()?.tick)?).ok()?;
-            if frames.get(index)?.tick != tick {
-                return None;
-            }
-            let cap = index
-                .saturating_add(self.lead as usize)
-                .min(frames.len() - 1);
+            let (index, cap) = self.stats_cursor(frames, tick)?;
             Some(self.recording.stats(frames, index, cap))
         })()
         .unwrap_or(StatsReply::Unknown);

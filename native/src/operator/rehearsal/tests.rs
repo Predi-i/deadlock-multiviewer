@@ -306,6 +306,7 @@ fn monitoring_silence_is_not_a_promise_or_a_fault() {
         (Phase::Warming, "Warming up"),
         (Phase::AwaitPov, "Double-click a POV"),
         (Phase::LostSync, "Clock out of sync"),
+        (Phase::StaticClock, "Game clock still | Try later start"),
         (Phase::Stalled, "Playback stalled"),
         (Phase::ShortLead, "Lead too short"),
         (Phase::ClipEnd, "Clip ending"),
@@ -346,6 +347,39 @@ fn monitoring_silence_is_not_a_promise_or_a_fault() {
     p.flags.ult_active = true;
     assert!(show(Phase::Monitoring, None, Some(&p)).ends_with("Ult active"));
     assert!(show(Phase::Stalled, None, Some(&p)).ends_with("Playback stalled"));
+}
+
+#[test]
+fn game_clock_still_is_not_a_stalled_player_or_a_cut() {
+    let frozen = Indication {
+        phase: Phase::StaticClock,
+        usable_lead_s: Some(19.75),
+    };
+    assert!(!stats_coverage(frozen));
+    let mut message = String::new();
+    let mut expected = String::new();
+    let muted = write_status(
+        &mut expected,
+        Indication { phase: Phase::LostSync, ..frozen },
+        Some(11),
+        None,
+        None,
+    );
+    let stale = Suggestion { slot: 1, seconds: 1., name: "Old" };
+    assert_eq!(
+        write_status(&mut message, frozen, Some(11), None, Some(stale)),
+        muted
+    );
+    assert_eq!(message, "SIM #12 | Game clock still | Try later start");
+    assert_ne!(muted, SIGNAL_GOLD);
+    write_status(
+        &mut message,
+        Indication { phase: Phase::Stalled, ..frozen },
+        Some(11),
+        None,
+        None,
+    );
+    assert_eq!(message, "SIM #12 | Playback stalled");
 }
 
 #[test]
@@ -455,9 +489,18 @@ fn scene_lanes_are_passive_and_never_part_of_grid_sizing() {
             }
             count += 1;
             assert_eq!(node.position_type, PositionType::Absolute);
-            assert!(node.left == px(122) && node.right == px(0));
+            // Barlow SemiBold at 20 px: Hidden King 105.26 px, Archmother
+            // 106.38 px (summed advances). Leave >5 px before the strip;
+            // both insets, not another flex child, determine its width.
+            const HEADING_GUTTER_PX: f32 = 112.;
+            assert_eq!(node.top, px(0));
+            assert_eq!(node.left, px(HEADING_GUTTER_PX));
+            assert_eq!(node.right, px(0));
+            assert_eq!(node.width, Val::Auto);
             assert_eq!(node.height, px(24));
-            assert_eq!(node.display == Display::Flex, visible);
+            assert_eq!(node.overflow, Overflow::clip());
+            let display = if visible { Display::Flex } else { Display::None };
+            assert_eq!(node.display, display);
             assert_eq!(*policy, FocusPolicy::Pass);
         }
         assert_eq!(count, 2);
@@ -520,7 +563,7 @@ fn historical_hits_never_become_live_orders_or_follow_the_operator() {
     };
     let pair = 0b1000001;
     observe(&mut lines, 1, 0, pair, Phase::ShortLead);
-    assert_eq!(lines.current, "SIM #1  |  Hits: #1, #7");
+    assert_eq!(lines.current, "SIM #1  |  Hits: P1 vs P7");
     assert_eq!(lines.other[0], "#3: P3 vs P9");
     assert_eq!(lines.other[1], "-"); // shares #9 with slot 3
     for t in (17..=129).step_by(16) {
@@ -536,6 +579,12 @@ fn historical_hits_never_become_live_orders_or_follow_the_operator() {
     observe(&mut lines, 193, 0, 0, Phase::Monitoring);
     assert_eq!(lines.current, "SIM #1  |  Solo view");
     observe(&mut lines, 209, 0, pair, Phase::Monitoring);
+    observe(&mut lines, 225, 0, pair, Phase::StaticClock);
+    assert_eq!(lines.current, "No confirmed view");
+    assert_eq!(lines.other, ["-", "-"]);
+    observe(&mut lines, 241, 0, 0, Phase::Monitoring);
+    assert_eq!(lines.current, "SIM #1  |  Solo view");
+    observe(&mut lines, 257, 0, pair, Phase::Monitoring);
     observe(&mut lines, 17, 0, 0, Phase::Monitoring);
     assert_eq!(lines.current, "SIM #1  |  Solo view");
 
@@ -601,7 +650,36 @@ fn historical_hits_never_become_live_orders_or_follow_the_operator() {
         0xfff,
         group,
     );
-    assert_eq!(lines.other, ["#8: P4 vs P10", "#12: 3 players"]);
+    assert_eq!(lines.other, ["#8: P4 vs P10", "#12: P2 vs P7+P8"]);
+    lines.narrow = true;
+    lines.describe(
+        49,
+        Some(0),
+        Observed::default(),
+        Phase::Monitoring,
+        0xfff,
+        group,
+    );
+    assert_eq!(lines.other, ["#8 P4vP10", "#12 P2vP7,8"]);
+
+    // The operator's own view can contain the shared contact. A group
+    // with more than three unique players must not be presented as a star.
+    let mut peers = context(49, 0, (1 << 2) | (1 << 4) | (1 << 11));
+    peers.alternatives = [
+        Some(scene(7, (1 << 1) | (1 << 3) | (1 << 7) | (1 << 8), 49)),
+        None,
+    ];
+    lines.describe(
+        49,
+        Some(0),
+        Observed::default(),
+        Phase::Monitoring,
+        0xfff,
+        peers,
+    );
+    assert_eq!(lines.current, "SIM #1  |  Hits: P3,5vP12");
+    assert_eq!(lines.other, ["#8 4 players", "-"]);
+    lines.narrow = false;
     group.alternatives = [
         Some(scene(7, (1 << 3) | (1 << 5), 49)),
         Some(scene(11, (1 << 1) | (1 << 7), 49)),
@@ -620,6 +698,20 @@ fn historical_hits_never_become_live_orders_or_follow_the_operator() {
         approach: Some(slot),
         ..default()
     };
+    // The local three-player contact at tick 49 wins even on a same-tick
+    // refresh with an eligible approach but no longer an active hit.
+    lines.describe(
+        49,
+        Some(0),
+        approach(6),
+        Phase::Monitoring,
+        0xfff,
+        context(49, 0, 0),
+    );
+    assert_eq!(lines.current, "SIM #1  |  Contact <1s ago");
+
+    // Evaluate approach eligibility independently of the preceding history.
+    let mut lines = scene_strip::Lines::default();
     for (available, other, expected) in [
         (0xfff, 6, true),
         (0xfbf, 6, false),
@@ -661,6 +753,89 @@ fn historical_hits_never_become_live_orders_or_follow_the_operator() {
 }
 
 #[test]
+fn past_hits_require_the_same_view_and_all_three_visible() {
+    use crate::dlns::{Scene, SceneContext};
+    use scene_strip::Observed;
+    const PAIR: u16 = (1 << 3) | (1 << 7);
+    const THIRD: u16 = 1 << 9;
+    const TRIO: u16 = PAIR | THIRD;
+    let view = |t: i32, mask, visible, id| SceneContext {
+        current: Some(Scene {
+            slot: 0,
+            visible: 1,
+            since_tick: 141,
+            last_seen_tick: t,
+            id: 8,
+            ..default()
+        }),
+        alternatives: [
+            Some(Scene {
+                slot: 7,
+                visible,
+                participants: mask,
+                since_tick: 141,
+                last_seen_tick: t - 64,
+                id,
+            }),
+            None,
+        ],
+    };
+    let mut lines = scene_strip::Lines::default();
+    let push = |lines: &mut scene_strip::Lines, tick, roster, views| {
+        lines.describe(
+            tick,
+            Some(0),
+            Observed::default(),
+            Phase::Monitoring,
+            roster,
+            views,
+        );
+        lines.other[0].clone()
+    };
+    let three = "#8: P4 vs P8+P10";
+    let two = "#8: P4 vs P8";
+    // Start at an offset real sample lattice and first render late in it.
+    assert_eq!(push(&mut lines, 155, 0xfff, view(141, TRIO, TRIO, 3)), three);
+    for t in [157, 173, 189] {
+        assert_eq!(push(&mut lines, t, 0xfff, view(t, PAIR, TRIO, 3)), three);
+    }
+    assert_eq!(push(&mut lines, 204, 0xfff, view(189, PAIR, TRIO, 3)), three);
+    assert_eq!(push(&mut lines, 205, 0xfff, view(205, PAIR, TRIO, 3)), two);
+
+    for (available, smaller) in [
+        (0xfff, view(157, PAIR, PAIR, 3)),
+        (0xfff ^ THIRD, view(157, PAIR, TRIO, 3)),
+        (0xfff, view(157, PAIR, TRIO, 4)),
+    ] {
+        push(&mut lines, 141, 0xfff, view(141, TRIO, TRIO, 3));
+        assert_eq!(push(&mut lines, 157, available, smaller), two);
+        assert_eq!(push(&mut lines, 173, 0xfff, view(173, PAIR, TRIO, 3)), two);
+    }
+    push(&mut lines, 141, 0xfff, view(141, TRIO, TRIO, 3));
+    assert_eq!(push(&mut lines, 173, 0xfff, view(173, PAIR, TRIO, 3)), two);
+
+    // A real concurrent contact using the former third player wins.
+    let mut split = view(157, PAIR, TRIO, 3);
+    split.alternatives[1] = Some(Scene {
+        slot: 9,
+        visible: THIRD | 2,
+        participants: THIRD | 2,
+        since_tick: 125,
+        last_seen_tick: 156,
+        id: 7,
+    });
+    push(&mut lines, 141, 0xfff, view(141, TRIO, TRIO, 3));
+    assert_eq!(push(&mut lines, 157, 0xfff, split), two);
+    assert_eq!(lines.other[1], "#10: P2 vs P10");
+
+    let mut gone = view(157, PAIR, TRIO, 3);
+    gone.alternatives[0] = None;
+    push(&mut lines, 141, 0xfff, view(141, TRIO, TRIO, 3));
+    assert_eq!(push(&mut lines, 157, 0xfff, gone), "-");
+    assert_eq!(push(&mut lines, 173, 0xfff, view(173, PAIR, TRIO, 3)), two);
+}
+
+#[test]
 fn stats_estimate_is_advisory_and_does_not_override_a_cue_or_switch_camera() {
     use crate::dlns::StatsReply;
     assert_eq!(scene_strip::estimate(None), "");
@@ -688,6 +863,7 @@ fn stats_estimate_is_advisory_and_does_not_override_a_cue_or_switch_camera() {
     for phase in [
         Phase::Warming,
         Phase::Stalled,
+        Phase::StaticClock,
         Phase::TooLate,
         Phase::ShortLead,
         Phase::NoTarget,

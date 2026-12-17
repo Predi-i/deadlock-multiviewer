@@ -222,8 +222,14 @@ fn indication_never_calls_an_unusable_clock_or_missing_pov_healthy() {
     for tick in (33..=129).step_by(16) {
         d.step(&frames, tick, [true; 12]);
     }
-    assert_eq!(d.indication(), Indication::blocked(Stalled));
+    assert_eq!(d.indication(), Indication::blocked(StaticClock));
     assert_eq!(d.cue(), None);
+    // Repeating the very same display tick without progress is a different
+    // failure. Do not send the operator to a later clip for a frozen app.
+    d.last_progress -= std::time::Duration::from_secs(1);
+    d.step(&frames, 129, [true; 12]);
+    assert_eq!(d.indication(), Indication::blocked(Stalled));
+    d.last_progress = std::time::Instant::now();
     frames[144].match_time_secs = None;
     d.step(&frames, 145, [true; 12]);
     assert_eq!(d.indication(), Indication::blocked(LostSync));
@@ -594,6 +600,26 @@ fn scenes_never_invents_coverage_from_a_partial_roster_or_clock_gap() {
     assert_eq!(d.indication().phase, Phase::LostSync);
     assert_eq!(d.context(), SceneContext::default());
     assert_eq!(d.cue(), None);
+}
+
+#[test]
+fn graphics_check_needs_real_visible_room_in_addition_to_planner_lead() {
+    let (mut d, mut f) = script_with_suffix(1024);
+    d.lead = 1280;
+    assert!(!d.stats_window_available(&[], 273));
+    assert!(!d.stats_window_available(&f, 129));
+    assert!(d.stats_window_available(&f, 273));
+    // Last complete query: anchor=560, upper=1008, reserve through 1016.
+    assert!(d.stats_window_available(&f, 561));
+    assert!(!d.stats_window_available(&f, 562));
+    assert!(!d.recording.tail_clock.is_empty());
+    d.lead = 455;
+    assert!(!d.stats_window_available(&f, 561));
+    d.lead = 456;
+    assert!(d.stats_window_available(&f, 561));
+    assert!(!d.stats_window_available(&f, 560));
+    f[560].tick = 569;
+    assert!(!d.stats_window_available(&f, 561));
 }
 
 #[test]

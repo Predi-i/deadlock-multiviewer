@@ -60,7 +60,12 @@ pub(super) struct Suggestion<'a> {
 pub(super) fn suggestion<'a>(director: &'a Director, desk: &Desk) -> Option<Suggestion<'a>> {
     let program = desk.program()?;
     let (slot, seconds) = desk.cue()?;
-    if desk.mode() == Mode::Alerts || slot == program || !seconds.is_finite() || seconds <= 0. {
+    if desk.indication().phase == Phase::StaticClock
+        || desk.mode() == Mode::Alerts
+        || slot == program
+        || !seconds.is_finite()
+        || seconds <= 0.
+    {
         return None;
     }
     Some(Suggestion {
@@ -79,9 +84,9 @@ fn stats_coverage(indication: Indication) -> bool {
         .is_some_and(|s| s.is_finite() && s >= 7.)
 }
 
-// Use one gate for hit testing, presentation and response visibility, so an
-// offer, a clock discontinuity or a mode change wins over a prior estimate.
-pub(super) fn stats_enabled(director: &Director, desk: &Desk) -> bool {
+// An offer, a clock discontinuity or a mode change invalidates both a new
+// request and an existing assessment.
+fn stats_eligible(director: &Director, desk: &Desk) -> bool {
     let timeline = &director.timeline;
     active(director, desk)
         && desk.mode() == Mode::Scenes
@@ -94,6 +99,17 @@ pub(super) fn stats_enabled(director: &Director, desk: &Desk) -> bool {
         && desk
             .program()
             .is_some_and(|slot| target(director, slot).is_some())
+}
+
+// A fresh request needs enough visible history and remaining clip. Moving
+// past that boundary does not by itself revoke an unexpired prior reply.
+pub(super) fn stats_enabled(director: &Director, desk: &Desk) -> bool {
+    let timeline = &director.timeline;
+    stats_eligible(director, desk)
+        && desk.stats_reply().is_none()
+        && timeline
+            .last_tick
+            .is_some_and(|t| desk.stats_window_available(timeline.rehearsal_frames(), t))
 }
 
 pub(super) fn context_strip(bank: &mut ChildSpawnerCommands, font: &TextFont, first: bool) {
@@ -304,7 +320,7 @@ fn write_status(
         slot,
         name,
         seconds,
-    }) = cue
+    }) = cue.filter(|_| indication.phase != Phase::StaticClock)
     {
         let _ = write!(out, "#{} ", slot + 1);
         if player.is_none() {
@@ -333,6 +349,7 @@ fn write_status(
         Phase::Warming => "Warming up",
         Phase::AwaitPov => "Double-click a POV",
         Phase::LostSync => "Clock out of sync",
+        Phase::StaticClock => "Game clock still | Try later start",
         Phase::Stalled => "Playback stalled",
         Phase::ShortLead => "Lead too short",
         Phase::ClipEnd => "Clip ending",
@@ -361,7 +378,7 @@ fn write_status(
     out.push_str(status);
     if matches!(
         indication.phase,
-        Phase::LostSync | Phase::Stalled | Phase::ShortLead | Phase::TooLate
+        Phase::LostSync | Phase::StaticClock | Phase::Stalled | Phase::ShortLead | Phase::TooLate
     ) {
         Color::srgb_u8(220, 192, 255)
     } else {
@@ -385,16 +402,21 @@ pub(super) fn refresh(
     mut controls: Query<(&Control, &mut Node, Option<&mut BackgroundColor>)>,
     mut labels: Query<(&Label, &mut Text, Option<&mut TextColor>)>,
     mut strip: Local<Strip>,
+    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
     presses: Query<(&Control, &Interaction), Changed<Interaction>>,
     mut signals: Query<(&Signal, &mut Visibility, &mut BackgroundColor), Without<Control>>,
     mut bars: Query<(&ResponseBar, &mut Node), Without<Control>>,
 ) {
     let Some(desk) = desk.as_deref() else { return };
     let enabled = active(&director, desk);
-    let scenes = enabled && desk.mode() == Mode::Scenes;
+    let scenes = enabled
+        && desk.mode() == Mode::Scenes
+        && desk.indication().phase != Phase::StaticClock;
     let cue = suggestion(&director, desk).filter(|_| enabled);
     let ask_stats = stats_enabled(&director, desk);
-    let reply = desk.stats_reply().filter(|_| ask_stats);
+    let reply = desk
+        .stats_reply()
+        .filter(|_| stats_eligible(&director, desk));
     if enabled
         && presses.iter().any(|(control, interaction)| {
             matches!(control, Control::Emphasis) && *interaction == Interaction::Pressed
@@ -468,6 +490,9 @@ pub(super) fn refresh(
         ..
     } = &mut *strip;
     if scenes {
+        // Compact only the wording. The two view addresses, queue and
+        // controls stay in fixed positions and never depend on the mask.
+        lines.narrow = window.single().is_ok_and(|w| w.width() < 1000.);
         lines.update(&director, desk);
     } else {
         lines.clear();

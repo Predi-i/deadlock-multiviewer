@@ -16,13 +16,13 @@ pub(super) fn spawn(bank: &mut ChildSpawnerCommands, font: &TextFont, first: boo
             display: Display::None,
             position_type: PositionType::Absolute,
             top: px(0),
-            left: px(122),
+            left: px(112),
             right: px(0),
             height: px(24),
-            padding: UiRect::horizontal(px(9)),
+            padding: UiRect::horizontal(px(3)),
             border: UiRect::left(px(1)),
             align_items: AlignItems::Center,
-            column_gap: px(6),
+            column_gap: px(4),
             overflow: Overflow::clip(),
             ..default()
         },
@@ -30,7 +30,7 @@ pub(super) fn spawn(bank: &mut ChildSpawnerCommands, font: &TextFont, first: boo
     ))
     .with_children(|row| {
         if first {
-            row.spawn((FocusPolicy::Pass, Label::Current, text("", font, 15., TEXT)));
+            row.spawn((FocusPolicy::Pass, Label::Current, text("", font, 14., TEXT)));
         } else {
             other_and_stats(row, font);
         }
@@ -45,14 +45,20 @@ fn other_and_stats(row: &mut ChildSpawnerCommands, font: &TextFont) {
         flex_grow: 1.,
         flex_basis: px(0),
         min_width: px(0),
-        column_gap: px(6),
+        column_gap: px(4),
         align_items: AlignItems::Center,
         overflow: Overflow::clip(),
         ..default()
     };
     row.spawn((Control::OtherPanel, FocusPolicy::Pass, details()))
         .with_children(|parts| {
-            parts.spawn((FocusPolicy::Pass, text("Other hits", font, 14., MUTED)));
+            // Always explicit history. Fixed 24 px; the addresses never
+            // shift when a third name or an estimate appears.
+            parts.spawn((
+                FocusPolicy::Pass,
+                text("Past\nhits", font, 12., MUTED),
+                bevy::text::LineHeight::Px(12.),
+            ));
             for index in 0..2 {
                 let mut lane = details();
                 lane.display = Display::Flex;
@@ -74,7 +80,7 @@ fn other_and_stats(row: &mut ChildSpawnerCommands, font: &TextFont) {
     row.spawn((
         FocusPolicy::Pass,
         Node {
-            width: px(74),
+            width: px(66),
             height: px(24),
             flex_shrink: 0.,
             ..default()
@@ -126,10 +132,12 @@ pub(super) struct Observed {
 
 #[derive(Default)]
 pub(super) struct Lines {
+    pub narrow: bool,
     pub current: String,
     pub other: [String; 2],
     previous: Option<(usize, i32)>,
     last_hit: Option<i32>,
+    past: [Option<Past>; 2],
 }
 
 fn recent(s: &Scene, tick: i32, available: u16) -> bool {
@@ -137,10 +145,95 @@ fn recent(s: &Scene, tick: i32, available: u16) -> bool {
     s.slot < crate::SLOT_COUNT
         && available & (1 << s.slot) != 0
         && s.visible & (1 << s.slot) != 0
+        && s.participants & !SLOTS == 0
         && s.participants & !(s.visible & available) == 0
         && s.participants & TEAM_A != 0
         && s.participants & (SLOTS ^ TEAM_A) != 0
         && (0..80).contains(&tick.saturating_sub(s.last_seen_tick))
+}
+
+// A mask is the union of opposing player pairs measured in this view.
+// With two or three participants the edges are implied. With more, a
+// 2-v-2 can be disjoint, so only report the group size. # is a camera;
+// P identifies a player, never a keyboard shortcut or damage direction.
+fn contact(line: &mut String, mask: u16, narrow: bool) {
+    let count = mask.count_ones();
+    let sides = ((mask & TEAM_A).count_ones(), (mask & (SLOTS ^ TEAM_A)).count_ones());
+    if mask & !SLOTS != 0 || !matches!(sides, (1, 1) | (1, 2) | (2, 1)) {
+        let _ = write!(line, "{count} players");
+        return;
+    }
+    for (i, team) in [mask & TEAM_A, mask & (SLOTS ^ TEAM_A)]
+        .into_iter()
+        .enumerate()
+    {
+        if i != 0 {
+            line.push_str(if narrow { "v" } else { " vs " });
+        }
+        let _ = write!(line, "P{}", team.trailing_zeros() + 1);
+        if team.count_ones() == 2 {
+            line.push_str(if narrow { "," } else { "+P" });
+            let _ = write!(line, "{}", u16::BITS - team.leading_zeros());
+        }
+    }
+}
+
+// A confirmed pair can be the remainder of an immediately preceding
+// three-player exchange. Remember the identity only in this same lane,
+// through at most three more 4 Hz snapshots. No new camera or cue is held.
+#[derive(Clone, Copy)]
+struct Past {
+    scene: Scene,
+    at: i32,
+    last: i32,
+}
+
+fn participants(
+    memory: &mut Option<Past>,
+    scene: Scene,
+    tick: i32,
+    available: u16,
+    occupied: u16,
+) -> u16 {
+    // The sample lattice is aligned to the scene onset, not to an arbitrary
+    // file tick. Repeated renders of one sample must not extend its history.
+    let previous = memory.take();
+    let raw = scene.participants;
+    let Some(span) = tick.checked_sub(scene.since_tick).filter(|&n| n >= 0) else {
+        return raw;
+    };
+    let base = tick - span % 16;
+    if scene.id == 0 || !(0..=64).contains(&base.saturating_sub(scene.last_seen_tick)) {
+        return raw;
+    }
+    if raw.count_ones() == 3 {
+        *memory = Some(Past {
+            scene,
+            at: base,
+            last: base,
+        });
+        return raw;
+    }
+    let Some(mut past) = previous.filter(|p| {
+        let trio = p.scene.participants;
+        raw.count_ones() == 2
+            && p.scene.id == scene.id
+            && p.scene.slot == scene.slot
+            && p.scene.since_tick == scene.since_tick
+            && raw & trio == raw
+            && trio & !scene.visible == 0
+            && trio & !available == 0
+            && trio & occupied == 0
+            && matches!(base.checked_sub(p.last), Some(0 | 16))
+            // Original hits were in [at - 64, at]. Even during the final
+            // partial snapshot, their age is strictly less than two seconds.
+            && (0..64).contains(&tick.saturating_sub(p.at))
+    }) else {
+        return raw;
+    };
+    past.last = base;
+    *memory = Some(past);
+    past.scene.participants
 }
 
 impl Lines {
@@ -152,10 +245,18 @@ impl Lines {
         }
         self.previous = None;
         self.last_hit = None;
+        self.past.fill(None);
     }
 
     pub fn update(&mut self, director: &Director, desk: &Desk) {
-        let Some(tick) = director.timeline.last_tick else {
+        // The roster validates the two banks against the player teams.
+        // Ingestion accepts only identified, direct cross-team player hits.
+        // Without both facts a bit count cannot prove an opposing pair.
+        let Some(tick) = director
+            .timeline
+            .last_tick
+            .filter(|_| director.timeline.roster_valid)
+        else {
             self.clear();
             return;
         };
@@ -216,6 +317,7 @@ impl Lines {
         });
         if !fresh {
             self.last_hit = None;
+            self.past.fill(None);
         }
         self.previous = Some((s.slot, tick));
         self.current.clear();
@@ -236,20 +338,7 @@ impl Lines {
             occupied = s.participants;
             self.last_hit = Some(s.last_seen_tick);
             self.current.push_str("  |  Hits: ");
-            let mut first = true;
-            for k in (0..crate::SLOT_COUNT)
-                .filter(|k| occupied & (1 << k) != 0)
-                .take(2)
-            {
-                if !first {
-                    self.current.push_str(", ");
-                }
-                let _ = write!(self.current, "#{}", k + 1);
-                first = false;
-            }
-            if occupied.count_ones() > 2 {
-                let _ = write!(self.current, " +{}", occupied.count_ones() - 2);
-            }
+            contact(&mut self.current, occupied, self.narrow);
         } else if let Some(age) = self
             .last_hit
             .map(|at| tick.saturating_sub(at))
@@ -283,25 +372,29 @@ impl Lines {
                 "  |  Solo view"
             });
         }
-        for (line, scene) in self.other.iter_mut().zip(context.alternatives) {
+        for (lane, (line, scene)) in self.other.iter_mut().zip(context.alternatives).enumerate() {
             line.clear();
             if let Some(other) = scene.filter(|other| {
                 other.slot != s.slot
                     && recent(other, tick, available)
                     && occupied & other.participants == 0
             }) {
-                occupied |= other.participants;
-                let count = other.participants.count_ones();
-                if count == 2 {
-                    // Exactly two supported opponents = one measured edge.
-                    // Order by team, not by damage direction or eventual outcome.
-                    let a = other.participants.trailing_zeros() + 1;
-                    let b = u16::BITS - other.participants.leading_zeros();
-                    let _ = write!(line, "#{}: P{a} vs P{b}", other.slot + 1);
-                } else {
-                    let _ = write!(line, "#{}: {count} players", other.slot + 1);
-                }
+                // Neither a current hit nor either other lane may lose a
+                // participant to a historical label, regardless of iteration order.
+                let peer = context.alternatives[1 - lane].map_or(0, |row| row.participants);
+                let named = participants(
+                    &mut self.past[lane],
+                    other,
+                    tick,
+                    available,
+                    occupied | peer,
+                );
+                occupied |= named;
+                let _ = write!(line, "#{}", other.slot + 1);
+                line.push_str(if self.narrow { " " } else { ": " });
+                contact(line, named, self.narrow);
             } else {
+                self.past[lane] = None;
                 line.push('-');
             }
         }
