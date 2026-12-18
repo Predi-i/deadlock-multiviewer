@@ -60,6 +60,19 @@ pub(super) fn preparation(d: &Director, desk: &Desk) -> Option<(usize, u32, bool
     Some(plan)
 }
 
+pub(super) fn preview(d: &Director, desk: &Desk) -> Option<(usize, u32)> {
+    let (slot, seconds) = desk.preview()?;
+    let t = d.timeline.last_tick?;
+    if !active(d, desk) || !d.timeline.roster_valid
+        || !(0.0..=2.0).contains(&(d.timeline.clock - f64::from(t)).abs())
+    {
+        return None;
+    }
+    target(d, desk.program()?)?;
+    target(d, slot)?;
+    Some((slot, seconds))
+}
+
 // Header, skip button and tile must all refer to the same actionable suggestion.
 #[derive(Clone, Copy)]
 pub(super) struct Suggestion<'a> {
@@ -103,6 +116,7 @@ fn stats_eligible(director: &Director, desk: &Desk) -> bool {
         && desk.mode() == Mode::Scenes
         && desk.cue().is_none()
         && desk.preparation().is_none()
+        && desk.preview().is_none()
         && timeline.roster_valid
         && timeline
             .last_tick
@@ -521,6 +535,12 @@ pub(super) fn refresh(
         let hold = if push { "T1 push" } else { "Hold" };
         let name = director.hero_name(target(&director, slot).unwrap());
         let _ = write!(status, "{hold} | Fight #{} {:.10} in {seconds}s", slot + 1, name);
+        ON_AIR_BLUE
+    } else if let Some((slot, seconds)) = preview(&director, desk) {
+        use std::fmt::Write;
+        status.clear();
+        let name = director.hero_name(target(&director, slot).unwrap());
+        let _ = write!(status, "Possible #{} {:.10} ~{seconds}s | Hold", slot + 1, name);
         ON_AIR_BLUE
     } else if enabled {
         write_status(

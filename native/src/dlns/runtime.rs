@@ -6,6 +6,7 @@ use super::{
 #[cfg(test)]
 mod tests;
 mod standby;
+mod preview;
 use standby::Standby;
 use crate::{
     SLOT_COUNT,
@@ -132,6 +133,7 @@ pub(crate) struct Desk {
     budget: Budget,
     offer: Option<Offer>,
     standby: Option<Standby>,
+    preview: preview::Tracker,
     last_step: Option<usize>,
     display: Option<i32>,
     last_progress: Instant,
@@ -238,6 +240,7 @@ impl Desk {
             budget: Budget::default(),
             offer: None,
             standby: None,
+            preview: Default::default(),
             last_step: None,
             display: None,
             last_progress: Instant::now(),
@@ -338,7 +341,8 @@ impl Desk {
             return;
         }
         self.stats = None;
-        if !self.enabled || self.mode != Mode::Scenes || self.offer.is_some() || self.standby.is_some() {
+        if !self.enabled || self.mode != Mode::Scenes || self.offer.is_some()
+            || self.standby.is_some() || self.preview().is_some() {
             return;
         }
         let now = Instant::now();
@@ -378,6 +382,7 @@ impl Desk {
     }
 
     fn clear_context(&mut self) {
+        self.preview.clear();
         self.standby = None;
         self.stats = None;
         self.approach.clear();
@@ -411,6 +416,7 @@ impl Desk {
     }
 
     fn end_offer(&mut self, reason: &str) {
+        self.preview.clear();
         self.standby = None;
         if let Some(o) = self.offer.take() {
             self.write(
@@ -493,6 +499,7 @@ impl Desk {
     }
 
     fn restart(&mut self) {
+        self.preview = Default::default();
         self.clear_context();
         self.selected_since = None;
         self.approach = super::approach::Tracker::default();
@@ -529,6 +536,7 @@ impl Desk {
         if !current_ready {
             self.clear_context();
         }
+        self.preview.check_availability(&available);
         if self.offer.is_some_and(|o| !available[o.slot])
             || self.standby.is_some_and(|s| !available[s.slot]) {
             self.end_offer("unavailable");
@@ -678,6 +686,20 @@ impl Desk {
             self.end_offer(action);
         } else {
             self.standby = None;
+        }
+        // The advisory pass runs last. It cannot consume the issue budget,
+        // affect a planner deadline or promote itself to an actionable offer.
+        if self.mode == Mode::Scenes && self.standby.is_none() && self.offer.is_none()
+            && matches!(&result, Ok((decision, 40)) if decision.valid.iter().any(|v| *v))
+            && !matches!(action, "late_decision" | "standby_cancelled")
+        {
+            self.update_preview(frames, base, cap, &available);
+            if self.preview().is_some() {
+                action = "preview";
+                self.stats = None;
+            }
+        } else {
+            self.preview.clear();
         }
         let elapsed = started.elapsed();
         self.indication = Indication::evaluated(
