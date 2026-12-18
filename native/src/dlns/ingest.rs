@@ -24,6 +24,8 @@ pub(crate) struct Events {
     pub kills: Vec<Kill>,
     /// Separate data, not a feature of the frozen comparison policies.
     pub towers: Vec<(i32, super::guardian::Pulse)>,
+    /// Camera-specific lane pressure for replay pacing only, independent of the low-HP HUD.
+    pub lane_hits: Vec<(i32, u16)>,
     /// Anonymous event tick and validity. Never used to score a camera.
     pub(super) boss_stamps: Vec<(i32, bool)>,
     /// Sparse, undilated 4 Hz objective pulses. Apply +/-8 only within the
@@ -77,6 +79,17 @@ pub(crate) fn load(
             .filter(|(tick, _)| *tick == frame.tick)
             .map_or(&[] as &[PawnId], |(_, ids)| ids.as_slice());
         let tower = watch.observe(frame, lane, barracks, uninterrupted);
+        if uninterrupted
+            && let Some((prev_tick, previous)) = window.lane_guardians.get(i - 1)
+            && *prev_tick == frame.tick - 16
+        {
+            let mask = super::guardian::facing_damage(
+                &window.frames[(i - 1) * 16], frame, previous, lane,
+            );
+            if mask != 0 {
+                events.lane_hits.push((frame.tick, mask));
+            }
+        }
         if tower.team.is_some() || tower.recent_hit {
             events.towers.push((frame.tick, tower));
         }

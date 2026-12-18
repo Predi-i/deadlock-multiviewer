@@ -5,6 +5,8 @@ use super::{
 };
 #[cfg(test)]
 mod tests;
+mod standby;
+use standby::Standby;
 use crate::{
     SLOT_COUNT,
     alerts::{AlertDirector, TakeCueState, TakePhase},
@@ -129,6 +131,7 @@ pub(crate) struct Desk {
     legacy: Legacy,
     budget: Budget,
     offer: Option<Offer>,
+    standby: Option<Standby>,
     last_step: Option<usize>,
     display: Option<i32>,
     last_progress: Instant,
@@ -234,6 +237,7 @@ impl Desk {
             legacy: Legacy::default(),
             budget: Budget::default(),
             offer: None,
+            standby: None,
             last_step: None,
             display: None,
             last_progress: Instant::now(),
@@ -334,7 +338,7 @@ impl Desk {
             return;
         }
         self.stats = None;
-        if !self.enabled || self.mode != Mode::Scenes || self.offer.is_some() {
+        if !self.enabled || self.mode != Mode::Scenes || self.offer.is_some() || self.standby.is_some() {
             return;
         }
         let now = Instant::now();
@@ -374,6 +378,7 @@ impl Desk {
     }
 
     fn clear_context(&mut self) {
+        self.standby = None;
         self.stats = None;
         self.approach.clear();
         self.tracker.reset();
@@ -406,6 +411,7 @@ impl Desk {
     }
 
     fn end_offer(&mut self, reason: &str) {
+        self.standby = None;
         if let Some(o) = self.offer.take() {
             self.write(
                 json!({"event":reason,"offer_tick":o.tick,"offered_slot":o.slot+1,
@@ -523,7 +529,8 @@ impl Desk {
         if !current_ready {
             self.clear_context();
         }
-        if self.offer.is_some_and(|o| !available[o.slot]) {
+        if self.offer.is_some_and(|o| !available[o.slot])
+            || self.standby.is_some_and(|s| !available[s.slot]) {
             self.end_offer("unavailable");
         }
         self.approach.available(available);
@@ -611,16 +618,44 @@ impl Desk {
         } else {
             Err("no_confirmed_camera")
         };
-        let elapsed = started.elapsed();
         let mut action = result.as_ref().map_or_else(|e| *e, |(d, _)| d.reason);
-        if let Ok((decision, _)) = &result {
+        if let Ok((decision, horizon)) = &result {
             if matches!(
                 decision.reason,
                 "inactive_current" | "invalid_event" | "no_valid_camera" | "discontinuous_samples"
             ) {
                 self.end_offer(decision.reason);
             }
-            if let Some(slot) = decision.slot {
+            let mut candidate = decision.slot;
+            if let Some(plan) = self.standby {
+                if decision.reason == "protect_scene" || !decision.valid[plan.slot] || t > plan.due
+                    || t + (*horizon as i32 + 39) * 16 < plan.through {
+                    self.standby = None;
+                    candidate = None;
+                    action = "standby_cancelled";
+                } else if t < plan.due {
+                    candidate = None;
+                    action = "preparing";
+                } else {
+                    self.standby = None;
+                    candidate = Some(plan.slot);
+                    action = "offer";
+                }
+            } else if self.mode == Mode::Scenes
+                && let (Some(slot), Some(current)) = (candidate, self.program)
+                && available[slot] && self.budget.clone().allow(t)
+                && let Some(plan) = self.recording.prepare(
+                    base / 16, *horizon, frames[frames.len() - 1].tick, current, slot,
+                )
+                && self.last_progress.elapsed().as_secs_f64() + (index - base) as f64 / 64.
+                    <= RESERVE as f64 / 64.
+            {
+                self.stats = None;
+                self.standby = Some(plan);
+                candidate = None;
+                action = "preparing";
+            }
+            if let Some(slot) = candidate {
                 if !available[slot] {
                     action = "unavailable";
                 } else if self.last_progress.elapsed().as_secs_f64() + (index - base) as f64 / 64.
@@ -641,7 +676,10 @@ impl Desk {
             }
         } else if action != "clip_ending" {
             self.end_offer(action);
+        } else {
+            self.standby = None;
         }
+        let elapsed = started.elapsed();
         self.indication = Indication::evaluated(
             action,
             result.as_ref().ok().map(|(_, horizon)| *horizon),

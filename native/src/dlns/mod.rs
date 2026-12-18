@@ -203,7 +203,7 @@ fn local_match_id(path: &Path) -> Option<u64> {
 
 /// Reserve on issue, never on a hypothetical acceptance. The left edge
 /// of the rolling minute is open. Keep the reservation across mode changes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Budget(VecDeque<i32>);
 impl Budget {
     pub(crate) fn allow(&mut self, tick: i32) -> bool {

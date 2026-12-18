@@ -43,7 +43,10 @@ impl Pressure {
         uninterrupted: bool,
     ) -> Pulse {
         let mut pulse = self.lane.observe(frame, lane, uninterrupted);
-        pulse.recent_hit |= self.barracks.observe(frame, barracks, uninterrupted).recent_hit;
+        pulse.recent_hit |= self
+            .barracks
+            .observe(frame, barracks, uninterrupted)
+            .recent_hit;
         pulse
     }
 }
@@ -130,6 +133,50 @@ impl Watch {
     }
 }
 
+/// A proximity and aim proxy, not attribution of the hit or proof of visibility.
+/// Only consecutive observations of the same lane entity can carry damage.
+pub(super) fn facing_damage(
+    before: &Frame,
+    now: &Frame,
+    previous: &[PawnId],
+    lane: &[PawnId],
+) -> u16 {
+    let mut mask = 0;
+    for o in &now.objectives {
+        let id = PawnId {
+            index: o.entity_index,
+            serial: o.serial,
+        };
+        if o.kind != ObjectiveKind::Guardian
+            || !matches!(o.team, 2 | 3)
+            || !lane.contains(&id)
+            || !previous.contains(&id)
+            || o.hp < 0
+            || !before.objectives.iter().any(|b| {
+                b.kind == o.kind
+                    && b.entity_index == id.index
+                    && b.serial == id.serial
+                    && b.team == o.team
+                    && b.max_hp == o.max_hp
+                    && b.hp > o.hp
+            })
+        {
+            continue;
+        }
+        for p in &now.players {
+            if !p.alive() || p.hidden || !(1..=12).contains(&p.slot) {
+                continue;
+            }
+            let delta = world(o.position) - world(p.position);
+            let forward = crate::spatial::aim(0., p.yaw);
+            if delta.length() <= 20. && delta.with_y(0.).normalize_or_zero().dot(forward) >= 0.8 {
+                mask |= 1 << (p.slot - 1);
+            }
+        }
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +207,27 @@ mod tests {
             mesh_group_mask: 0,
         });
         f
+    }
+
+    #[test]
+    fn lane_pressure_tracks_the_facing_camera_even_above_the_low_health_threshold() {
+        let before = tower(1, 90);
+        let mut now = tower(17, 81);
+        now.players[0].yaw = 180.;
+        let hit = |frame: &Frame| facing_damage(&before, frame, &[LANE], &[LANE]);
+        // The sparse fixture starts with player slot 2, regardless of vector order.
+        assert_eq!(now.players[0].slot, 2);
+        assert_eq!(hit(&now), 1 << (2 - 1));
+        assert_eq!(facing_damage(&before, &now, &[], &[LANE]), 0);
+        assert_eq!(facing_damage(&before, &now, &[LANE], &[]), 0);
+        now.players[0].yaw = 0.;
+        assert_eq!(hit(&now), 0);
+        now.players[0].yaw = 180.;
+        now.players[0].position[0] = 2001.;
+        assert_eq!(hit(&now), 0);
+        now.players[0].position[0] = 1500.;
+        now.objectives[0].serial += 1;
+        assert_eq!(hit(&now), 0);
     }
 
     #[test]

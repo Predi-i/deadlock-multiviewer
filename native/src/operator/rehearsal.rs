@@ -49,6 +49,17 @@ pub(super) fn target(director: &Director, slot: usize) -> Option<&Player> {
         .filter(|player| player.alive() && !player.hidden && usize::from(player.slot) == slot + 1)
 }
 
+pub(super) fn preparation(d: &Director, desk: &Desk) -> Option<(usize, u32, bool)> {
+    let tick = d.timeline.last_tick?;
+    if !active(d, desk) || !d.timeline.roster_valid || (d.timeline.clock - f64::from(tick)).abs() > 2. {
+        return None;
+    }
+    let plan = desk.preparation()?;
+    target(d, desk.program()?)?;
+    target(d, plan.0)?;
+    Some(plan)
+}
+
 // Header, skip button and tile must all refer to the same actionable suggestion.
 #[derive(Clone, Copy)]
 pub(super) struct Suggestion<'a> {
@@ -91,6 +102,7 @@ fn stats_eligible(director: &Director, desk: &Desk) -> bool {
     active(director, desk)
         && desk.mode() == Mode::Scenes
         && desk.cue().is_none()
+        && desk.preparation().is_none()
         && timeline.roster_valid
         && timeline
             .last_tick
@@ -503,7 +515,14 @@ pub(super) fn refresh(
         deadline(badge, c.seconds);
         let _ = write!(badge, "  #{}", c.slot + 1);
     }
-    let color = if enabled {
+    let color = if let Some((slot, seconds, push)) = preparation(&director, desk) {
+        use std::fmt::Write;
+        status.clear();
+        let hold = if push { "T1 push" } else { "Hold" };
+        let name = director.hero_name(target(&director, slot).unwrap());
+        let _ = write!(status, "{hold} | Fight #{} {:.10} in {seconds}s", slot + 1, name);
+        ON_AIR_BLUE
+    } else if enabled {
         write_status(
             status,
             desk.indication(),

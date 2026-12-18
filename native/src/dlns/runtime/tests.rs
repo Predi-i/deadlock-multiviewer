@@ -509,6 +509,129 @@ fn scenes_script() -> (Desk, Vec<Frame>) {
 }
 
 #[test]
+fn standby_is_camera_specific_bounded_and_never_steals_a_fast_ending() {
+    let (mut d, frames) = scenes_script();
+    let r = &mut d.recording;
+    r.events.kills.clear();
+    for j in [5, 6, 33, 35, 38, 40] {
+        r.events.hits.push(crate::dlns::planner::Hit {
+            tick: 129 + j * 16,
+            attacker: 1,
+            victim: 7,
+            damage: 50,
+            max_hp: 900,
+        });
+    }
+    let plan = |r: &Recording, slot| r.prepare(8, 40, 1441, slot, 2);
+    assert!(plan(r, 0).is_none());
+    r.events.lane_hits = (1..=28).map(|i| (129 + i * 16, 1)).collect();
+    let prep = plan(r, 0).unwrap();
+    assert_eq!(prep.due, 513);
+    assert!(plan(r, 3).is_none());
+    assert!(r.prepare(8, 0, 1441, 0, 2).is_none());
+    assert!(r.prepare(8, 40, 600, 0, 2).is_none());
+    r.events.kills.push(Kill {
+        tick: 530,
+        killer: 1,
+        victim: 7,
+    });
+    assert!(plan(r, 0).is_none());
+    r.events.kills.clear();
+    // Keep an active shot in the synthetic rolling evaluation.
+    r.events.kills.push(Kill {
+        tick: 929,
+        killer: 1,
+        victim: 7,
+    });
+    r.samples[8 + 14].as_mut().unwrap().active[2] = false;
+    assert!(plan(r, 0).is_none());
+    r.samples[8 + 14].as_mut().unwrap().active[2] = true;
+    d.standby = Some(prep);
+    for tick in (129..513).step_by(16) {
+        d.step(&frames, tick, [true; 12]);
+        assert!(d.preparation().is_some());
+        assert!(d.cue().is_none());
+        assert!(d.budget.0.is_empty());
+    }
+    d.step(&frames, 513, [true; 12]);
+    assert_eq!(d.cue(), Some((2, 2.)));
+    assert_eq!(d.program(), Some(0));
+    assert_eq!(d.budget.0.len(), 1);
+    assert!(d.preparation().is_none());
+}
+
+#[test]
+fn standby_cancels_on_override_mode_change_hidden_target_and_discontinuity() {
+    for fault in 0..5 {
+        let (mut d, frames) = scenes_script();
+        d.display = Some(129);
+        d.standby = Some(Standby::fixture());
+        assert_eq!(d.preparation(), Some((2, 6, true)));
+        match fault {
+            0 => d.take(1),
+            1 => d.set_mode(Mode::Mix),
+            2 => d.step(&frames, 130, std::array::from_fn(|i| i != 2)),
+            3 => d.step(&frames, 400, [true; 12]),
+            _ => d.step(&frames, 1, [true; 12]),
+        }
+        assert!(d.preparation().is_none());
+        assert!(d.cue().is_none());
+        assert!(d.budget.0.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "DLNS_TEST_REPLAY = local 144508467.dem and collision cache"]
+fn apac_lane_push_standby() -> anyhow::Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("DLNS_TEST_REPLAY")?);
+    let mut opts = Options::default();
+    opts.parse("--dlns-window", Some("19361:24481".into()))?;
+    opts.parse("--dlns-pov", Some("4".into()))?;
+    opts.parse("--dlns-mode", Some("scenes".into()))?;
+    let (frames, config) = opts.load(Some(&path))?;
+    let mut reader = std::io::BufReader::new(File::open("assets/cache/dl_midtown/collision.bin")?);
+    let clip =
+        CameraClip::from_triangles(crate::map_vpk::physics::read_collision_cache(&mut reader)?);
+    let mut d = Desk::new(config, &frames, &clip)?;
+    println!(
+        "lane pressure {:?}",
+        d.recording
+            .events
+            .lane_hits
+            .iter()
+            .filter(|(t, mask)| (19900..20600).contains(t) && mask & 8 != 0)
+            .collect::<Vec<_>>()
+    );
+    let mut prep = None;
+    let mut offer = None;
+    for f in frames.iter().take(64 * 24).step_by(16) {
+        let ready = std::array::from_fn(|i| {
+            f.players
+                .iter()
+                .any(|p| usize::from(p.slot) == i + 1 && p.alive() && !p.hidden)
+        });
+        d.step(&frames, f.tick, ready);
+        assert_eq!(d.program(), Some(3));
+        if let Some((slot, remaining, push)) = d.preparation() {
+            assert!(d.cue().is_none());
+            println!("prepare {} #{} {remaining}s push={push}", f.tick, slot + 1);
+            if slot == 1 && push {
+                prep.get_or_insert(f.tick);
+            }
+        }
+        if let Some(o) = d.offer.filter(|o| o.tick == f.tick) {
+            println!("offer {} #{}", f.tick, o.slot + 1);
+            if o.slot == 1 {
+                offer.get_or_insert(f.tick);
+            }
+        }
+    }
+    assert_eq!(prep, Some(20001));
+    assert_eq!(offer, Some(20385));
+    Ok(())
+}
+
+#[test]
 fn scenes_has_its_own_declared_horizons_and_does_not_change_mix() {
     let (mut d, frames) = scenes_script();
     for (depth, expected) in [(79, 40), (67, 28), (55, 16), (39, 0)] {
