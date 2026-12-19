@@ -248,7 +248,7 @@ pub(super) fn packet_at_impact(
 /// Only classify a tower when the same generation and both health
 /// fields really exist. The general renderer also labels other sentries
 /// as Guardians and substitutes values for missing network properties.
-fn objective_ids(frame: &Frame, ctx: &Context, class: u64) -> Vec<PawnId> {
+pub(super) fn objective_ids(frame: &Frame, ctx: &Context, class: u64) -> Vec<PawnId> {
     use super::entities::{HP, MAX_HP};
     use crate::match_state::ObjectiveKind;
     frame

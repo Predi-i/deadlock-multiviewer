@@ -395,6 +395,7 @@ pub(super) fn refresh_tiles(
     alerts: Option<Res<AlertDirector>>,
     bridge: Option<Res<DeadlockBridge>>,
     desk: Option<Res<Desk>>,
+    live_trial: Option<Res<live_scenes::Trial>>,
     mut cue_state: Local<TakeCueState>,
     mut tiles: Query<
         (&TileFrame, &mut Node, &mut BorderColor),
@@ -444,6 +445,8 @@ pub(super) fn refresh_tiles(
             [None; crate::SLOT_COUNT]
         };
         (cues, desk.program())
+    } else if let Some(trial) = live_trial.as_deref().filter(|_| timeline.source == Source::Live) {
+        ([None; crate::SLOT_COUNT], trial.current)
     } else {
         let cues = alerts
             .as_deref()
@@ -471,6 +474,11 @@ pub(super) fn refresh_tiles(
             Some(TakePhase::Now { flash: true }) => (4.0, TAKE_FLASH),
             Some(TakePhase::Now { flash: false }) => (4.0, TAKE_RED),
             _ => (1.0, EDGE),
+        };
+        let (width,color) = match live_trial.as_deref()
+            .filter(|_| timeline.source == Source::Live).map(|trial| trial.notice) {
+            Some(crate::dlns::Notice::Switch(q,_)) if q == *slot => (4., TAKE_AMBER),
+            _ => (width,color),
         };
         let desired = UiRect::all(px(width));
         if node.border != desired {

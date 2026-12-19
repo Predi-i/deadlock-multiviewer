@@ -1047,6 +1047,7 @@ pub(crate) fn verify_recorded_handoff(
     assert!(choices.len() >= 2, "recorded relay should expose at least two playable cameras");
     use off_air::{Gesture, Practice, Status};
     let mut practice = Practice::default();
+    let mut trial = crate::operator::Trial::new(None);
     let mut source = None;
     let mut old = None;
     let report = |hero| {
@@ -1081,6 +1082,7 @@ pub(crate) fn verify_recorded_handoff(
         assert!(!(CameraEpoch { hero: u32::MAX, ..epoch }).agrees_with(&checked));
         assert!(!(CameraEpoch { controller: 0, ..epoch }).agrees_with(&checked));
         assert!(checked.verified_secs() >= 16.);
+        trial.check_recorded(d, epoch, cursor, arrived);
         let mut step = |gesture| {
             practice.observe(gesture, Some(epoch), Some(&checked), arrived)
         };
@@ -1107,6 +1109,7 @@ pub(crate) fn verify_recorded_handoff(
     let joined = key(&app).unwrap();
     let d = app.world().resource::<Director>();
     let fresh = d.observations.verify(cursor, Some(joined.slot), arrived).unwrap();
+    trial.check_recorded(d, joined, cursor, arrived);
     assert_eq!(
         practice.observe(Gesture::Observe, Some(joined), Some(&fresh), arrived),
         Status::CheckMatchAndHero

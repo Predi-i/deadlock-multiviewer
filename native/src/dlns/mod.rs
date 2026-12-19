@@ -13,6 +13,7 @@ mod policy;
 mod policy_alerts;
 mod policy_context;
 mod runtime;
+pub(crate) use runtime::on_air::{LiveScenes, Notice};
 #[cfg(windows)]
 pub(crate) mod selection;
 mod stats;

@@ -10,6 +10,7 @@ pub(crate) fn setup(
     mut commands: Commands,
     director: Res<Director>,
     desk: Option<Res<crate::dlns::Desk>>,
+    trial: Option<Res<live_scenes::Trial>>,
     #[cfg(windows)] picker: Option<Res<super::replay_picker::Picker>>,
     perf: Res<PerformanceSettings>,
     mut search: ResMut<input::Search>,
@@ -55,6 +56,7 @@ pub(crate) fn setup(
             BackgroundColor(BACKGROUND),
         ))
         .with_children(|root| {
+            if trial.is_some() && !director.focus { live_scenes::spawn(root, &semibold); }
             root.spawn(Node {
                 align_items: AlignItems::FlexStart,
                 justify_content: JustifyContent::SpaceBetween,

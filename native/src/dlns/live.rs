@@ -23,7 +23,7 @@ const MAX_TICKS: usize = (LIVE_HISTORY_SECS * 64.) as usize + 1;
 const STALE: Duration = Duration::from_secs(6);
 const BURST_CAP: usize = 1024;
 
-type ActorKeys = [(i32, u32); SLOT_COUNT];
+type ActorKeys = [(i32, u32, u8); SLOT_COUNT];
 
 /// Lives on the existing decode worker. No second decoder or copy of the map.
 pub(crate) struct Tap {
@@ -34,6 +34,8 @@ pub(crate) struct Tap {
     history: ObjectiveHistory,
     packets: Vec<CombatPacket>,
     bad: bool,
+    lane: Vec<crate::ingest::PawnId>,
+    objectives: Vec<crate::match_state::Objective>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +45,7 @@ pub(crate) struct Observation {
     pub(crate) arrived: Option<Instant>,
     valid: bool,
     eligible: u16,
+    lane_hit: u16,
     grid: Option<Box<Sample>>,
     // The operator's presented roster may lag the actual observation.
     // Bind the controller and hero only at the reference samples.
@@ -61,6 +64,8 @@ impl Tap {
             history: ObjectiveHistory::default(),
             packets: Vec::new(),
             bad: false,
+            lane: Vec::new(),
+            objectives: Vec::new(),
         }
     }
 
@@ -76,10 +81,20 @@ impl Tap {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn seal(&mut self, frame: &Frame, pose_known: bool) -> Observation {
+        self.seal_with_lane(frame, pose_known, Vec::new())
+    }
+
+    pub(crate) fn seal_with_lane(
+        &mut self, frame: &Frame, pose_known: bool, lane: Vec<crate::ingest::PawnId>,
+    ) -> Observation {
+        let mut lane_hit = 0;
         let tick = frame.tick;
         if self.previous.and_then(|t| t.checked_add(1)) != Some(tick) {
             self.actors.clear();
+            self.lane.clear();
+            self.objectives.clear();
             self.history = ObjectiveHistory::default();
         }
         self.previous = Some(tick);
@@ -98,9 +113,12 @@ impl Tap {
                 valid = false;
             }
             self.actors.clone_from(&frame.players);
+            lane_hit = super::guardian::facing_objectives(&self.objectives, frame, &self.lane, &lane);
+            self.lane = lane;
+            self.objectives.clone_from(&frame.objectives);
             let pulse = self.history.sample(frame);
             if pose_known && let Some(ids) = super::window::lineup(frame) {
-                actor_keys = Some(Box::new(ids.map(|(controller, hero, _)| (controller, hero))));
+                actor_keys = Some(Box::new(ids));
                 grid = geometry::sample(frame, &self.clip).map(|mut row| {
                     row.objective = pulse; // raw, not yet dilated
                     Box::new(row)
@@ -118,6 +136,7 @@ impl Tap {
             clock: frame.match_time_secs.filter(|s| s.is_finite()),
             arrived: self.arrival,
             valid,
+            lane_hit,
             eligible: eligible_slots(&self.actors, &frame.players),
             grid,
             actor_keys,
@@ -308,7 +327,6 @@ impl Verified<'_> {
         self.slot
     }
 
-    #[cfg(test)]
     pub(crate) fn spectator_tick(&self) -> f64 {
         self.cursor
     }
@@ -321,7 +339,45 @@ impl Verified<'_> {
                 .actor_keys
                 .as_ref()
                 .and_then(|keys| keys.get(slot))
-                == Some(&(controller, hero))
+                .is_some_and(|id| (id.0, id.1) == (controller, hero))
+    }
+
+    pub(super) fn base_tick(&self) -> i32 {
+        self.rows[self.begin + HISTORY as usize].tick
+    }
+
+    pub(crate) fn available(&self, slot: usize, controller: i32, hero: u32) -> bool {
+        let base = self.begin + HISTORY as usize;
+        let row = &self.rows[base];
+        let current = base + (self.cursor.floor() as i32 - row.tick) as usize;
+        row.actor_keys.as_ref().and_then(|keys| keys.get(slot))
+            .is_some_and(|id| (id.0, id.1) == (controller, hero))
+            && self.rows[current].eligible & (1 << slot) != 0
+            && row.grid.as_ref().is_some_and(|s| s.active[slot])
+    }
+
+    /// Copy only the validated 4 Hz prefix. The tail beyond the spectator
+    /// horizon, receipt timestamps and full 64 Hz render frames stay private.
+    pub(super) fn snapshot(&self) -> super::window::Recording {
+        let mut recording = super::window::Recording::default();
+        for row in self.rows.range(self.begin..=self.last) {
+            let events = &mut recording.events;
+            events.hits.extend_from_slice(&row.hits);
+            events.kills.extend_from_slice(&row.kills);
+            if let Some(raw) = row.grid.as_deref() {
+                let mut sample = *raw;
+                if sample.objective.contains(&true) {
+                    events.objectives.push((row.tick, sample.objective));
+                }
+                if row.lane_hit != 0 {
+                    events.lane_hits.push((row.tick, row.lane_hit));
+                }
+                sample.objective.fill(false);
+                recording.samples.push(Some(sample));
+                recording.lineups.push(row.actor_keys.as_deref().copied());
+            }
+        }
+        recording
     }
 
     pub(crate) fn verified_secs(&self) -> f64 {
@@ -552,9 +608,10 @@ mod tests {
             clock: Some(f64::from(i) / 64.),
             arrived: Some(now),
             valid: true,
+            lane_hit: 0,
             eligible: 0xfff,
             actor_keys: (i % 16 == 1).then(|| Box::new(std::array::from_fn(|s| {
-                (s as i32 + 11, s as u32 + 31)
+                (s as i32 + 11, s as u32 + 31, if s < 6 { 2 } else { 3 })
             }))),
             grid: (i % 16 == 1).then(|| {
                 Box::new(Sample {
@@ -724,6 +781,90 @@ mod tests {
         p.hidden = false;
         p.pawn_serial = Some(4);
         assert_eq!(mask(&p), 0);
+    }
+
+
+    #[test]
+    fn scenes_live_uses_the_checked_prefix_and_never_promotes_a_stale_offer() {
+        use crate::dlns::{LiveScenes, Notice};
+        let now=Instant::now();
+        for depth in [39,55,67,79] {
+            let mut monitor=trace(now,129 + depth * STEP + RESERVE);
+            for i in 0..=8+depth {
+                let grid=monitor.observations[i as usize * 16].grid.as_mut().unwrap();
+                for (p,row) in grid.framed.iter_mut().enumerate() { row[p]=true; }
+                if (12..26).contains(&i) {
+                    for q in [0,2,6] { grid.framed[q][0]=true; grid.framed[q][6]=true; }
+                }
+            }
+            monitor.observations[26*16].kills.push(Kill{tick:417,killer:0,victim:6});
+            let proof=monitor.verify(129.,Some(4),now).unwrap();
+            let mut live=LiveScenes::default();
+            let available=[true;12];
+            assert_eq!(live.step(&proof,available,now),Notice::Switch(2,2.));
+            // An unplayable target disappears even on the same grid tick.
+            let mut gone=available;
+            gone[2]=false;
+            assert_eq!(live.step(&proof,gone,now),Notice::Hold);
+            assert_eq!(live.step(&proof,available,now),Notice::Hold);
+            live.interrupt();
+            assert_eq!(live.step(&proof,available,now),Notice::Hold,"retain quota");
+            let late=monitor.verify(137.,Some(4),now).unwrap();
+            assert_eq!(LiveScenes::default().step(&late,available,now),Notice::Hold);
+            let mut frozen=LiveScenes::default();
+            assert!(matches!(frozen.step(&proof,available,now),Notice::Switch(..)));
+            assert_eq!(frozen.step(&proof,available,now+Duration::from_secs(3)),Notice::Hold);
+            let mut unavailable=LiveScenes::default();
+            assert_eq!(unavailable.step(&proof,gone,now),Notice::Hold);
+            // Change the team on one row without invalidating the clock.
+            monitor.observations[16*10].actor_keys.as_mut().unwrap()[2].2=3;
+            let bad=monitor.verify(129.,Some(4),now).unwrap();
+            assert_eq!(LiveScenes::default().step(&bad,available,now),Notice::Hold);
+        }
+    }
+    #[test]
+    fn scenes_live_preview_survives_partial_bursts_but_never_pads_a_short_feed() {
+        use crate::dlns::{LiveScenes, Notice};
+        let now = Instant::now();
+        for depth in [39, 55, 67, 79] {
+            let mut monitor = Monitor::default();
+            let mut live = LiveScenes::default();
+            let mut shown = false;
+            let mut offered = false;
+            for k in 0..=45 {
+                let t = 129 + k * STEP;
+                let end = t + depth * STEP + RESERVE;
+                let start = monitor.observations.back().map_or(1, |r| r.tick + 1);
+                for i in start..=end {
+                    let mut r = tick(i, now);
+                    if let Some(s) = &mut r.grid {
+                        for (p, row) in s.framed.iter_mut().enumerate() { row[p] = true; }
+                        if (129 + 36 * STEP..129 + 50 * STEP).contains(&i) {
+                            for q in [0, 2, 6] {
+                                s.framed[q][0] = true;
+                                s.framed[q][6] = true;
+                            }
+                        }
+                    }
+                    if i == 129 + 50 * STEP {
+                        r.kills.push(Kill { tick:i, killer:0, victim:6 });
+                    }
+                    monitor.push(r);
+                }
+                let proof = monitor.verify(t as f64, Some(4), now).unwrap();
+                match live.step(&proof, [true; 12], Instant::now()) {
+                    Notice::Possible(2, n) => {
+                        assert!((1..=3).contains(&n));
+                        shown = true;
+                    }
+                    Notice::Switch(2, _) => { offered = true; break; }
+                    Notice::Hold => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert!(offered, "depth {depth}");
+            assert_eq!(shown, depth >= 55, "depth {depth}");
+        }
     }
 
     #[test]

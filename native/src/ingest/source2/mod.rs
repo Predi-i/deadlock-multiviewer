@@ -98,7 +98,12 @@ impl FrameSink {
                                 ))
                             }) == Some(true)
                         });
-                    tap.seal(&frame, poses)
+                    let lane = if frame.tick % 16 == 1 {
+                        demo_window::objective_ids(&frame, ctx, entities::NPC_GUARDIAN)
+                    } else {
+                        Vec::new()
+                    };
+                    tap.seal_with_lane(&frame, poses, lane)
                 });
                 send(tx, stop, Message::Frame(frame, observed))
             }

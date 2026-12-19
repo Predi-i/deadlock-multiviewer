@@ -1,6 +1,6 @@
 //! A tentative read of the next Scenes decision. Only the normal pass may
 //! issue a cue. Clocks below are absolute replay ticks, never render frames.
-use super::{Desk, Frame, Mode, RESERVE, SLOT_COUNT};
+use super::{Desk, Mode, RESERVE, SLOT_COUNT, Span};
 use crate::dlns::window::STEP;
 
 const LEAD: i32 = 3 * 64;
@@ -52,12 +52,15 @@ impl Desk {
 
     pub(super) fn update_preview(
         &mut self,
-        frames: &[Frame],
+        span: Span<'_>,
         base: usize,
         cap: usize,
         available: &[bool; SLOT_COUNT],
     ) {
-        let t = frames[base].tick;
+        let Some(t) = self.recording.samples[base / 16].map(|s| s.tick) else {
+            self.preview.clear();
+            return;
+        };
         if self.preview().is_some() {
             return; // Hold a single address. Never restart its countdown.
         }
@@ -67,17 +70,18 @@ impl Desk {
             return;
         };
         let future = base + LEAD as usize;
-        if t + 2 * STEP < self.preview.next || future + 128 >= frames.len() {
+        if t + 2 * STEP < self.preview.next || t + LEAD + 128 > span.end() {
             self.preview.clear();
             return;
         }
-        // Same ingress cap as the 79-bin decision at t. Shifting the playhead
-        // by 12 bins leaves 67. Never simulate three more seconds of packets.
+        // Keep the original cap. For live bursts 79/67/55 bins leave
+        // 67/55/43 after shifting 12. Use only a supported complete prefix.
         let predicted = self
             .recording
-            .evaluate(frames, future, cap, p, Mode::Scenes);
+            .evaluate_span(span, future, cap, p, Mode::Scenes);
         let q = match predicted {
             Ok((decision, 28)) => decision.slot,
+            Ok((decision, 16 | 0)) if matches!(span, Span::Sealed { .. }) => decision.slot,
             _ => None,
         };
         let Some(q) = q.filter(|&q| {

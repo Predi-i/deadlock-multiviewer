@@ -1,4 +1,7 @@
 mod hud;
+mod live_scenes;
+#[cfg(test)]
+pub(crate) use live_scenes::Trial;
 mod input;
 mod layout;
 mod rehearsal;
@@ -29,6 +32,7 @@ const TAKE_RED: Color = Color::srgb_u8(239, 34, 49);
 const TAKE_FLASH: Color = Color::srgb_u8(255, 115, 115);
 
 pub(crate) fn register(app: &mut App, allow_local_mix: bool) {
+    live_scenes::register(app);
     #[cfg(windows)]
     if allow_local_mix {
         app.insert_non_send_resource(replay_picker::WindowThread);

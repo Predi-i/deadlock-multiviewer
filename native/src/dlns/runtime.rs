@@ -1,12 +1,13 @@
 use super::{
     Budget, Config, Mode, SceneContext,
     policy_context::DeskContext,
-    window::{RESERVE, Recording},
+    window::{RESERVE, Recording, Span},
 };
 #[cfg(test)]
 mod tests;
 mod standby;
 mod preview;
+pub(super) mod on_air;
 use standby::Standby;
 use crate::{
     SLOT_COUNT,
@@ -512,6 +513,94 @@ impl Desk {
         self.write(json!({"event":"rewind"}));
     }
 
+    // Keep approval, T1 pacing, expiry and preview priority identical for
+    // both sources. A verified live prefix never constructs render frames.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &mut self, span: Span<'_>, base: usize, cap: usize, t: i32, phase: i32,
+        result: &Result<(super::planner::Decision, usize), &'static str>,
+        available: [bool; SLOT_COUNT],
+    ) -> &'static str {
+        let mut action = result.as_ref().map_or_else(|e| *e, |(d, _)| d.reason);
+        if let Ok((decision, horizon)) = result {
+            if matches!(
+                decision.reason,
+                "inactive_current" | "invalid_event" | "no_valid_camera" | "discontinuous_samples"
+            ) {
+                self.end_offer(decision.reason);
+            }
+            let mut candidate = decision.slot;
+            if let Some(plan) = self.standby {
+                if decision.reason == "protect_scene" || !decision.valid[plan.slot] || t > plan.due
+                    || t + (*horizon as i32 + 39) * 16 < plan.through {
+                    self.standby = None;
+                    candidate = None;
+                    action = "standby_cancelled";
+                } else if t < plan.due {
+                    candidate = None;
+                    action = "preparing";
+                } else {
+                    self.standby = None;
+                    candidate = Some(plan.slot);
+                    action = "offer";
+                }
+            } else if self.mode == Mode::Scenes
+                && let (Some(slot), Some(current)) = (candidate, self.program)
+                && available[slot] && self.budget.clone().allow(t)
+                && let Some(plan) = self.recording.prepare(
+                    base / 16, *horizon, span.end(), current, slot,
+                )
+                && self.last_progress.elapsed().as_secs_f64() + phase as f64 / 64.
+                    <= RESERVE as f64 / 64.
+            {
+                self.stats = None;
+                self.standby = Some(plan);
+                candidate = None;
+                action = "preparing";
+            }
+            if let Some(slot) = candidate {
+                if !available[slot] {
+                    action = "unavailable";
+                } else if self.last_progress.elapsed().as_secs_f64() + phase as f64 / 64.
+                    > RESERVE as f64 / 64.
+                {
+                    action = "late_decision";
+                } else if !self.budget.allow(t) {
+                    action = "budget";
+                } else {
+                    self.stats = None;
+                    self.offer = Some(Offer {
+                        slot,
+                        tick: t,
+                        start: Instant::now(),
+                        remaining: 2. - phase as f32 / 64.,
+                    });
+                }
+            }
+        } else if action != "clip_ending" {
+            self.end_offer(action);
+        } else {
+            self.standby = None;
+        }
+        // The advisory pass runs last. It cannot consume the issue budget,
+        // affect a planner deadline or promote itself to an actionable offer.
+        if self.mode == Mode::Scenes && self.standby.is_none() && self.offer.is_none()
+            && matches!(result, Ok((decision, horizon)) if
+                (*horizon == 40 || (matches!(span, Span::Sealed { .. }) && *horizon >= 16))
+                && decision.valid.iter().any(|v| *v))
+            && !matches!(action, "late_decision" | "standby_cancelled")
+        {
+            self.update_preview(span, base, cap, &available);
+            if self.preview().is_some() {
+                action = "preview";
+                self.stats = None;
+            }
+        } else {
+            self.preview.clear();
+        }
+        action
+    }
+
     fn step(&mut self, frames: &[Frame], display: i32, available: [bool; SLOT_COUNT]) {
         let Some(first) = frames.first() else {
             self.hold("empty_replay");
@@ -626,81 +715,7 @@ impl Desk {
         } else {
             Err("no_confirmed_camera")
         };
-        let mut action = result.as_ref().map_or_else(|e| *e, |(d, _)| d.reason);
-        if let Ok((decision, horizon)) = &result {
-            if matches!(
-                decision.reason,
-                "inactive_current" | "invalid_event" | "no_valid_camera" | "discontinuous_samples"
-            ) {
-                self.end_offer(decision.reason);
-            }
-            let mut candidate = decision.slot;
-            if let Some(plan) = self.standby {
-                if decision.reason == "protect_scene" || !decision.valid[plan.slot] || t > plan.due
-                    || t + (*horizon as i32 + 39) * 16 < plan.through {
-                    self.standby = None;
-                    candidate = None;
-                    action = "standby_cancelled";
-                } else if t < plan.due {
-                    candidate = None;
-                    action = "preparing";
-                } else {
-                    self.standby = None;
-                    candidate = Some(plan.slot);
-                    action = "offer";
-                }
-            } else if self.mode == Mode::Scenes
-                && let (Some(slot), Some(current)) = (candidate, self.program)
-                && available[slot] && self.budget.clone().allow(t)
-                && let Some(plan) = self.recording.prepare(
-                    base / 16, *horizon, frames[frames.len() - 1].tick, current, slot,
-                )
-                && self.last_progress.elapsed().as_secs_f64() + (index - base) as f64 / 64.
-                    <= RESERVE as f64 / 64.
-            {
-                self.stats = None;
-                self.standby = Some(plan);
-                candidate = None;
-                action = "preparing";
-            }
-            if let Some(slot) = candidate {
-                if !available[slot] {
-                    action = "unavailable";
-                } else if self.last_progress.elapsed().as_secs_f64() + (index - base) as f64 / 64.
-                    > RESERVE as f64 / 64.
-                {
-                    action = "late_decision";
-                } else if !self.budget.allow(t) {
-                    action = "budget";
-                } else {
-                    self.stats = None;
-                    self.offer = Some(Offer {
-                        slot,
-                        tick: t,
-                        start: Instant::now(),
-                        remaining: 2. - (display - t) as f32 / 64.,
-                    });
-                }
-            }
-        } else if action != "clip_ending" {
-            self.end_offer(action);
-        } else {
-            self.standby = None;
-        }
-        // The advisory pass runs last. It cannot consume the issue budget,
-        // affect a planner deadline or promote itself to an actionable offer.
-        if self.mode == Mode::Scenes && self.standby.is_none() && self.offer.is_none()
-            && matches!(&result, Ok((decision, 40)) if decision.valid.iter().any(|v| *v))
-            && !matches!(action, "late_decision" | "standby_cancelled")
-        {
-            self.update_preview(frames, base, cap, &available);
-            if self.preview().is_some() {
-                action = "preview";
-                self.stats = None;
-            }
-        } else {
-            self.preview.clear();
-        }
+        let action = self.resolve(Span::Demo(frames), base, cap, t, display - t, &result, available);
         let elapsed = started.elapsed();
         self.indication = Indication::evaluated(
             action,

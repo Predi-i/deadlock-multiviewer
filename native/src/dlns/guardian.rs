@@ -141,6 +141,15 @@ pub(super) fn facing_damage(
     previous: &[PawnId],
     lane: &[PawnId],
 ) -> u16 {
+    facing_objectives(&before.objectives, now, previous, lane)
+}
+
+pub(super) fn facing_objectives(
+    before: &[crate::match_state::Objective],
+    now: &Frame,
+    previous: &[PawnId],
+    lane: &[PawnId],
+) -> u16 {
     let mut mask = 0;
     for o in &now.objectives {
         let id = PawnId {
@@ -152,7 +161,7 @@ pub(super) fn facing_damage(
             || !lane.contains(&id)
             || !previous.contains(&id)
             || o.hp < 0
-            || !before.objectives.iter().any(|b| {
+            || !before.iter().any(|b| {
                 b.kind == o.kind
                     && b.entity_index == id.index
                     && b.serial == id.serial

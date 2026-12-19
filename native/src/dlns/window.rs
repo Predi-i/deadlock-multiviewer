@@ -39,6 +39,23 @@ pub(super) fn lineup(frame: &Frame) -> Option<Lineup> {
         .then_some(ids)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Span<'a> {
+    Demo(&'a [Frame]),
+    // Only issued from Monitor::verify after checking every intervening tick.
+    Sealed { start: i32, end: i32 },
+}
+
+impl Span<'_> {
+    pub fn end(self) -> i32 {
+        match self {
+            Self::Demo(frames) => frames.last().map_or(0, |f| f.tick),
+            Self::Sealed { end, .. } => end,
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Recording {
     pub events: Events,
     pub samples: Vec<Option<Sample>>,
@@ -99,6 +116,12 @@ impl Recording {
         current: usize,
         mode: Mode,
     ) -> Result<(Decision, usize), &'static str> {
+        self.evaluate_span(Span::Demo(frames), index, received, current, mode)
+    }
+
+    pub fn evaluate_span(
+        &self, span: Span<'_>, index: usize, received: usize, current: usize, mode: Mode,
+    ) -> Result<(Decision, usize), &'static str> {
         let first = index / 16;
         if first < 8 {
             return Err("warming_up");
@@ -121,7 +144,8 @@ impl Recording {
             };
             // Missing clocks, freeze, seek or drift: do not treat absent
             // future as a quiet fight. A shorter complete prefix can still work.
-            if !clock_ok(frames, &self.tail_clock, (first - 8) * 16, last * 16) {
+            if let Span::Demo(frames) = span
+                && !clock_ok(frames, &self.tail_clock, (first - 8) * 16, last * 16) {
                 reason = "unsynced_clock";
                 continue;
             }
@@ -144,7 +168,7 @@ impl Recording {
                 continue;
             };
             let t = rows[0].tick;
-            let visible = frames.last().ok_or("incomplete_history")?.tick;
+            let visible = span.end();
             // Keep continuity/health for the normal survival guard. No POV
             // can earn credit for shots seen only beyond the visible clip.
             for row in rows.iter_mut().rev().take_while(|row| row.tick > visible) {
@@ -184,7 +208,11 @@ impl Recording {
                     .copied()
                     .collect();
                 history.extend(rows);
-                let latest = frames[0].tick.saturating_add(received as i32);
+                let start = match span {
+                    Span::Demo(frames) => frames[0].tick,
+                    Span::Sealed { start, .. } => start,
+                };
+                let latest = start.saturating_add(received as i32);
                 super::policy::decide(&history, hits, kills, current, latest)
             } else {
                 planner::decide(&rows, hits, kills, current, mode, horizon)

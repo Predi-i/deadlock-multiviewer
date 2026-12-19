@@ -327,6 +327,8 @@ mod replayed_relay {
         let mut latest = None;
         let mut checked = 0;
         let mut actual_steps = [0usize; 4];
+        let mut live_steps = 0;
+        let mut issued = 0;
         let mut scene_steps = 0;
         let mut active_offers = 0;
         let mut complete = 0;
@@ -425,6 +427,16 @@ mod replayed_relay {
                                         | "insufficient_lead"
                                         | "inactive_current"
                                 ));
+                                // The same sealed client prefix must reach production pacing.
+                                // Each independent synthetic start has a fresh quota.
+                                let mut live = crate::dlns::LiveScenes::default();
+                                let notice = live.step(&proof, [true; 12], Instant::now());
+                                if let crate::dlns::Notice::Switch(target, _) = notice {
+                                    assert_eq!(Some(target), d.slot);
+                                    issued += 1;
+                                }
+                                assert_ne!(live.reason, "invalid_lineup");
+                                live_steps += 1;
                                 scene_steps += 1;
                                 actual_steps[band] += 1;
                                 active_offers += usize::from(d.slot.is_some());
@@ -444,6 +456,8 @@ mod replayed_relay {
         println!(
             "scenes steps={scene_steps} by_simulated_lead_20_17_14_10={actual_steps:?} raw_proposals={active_offers}"
         );
+        println!("live Scenes verified decisions={live_steps} independent immediate offers={issued}");
+        assert_eq!(live_steps, scene_steps);
         assert!(actual_steps.iter().all(|n| *n > 0));
         assert_eq!(count, 2304);
         assert_eq!(latest, Some(114246));
