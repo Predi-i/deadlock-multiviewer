@@ -75,6 +75,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         cadence,
         focus_slot,
         seconds,
+        profile_full_replay,
     } = options::Options::parse()?;
     let allow_local_mix = replay_file.is_none() && live.is_none() && relay.is_none()
         && !follow_watch && !rehearsal.requested() && focus_slot.is_none()
@@ -92,6 +93,12 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     };
     // Recorded input is opt-in. The regular app opens with an empty camera grid.
     let demo_window = std::env::var_os("DM_DEMO_WINDOW");
+    if profile_full_replay {
+        anyhow::ensure!(report.is_some() && explicit_replay && !follow_watch && !rehearsal.requested()
+            && screenshot.is_none() && capture_tick.is_none() && demo_window.is_none() && focus_slot.is_none()
+            && replay_file.as_ref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("dem")),
+            "--profile-full-replay requires only a local .dem, --benchmark and the normal Grid; no live source or capture");
+    }
     let replay_path = if live.is_some() || relay.is_some() || follow_watch {
         None
     } else if demo_window.is_some() {
@@ -105,7 +112,12 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     perf::phase::checkpoint("options", launched_at);
     let mut cue_audit = None;
     let mut trial = None;
-    let (replay, replay_error) = if rehearsal.requested() {
+    let full_match = if profile_full_replay {
+        Some(diagnostics::full_replay::FullReplay::open(replay_path.as_deref().expect("checked local replay"))?)
+    } else {None};
+    let (replay, replay_error) = if full_match.is_some() {
+        (Vec::new(), None)
+    } else if rehearsal.requested() {
         anyhow::ensure!(
             explicit_replay && !follow_watch && demo_window.is_none() && focus_slot.is_none(),
             "DLNS requires a Grid --replay-file <match-id.dem> without live input or DM_DEMO_WINDOW"
@@ -227,6 +239,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     let compute_threads = (cores / 4).clamp(2, 4);
 
     let mut app = App::new();
+    if let Some(full)=full_match { full.register(&mut app); }
     if let Some(desk) = desk {
         app.insert_resource(desk);
     }

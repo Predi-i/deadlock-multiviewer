@@ -93,6 +93,16 @@ pub(super) fn scan_stream(
     .map(|_| ())
 }
 
+/// File-only producer for the opt-in renderer profile. Use the same ordered seal
+/// and owned frame channel as a normal decode; no data leaves this process.
+pub(crate) fn profile_demo_frames(path: &Path,
+        tx: std::sync::mpsc::SyncSender<crate::ingest::Message>, stop: Arc<AtomicBool>) -> Result<()> {
+    scan_with_sink(path, open_demo(path)?, FrameSink::Channel {tx,stop,tap:None}).map(|_| ())
+}
+pub(crate) fn profile_demo_last(path: &Path) -> Result<i32> {
+    let mut demo = open_demo(path)?;
+    Ok(demo.file_info()?.playback_ticks())
+}
 fn scan_with_sink(path: &Path, stream: impl DemoStream, sink: FrameSink) -> Result<FrameSink> {
     scan_with_control(path, stream, sink, None)
 }

@@ -17,6 +17,7 @@ pub(super) struct Options {
     pub(super) cadence: TileCadence,
     pub(super) focus_slot: Option<usize>,
     pub(super) seconds: f32,
+    pub(super) profile_full_replay: bool,
 }
 
 /// Portable binaries resolve assets next to themselves; only a local Cargo target
@@ -49,6 +50,7 @@ impl Options {
         let mut cadence = TileCadence::Full;
         let mut focus_slot = None;
         let mut seconds = 18.;
+        let mut profile_full_replay = false;
         let mut arguments = std::env::args().skip(1);
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
@@ -138,6 +140,7 @@ impl Options {
                     );
                     focus_slot = Some(slot - 1);
                 }
+                "--profile-full-replay" => profile_full_replay = true,
                 "--seconds" => {
                     seconds = arguments
                         .next()
@@ -175,6 +178,7 @@ impl Options {
             cadence,
             focus_slot,
             seconds,
+            profile_full_replay,
         })
     }
 }

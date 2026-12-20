@@ -81,6 +81,15 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    /// Only the explicit full-match benchmark calls these two methods. Keep the
+    /// last consumed frame for interpolation and a bounded lookahead for normal
+    /// animation/particles. No zeroing, source transition, or faux replay loop.
+    pub(crate) fn profile_window_compact(&mut self, every: usize) -> (usize,usize) {
+        let n=self.replay_index.saturating_sub(1);
+        if n>=every && n>0 {self.replay.drain(..n); self.replay_index-=n;}
+        (self.replay.len(), self.replay.len()-self.replay_index)
+    }
+    pub(crate) fn profile_window_push(&mut self, f: Frame) { self.replay.push(f); }
     pub(crate) fn rehearsal_frames(&self) -> &[Frame] {
         &self.replay
     }
@@ -724,6 +733,24 @@ mod replay_measure;
 mod tests {
     use super::*;
 
+    #[test]
+    fn bounded_offline_window_latches_every_tick_once_across_eviction_and_starvation() {
+        let mut t = Timeline::new(Vec::new());
+        for tick in 1..=513 {
+            let (retained,ahead)=t.profile_window_compact(8);
+            assert!(retained<=9 && ahead==0);
+            t.profile_window_push(frame(tick, tick as f64/64.));
+            // First is a readiness/presentation frame, then slower/faster updates
+            // can exhaust the horizon. Never wrap to an older snapshot on the
+            // second update with no new input.
+            for _ in 0..2 {
+                t.clock=t.clock.min(tick as f64);
+                t.advance(2./64., tick!=1);
+            }
+            assert_eq!(t.last_tick,Some(tick));
+            assert_eq!(t.particle_stamp().latch,tick as u64);
+        }
+    }
     fn frame(tick: i32, secs: f64) -> Frame {
         Frame {
             tick,

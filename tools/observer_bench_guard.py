@@ -42,17 +42,38 @@ def check_metrics(available, gpu, own, preflight):
         raise RuntimeError("other renderer busy")
 
 
-def verify_inputs(viewer, replay, assets, approved_hash):
+# All full-match inputs are pinned byte-for-byte before use. The 2026-12-21 short
+# fixture serves rendering ONLY, not tuning the suggestion policy. Positive sealed
+# ticks are qualified against an independent parser (the raw packet envelope also
+# has tick zero, which is not a presented scene). Never infer length from game time.
+CANONICAL = "144508467.dem"
+FIXTURES = {
+    CANONICAL: ("66c0f39a59aab7af98068f0521b5dacaa333f3950340009ce7b4c46cd9f84357",380034250,1,146155),
+    "155670384.verified.dem": ("251ace735c22d4fec40aafb750c0b960397aa08fbe9361ad4af9e9daae672d88",194447951,1,73658),
+}
+
+def full_coverage(proof, thirds, fixture):
+    _,_,first,last=fixture
+    return (proof.get("complete") and proof.get("decoderEof") and
+        proof.get("firstInputTick")==first and proof.get("lastInputTick")==last and
+        proof.get("finalTickShown")==last and proof.get("latchedSnapshots")==proof.get("inputSnapshots")==last-first+1
+        and proof.get("sourceGaps")==0 and proof.get("wallPace",{}).get("tracksRealTime") is True
+        and len(proof.get("firstToLastAfterStart",[])) >= (last-first)//(64*60)
+        and len(thirds)==3 and all(b["frames"]>300 and b.get("mapReadyFrames",0)>0 and b.get("all12RigsReadyFrames",0)>0
+            and b.get("rosterValidFrames",0)>0 and len(b.get("encodedPerSlot",[]))==12
+            and min(b["encodedPerSlot"])>0 for b in thirds))
+
+def verify_inputs(viewer, replay, assets, approved_hash, kind):
     if not viewer.is_file() or viewer.suffix.casefold() != ".exe" or not approved_hash:
         raise ValueError("expected an identified viewer build")
     observed = digest(viewer)
     if observed.casefold() != approved_hash.casefold():
         raise ValueError("viewer SHA-256 mismatch; not starting it")
-    if not replay.is_file() or replay.name != "144508467.dem":
+    if not replay.is_file() or replay.name not in FIXTURES or (kind!="full-match" and replay.name!=CANONICAL):
         raise ValueError("expected the critical input replay")
     if not assets.is_dir() or not (assets/"cache/dl_midtown/fingerprint.json").is_file():
         raise ValueError("staged assets/cache missing")
-    if any(s in str(assets).casefold() for s in ("steamapps","deadlock multiviewer test")):
+    if any(s in str(assets).casefold() for s in ("steamapps","deadlock multiviewer test","deadlock multiviewer tournament")):
         raise ValueError("use a private benchmark copy, never installed assets")
     return observed
 
@@ -98,7 +119,12 @@ def sealed_stage(assets, replay):
     observed = json.loads(receipt.read_text(encoding="utf-8-sig"))
     if observed.get("manifest_sha256") != digest(manifest) or not observed.get("full_hash_readback"):
         raise RuntimeError("staged assets receipt does not match manifest")
-    if observed.get("replay_bytes") != replay.stat().st_size or observed.get("replay_sha256") != digest(replay):
+    fixture=FIXTURES.get(replay.name)
+    source_hash, source_bytes = (fixture[:2] if fixture is not None
+                                  else (observed.get("replay_sha256"),observed.get("replay_bytes")))
+    if replay.name==CANONICAL and (observed.get("replay_sha256"),observed.get("replay_bytes"))!=(source_hash,source_bytes):
+        raise RuntimeError("staged receipt does not identify the canonical control")
+    if source_bytes != replay.stat().st_size or source_hash != digest(replay):
         raise RuntimeError("replay no longer matches the staged fixture")
     stamp_key = "cache/dl_midtown/fingerprint.json"
     stamp = assets/stamp_key
@@ -106,7 +132,7 @@ def sealed_stage(assets, replay):
         entries = [r for l in src if (r := json.loads(l))[0] == stamp_key]
     if len(entries) != 1 or entries[0][1:] != [digest(stamp), stamp.stat().st_size]:
         raise RuntimeError("staged cache fingerprint does not match sealed manifest")
-    return {k:observed[k] for k in ("manifest_sha256", "replay_sha256", "assets_count", "bytes")}
+    return {"replay_sha256":source_hash,"fixture":replay.name, **{k:observed[k] for k in ("manifest_sha256","assets_count","bytes")}}
 
 
 def child_env():
@@ -116,15 +142,26 @@ def child_env():
     return env
 
 
-def runset(viewer, replay, assets, dst, kind):
+def runset(viewer, replay, assets, dst, kind, cap=30, cadence="full"):
+    if cap not in (30,60) or cadence not in ("full","balanced","low"):
+        raise ValueError("unapproved benchmark profile")
+    if kind == "full-match":
+        if replay.name not in FIXTURES:
+            raise ValueError("unapproved full-render fixture")
+        # --seconds is
+        # deliberately absent: only a parser EOF and the displayed final tick
+        # can pass a full-match benchmark. The enclosing process has a wall cap.
+        return [str(viewer),"--assets",str(assets),"--replay-file",str(replay),
+                "--profile-full-replay","--cadence",cadence,"--fps-cap",str(cap),
+                "--benchmark",str(dst/"benchmark.json")],child_env(),FIXTURES[replay.name][3]/64+180
     interval, pov, seconds = {
         "warmup": ("19873:23073", 4, 52),
         "dense": ("98673:103792", 10, 78),
         "soak": ("98673:103792", 10, 180),
         "focus": ("13313:14336", 10, 13),
     }[kind]
-    opts = ["--assets", str(assets), "--replay-file", str(replay), "--cadence", "full",
-            "--fps-cap", "30", "--benchmark", str(dst/"benchmark.json"), "--seconds", str(seconds)]
+    opts = ["--assets", str(assets), "--replay-file", str(replay), "--cadence", cadence,
+            "--fps-cap", str(cap), "--benchmark", str(dst/"benchmark.json"), "--seconds", str(seconds)]
     env = child_env()
     if kind == "focus":
         env["DM_DEMO_WINDOW"] = interval
@@ -138,7 +175,9 @@ def runset(viewer, replay, assets, dst, kind):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--kind", choices=("warmup", "dense", "soak", "focus"), default="warmup")
+    parser.add_argument("--kind", choices=("warmup", "dense", "soak", "focus", "full-match"), default="warmup")
+    parser.add_argument("--fps-cap", type=int, choices=(30,60), default=30)
+    parser.add_argument("--cadence", choices=("full","balanced","low"), default="full")
     parser.add_argument("--viewer", type=Path)
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--replay", type=Path)
@@ -189,7 +228,7 @@ def main():
         viewer, replay, assets = (p.resolve(strict=True) for p in (args.viewer,args.replay,args.assets))
         game = args.installed_root.resolve(strict=True)
         check_cache_stamp(assets, game)
-        exe_hash = verify_inputs(viewer, replay, assets, args.sha256)
+        exe_hash = verify_inputs(viewer, replay, assets, args.sha256,args.kind)
         cache = assets/"cache/dl_midtown"
         stamps = {p.name:(p.stat().st_size,p.stat().st_mtime_ns) for p in cache.iterdir() if p.is_file()}
         if len(stamps)<7:
@@ -206,18 +245,18 @@ def main():
             if dt<=0 or 1-(now[0]-cpu[0])/dt > .55:
                 raise RuntimeError("CPU is busy or unknown")
             cpu = now
-        argv, env, seconds = runset(viewer, replay, assets, dst, args.kind)
+        argv, env, seconds = runset(viewer, replay, assets, dst, args.kind, args.fps_cap, args.cadence)
         env["DEADLOCK_DIR"] = str(game)  # pin the same verified read-only asset origin
         if args.no_profile:
             env.pop("DM_PROFILE", None)
         result.update(status="STARTING", exe_sha256=exe_hash, args=argv[1:], profile=not args.no_profile,
                       map_fingerprint_sha256=digest(cache/"fingerprint.json"), checked_installed_resource_stat=True,
-                      max_job_gib=8, cap_fps=30, cadence="Full")
+                      max_job_gib=8, cap_fps=args.fps_cap, cadence=args.cadence.title())
         package = sealed_stage(assets, replay)
-        span = argv[argv.index("--dlns-window")+1] if "--dlns-window" in argv else env["DM_DEMO_WINDOW"]
-        pov = argv[argv.index("--dlns-pov")+1] if "--dlns-pov" in argv else argv[argv.index("--focus")+1]
-        run = {"exe_hash":exe_hash,"span":span,"pov":int(pov),"seconds":seconds,
-               "profile":not args.no_profile,"cap_fps":30,"cadence":"Full", **package}
+        span = argv[argv.index("--dlns-window")+1] if "--dlns-window" in argv else env.get("DM_DEMO_WINDOW","full-file")
+        pov = argv[argv.index("--dlns-pov")+1] if "--dlns-pov" in argv else argv[argv.index("--focus")+1] if "--focus" in argv else None
+        run = {"exe_hash":exe_hash,"span":span,"pov":int(pov) if pov else None,"seconds":seconds if args.kind!="full-match" else FIXTURES[replay.name][3]/64,
+               "profile":not args.no_profile,"cap_fps":args.fps_cap,"cadence":args.cadence.title(), **package}
         (dst/"run.json").write_text(json.dumps(run,indent=2),encoding="utf-8")
         started = time.monotonic()
         with (dst/"samples.ndjson").open("x", encoding="utf-8") as metrics:
@@ -264,6 +303,10 @@ def main():
         bench = json.loads((dst/"benchmark.json").read_text(encoding="utf-8-sig"))
         if not bench.get("passed") or not bench.get("samples"):
             raise RuntimeError("benchmark missing, empty or rejected by viewer")
+        if args.kind == "full-match":
+            proof=bench.get("fullMatch",{})
+            if not full_coverage(proof,bench.get("steadyThirds",[]),FIXTURES[replay.name]):
+                raise RuntimeError("full-match coverage does not match the independent sealed fixture")
         if args.kind == "warmup":
             from observer_warmup import audit
             from observer_perf import rows

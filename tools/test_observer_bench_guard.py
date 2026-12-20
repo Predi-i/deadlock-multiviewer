@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from observer_bench_guard import conflict, check_metrics, runset, sealed_stage, digest
+from observer_bench_guard import conflict, check_metrics, runset, sealed_stage, digest, full_coverage, FIXTURES
 
 
 class Guard(unittest.TestCase):
@@ -51,6 +51,35 @@ class Guard(unittest.TestCase):
             self.assertNotEqual(original["manifest_sha256"],fresh["manifest_sha256"])
             dem.write_bytes(b"d2")
             with self.assertRaises(RuntimeError): sealed_stage(assets,dem)
+
+    def test_whole_match_and_performance_variants_are_only_explicit(self):
+        for cap in (30,60):
+            for cadence in ("full","balanced","low"):
+                argv,env,duration=runset(Path("viewer.exe"),Path("144508467.dem"),Path("a"),Path("out"),"full-match",cap,cadence)
+                self.assertIn("--profile-full-replay",argv)
+                self.assertEqual(argv[argv.index("--fps-cap")+1],str(cap))
+                self.assertEqual(argv[argv.index("--cadence")+1],cadence)
+                self.assertFalse({"--dlns-window","--seconds","--live","--match","--watch","--focus"} & set(argv))
+                self.assertNotIn("DM_DEMO_WINDOW",env)
+                self.assertGreater(duration,146155/64)
+        with self.assertRaises(ValueError):
+            runset(Path("v"),Path("d"),Path("a"),Path("o"),"dense",500)
+
+    def test_both_pinned_full_recordings_need_complete_unique_ticks_no_slowdown_three_thirds(self):
+        for name,f in FIXTURES.items():
+            first,last=f[2:]; num=last-first+1
+            base=dict(complete=True,decoderEof=True,firstInputTick=first,lastInputTick=last,
+                finalTickShown=last,inputSnapshots=num,latchedSnapshots=num,sourceGaps=0,
+                firstToLastAfterStart=[0]*((last-first)//3840),wallPace={"tracksRealTime":True})
+            thirds=[dict(frames=3000,mapReadyFrames=3000,all12RigsReadyFrames=3000,rosterValidFrames=3000,encodedPerSlot=[3000]*12)]*3
+            self.assertTrue(full_coverage(base,thirds,f))
+            self.assertFalse(full_coverage({**base,"latchedSnapshots":num-1},thirds,f))
+            self.assertFalse(full_coverage({**base,"sourceGaps":1},thirds,f))
+            self.assertFalse(full_coverage({**base,"wallPace":{"tracksRealTime":False}},thirds,f))
+            self.assertFalse(full_coverage(base,thirds[:2],f))
+            self.assertGreater(runset(Path("viewer.exe"),Path(name),Path("a"),Path("out"),"full-match")[2],last/64)
+        with self.assertRaises(ValueError):
+            runset(Path("viewer.exe"),Path("any.dem"),Path("a"),Path("out"),"full-match")
 
     def test_fixed_replay_flags_and_no_inherited_watch(self):
         for kind in ("warmup","focus","dense","soak"):

@@ -1,3 +1,5 @@
+pub(crate) mod full_replay;
+mod render_clock;
 mod dash_audit;
 mod focus_cue;
 pub(crate) mod model_cue;
@@ -35,7 +37,9 @@ pub(crate) fn register(
         let counters = AtlasBenchmarkCounters::default();
         app.insert_resource(counters.clone());
         app.sub_app_mut(RenderApp).insert_resource(counters);
+        let render_clock=crate::perf::dm_profile_enabled().then(||render_clock::install(app));
         app.insert_resource(Benchmark {
+            render_clock,
             seconds,
             path,
             elapsed: 0.,
@@ -49,6 +53,8 @@ pub(crate) fn register(
             capture_complete: false,
             ready_at: None,
             sample_start: None,
+            thirds: Default::default(),
+            third_coverage: Default::default(),
             steady_seconds: 0.,
             rendered_slots: [0; SLOT_COUNT],
             last_atlas_counts: [0; SLOT_COUNT],
@@ -71,6 +77,7 @@ pub(crate) fn register(
 
 #[derive(Resource)]
 struct Benchmark {
+    render_clock: Option<render_clock::Shared>,
     seconds: f32,
     path: PathBuf,
     elapsed: f32,
@@ -84,6 +91,8 @@ struct Benchmark {
     capture_complete: bool,
     ready_at: Option<f32>,
     sample_start: Option<f32>,
+    thirds: [Vec<f32>;3],
+    third_coverage: [ThirdCoverage;3],
     steady_seconds: f32,
     rendered_slots: [u32; SLOT_COUNT],
     last_atlas_counts: [u32; SLOT_COUNT],
@@ -92,6 +101,16 @@ struct Benchmark {
     previous_pose: [[Option<(Entity, Quat)>; 4]; SLOT_COUNT],
     animated_pose_frames: [u32; SLOT_COUNT],
     profile: Option<RigCoverage>,
+}
+
+#[derive(Default)]
+struct ThirdCoverage {
+    first_tick: Option<i32>,
+    last_tick: Option<i32>,
+    map_ready_frames: usize,
+    roster_frames: usize,
+    all_rig_frames: usize,
+    encoded_slots: [u64;SLOT_COUNT],
 }
 
 #[derive(Default)]
@@ -180,6 +199,7 @@ fn benchmark(
     cameras: Query<(&Preview, &Camera)>,
     atlas_counts: Res<AtlasBenchmarkCounters>,
     bounded_demo: Option<Res<BoundedDemo>>,
+    full: Option<Res<full_replay::FullReplay>>,
 ) {
     // The main world samples the render world's cumulative encode counts. Snapshot during
     // warm-up too, so no warm-up updates can inflate the measured preview rate.
@@ -257,6 +277,18 @@ fn benchmark(
             }
         }
         benchmark.frames.push(time.delta_secs() * 1000.);
+        if let Some(s)=full.as_deref() && let Some(tick)=director.timeline.last_tick {
+            let part=(i64::from(tick)*3/i64::from(s.expected_last.max(1))).clamp(0,2) as usize;
+            benchmark.thirds[part].push(time.delta_secs()*1000.);
+            let c=&mut benchmark.third_coverage[part];
+            c.first_tick.get_or_insert(tick); c.last_tick=Some(tick);
+            c.map_ready_frames+=usize::from(map.ready_for_capture(&director));
+            c.roster_frames+=usize::from(director.timeline.roster_valid);
+            c.all_rig_frames+=usize::from(ready_mask==warmup::ALL_RIGS);
+            for (dst,(now,old)) in c.encoded_slots.iter_mut().zip(encoded.into_iter().zip(previous)) {
+                *dst+=u64::from(now.wrapping_sub(old));
+            }
+        }
         for actor in &actors {
             if !actor.flags.alive || (director.focus && actor.slot != director.selected) {
                 benchmark.previous_pose[actor.slot] = [None; 4];
@@ -327,8 +359,12 @@ fn benchmark(
     // Audit playback advances by at most one tick per frame. A slow machine
     // may need longer than --seconds to cover the full validated window.
     let awaiting_end = audit.is_some_and(|a| benchmark.audit_last_sampled_tick != Some(a.end_tick));
-    if benchmark.elapsed < finish
-        || ((awaiting_capture || awaiting_end) && benchmark.elapsed < 180.)
+    let waiting = if let Some(series)=full.as_deref() {
+        // Only a sealed EOF and its final displayed snapshot finish the offline
+        // run normally; the external job has a firmer wall/commit guard too.
+        !series.at_end(&director) && benchmark.elapsed < series.expected_last as f32/64.+180.
+    } else { benchmark.elapsed < finish || ((awaiting_capture || awaiting_end) && benchmark.elapsed < 180.) };
+    if waiting
     {
         return;
     }
@@ -407,6 +443,22 @@ fn benchmark(
         "status": director.status,
         "startup": warmup.report(),
     });
+    report["p999FrameMs"] = serde_json::json!(sample.get(sample.len()*999/1000));
+    report["maxFrameMs"] = serde_json::json!(sample.last());
+    report["frameCountsOverMs"] = serde_json::json!({"thresholds":[33,50,100,125,250], "counts":([33.,50.,100.,125.,250.].map(|cut|sample.len()-sample.partition_point(|v|*v<=cut)))});
+    if let Some(clock)=&benchmark.render_clock {report["cpuRenderClock"]=clock.report();}
+    if let Some(series)=full.as_deref() {
+        report["fullMatch"]=series.evidence(&director);
+        report["steadyThirds"]=serde_json::Value::Array(benchmark.thirds.iter().zip(&benchmark.third_coverage).map(|(rows,c)| {
+            let mut rows=rows.clone(); rows.sort_by(f32::total_cmp);
+            let at=|num:usize,den:usize|rows.get(rows.len()*num/den);
+            serde_json::json!({"frames":rows.len(),"p50Ms":at(50,100),"p95Ms":at(95,100),"p99Ms":at(99,100),"p999Ms":at(999,1000),"maxMs":rows.last(),
+                "firstTick":c.first_tick,"lastTick":c.last_tick,"mapReadyFrames":c.map_ready_frames,"rosterValidFrames":c.roster_frames,
+                "all12RigsReadyFrames":c.all_rig_frames,"encodedPerSlot":c.encoded_slots,
+                "gtMs":([33.,50.,100.,125.,250.].map(|cut|rows.iter().filter(|v| **v>cut).count()))})
+        }).collect());
+        report["passed"]=(passed && series.complete(&director)).into();
+    }
     if let Some(audit) = audit {
         report["auditReady"] = audit_ready.into();
         report["auditSlotMask"] = audit.slots.into();
@@ -416,7 +468,7 @@ fn benchmark(
         error!("{error}");
         exit.write(AppExit::error());
     } else {
-        exit.write(if passed || audit_ready {
+        exit.write(if report["passed"].as_bool().unwrap_or(false) || audit_ready {
             AppExit::Success
         } else {
             AppExit::error()
