@@ -48,6 +48,7 @@ pub(crate) enum BulletTracer {
 #[derive(Default)]
 struct AbilityTable {
     areas: areas::AreaIndex,
+    form_models: HashSet<u64>,
     // Only the canonical key and gameplay fields survive the existing one-time parse.
     names: HashMap<u32, Option<String>>,
     parry: HashMap<u64, Option<ParryRole>>,
@@ -100,6 +101,48 @@ pub(super) fn parry_role(resource: u64) -> Option<ParryRole> {
         .get(&resource)
         .copied()
         .flatten()
+}
+
+/// Match only the observed two-field model-change descriptor, not arbitrary
+/// model-name strings (many projectiles and props have those). The lookup is
+/// consulted only for a model actually present on the full-serial visible pawn.
+pub(super) fn documented_model_change(id: u64) -> bool {
+    TABLE.get_or_init(build_table).form_models.contains(&id)
+}
+
+fn index_model_changes(v: &KvValue, ids: &mut HashSet<u64>, depth: u8) {
+    if depth > 12 {
+        return;
+    }
+    match v {
+        KvValue::Object(o) => {
+            if o.len() == 2
+                && v.get("m_nPriority").and_then(KvValue::as_u32).is_some()
+                && let Some(s) = v.get("m_ModelName").and_then(KvValue::as_string)
+                && let Some(stem) = s
+                    .strip_prefix("models/")
+                    .and_then(|p| p.strip_suffix(".vmdl"))
+                && stem.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'/' | b'_' | b'-' | b'.')
+                })
+                && stem.split('/').all(|c| !matches!(c, "" | "." | ".."))
+            {
+                ids.insert(resource_id(s));
+                return;
+            }
+            for child in o.values() {
+                index_model_changes(child, ids, depth + 1);
+            }
+        }
+        KvValue::Array(a) => {
+            for child in a {
+                index_model_changes(child, ids, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn index_parry(table: &mut AbilityTable, entry: &KvValue) {
@@ -375,6 +418,7 @@ fn index_abilities(root: &KvValue) -> AbilityTable {
             continue;
         }
         index_parry(&mut table, val);
+        index_model_changes(val, &mut table.form_models, 0);
         table.areas.observe(val);
         let token = string_token(key);
         // A collision with even a non-ability weapon makes the event ambiguous.
@@ -446,6 +490,38 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn model_change_support_requires_the_descriptor_not_an_arbitrary_model_name() {
+        let path = "models/abilities/future_shape.vmdl";
+        let name = || ("m_ModelName", KvValue::String(path.into()));
+        let priority = || ("m_nPriority", KvValue::Int(5));
+        let mut ids = HashSet::new();
+        for rejected in [
+            object([name()]),
+            object([name(), ("m_RandomValue", KvValue::Int(2))]),
+            object([name(), priority(), ("m_ProjectileSpeed", KvValue::Int(33))]),
+            object([
+                (
+                    "m_ModelName",
+                    KvValue::String("models/../outside.vmdl".into()),
+                ),
+                priority(),
+            ]),
+        ] {
+            index_model_changes(&rejected, &mut ids, 0);
+        }
+        assert!(ids.is_empty());
+        index_model_changes(
+            &object([(
+                "m_AnyFutureModifier",
+                KvValue::Array(vec![object([name(), priority()])]),
+            )]),
+            &mut ids,
+            0,
+        );
+        assert_eq!(ids, HashSet::from([resource_id(path)]));
     }
 
     #[test]

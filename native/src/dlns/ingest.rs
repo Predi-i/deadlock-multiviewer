@@ -48,7 +48,13 @@ pub(crate) fn load(
     if window.review_only {
         // Preserve the actual timestamps and visual effects once. Do not feed
         // a sparse vector into the tick-indexed event or objective trackers.
-        return Ok((window.frames, Events { review_only: true, ..Default::default() }));
+        return Ok((
+            window.frames,
+            Events {
+                review_only: true,
+                ..Default::default()
+            },
+        ));
     }
     let mut events = Events {
         net_worth: window.net_worth,
@@ -62,8 +68,16 @@ pub(crate) fn load(
     }
     events.net_worth.retain(|(tick, _)| *tick <= end);
     let mut history = ObjectiveHistory::default();
-    for objective in &window.prior_objectives {
-        history.damaged(objective);
+    // CombatWindow fills these only from exactly start - STEP; a missing
+    // earlier sample must not manufacture a pulse on the first visible frame.
+    if let Some(prior_tick) = window
+        .frames
+        .first()
+        .and_then(|f| f.tick.checked_sub(super::window::STEP))
+    {
+        for objective in &window.prior_objectives {
+            history.damaged(prior_tick, objective);
+        }
     }
     let mut watch = super::guardian::Pressure::default();
     for (i, frame) in window
@@ -90,9 +104,8 @@ pub(crate) fn load(
             && let Some((prev_tick, previous)) = window.lane_guardians.get(i - 1)
             && *prev_tick == frame.tick - 16
         {
-            let mask = super::guardian::facing_damage(
-                &window.frames[(i - 1) * 16], frame, previous, lane,
-            );
+            let mask =
+                super::guardian::facing_damage(&window.frames[(i - 1) * 16], frame, previous, lane);
             if mask != 0 {
                 events.lane_hits.push((frame.tick, mask));
             }
@@ -192,31 +205,56 @@ impl Events {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ObjectiveObservation {
+    tick: i32,
+    serial: u32,
+    kind: ObjectiveKind,
+    hp: i32,
+    max_hp: i32,
+}
+
 #[derive(Default)]
-pub(super) struct ObjectiveHistory(HashMap<i32, (u32, ObjectiveKind, i32)>);
+pub(super) struct ObjectiveHistory(HashMap<i32, ObjectiveObservation>);
 
 impl ObjectiveHistory {
-    fn damaged(&mut self, o: &Objective) -> bool {
+    fn damaged(&mut self, tick: i32, o: &Objective) -> bool {
         if !matches!(
             o.kind,
             ObjectiveKind::Walker | ObjectiveKind::MidBoss | ObjectiveKind::Patron
         ) {
             return false;
         }
-        self.0
-            .insert(o.entity_index, (o.serial, o.kind, o.hp))
-            .is_some_and(|(serial, kind, before)| {
-                o.serial == serial && o.kind == kind && o.hp >= 0 && o.hp < before
-            })
+        // HP=1/max=1 represents a healthless renderable shell in normalized
+        // frames. Never use that sentinel (or invalid telemetry) as damage.
+        if o.max_hp <= 1 || !(0..=o.max_hp).contains(&o.hp) {
+            self.0.remove(&o.entity_index);
+            return false;
+        }
+        let now = ObjectiveObservation {
+            tick,
+            serial: o.serial,
+            kind: o.kind,
+            hp: o.hp,
+            max_hp: o.max_hp,
+        };
+        self.0.insert(o.entity_index, now).is_some_and(|prev| {
+            prev.tick.checked_add(super::window::STEP) == Some(tick)
+                && prev.serial == now.serial
+                && prev.kind == now.kind
+                && prev.max_hp == now.max_hp
+                && prev.hp > now.hp
+        })
     }
 
     pub(super) fn sample(&mut self, frame: &Frame) -> [bool; SLOT_COUNT] {
         let mut mask = [false; SLOT_COUNT];
-        let mut mark = |position, metres| {
+        let mut mark = |position, metres, require_active_pawn: bool| {
             let point = world(position);
             for player in &frame.players {
                 if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
                     && slot < SLOT_COUNT
+                    && (!require_active_pawn || (player.alive() && !player.hidden))
                     && world(player.position).distance(point) <= metres
                 {
                     mask[slot] = true;
@@ -224,10 +262,12 @@ impl ObjectiveHistory {
             }
         };
         for objective in &frame.objectives {
-            if self.damaged(objective) {
-                mark(objective.position, 20.);
+            if self.damaged(frame.tick, objective) {
+                // Proximity of an inactive pawn/corpse is not a camera measurement.
+                mark(objective.position, 20., true);
             }
         }
+        self.0.retain(|_, o| o.tick == frame.tick);
         for urn in &frame.urns {
             let handle = match urn.phase {
                 UrnPhase::Carried { carrier_handle } => Some(carrier_handle),
@@ -237,7 +277,7 @@ impl ObjectiveHistory {
             let point = handle
                 .and_then(|h| frame.players.iter().find(|p| p.pawn_handle == Some(h)))
                 .map_or(urn.position, |p| p.position);
-            mark(point, 12.);
+            mark(point, 12., false);
         }
         mask
     }

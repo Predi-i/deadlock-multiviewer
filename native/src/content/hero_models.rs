@@ -137,6 +137,17 @@ fn heroes() -> &'static HashMap<u32, Model> {
     })
 }
 
+/// A unique canonical hero/base-model association; do not load VMDL/skeleton here.
+pub(crate) fn catalog_base_model(hero: u32) -> Option<u64> {
+    let model = heroes().get(&hero)?;
+    (!model.ambiguous).then_some(())?;
+    // The ingest visitor caches this once per hero, not once per tick.
+    Some(crate::source2_resource::resource_id(&resource(
+        &model.path,
+        ".vmdl",
+    )?))
+}
+
 pub(crate) fn for_hero(hero: u32) -> Option<&'static ModelData> {
     heroes().get(&hero)?.load(read)
 }

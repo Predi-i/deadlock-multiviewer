@@ -2,6 +2,7 @@ pub(crate) mod abilities_vdata;
 mod animation;
 mod bullet_travel;
 mod carried_souls;
+mod hero_appearance;
 pub(super) mod demo_window;
 pub(super) mod entities;
 pub(super) mod events;
@@ -141,7 +142,7 @@ pub(super) struct MatchVisitor {
     outside_pvs: HashSet<i32>,
     pawn_slots: HashMap<i32, (u8, u8)>,
     pawn_handles: HashMap<u32, u8>,
-    hero_base_models: HashMap<u32, u64>,
+    hero_appearance: hero_appearance::HeroAppearance,
     effects: Vec<Effect>,
     ability_contacts: animation::AbilityContacts,
     pose_recipes: animation::PoseRecipeCache,
@@ -169,7 +170,7 @@ impl MatchVisitor {
             outside_pvs: HashSet::new(),
             pawn_slots: HashMap::new(),
             pawn_handles: HashMap::new(),
-            hero_base_models: HashMap::new(),
+            hero_appearance: hero_appearance::HeroAppearance::default(),
             effects: Vec::new(),
             ability_contacts: animation::AbilityContacts::default(),
             pose_recipes: animation::PoseRecipeCache::default(),
@@ -505,10 +506,12 @@ impl MatchVisitor {
                 player.scene_model =
                     scene_model(pawn).filter(|&id| id != 0 && id != u64::MAX && id != NULL_MODEL);
                 if let Some(model_id) = player.scene_model {
-                    let base = *self.hero_base_models.entry(player.hero).or_insert(model_id);
-                    if model_id != base {
-                        player.model_override = Some(model_id);
-                    }
+                    player.model_override = self.hero_appearance.observe(
+                        player.hero,
+                        model_id,
+                        crate::content::hero_models::catalog_base_model,
+                        abilities_vdata::documented_model_change,
+                    );
                 }
                 self.parry.capture(
                     tick,

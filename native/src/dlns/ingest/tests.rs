@@ -185,12 +185,82 @@ fn objective_requires_damage_to_the_same_generation_within_twenty_metres() {
         f.objectives[0].hp = hp;
         let mask = h.sample(&f);
         assert_eq!((mask[1], mask[11]), (expected, false));
+        f.tick += super::super::window::STEP;
     }
     f.objectives[0].kind = ObjectiveKind::Guardian;
     for hp in [300, 200] {
         f.objectives[0].hp = hp;
         assert_eq!(h.sample(&f), [false; SLOT_COUNT]);
     }
+}
+
+#[test]
+fn objective_reentry_clock_gaps_and_unqualified_pose_do_not_forge_attacks() {
+    let mut f = frame(1);
+    let at = [0.; 3];
+    for p in &mut f.players {
+        p.position = at;
+        p.hp = 100;
+        p.flags.alive = true;
+        p.hidden = false;
+    }
+    let obj = Objective {
+        entity_index: 42,
+        serial: 3,
+        kind: ObjectiveKind::Walker,
+        team: 2,
+        position: at,
+        hp: 500,
+        max_hp: 500,
+        model: None,
+        rotation: None,
+        scale: None,
+        phase: Default::default(),
+        mesh_group_mask: 1,
+    };
+    f.objectives.push(obj);
+    let mut h = ObjectiveHistory::default();
+    let mut check = |f: &Frame, yes: &[usize]| {
+        assert_eq!(
+            h.sample(f),
+            std::array::from_fn(|i| yes.contains(&i)),
+            "tick {}",
+            f.tick
+        );
+    };
+    check(&f, &[]);
+    f.tick = 17;
+    f.objectives.clear();
+    check(&f, &[]);
+    f.tick = 33;
+    f.objectives.push(Objective { hp: 400, ..obj });
+    check(&f, &[]);
+    f.tick = 49;
+    f.objectives[0].hp = 350;
+    f.players[0].hp = 0;
+    check(&f, &[11]);
+    f.tick = 65;
+    f.objectives[0].hp = 300;
+    f.players[0].hp = 100;
+    f.players[1].hidden = true;
+    check(&f, &[1]);
+    f.tick = 97;
+    f.objectives[0].hp = 250;
+    check(&f, &[]);
+    f.tick = 113;
+    f.objectives[0].hp = 1;
+    f.objectives[0].max_hp = 1;
+    check(&f, &[]);
+    f.tick = 129;
+    f.objectives[0].max_hp = 500;
+    f.objectives[0].hp = 80;
+    check(&f, &[]);
+    f.tick = 145;
+    f.objectives[0].hp = 0;
+    check(&f, &[1]); // explicit terminal HP, not disappearance
+    f.tick = 161;
+    f.objectives.clear();
+    check(&f, &[]);
 }
 
 #[test]
