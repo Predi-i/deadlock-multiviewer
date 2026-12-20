@@ -77,8 +77,18 @@ fn cache_dir(assets_dir: &Path) -> PathBuf {
     preferred
 }
 
+/// Only a missing local install (not a bad map decode or GPU fault) is recoverable by a folder picker.
+#[derive(Debug)]
+pub(crate) struct MissingGameResources;
+impl std::fmt::Display for MissingGameResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Deadlock map files were not found. Install Deadlock through Steam or choose its game folder.")
+    }
+}
+impl std::error::Error for MissingGameResources {}
+
 fn current_vpk_stamp() -> Result<(PathBuf, PathBuf, MapCacheFingerprint)> {
-    let (map_path, pak_path) = midtown_vpk_paths()?;
+    let (map_path, pak_path) = midtown_vpk_paths().context(MissingGameResources)?;
     let (map_len, map_mtime) = file_stamp(&map_path)?;
     let (pak_len, pak_mtime) = file_stamp(&pak_path)?;
     let core_vpk_stamp = pak_path
@@ -166,16 +176,38 @@ fn try_load_from_cache(dir: &Path, expected: &MapCacheFingerprint) -> Result<Opt
     }))
 }
 
+// Keep the previous complete bytes until same-directory replacement succeeds.
+// std::fs::rename replaces an existing regular file on Windows and Unix; no
+// pre-delete. Handle the buffered writer's final flush error, not only write_fn.
 fn write_atomic(path: &Path, write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let f = File::create(&tmp).with_context(|| format!("Creating {}", tmp.display()))?;
-        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, f);
-        write_fn(&mut w)?;
+    use std::{io::Write, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, file) = loop {
+        let tmp = path.with_extension(format!("{}.{}.tmp",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        match File::create_new(&tmp) {
+            Ok(f) => break (tmp,f),
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("Creating {}",tmp.display())),
+        }
+    };
+    let result = (|| {
+        let mut writer=BufWriter::with_capacity(4*1024*1024,file);
+        write_fn(&mut writer)?;
+        writer.flush().with_context(||format!("Flushing {}",tmp.display()))?;
+        drop(writer);
+        fs::rename(&tmp,path).with_context(||format!("Publishing {}",path.display()))
+    })();
+    if result.is_err() { let _=fs::remove_file(&tmp); }
+    result
+}
+
+fn invalidate_fingerprint(dir:&Path) -> Result<()> {
+    let path=dir.join("fingerprint.json");
+    match fs::remove_file(&path) {
+        Ok(())=>Ok(()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+        Err(e)=>Err(e).with_context(||format!("Invalidating {}",path.display())),
     }
-    let _ = fs::remove_file(path);
-    fs::rename(&tmp, path).with_context(|| format!("Renaming to {}", path.display()))?;
-    Ok(())
 }
 
 /// Load Midtown map, visibility, lightmap, albedo pages, camera collision, and ziplines.
@@ -212,7 +244,7 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
     );
 
     // Save cache atomically (fingerprint.json written last).
-    let _ = fs::remove_file(dir.join("fingerprint.json"));
+    invalidate_fingerprint(&dir)?;
     write_atomic(&dir.join("vis.bin"), |w| Ok(vis.write_to(w)?))?;
     write_atomic(&dir.join("clusters.bin"), |w| Ok(built.archive.write_to(w)?))?;
     for (i, page) in built.albedo_pages.iter().enumerate() {
@@ -291,6 +323,28 @@ pub(crate) fn load_or_build_collision(assets_dir: &Path) -> Result<Vec<[Vec3; 3]
 mod tests {
     use super::*;
 
+    #[test]
+    fn interrupted_cache_component_never_replaces_previous_complete_bytes() {
+        use std::{io::Write,time::SystemTime};
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("dmv-w2-publish-{}-{stamp}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let p=dir.join("cache.bin");
+        fs::write(&p,b"old complete cache").unwrap();
+        let r=write_atomic(&p,|w|{w.write_all(b"partial candidate")?;anyhow::bail!("interrupted encoder")});
+        assert!(r.is_err());
+        assert_eq!(fs::read(&p).unwrap(),b"old complete cache");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+        write_atomic(&p,|w| Ok(w.write_all(b"replacement")?)).unwrap();
+        assert_eq!(fs::read(&p).unwrap(),b"replacement");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+        invalidate_fingerprint(&dir).unwrap();
+        fs::create_dir(dir.join("fingerprint.json")).unwrap();
+        assert!(invalidate_fingerprint(&dir).is_err(),"an unremovable stamp cannot be silently retained");
+        fs::remove_dir(dir.join("fingerprint.json")).unwrap();
+        fs::remove_file(p).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn cache_invalidation_checks_core_vpk_when_present() {
         let cached = MapCacheFingerprint {

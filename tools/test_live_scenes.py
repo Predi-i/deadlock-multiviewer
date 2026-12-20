@@ -1,6 +1,8 @@
 """Clock, privacy and interruption checks for the local live companion."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -18,8 +20,8 @@ class CompanionTest(unittest.TestCase):
         self.now = time.time_ns() // 1_000_000
 
     def send(self, **kw):
-        row = dict(ms=self.now, match=100012345, state="switch", target=9, pov=1,
-                   verified=17.1, remaining=1.6, text="SWITCH   #9 Ivy")
+        row = dict(ms=self.now, seq=17, match=100012345, state="switch", target=9, pov=1,
+                   verified=17.1, confirmed=True, remaining=1.6, text="SWITCH   #9 Ivy")
         row.update(kw)
         self.path.write_bytes(json.dumps(row).encode() + b"\n")
 
@@ -58,6 +60,122 @@ class CompanionTest(unittest.TestCase):
         self.path.unlink()
         self.assertEqual(read(seen), stale)  # no second "starting" after a disconnect
         self.assertEqual(live.latest(self.path, self.now), live.QUIET)
+
+    def test_confirmed_is_explicit_and_no_last_target_survives(self):
+        for state,target,line in [
+            ("hold", None, "HOLD   #1 Bebop"), ("possible", 9, "WAIT   #9 Ivy   ~2s"),
+            ("prepare", 9, "GET READY   #9 Ivy   2s"), ("switch", 9, "SWITCH   #9 Ivy"),
+        ]:
+            for bad in ["missing", False, None, 1, "true"]:
+                self.send(state=state, target=target, text=line, confirmed=True)
+                self.assertEqual(live.latest(self.path, self.now)[0],state)
+                row=json.loads(self.path.read_bytes())
+                if bad == "missing":
+                    del row["confirmed"]
+                else:
+                    row["confirmed"]=bad
+                self.path.write_bytes(json.dumps(row).encode()+b"\n")
+                quiet=live.latest(self.path,self.now)
+                self.assertEqual(quiet, live.QUIET, (state,bad))
+                _,display=live.local_strip(self.path,quiet,True)
+                self.assertNotIn("#", " ".join(display))
+        self.send()
+        self.assertEqual(live.latest(self.path,self.now)[0], "switch")
+
+    def test_desktop_current_keeps_its_role_during_quiet_and_offers(self):
+        for state,target,line,expect in [
+            ("hold",None,"HOLD   #1 Bebop",("Игра #1 Bebop","Слежу, подсказок нет")),
+            ("switch",9,"SWITCH   #9 Ivy",("Игра #1","Переключи на #9 Ivy")),
+            ("hold",None,"HOLD   #1 Bebop",("Игра #1 Bebop","Слежу, подсказок нет")),
+        ]:
+            self.send(state=state, target=target, text=line)
+            _,display=live.local_strip(self.path, live.latest(self.path,self.now), True)
+            self.assertEqual(display[1:], expect)
+        self.send(state="offline",text="Open live match",target=None,pov=None,verified=None)
+        _,display=live.local_strip(self.path,live.latest(self.path,self.now),True)
+        self.assertEqual(display[2],"Советы доступны в сетке Live")
+
+    def test_late_offer_is_not_a_fresh_two_second_instruction(self):
+        for ms in (125,250,500):
+            self.send(remaining=ms/1000)
+            state,line,ttl=live.latest(self.path,self.now)
+            self.assertEqual((state,ttl),("switch",ms))
+            self.assertIn("≤0,5с",line)
+            self.assertEqual(live.latest(self.path,self.now+ms),live.QUIET)
+        self.send(remaining=1.5)
+        self.assertNotIn("≤0,5с",live.latest(self.path,self.now+499)[1])
+        self.assertEqual(live.latest(self.path,self.now+600),live.QUIET)
+
+    @unittest.skipUnless(shutil.which("node"), "optional browser-script test uses local Node")
+    def test_actual_phone_script_clears_while_away_then_requires_fresh_response(self):
+        subprocess.run([shutil.which("node"), str(Path(__file__).with_name("test_glance_page.cjs"))],
+                       input=live.PAGE, check=True, timeout=15)
+
+    def test_one_sequence_cannot_resurrect_after_wall_clock_rollback(self):
+        reader = live.JournalReader(self.path)
+        self.send()
+        def peek(wall, steady):
+            return reader.read(self.now+wall, steady)
+        self.assertEqual(peek(0,0)[0], "switch")
+        self.assertEqual(peek(610,610), live.QUIET)
+        self.assertEqual(peek(480,615), live.QUIET)  # same 17, clocks now disagree
+        self.send(seq=18, ms=self.now+481)
+        self.assertEqual(peek(481,616)[0], "switch")  # same POV/target but fresh row
+        # An expiry while nobody requested /cue is equally final.
+        self.assertEqual(peek(480+20,1300), live.QUIET)
+        self.send(seq=17,ms=self.now+500)
+        self.assertEqual(peek(500,1302), live.QUIET)
+        # Another session has another journal reader; no global seq watermark.
+        p=self.path.with_name("new-session.jsonl")
+        p.write_bytes(self.path.read_bytes())
+        self.assertEqual(live.JournalReader(p).read(self.now+500,1302)[0],"switch")
+
+    def test_shared_reader_shortens_remaining_action_on_clock_rollback(self):
+        reader = live.JournalReader(self.path)
+        self.send(remaining=.25)
+        self.assertEqual(reader.read(self.now+100,500)[2],150)
+        self.assertEqual(reader.read(self.now+60,620)[2],30)
+        self.assertEqual(reader.read(self.now+80,660), live.QUIET)
+        self.path.write_bytes(b'{"part":')
+        self.assertEqual(reader.read(self.now+100,680), live.QUIET)
+        self.send(remaining=.25)
+        self.assertEqual(reader.read(self.now+90,690), live.QUIET)
+
+    def test_future_and_incomplete_rows_require_a_new_sequence(self):
+        reader = live.JournalReader(self.path)
+        self.send(ms=self.now+100)
+        self.assertEqual(reader.read(self.now,0),live.QUIET)
+        self.assertEqual(reader.read(self.now+105,105),live.QUIET)
+        self.send(seq=18,ms=self.now+106)
+        self.assertEqual(reader.read(self.now+106,106)[0],"switch")
+        self.path.write_bytes(b'{"part":')
+        self.assertEqual(reader.read(self.now+107,107),live.QUIET)
+        self.send(seq=18,ms=self.now+106)
+        self.assertEqual(reader.read(self.now+108,108),live.QUIET)
+        self.send(seq=19,ms=self.now+109)
+        self.assertEqual(reader.read(self.now+109,109)[0],"switch")
+
+    def test_reopened_http_consumers_do_not_revive_expired_desktop_row(self):
+        from unittest.mock import patch
+        reader = live.JournalReader(self.path)
+        self.send()
+        self.assertEqual(reader.read(self.now,0)[0],"switch")
+        self.assertEqual(reader.read(self.now+610,610),live.QUIET)
+        server,url=live.start_server("127.0.0.1",self.path,reader)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        index,token=url.split("#")
+        req=Request(index+"cue",headers={"Authorization":"Bearer "+token})
+        for wall,steady,expected in [(480,615,"offline"), (481,616,"switch")]:
+            if expected=="switch":
+                self.send(seq=18,ms=self.now+wall)
+            with patch.object(live.time,"time_ns",return_value=(self.now+wall)*1_000_000), \
+                 patch.object(live.time,"monotonic_ns",return_value=steady*1_000_000):
+                for _ in range(2):
+                    with build_opener(ProxyHandler({})).open(req,timeout=2) as reply:
+                        color,msg,ttl=json.load(reply)
+                    self.assertEqual(color,live.COLORS[expected])
+                    self.assertEqual(ttl>0,expected=="switch")
 
     def test_address_scope(self):
         for addr in ("0.0.0.0", "127.0.0.1", "8.8.8.8", "169.254.1.1", "172.32.0.1"):

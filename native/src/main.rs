@@ -61,6 +61,13 @@ fn main() -> std::process::ExitCode {
         Ok(_) => std::process::ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error:#}");
+            // The packaged launcher can recover from a moved library in this session without
+            // changing Steam, the registry or permanent environment. All other errors stay distinct.
+            if error.is::<map_vpk::MissingGameResources>()
+                && std::env::var("DM_TOURNAMENT_LAUNCHER").as_deref() == Ok("1")
+            {
+                return std::process::ExitCode::from(43);
+            }
             let no_focus = std::env::var("DM_NO_FOCUS").ok();
             if !std::env::args()
                 .skip(1)

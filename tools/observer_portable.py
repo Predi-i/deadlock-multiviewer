@@ -43,16 +43,22 @@ def verify(root, full=False):
             if not path.resolve().is_relative_to(root):
                 raise ValueError("Manifest path outside package")
             checked += 1
+            cache = name.startswith("runtime/assets/cache/dl_midtown/")
             if not path.is_file():
+                if cache:
+                    changed_cache.append(name)
+                    if not full and not path.exists():
+                        # An interrupted refresh may leave a single derived cache missing.
+                        # The renderer rebuilds its own map only from the user's installed game.
+                        continue
                 failures.append("missing: " + name)
                 continue
             row = rows[name]
-            cache = name.startswith("runtime/assets/cache/dl_midtown/")
             if cache and not full:
                 # The renderer may legitimately refresh these files after a Steam update.
                 # A normally rebuilt cache must not brick the next ordinary launch.
                 if path.stat().st_size == 0:
-                    failures.append("empty: " + name)
+                    changed_cache.append(name)  # let the normal native loader rebuild this derived cache
             elif path.stat().st_size != row["bytes"]:
                 failures.append("size: " + name)
                 if cache:
@@ -138,13 +144,14 @@ def package_main(root, argv):
                              + "\n".join(result["errors"][:8]))
         return 2
     from live_scenes import launch
+    from observer_first_run import launch_with_recovery
     with Instance() as first:
         if not first:
             from tkinter import messagebox
-            messagebox.showinfo("Deadlock Multiviewer", "Эта сборка уже открыта. Вернись в её окно.")
+            messagebox.showinfo("Deadlock Multiviewer", "Multiviewer уже запущен. Вернись в его окно или закрой его перед запуском другой версии.")
             return 0
-        return launch(engine_dir=root / "runtime", session_dir=root / "Live Sessions",
-                      popen=native_popen, session_closed=write_session_report)
+        return launch_with_recovery(launch, native_popen, root / "runtime",
+                                    root / "Live Sessions", write_session_report)
 
 if __name__ == "__main__":
     sys.exit(package_main(Path(sys.executable).resolve().parent, sys.argv[1:]))

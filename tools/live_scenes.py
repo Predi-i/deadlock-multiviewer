@@ -18,7 +18,7 @@ QUIET = ("offline", "Нет свежего сигнала", 0)
 COLORS = dict(switch="#ffc14a", possible="#79d6ff", prepare="#79d6ff",
               hold="#c5dad8", check="#e7e8ef", offline="#acb3bf")
 MESSAGES = {
-    "Open live match": "Нет выбранного Live-матча",
+    "Open live match": "Советы доступны в сетке Live",
     "Waiting for SourceTV": "Ждём SourceTV",
     "Waiting for one spectator": "Ждём зрителя в Deadlock",
     "Waiting for hero camera": "Выбери героя в Deadlock",
@@ -46,7 +46,7 @@ def game_copy(row):
     verified = row.get("verified")
     if (not slot(pov) or type(verified) not in (int, float)
             or not math.isfinite(verified) or verified <= 0
-            or row.get("confirmed", True) is not True):
+            or row.get("confirmed") is not True):
         return None
     if state == "hold":
         if target is not None:
@@ -100,64 +100,133 @@ def fit_strip(text, measure, pixels):
     return basis + timing
 
 
+_BAD_ROW = (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, OverflowError)
+
+
+def tail(path):
+    with path.open("rb") as f:
+        f.seek(max(0, f.seek(0, 2) - 4096))
+        data = f.read(4096)
+    if not data.endswith(b"\n"):
+        raise ValueError("incomplete journal row")
+    return json.loads(data.splitlines()[-1])
+
+
 def latest(path, now=None):
-    """Newest complete record only. A stalled producer must never leave a gold cue."""
+    """Stateless inspection of one observation (used to review historical receipts)."""
     try:
-        with path.open("rb") as f:
-            f.seek(max(0, f.seek(0, 2) - 4096))
-            data = f.read()
-        if not data.endswith(b"\n"):
-            return QUIET
-        row = json.loads(data.splitlines()[-1])
-        age = (time.time_ns() // 1_000_000 if now is None else now) - row["ms"]
-        state = row["state"]
-        if not 0 <= age < 600 or state not in COLORS:
-            return QUIET
-        line = row["text"]
-        if state == "check":
-            # Never include the match ID in the phone display.
-            return state, "Сверь матч на ПК", 600 - age
-        if state == "offline":
-            return state, MESSAGES.get(line, "Проверь Multiviewer"), 600 - age
-        fields = game_copy(row)
-        if fields is None:
-            return QUIET
-        ttl = 600 - age
-        if state == "switch":
-            remaining = row.get("remaining")
-            if type(remaining) not in (int, float) or not 0 < remaining <= 2:
-                return QUIET
-            ttl = min(ttl, int(1000 * remaining) - age)
-            if ttl <= 0:
-                return QUIET
-        return state, "   ".join(fields), ttl
-    except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, OverflowError):
+        row = tail(path)
+        return display(row, (time.time_ns() // 1_000_000 if now is None else now) - row["ms"])
+    except _BAD_ROW:
         return QUIET
+
+
+class JournalReader:
+    """One per launch/journal, shared by the desktop and authorised phone readers."""
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.row = None
+        self.expired = False
+        self.prev_ms = 0
+        self.age = 0
+
+    def read(self, now=None, mono=None):
+        # Serialize just a bounded local tail read and evaluation, never a network
+        # operation. Delayed HTTP threads cannot publish an earlier snapshot.
+        with self.lock:
+            try:
+                row = tail(self.path)
+                seq = row["seq"]
+                if type(seq) is not int or seq <= 0 or seq < self.seq:
+                    raise ValueError("not a forward journal observation")
+                stamp = row["ms"]
+                if type(stamp) is not int:
+                    raise ValueError("not a producer timestamp")
+                wall = time.time_ns() // 1_000_000 if now is None else now
+                tick = time.monotonic_ns() // 1_000_000 if mono is None else mono
+                age = wall - stamp
+                if seq > self.seq:
+                    self.seq, self.row, self.expired = seq, row, False
+                elif self.expired or self.row != row:
+                    raise ValueError("expired or rewritten journal observation")
+                elif age >= 0:
+                    # Clock corrections must not extend or revive a cue between
+                    # polls, even if nobody was looking at the instant it expired.
+                    age = max(age, self.age + max(0, tick - self.prev_ms))
+                self.prev_ms, self.age = tick, age
+                cue = display(row, age)
+                self.expired = cue[2] <= 0
+                return cue
+            except _BAD_ROW:
+                self.expired = True
+                return QUIET
+
+
+def display(row, age):
+    state = row["state"]
+    if not 0 <= age < 600 or state not in COLORS:
+        return QUIET
+    line = row["text"]
+    if state == "check":
+        # Never include the match ID in the phone display.
+        return state, "Сверь матч на ПК", 600 - age
+    if state == "offline":
+        return state, MESSAGES.get(line, "Проверь Multiviewer"), 600 - age
+    fields = game_copy(row)
+    if fields is None:
+        return QUIET
+    ttl = 600 - age
+    if state == "switch":
+        remaining = row.get("remaining")
+        if type(remaining) not in (int, float) or not 0 < remaining <= 2:
+            return QUIET
+        # Source freshness is capped separately. Never call that 600 ms
+        # freshness budget the operator's remaining decision time.
+        action_ms = int(1000 * remaining) - age
+        ttl = min(ttl, action_ms)
+        if ttl <= 0:
+            return QUIET
+        if action_ms <= 500:
+            fields = fields[0], fields[1] + " · ≤0,5с"
+    return state, "   ".join(fields), ttl
 
 
 PAGE = """<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Scenes</title>
 <style>
-body{background:#10141a;color:#cad3df;font:600 7vmin system-ui;display:grid;place-items:center;
-height:100dvh;margin:0;text-align:center}main{max-width:96vw}b{display:block;font-size:12vmin}
-small{font-size:4vmin;color:#96a1b0;font-weight:400}
-</style><main><small>LIVE SCENES</small><div id="state">Ждём сигнал</div><b></b></main>
+*{box-sizing:border-box}
+body{background:#10141a;color:#cad3df;font:600 1rem system-ui;min-height:100dvh;margin:0}
+main{width:100%;padding:clamp(8px,2.5vmin,24px);padding-top:12dvh;text-align:left}
+small{display:block;color:#a6aeb9;font-size:clamp(.8rem,3vmin,1.3rem);font-weight:500;line-height:1.3}
+#state{min-height:2.55em;line-height:1.15;font-size:clamp(1.05rem,5vmin,2.2rem);padding-top:.22em;overflow-wrap:anywhere}
+b{display:block;line-height:1.16;font-size:clamp(1.25rem,8vmin,3.8rem);overflow-wrap:anywhere}
+</style><main><small>ПОДСКАЗКИ LIVE · ВРУЧНУЮ</small><div id="state">LIVE SCENES</div><b>Ждём сигнал</b></main>
 <script>
 const key=location.hash.slice(1),title=document.querySelector('#state'),nameEl=document.querySelector('b');
-let timer;
-function clearCue(){title.textContent='Нет свежего сигнала';nameEl.textContent='';title.style.color='#96a1b0';nameEl.style.color=''}
-document.addEventListener('visibilitychange',clearCue);
+let timer,epoch=0,lastPaint;
+function paint(heading,advice,color){
+ const marker=JSON.stringify([heading,advice,color]);
+ if(marker===lastPaint)return; lastPaint=marker;
+ title.textContent=heading;nameEl.textContent=advice;nameEl.style.color=color;
+}
+function clearCue(){paint('LIVE SCENES','Нет свежего сигнала','#96a1b0')}
+function invalidate(){++epoch;clearTimeout(timer);clearCue()}
+document.addEventListener('visibilitychange',invalidate);
+window.addEventListener('pagehide',invalidate);window.addEventListener('pageshow',invalidate);
 async function update(){
- const ac=new AbortController(),start=performance.now(),abort=setTimeout(()=>ac.abort(),450);
+ const generation=epoch,ac=new AbortController(),start=performance.now(),abort=setTimeout(()=>ac.abort(),450);
  try{
   const r=await fetch('/cue',{headers:{Authorization:'Bearer '+key},cache:'no-store',signal:ac.signal});
   if(!r.ok)throw Error();
   const [color,text,ttl]=await r.json(),left=ttl-(performance.now()-start);
-  if(left<=0||document.hidden)throw Error();
+  if(left<=0||document.hidden||epoch!==generation)throw Error();
   clearTimeout(timer);timer=setTimeout(clearCue,left);
-  const a=text.split('   ');title.textContent=a[0];nameEl.textContent=a[1]||'';
-  title.style.color=a[1]?'#cad3df':color;nameEl.style.color=color;
+  const [a,b]=text.split('   ');
+  if(a==='Камера игры'&&b)paint('Игра '+b,'Слежу, подсказок нет',color);
+  else paint(b?a:'LIVE SCENES',b||a,color);
  }catch(e){clearCue()}finally{clearTimeout(abort);setTimeout(update,100)}
 }
 update();
@@ -178,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/cue" and secrets.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.authorization
         ):
-            state, line, ttl = latest(self.server.path)
+            state, line, ttl = self.server.reader.read()
             kind = "application/json"
             body = json.dumps([COLORS[state], line, ttl]).encode()
         else:
@@ -198,12 +267,12 @@ def private_lan(address):
                ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12"))
 
 
-def start_server(address, path):
+def start_server(address, path, reader=None):
     if address != "127.0.0.1" and not private_lan(address):
         raise ValueError("Укажи адрес домашней сети")
     server = ThreadingHTTPServer((address, 0), Handler)
     server.authority = f"{address}:{server.server_port}"
-    server.path = path
+    server.reader = reader if reader is not None else JournalReader(path)
     token = secrets.token_urlsafe(24)
     server.authorization = ("Bearer " + token).encode()
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, daemon=True).start()
@@ -236,22 +305,43 @@ def local_strip(path, cue, seen_row):
     if not seen_row:
         return False, ("offline", "Запускается Multiviewer", "После обновления: несколько минут")
     heading, _, subject = text.partition("   ")
+    if state == "hold" and heading == "Камера игры" and subject:
+        # Keep the observed POV above, including the 6907 quiet receipts in
+        # the reference rehearsal. The larger line never becomes a second POV.
+        return True, (state, "Игра " + subject, "Слежу, подсказок нет")
     return True, (state, heading if subject else "LIVE SCENES", subject or heading)
 
 
-def finish_session(status, path, session_closed, showerror):
-    if status is not None and session_closed and path.is_file():
-        try:
-            session_closed(path)
-        except (OSError, ValueError):
-            pass  # The private journal is preserved for manual reporting.
-    if status not in (None, 0):
-        note = ("Есть журнал: " + str(path)) if path.is_file() else "Журнал ещё не был создан."
-        showerror("Deadlock Multiviewer", f"Движок завершился с кодом {status}. {note}\n"
-                  "Проверь целостность комплекта по инструкции «Начать.txt».")
-    return status if status is not None else 0
+def session_path(directory):
+    """Check actual create/write access. Never reserve or replace the engine's create_new journal."""
+    import tempfile
+    directory.mkdir(exist_ok=True)
+    with tempfile.TemporaryFile(dir=directory, prefix=".dmv-write-test-") as probe:
+        probe.write(b"D")
+        probe.flush()
+    return directory / (time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(6) + ".jsonl")
 
-def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None):
+def finish_session(status, path, session_closed, showerror):
+    if status is None:
+        return 0
+    notes = []
+    if status != 0:
+        note = ("Ваш журнал: " + str(path)) if path.is_file() else "Журнал ещё не был создан."
+        notes.append(f"Просмотр завершился с кодом {status}. {note}")
+    if session_closed:
+        if path.is_file():
+            try:
+                session_closed(path)
+            except (OSError, ValueError):
+                notes.append("Не удалось сохранить итог сеанса. Исходный журнал сохранён: " + str(path))
+        elif status == 0:
+            notes.append("Просмотр закрылся без журнала. Этот сеанс нельзя подтвердить или разобрать. "
+                         "Проверьте доступ на запись в папку Live Sessions.")
+    if notes:
+        showerror("Deadlock Multiviewer", "\n".join(notes))
+    return status
+
+def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None, recover_missing_game=False):
     import tkinter as tk
     from tkinter import font as tkfont, messagebox, ttk
 
@@ -262,8 +352,14 @@ def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None
     log_dir = Path(session_dir) if session_dir is not None else BASE / "Live Sessions"
     popen = subprocess.Popen if popen is None else popen
     try:
-        log_dir.mkdir(exist_ok=True)
-        path = log_dir / (time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + ".jsonl")
+        path = session_path(log_dir)
+    except OSError:
+        messagebox.showerror("Deadlock Multiviewer",
+                             "Не могу создать журнал в папке " + str(log_dir) +
+                             ". Скопируйте всю папку Multiviewer в место, где можно сохранять файлы, и откройте EXE снова.")
+        win.destroy()
+        return 2
+    try:
         viewer = popen([str(engine_dir / "Observer Live.exe")], cwd=engine_dir,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                   env=dict(os.environ, DM_LIVE_SCENES_LOG=str(path)))
@@ -271,6 +367,7 @@ def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None
         messagebox.showerror("Live Scenes", str(exc))
         win.destroy()
         return 2
+    journal = JournalReader(path)
     server = None
     pairing = None
 
@@ -310,7 +407,7 @@ def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None
         def show():
             nonlocal server
             try:
-                server, url = start_server(choice.get(), path)
+                server, url = start_server(choice.get(), path, journal)
                 qr.image = tk.PhotoImage(data=qr_data(url))
                 qr.config(image=qr.image)
             except Exception as exc:
@@ -358,7 +455,7 @@ def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None
         if viewer.poll() is not None:
             win.destroy()
             return
-        cue = latest(path)
+        cue = journal.read()
         ttl = cue[2]
         seen_row, display = local_strip(path, cue, seen_row)
         if display != previous:
@@ -375,7 +472,12 @@ def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None
         if server:
             server.shutdown()
             server.server_close()
-    return finish_session(viewer.poll(), path, session_closed, messagebox.showerror)
+    status = viewer.poll()
+    if recover_missing_game:
+        from observer_first_run import MISSING_GAME_FILES
+        if status == MISSING_GAME_FILES:
+            return status  # Caller offers the actual remedy, rather than a second generic error.
+    return finish_session(status, path, session_closed, messagebox.showerror)
 
 
 if __name__ == "__main__":

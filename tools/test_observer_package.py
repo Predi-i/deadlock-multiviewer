@@ -45,8 +45,12 @@ class PackageTest(unittest.TestCase):
     def test_passes_engine_dir_and_log_if_valid(self):
         with patch("live_scenes.launch", return_value=0) as run:
             self.assertEqual(0, launcher.package_main(self.root, []))
-        run.assert_called_once_with(engine_dir=self.root/"runtime", session_dir=self.root/"Live Sessions",
-                                    popen=launcher.native_popen, session_closed=launcher.write_session_report)
+        run.assert_called_once()
+        kw = run.call_args.kwargs
+        self.assertEqual(self.root/"runtime",kw["engine_dir"])
+        self.assertEqual(self.root/"Live Sessions",kw["session_dir"])
+        self.assertIs(kw["session_closed"],launcher.write_session_report)
+        self.assertTrue(kw["recover_missing_game"])
     def test_real_launcher_initializes_paths_and_reports_child_failure(self):
         import live_scenes
         from unittest.mock import Mock
@@ -87,19 +91,57 @@ class PackageTest(unittest.TestCase):
         log=self.root/"missing.jsonl"
         report,show=Mock(),Mock()
         self.assertEqual(0,live_scenes.finish_session(0,log,report,show))
-        report.assert_not_called();show.assert_not_called()
+        report.assert_not_called(); self.assertIn("Live Sessions",show.call_args[0][1]);show.reset_mock()
         self.assertEqual(7,live_scenes.finish_session(7,log,report,show))
         self.assertNotIn(str(log),show.call_args[0][1])
         log.write_text("test")
         live_scenes.finish_session(7,log,report,show)
         report.assert_called_once_with(log)
         self.assertIn(str(log),show.call_args[0][1])
+    def test_session_path_checks_write_but_leaves_the_name_for_the_native_create_new(self):
+        import live_scenes
+        directory=self.root/"Live Sessions"
+        f=live_scenes.session_path(directory)
+        self.assertEqual(list(directory.iterdir()),[])
+        self.assertFalse(f.exists())
+        self.assertEqual(f.suffix, ".jsonl")
+        with f.open("x") as stream:stream.write("a")
+        g=live_scenes.session_path(directory)
+        self.assertNotEqual(f,g)
+        self.assertEqual(f.read_text(),"a")
+        with self.assertRaises(OSError):live_scenes.session_path(f)
+    def test_summary_failure_preserves_raw_log_and_is_reported_once(self):
+        import live_scenes
+        from unittest.mock import Mock
+        log=self.root/"match.jsonl";log.write_bytes(b"canary")
+        fail,show=Mock(side_effect=OSError("disk full")),Mock()
+        self.assertEqual(0,live_scenes.finish_session(0,log,fail,show))
+        self.assertEqual(show.call_count,1);self.assertIn(str(log),show.call_args[0][1])
+        self.assertEqual(log.read_bytes(),b"canary")
+        show.reset_mock()
+        self.assertEqual(7,live_scenes.finish_session(7,log,fail,show))
+        self.assertEqual(show.call_count,1);self.assertIn("7",show.call_args[0][1])
     def test_normal_map_refresh_does_not_brick_start_but_full_check_discloses_it(self):
         n = "runtime/assets/cache/dl_midtown/collision.bin"
         (self.root/n).write_bytes(b"ordinary simulated next-version cache")
         self.assertTrue(launcher.verify(self.root)["ok"])
         self.assertEqual([n], launcher.verify(self.root, full=True)["changed_map_cache"])
         (self.root/n).write_bytes(b"")
+        quick=launcher.verify(self.root)
+        self.assertTrue(quick["ok"])
+        self.assertEqual(quick["changed_map_cache"],[n])
+        self.assertFalse(launcher.verify(self.root,full=True)["ok"])
+        (self.root/n).unlink()
+        self.assertTrue(launcher.verify(self.root)["ok"])
+        self.assertFalse(launcher.verify(self.root,full=True)["ok"])
+        (self.root/n).mkdir()
+        self.assertFalse(launcher.verify(self.root)["ok"])
+    def test_missing_source_asset_still_rejected(self):
+        (self.root/"runtime/assets/hero-names.json").unlink()
+        self.assertFalse(launcher.verify(self.root)["ok"])
+    def test_missing_cache_manifest_row_is_not_a_known_regenerable_file(self):
+        n="runtime/assets/cache/dl_midtown/collision.bin"
+        del self.table[n];self.save()
         self.assertFalse(launcher.verify(self.root)["ok"])
 if __name__ == "__main__":
     unittest.main()
