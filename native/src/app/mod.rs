@@ -1,4 +1,5 @@
 mod options;
+pub(crate) use options::default_assets;
 
 use crate::{
     alerts::{self, AlertDirector},

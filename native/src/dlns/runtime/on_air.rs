@@ -40,11 +40,19 @@ impl LiveScenes {
         self.reason = "waiting";
     }
 
+    #[cfg(test)]
     pub(crate) fn step(
+        &mut self, proof: &Verified<'_>, available: [bool; SLOT_COUNT], now: Instant,
+    ) -> Notice {
+        self.step_on_frame(proof, available, now, Instant::now())
+    }
+
+    pub(crate) fn step_on_frame(
         &mut self,
         proof: &Verified<'_>,
         available: [bool; SLOT_COUNT],
         now: Instant,
+        processing_started: Instant,
     ) -> Notice {
         let t = proof.base_tick();
         let display = proof.spectator_tick().floor() as i32;
@@ -75,7 +83,9 @@ impl LiveScenes {
         let d = &mut self.desk;
         d.program = Some(slot);
         d.display = Some(display);
-        d.last_progress = now;
+        // resolve() and update_preview() measure actual work for the 125ms
+        // deadline. Never subtract a virtual spectator instant from wall time.
+        d.last_progress = processing_started;
         d.preview.check_availability(&available);
         if d.standby.is_some_and(|s| !available[s.slot] || t > s.due)
             || d.offer.is_some_and(|o| !available[o.slot])
@@ -112,7 +122,7 @@ impl LiveScenes {
                 {
                     assert_eq!(&expected, actual, "verified live prefix mismatch");
                 }
-                self.reason = d.resolve(span, base, cap, t, phase, &result, available);
+                self.reason = d.resolve(span, base, cap, t, phase, &result, available, now);
             }
         }
         if let Some((q, seconds)) = d.cue() {

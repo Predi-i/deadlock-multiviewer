@@ -10,6 +10,29 @@ use crate::{
 use bevy::prelude::*;
 use std::{sync::mpsc, time::Instant};
 
+#[cfg(test)]
+#[derive(Resource)]
+pub(crate) struct ReceiptProbe(Vec<(i32, Instant, Instant)>);
+
+#[cfg(test)]
+impl Director {
+    pub(crate) fn attach_recorded_channel(app: &mut App, rx: mpsc::Receiver<Message>) {
+        let mut d = Self::new(std::path::PathBuf::new(), Vec::new(), None);
+        d.active_match = Some(147950421);
+        d.timeline.reset(super::Source::Live);
+        d.receiver = Some(std::sync::Mutex::new(rx));
+        app.insert_resource(ReceiptProbe(Vec::with_capacity(512)))
+            .insert_resource(d);
+    }
+
+    pub(crate) fn take_recorded_receipts(app: &mut App) -> Vec<(i32, Instant, Instant)> {
+        std::mem::replace(
+            &mut app.world_mut().resource_mut::<ReceiptProbe>().0,
+            Vec::with_capacity(512),
+        )
+    }
+}
+
 pub(crate) fn read_feed(
     time: Res<Time>,
     map: Res<MidtownReady>,
@@ -18,6 +41,8 @@ pub(crate) fn read_feed(
     mut director: ResMut<Director>,
     mut alerts: ResMut<AlertDirector>,
     bridge: Res<DeadlockBridge>,
+    #[cfg(test)] mut stamps: Option<ResMut<ReceiptProbe>>,
+    #[cfg(test)] sim: Option<Res<crate::bridge::SimTime>>,
 ) {
     let _timing_scope = crate::perf::Phase::Feed.enter();
     let d = &mut *director;
@@ -42,6 +67,8 @@ pub(crate) fn read_feed(
                 }
                 Message::ResolvedRelay(_) => {}
                 Message::Frame(frame, observation) => {
+                    #[cfg(test)]
+                    let received = stamps.is_some().then(Instant::now);
                     if d.last_ingress_tick.is_none_or(|last| last < frame.tick) {
                         if d.last_ingress_tick.is_none() {
                             alerts.clear();
@@ -56,6 +83,10 @@ pub(crate) fn read_feed(
                         }
                         alerts.ingest_live_frame(&frame, d.active_match);
                         d.timeline.push_live(frame);
+                        #[cfg(test)]
+                        if let (Some(q), Some(at)) = (&mut stamps, received) {
+                            q.0.push((d.last_ingress_tick.unwrap(), at, Instant::now()));
+                        }
                     }
                 }
             }
@@ -79,10 +110,13 @@ pub(crate) fn read_feed(
     // Load the first roster and camera pose while holding the rehearsal clock.
     let map_ready = map.ready() && !starting_rehearsal;
     if d.timeline.source == super::Source::Live {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = sim.as_deref().map_or(now, |s| s.0);
         d.timeline.advance_with_client_clock(
             delta,
             map_ready,
-            bridge.client_match_time(d.active_match, Instant::now()),
+            bridge.client_match_time(d.active_match, now),
         );
     } else {
         let auditing = bounded_demo.is_some()

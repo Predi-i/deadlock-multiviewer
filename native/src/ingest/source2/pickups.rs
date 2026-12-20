@@ -21,6 +21,10 @@ use haste::{
 use prost::Message as _;
 use std::collections::HashMap;
 
+#[cfg(test)]
+#[path = "return_probe.rs"]
+mod return_probe;
+
 pub(in crate::ingest) const RETURN_IDOL_MSG: u32 = 320;
 const INVALID_HANDLE: u32 = 0x00ff_ffff;
 const KOTH_DEFAULT_RADIUS: f32 = 787.402;

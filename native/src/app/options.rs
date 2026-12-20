@@ -19,17 +19,22 @@ pub(super) struct Options {
     pub(super) seconds: f32,
 }
 
+/// Portable binaries resolve assets next to themselves; only a local Cargo target
+/// may fall back to the checkout. The optional CLI diagnostics follow the same rule.
+pub(crate) fn default_assets() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sibling = exe.parent().expect("Windows executable directory").join("assets");
+    Ok(if !sibling.is_dir() && exe.starts_with(workspace.join("target")) {
+        workspace.join("assets")
+    } else {
+        sibling
+    })
+}
+
 impl Options {
     pub(super) fn parse() -> anyhow::Result<Self> {
-        let exe = std::env::current_exe()?;
-        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let mut assets = exe
-            .parent()
-            .expect("Windows executable directory")
-            .join("assets");
-        if !assets.is_dir() && exe.starts_with(workspace.join("target")) {
-            assets = workspace.join("assets");
-        }
+        let mut assets = default_assets()?;
         let mut live = None;
         let mut relay = None;
         let mut follow_watch = false;

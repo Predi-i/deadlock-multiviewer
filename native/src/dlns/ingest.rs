@@ -20,6 +20,8 @@ pub(super) fn check_apac(events: &Events) {
 
 #[derive(Default)]
 pub(crate) struct Events {
+    /// Raw replay playback remains possible without time-local scoring.
+    pub(super) review_only: bool,
     pub hits: Vec<Hit>,
     pub kills: Vec<Kill>,
     /// Separate data, not a feature of the frozen comparison policies.
@@ -43,6 +45,11 @@ pub(crate) fn load(
     control: Option<DemoReadControl>,
 ) -> Result<(Vec<Frame>, Events)> {
     let window = scan_combat_window_controlled(path, start, end, preview_end, control)?;
+    if window.review_only {
+        // Preserve the actual timestamps and visual effects once. Do not feed
+        // a sparse vector into the tick-indexed event or objective trackers.
+        return Ok((window.frames, Events { review_only: true, ..Default::default() }));
+    }
     let mut events = Events {
         net_worth: window.net_worth,
         boss_stamps: window.boss_stamps,

@@ -197,6 +197,14 @@ impl Timeline {
         self.buffer.back().map(|frame| f64::from(frame.tick))
     }
 
+    /// Current head only. An earlier valid clock can still support historical
+    /// interpolation, but must never be reported as a measurement of a newer frame.
+    pub(crate) fn exact_live_head_time(&self) -> Option<f64> {
+        let frame = self.buffer.back()?;
+        let &(secs, tick) = self.live_clock_samples.back()?;
+        (frame.tick == tick).then_some(secs)
+    }
+
     pub(crate) fn live_head_time(&self) -> Option<f64> {
         self.live_clock_samples.back().map(|&(secs, _)| secs)
     }
@@ -733,6 +741,23 @@ mod tests {
             rifts: Vec::new(),
             match_time_secs: Some(secs),
         }
+    }
+
+    #[test]
+    fn raw_lead_wont_attribute_an_older_clock_to_a_later_head() {
+        let mut t = Timeline::new(Vec::new());
+        t.reset(Source::Live);
+        t.push_live(frame(100, 11.));
+        assert_eq!(t.exact_live_head_time(), Some(11.));
+        let mut missing = frame(101, 12.);
+        missing.match_time_secs = None;
+        t.push_live(missing);
+        assert_eq!(t.live_head_time(), Some(11.)); // older sample retained for normal interpolation
+        assert_eq!(t.exact_live_head_time(), None);
+        t.push_live(frame(102, 10.)); // diagnosed clock reversal
+        assert_eq!(t.exact_live_head_time(), None);
+        t.push_live(frame(103, 12.));
+        assert_eq!(t.exact_live_head_time(), Some(12.));
     }
 
     #[test]

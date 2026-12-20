@@ -174,6 +174,8 @@ pub(crate) struct CombatPacket {
 // Keep the packets separate from the renderer. Neither Frame nor the
 // recorded/live wire format needs to acquire any planner-specific fields.
 pub(crate) struct CombatWindow {
+    /// Verified file-level cadence plus a complete, regularly spaced region.
+    pub review_only: bool,
     start: i32,
     display_end: i32,
     /// Tick and well-formedness only, for the explicit graphics check.
@@ -378,6 +380,53 @@ fn validate_preview(start: i32, display_end: i32, end: i32) -> Result<()> {
     Ok(())
 }
 
+// Some older Source 2 files contain a real 64 Hz clock but a network
+// snapshot only every third tick. This is a local playback capability,
+// never a way to repair a hole or to certify missing combat information.
+fn sampled_clock(ticks: i32, frames: i32, seconds: f32) -> bool {
+    ticks > 0
+        && frames > 0
+        && seconds.is_finite()
+        && (f64::from(seconds) * 64. - f64::from(ticks)).abs() <= 2.
+        && (i64::from(ticks) - 3 * i64::from(frames)).abs() <= 6
+}
+
+fn sampled_header(path: &Path) -> Result<bool> {
+    use haste::{
+        demofile::DEMO_RECORD_BUFFER_SIZE,
+        valveprotos::common::{CDemoFileHeader, EDemoCommands},
+    };
+    let mut demo = open_demo(path)?;
+    let cmd = demo.read_cmd_header()?;
+    if cmd.cmd != EDemoCommands::DemFileHeader || cmd.body_size as usize >= DEMO_RECORD_BUFFER_SIZE {
+        return Ok(false);
+    }
+    let header = CDemoFileHeader::decode(demo.read_cmd(&cmd)?)?;
+    if header.map_name.as_deref() != Some("dl_midtown") {
+        return Ok(false);
+    }
+    let info = demo.file_info()?;
+    Ok(sampled_clock(info.playback_ticks(), info.playback_frames(), info.playback_time()))
+}
+
+fn sampled_grid(mut ticks: impl Iterator<Item = i32>, start: i32, end: i32) -> bool {
+    let Some(mut last) = ticks.next() else { return false };
+    if last < start || last.abs_diff(start) > 2 {
+        return false;
+    }
+    let mut count = 1;
+    for t in ticks {
+        if t.checked_sub(last) != Some(3) {
+            return false;
+        }
+        count += 1;
+        last = t;
+    }
+    // Require a real cadence over the whole selected range. Neither a
+    // missing interior packet nor an absent boundary packet is optional.
+    count >= 8 && last <= end && end.abs_diff(last) <= 2
+}
+
 pub(crate) fn scan_combat_window_controlled(
     path: &Path,
     start: i32,
@@ -392,6 +441,7 @@ pub(crate) fn scan_combat_window_controlled(
         "Expected a .dem recording"
     );
     let window = Box::new(CombatWindow {
+        review_only: false,
         start,
         display_end,
         boss_stamps: Vec::new(),
@@ -406,17 +456,21 @@ pub(crate) fn scan_combat_window_controlled(
         through: end,
         window,
     };
-    let FrameSink::Combat { window, .. } =
+    let FrameSink::Combat { mut window, .. } =
         scan_with_control(path, open_demo(path)?, sink, control)?
     else {
         unreachable!("the parser does not replace its sink");
     };
-    ensure!(
-        complete_ticks(&window.frames, start, end),
-        "{}: incomplete combat window {start}:{end} ({} frames)",
-        path.display(),
-        window.frames.len()
-    );
+    if !complete_ticks(&window.frames, start, end) {
+        ensure!(
+            sampled_grid(window.frames.iter().map(|f| f.tick), start, end)
+                && sampled_header(path)?,
+            "{}: incomplete combat window {start}:{end} ({} frames)",
+            path.display(),
+            window.frames.len()
+        );
+        window.review_only = true;
+    }
     ensure!(
         window.packets.windows(2).all(|p| p[0].tick <= p[1].tick),
         "Non-monotonic event stream in demo window {start}:{end}"
@@ -610,6 +664,29 @@ fn audit_slots(frames: &[Frame], focus_slot: Option<usize>) -> Result<u16> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn regular_sampled_demos_are_not_dense_recordings_with_dropped_ticks() {
+        assert!(sampled_clock(30_005, 10_000, 30_005. / 64.));
+        assert!(!sampled_clock(30_005, 30_005, 30_005. / 64.));
+        assert!(!sampled_clock(30_005, 10_000, 30_005. / 32.));
+        assert!(!sampled_clock(30_005, 10_000, f32::NAN));
+        for phase in 0..3 {
+            let ticks: Vec<_> = (1 + phase..=101).step_by(3).collect();
+            let valid = |t: &[i32]| sampled_grid(t.iter().copied(), 1, 101);
+            assert!(valid(&ticks));
+            assert!(!valid(&ticks[1..]));
+            assert!(!valid(&ticks[..ticks.len() - 1]));
+            for k in [1, 9, 15, ticks.len() - 2] {
+                let mut edited = ticks.clone();
+                edited[k] = edited[k - 1];
+                assert!(!valid(&edited));
+                edited.remove(k);
+                assert!(!valid(&edited));
+            }
+        }
+        assert!(!sampled_grid([1, 4].into_iter(), 1, 4));
+    }
 
     #[test]
     fn boss_events_use_parse_ticks_and_never_promote_missing_fields() {

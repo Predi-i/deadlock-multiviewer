@@ -785,6 +785,39 @@ mod tests {
 
 
     #[test]
+    fn live_offer_uses_one_clock_domain_but_cpu_deadlines_still_use_elapsed_work() {
+        use crate::dlns::{LiveScenes, Notice};
+        // Accelerated rehearsal can legitimately be many minutes ahead of
+        // the machine. A freshly published cue must not expire on its next frame.
+        let now = Instant::now() + Duration::from_secs(3600);
+        let mut monitor = trace(now, 129 + 79*STEP + 128 + RESERVE);
+        for (i,row) in monitor.observations.iter_mut().step_by(16).enumerate() {
+            let g = row.grid.as_mut().unwrap();
+            for (p, view) in g.framed.iter_mut().enumerate() { view[p]=true; }
+            if (12..26).contains(&i) {
+                for q in [0,2,6] { g.framed[q][0]=true; g.framed[q][6]=true; }
+            }
+        }
+        monitor.observations[26*16].kills.push(Kill{tick:417,killer:0,victim:6});
+        let available = [true;12];
+        let first = monitor.verify(129.,Some(4),now).unwrap();
+        let mut late = LiveScenes::default();
+        assert_eq!(late.step_on_frame(&first, available, now, Instant::now()-Duration::from_secs(1)), Notice::Hold);
+        assert_eq!(late.reason, "late_decision", "accelerated time must not bypass real compute deadline");
+        let mut live = LiveScenes::default();
+        for n in 0..16 {
+            let at = now + Duration::from_millis(n*125);
+            let proof = monitor.verify(129.+(n*8) as f64,Some(4),at).unwrap();
+            let cue = live.step(&proof,available,at);
+            assert!(matches!(cue,Notice::Switch(2,left) if left>0. && left<=2.),
+                    "lost stable ignored cue at {} ms: {cue:?}, {}", n*125, live.reason);
+        }
+        let at = now+Duration::from_secs(2);
+        let proof = monitor.verify(257.,Some(4),at).unwrap();
+        assert_eq!(live.step(&proof,available,at),Notice::Hold, "must not extend past two seconds");
+    }
+
+    #[test]
     fn scenes_live_uses_the_checked_prefix_and_never_promotes_a_stale_offer() {
         use crate::dlns::{LiveScenes, Notice};
         let now=Instant::now();

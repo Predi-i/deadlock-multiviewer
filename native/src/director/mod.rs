@@ -80,14 +80,11 @@ impl Director {
         self.open_feed(relay.match_id, Some(relay));
     }
 
-    fn open_feed(&mut self, match_id: u64, relay: Option<ingest::Relay>) {
-        if self.active_match == Some(match_id)
-            && self.active_relay == relay
-            && self.receiving()
-            && (self.last_arrival.is_none() || self.signal_ok())
-        {
-            return;
-        }
+    /// New relay, including a reopen of the same selected match. Drop the
+    /// previous receiver along with its queue: an old producer cannot publish
+    /// observations or status into this source epoch.
+    pub(crate) fn use_live_receiver(&mut self, match_id: u64, relay: Option<ingest::Relay>,
+        opened: Instant, rx: mpsc::Receiver<Message>) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -96,10 +93,21 @@ impl Director {
         self.last_arrival = None;
         self.last_ingress_tick = None;
         self.active_match = Some(match_id);
-        self.opened_at = Some(Instant::now());
-        self.active_relay = relay.clone();
-        let (tx, rx) = mpsc::sync_channel(512);
+        self.opened_at = Some(opened);
+        self.active_relay = relay;
         self.receiver = Some(Mutex::new(rx));
+    }
+
+    fn open_feed(&mut self, match_id: u64, relay: Option<ingest::Relay>) {
+        if self.active_match == Some(match_id)
+            && self.active_relay == relay
+            && self.receiving()
+            && (self.last_arrival.is_none() || self.signal_ok())
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(512);
+        self.use_live_receiver(match_id, relay.clone(), Instant::now(), rx);
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(Arc::clone(&stop));
         self.status = if relay.is_some() {
@@ -125,10 +133,16 @@ impl Director {
     }
 
     pub(crate) fn signal_ok(&self) -> bool {
+        self.signal_ok_at(Instant::now())
+    }
+
+    pub(crate) fn source_age_at(&self, now: Instant) -> Option<std::time::Duration> {
+        now.checked_duration_since(self.last_arrival?)
+    }
+
+    pub(crate) fn signal_ok_at(&self, now: Instant) -> bool {
         self.timeline.source == Source::Live
-            && self
-                .last_arrival
-                .is_some_and(|last| last.elapsed().as_secs_f32() < 15.)
+            && self.last_arrival.is_some_and(|last| now.saturating_duration_since(last).as_secs_f32() < 15.)
     }
 
     pub(crate) fn hero_name<'a>(&'a self, player: &'a Player) -> &'a str {

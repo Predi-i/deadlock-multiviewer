@@ -160,7 +160,16 @@ impl Desk {
             "DLNS needs recorded frames and camera collision geometry"
         );
         let then = Instant::now();
-        let recording = Recording::new(frames, config.events, clip);
+        let recording = if config.events.review_only {
+            Recording {
+                events: config.events,
+                samples: Vec::new(),
+                lineups: Vec::new(),
+                tail_clock: Vec::new(),
+            }
+        } else {
+            Recording::new(frames, config.events, clip)
+        };
         let elapsed = then.elapsed();
         let mut desk = Self::from_recording(
             config.match_id,
@@ -172,6 +181,7 @@ impl Desk {
         );
         if desk.log.is_some() {
             desk.write(json!({"event":"open","first_tick":frames[0].tick,"last_tick":frames.last().unwrap().tick,
+                "review_only":desk.review_only(),
                 "geometry_us":elapsed.as_micros(),"samples":desk.recording.samples.len(),
                 "geometry_available":desk.recording.samples.iter().flatten().count(),
                 "configured_lead_ticks":desk.lead,"reserve_ticks":RESERVE}));
@@ -212,6 +222,14 @@ impl Desk {
         };
         guard.check()?;
         let mut desk = Self::new(config, &frames, clip)?;
+        if desk.review_only() {
+            // The chosen range is in Source ticks, NOT stored packet count.
+            // Never play the optional read-ahead or extrapolate a boundary.
+            frames.truncate(frames.partition_point(|f| f.tick <= span.end));
+            anyhow::ensure!(!frames.is_empty(), "No replay samples in the chosen range");
+            guard.check()?;
+            return Ok((frames, desk));
+        }
         let visible = span.len() as usize;
         desk.recording.tail_clock = frames[visible..]
             .iter()
@@ -230,6 +248,7 @@ impl Desk {
         log: Option<File>,
         recording: Recording,
     ) -> Self {
+        let mode = if recording.events.review_only { Mode::Muted } else { mode };
         Self {
             recording,
             match_id,
@@ -281,6 +300,15 @@ impl Desk {
         d
     }
 
+    pub(crate) fn review_only(&self) -> bool {
+        self.recording.events.review_only
+    }
+
+    pub(crate) fn display_current(&self, clock: f64, tick: i32) -> bool {
+        let age = clock - f64::from(tick);
+        if self.review_only() { (0.0..3.0).contains(&age) } else { age.abs() <= 2. }
+    }
+
     pub(crate) fn mode(&self) -> Mode {
         self.mode
     }
@@ -315,6 +343,9 @@ impl Desk {
     }
 
     fn stats_cursor(&self, frames: &[Frame], tick: i32) -> Option<(usize, usize)> {
+        if self.review_only() {
+            return None;
+        }
         let index = usize::try_from(tick.checked_sub(frames.first()?.tick)?).ok()?;
         if frames.get(index)?.tick != tick {
             return None;
@@ -444,7 +475,7 @@ impl Desk {
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
-        if self.enabled && self.mode != mode {
+        if self.enabled && !self.review_only() && self.mode != mode {
             self.end_offer("mode_change");
             self.mode = mode;
             self.clear_context();
@@ -519,7 +550,7 @@ impl Desk {
     fn resolve(
         &mut self, span: Span<'_>, base: usize, cap: usize, t: i32, phase: i32,
         result: &Result<(super::planner::Decision, usize), &'static str>,
-        available: [bool; SLOT_COUNT],
+        available: [bool; SLOT_COUNT], frame_now: Instant,
     ) -> &'static str {
         let mut action = result.as_ref().map_or_else(|e| *e, |(d, _)| d.reason);
         if let Ok((decision, horizon)) = result {
@@ -572,7 +603,9 @@ impl Desk {
                     self.offer = Some(Offer {
                         slot,
                         tick: t,
-                        start: Instant::now(),
+                        // Same monotonic domain as the next Live frame. Keep the
+                        // CPU deadline (last_progress) on the real execution clock.
+                        start: frame_now + self.last_progress.elapsed(),
                         remaining: 2. - phase as f32 / 64.,
                     });
                 }
@@ -606,6 +639,23 @@ impl Desk {
             self.hold("empty_replay");
             return;
         };
+        if self.review_only() {
+            // Playback follows the original sparse timeline. It still accepts
+            // manual SIM changes, but never builds 64 Hz cues from missing ticks.
+            let Ok(i) = frames.binary_search_by_key(&display, |f| f.tick) else {
+                self.hold("bad_tick");
+                return;
+            };
+            if self.display.is_some_and(|t| display < t) {
+                self.restart();
+            }
+            if self.program.is_some() {
+                self.selected_since.get_or_insert(display);
+            }
+            self.display = Some(display);
+            self.match_seconds = frames[i].match_time_secs;
+            return;
+        }
         let Ok(index) = usize::try_from(display.saturating_sub(first.tick)) else {
             self.hold("bad_tick");
             return;
@@ -715,7 +765,7 @@ impl Desk {
         } else {
             Err("no_confirmed_camera")
         };
-        let action = self.resolve(Span::Demo(frames), base, cap, t, display - t, &result, available);
+        let action = self.resolve(Span::Demo(frames), base, cap, t, display - t, &result, available, self.last_progress);
         let elapsed = started.elapsed();
         self.indication = Indication::evaluated(
             action,
@@ -758,7 +808,7 @@ pub(crate) fn update(director: Res<Director>, mut desk: ResMut<Desk>) {
         return;
     }
     let Some(tick) = timeline.last_tick.filter(|&t| {
-        timeline.roster_valid && !director.focus && (timeline.clock - t as f64).abs() <= 2.
+        timeline.roster_valid && !director.focus && desk.display_current(timeline.clock, t)
     }) else {
         desk.hold("incomplete_playout");
         return;

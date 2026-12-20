@@ -166,6 +166,15 @@ impl DeadlockBridge {
         Self::detached()
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_connection_changes(&mut self, counts: &[usize]) {
+        let (sender, events) = mpsc::channel();
+        for &count in counts {
+            sender.send(BridgeEvent::ClientCount(count)).unwrap();
+        }
+        self.evt_rx = Mutex::new(events);
+    }
+
     /// Explicit offline benchmarks need no socket, listener or game client.
     pub(crate) fn detached() -> Self {
         let (cmd_tx, _) = broadcast::channel(1);
@@ -420,12 +429,20 @@ impl DeadlockBridge {
     }
 }
 
+/// Test-only clock for an accelerated, deterministic offline spectator session.
+#[cfg(test)]
+#[derive(Resource)]
+pub(crate) struct SimTime(pub(crate) Instant);
+
 pub(crate) fn poll_bridge(
     director: Res<Director>,
     mut bridge: ResMut<DeadlockBridge>,
     mut alerts: ResMut<AlertDirector>,
+    #[cfg(test)] sim: Option<Res<SimTime>>,
 ) {
     let now = Instant::now();
+    #[cfg(test)]
+    let now = sim.as_deref().map_or(now, |s| s.0);
     if director.active_match != bridge.active_match || director.opened_at != bridge.opened_at {
         bridge.active_match = director.active_match;
         bridge.opened_at = director.opened_at;
@@ -507,7 +524,7 @@ pub(crate) fn poll_bridge(
     if bridge.connected
         && bridge
             .last_heartbeat
-            .is_some_and(|t| t.elapsed().as_secs_f32() > HEARTBEAT_TIMEOUT_SECS)
+            .is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() > HEARTBEAT_TIMEOUT_SECS)
     {
         bridge.connected = false;
         bridge.clear_live_state();
@@ -765,7 +782,37 @@ async fn run_ws_loop(
     read_res
 }
 
+/// In-memory transport only: feed the exact production JSON parser and retain
+/// a spy on outgoing game commands. Never opens a network socket.
+#[cfg(test)]
+pub(crate) struct RecordedBridge {
+    events: mpsc::Sender<BridgeEvent>,
+    outgoing: broadcast::Receiver<String>,
+}
+#[cfg(test)]
+impl RecordedBridge {
+    pub(crate) fn attach(app: &mut App) -> Self {
+        let (cmd, outgoing) = broadcast::channel(8);
+        let (events, rx) = mpsc::channel();
+        app.insert_resource(DeadlockBridge::new(cmd, rx));
+        Self { events, outgoing }
+    }
+    pub(crate) fn clients(&self, n: usize) {
+        self.events.send(BridgeEvent::ClientCount(n)).unwrap();
+    }
+    pub(crate) fn packet(&self, json: &str, at: Instant) {
+        handle_ws_text_at(json.as_bytes(), &self.events, at);
+    }
+    pub(crate) fn assert_no_commands(&mut self) {
+        assert!(matches!(self.outgoing.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    }
+}
+
 fn handle_ws_text(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>) {
+    handle_ws_text_at(payload, evt_tx, Instant::now())
+}
+
+fn handle_ws_text_at(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>, received: Instant) {
     let Ok(text) = std::str::from_utf8(payload) else {
         return;
     };
@@ -785,7 +832,7 @@ fn handle_ws_text(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>) {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .or_else(|| clock_text.as_deref().and_then(parse_clock_text));
             let _ = evt_tx.send(BridgeEvent::Sync {
-                received: Instant::now(),
+                received,
                 match_secs,
                 spectating: spectating.map(|s| s.trim().to_owned()),
                 spectating_hero: spectating_hero.map(|s| s.trim().to_owned()),

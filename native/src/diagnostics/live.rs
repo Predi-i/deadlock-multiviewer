@@ -5,7 +5,6 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
-    path::Path,
     sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
     time::{SystemTime, UNIX_EPOCH},
@@ -40,7 +39,7 @@ fn trace(id: u64) -> Result<()> {
     let worker = thread::spawn(move || {
         ingest::run_live(id, None, tx, Arc::new(AtomicBool::new(false)))
     });
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let assets = crate::app::default_assets()?;
     let labels = Labels::load(&assets);
     let mut previous = [None; SLOT_COUNT];
     let mut latest_tick = None;
