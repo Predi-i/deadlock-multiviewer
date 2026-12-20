@@ -112,7 +112,11 @@ pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
         BackgroundColor(FEED),
     ))
     .with_children(|panel| {
-        panel.spawn((MixSummary, text("", font, 14., TEXT)));
+        // The renderer's Text alone has no accessible object. Expose precisely
+        // the visible local setup/error, not an independent telemetry stream.
+        let mut status = accesskit::Node::new(accesskit::Role::Status);
+        status.set_hidden();
+        panel.spawn((MixSummary, AccessibilityNode(status), text("", font, 14., TEXT)));
         panel
             .spawn(Node {
                 flex_wrap: FlexWrap::Wrap,
@@ -398,8 +402,8 @@ fn selection_summary(setup: &Setup, note: Option<&str>) -> String {
 pub(super) fn refresh(
     picker: Res<Picker>,
     mut panel: Query<&mut Node, With<MixPanel>>,
-    mut summary: Query<&mut Text, With<MixSummary>>,
-    mut actions: Query<(&Action, &mut Visibility)>,
+    mut summary: Query<(&mut Text, &mut AccessibilityNode), With<MixSummary>>,
+    mut actions: Query<(&Action, &mut Visibility, &mut AccessibilityNode), Without<MixSummary>>,
 ) {
     if !picker.is_changed() {
         return;
@@ -414,8 +418,13 @@ pub(super) fn refresh(
     // Preserve button geometry: a click on Play must not become Cancel as
     // loading starts. Hidden controls are not bogus active-looking choices.
     let ready = picker.worker.is_none() && picker.setup.is_some();
-    for (action, mut visibility) in &mut actions {
-        visibility.set_if_neq(if ready || matches!(action, Action::Cancel) {
+    for (action, mut visibility, mut access) in &mut actions {
+        let available = ready || matches!(action, Action::Cancel);
+        let hidden = !show || !available;
+        if access.is_hidden() != hidden {
+            if hidden { access.set_hidden() } else { access.clear_hidden() }
+        }
+        visibility.set_if_neq(if available {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -432,7 +441,14 @@ pub(super) fn refresh(
     } else {
         picker.note.unwrap_or("").into()
     };
-    for mut label in &mut summary {
+    for (mut label, mut access) in &mut summary {
+        if show {
+            if access.is_hidden() { access.clear_hidden(); }
+            if access.label() != Some(status.as_str()) { access.set_label(status.as_str()); }
+        } else {
+            if !access.is_hidden() { access.set_hidden(); }
+            if access.label().is_some() { access.clear_label(); }
+        }
         if label.0 != status {
             label.0.clone_from(&status);
         }
@@ -899,10 +915,21 @@ mod tests {
         tx.send(Err(anyhow::anyhow!("fixture read failure"))).unwrap();
         app.update();
         let world=app.world_mut();
-        assert!(world.query_filtered::<&Text, With<MixSummary>>().single(world).unwrap().0.starts_with("Could not read"));
+        let (shown_error, accessible)=world.query_filtered::<(&Text,&AccessibilityNode),With<MixSummary>>().single(world).unwrap();
+        assert!(shown_error.0.starts_with("Could not read"));
+        assert_eq!(accessible.role(),accesskit::Role::Status);
+        assert_eq!(accessible.label(),Some(shown_error.0.as_str()));
+        assert!(!accessible.is_hidden());
+        for (action,node) in world.query::<(&Action,&AccessibilityNode)>().iter(world) {
+            assert_eq!(node.is_hidden(),!matches!(action,Action::Cancel));
+        }
         assert_eq!(surfaces(world), (hidden,shown,hidden));
         press_picker_action(&mut app, |action|matches!(action,Action::Cancel));
         assert_eq!(surfaces(app.world_mut()), (shown,hidden,hidden));
+        let world=app.world_mut();
+        let cleared=world.query_filtered::<&AccessibilityNode,With<MixSummary>>().single(world).unwrap();
+        assert!(cleared.is_hidden() && cleared.label().is_none());
+        assert!(world.query_filtered::<&AccessibilityNode,With<Action>>().iter(world).all(|n|n.is_hidden()));
 
         app.world_mut().resource_mut::<DeadlockBridge>().client_count=1;
         app.update();

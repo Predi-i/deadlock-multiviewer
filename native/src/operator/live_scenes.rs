@@ -13,9 +13,10 @@ use std::{
 };
 
 #[derive(Component)]
-struct Panel;
-#[derive(Component)]
-struct Summary;
+pub(super) struct Panel;
+#[derive(Component, Clone, Copy)]
+pub(super) enum Glance { Camera, Phase, Advice }
+
 #[derive(Component)]
 struct Check;
 #[derive(Component)]
@@ -290,7 +291,26 @@ pub(super) fn spawn(root: &mut ChildSpawnerCommands, font: &TextFont) {
                 layout::text("SCENES", font, 16., TEXT),
             ));
         });
-        row.spawn((Summary, layout::text("", font, 20., TEXT)));
+        // Both columns remain mounted in every state. Only the optional action,
+        // never the observed game camera, receives the switch highlight.
+        let column = |width: Option<f32>| Node {
+            width: width.map_or(Val::Auto, px),
+            min_width: px(0),
+            flex_grow: if width.is_none() { 1. } else { 0. },
+            flex_shrink: 0.,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            overflow: Overflow::clip(),
+            ..default()
+        };
+        row.spawn(column(Some(184.))).with_children(|c| {
+            c.spawn(layout::text("GAME CAMERA", font, 12., MUTED));
+            c.spawn((Glance::Camera, layout::text("", font, 18., TEXT)));
+        });
+        row.spawn(column(None)).with_children(|c| {
+            c.spawn((Glance::Phase, layout::text("", font, 12., MUTED)));
+            c.spawn((Glance::Advice, layout::text("", font, 18., TEXT)));
+        });
     });
 }
 
@@ -303,8 +323,8 @@ fn refresh(
     mut trial: ResMut<Trial>,
     press: Query<&Interaction, (With<Check>, Changed<Interaction>)>,
     mut panel: Query<&mut Node, With<Panel>>,
-    mut summary: Query<(&mut Text, &mut TextColor), With<Summary>>,
-    mut caption: Query<&mut Text, (With<Caption>, Without<Summary>)>,
+    mut fields: Query<(&Glance, &mut Text, &mut TextColor)>,
+    mut caption: Query<&mut Text, (With<Caption>, Without<Glance>)>,
     #[cfg(test)] sim: Option<Res<crate::bridge::SimTime>>,
 ) {
     let processing_started = Instant::now();
@@ -391,22 +411,32 @@ fn refresh(
         },
     };
     trial.record(now, &d, &bridge, &line, state, target, secs, signal);
-    let (mut display, color) = if let Some(text) =
-        present::game_line(trial.current, signal.is_ok(), trial.notice, name)
-    {
-        (text, color)
-    } else if matches!(state, "offline" | "check") {
-        (line, color)
+    // Keep source, advisor and on-screen switcher status distinct. Do not retain
+    // a candidate through interruption, even if a later offer has the same slot.
+    let trusted = present::game_fields(trial.current, signal.is_ok(), trial.notice, name);
+    let color = if trusted.is_some() { color } else { MUTED };
+    let display = trusted.unwrap_or_else(|| present::Fields {
+            camera: "Unconfirmed".into(),
+            phase: if state == "check" { "VERIFY MATCH / DOUBLE-CLICK A TILE TO SWITCH IN GAME" } else { "STATUS" },
+            advice: if state == "check" {
+                format!("Match {}   {}", d.active_match.unwrap_or_default(),
+                        trial.current.map(&name).unwrap_or_default().trim_end())
+            } else if state == "offline" {
+                line
+            } else { "No verified camera".into() },
+        });
+    let phase: std::borrow::Cow<'_, str> = if trial.log.is_none() || trial.rows >= 100_000 {
+        format!("{}   |   LOG OFF", display.phase).into()
     } else {
-        ("Game camera unconfirmed".into(), MUTED)
+        display.phase.into()
     };
-    if trial.log.is_none() || trial.rows >= 100_000 {
-        display.push_str("   |   LOG OFF");
-    }
-    for (mut text, mut tint) in &mut summary {
-        if text.0 != display {
-            text.0.clone_from(&display);
-        }
-        tint.set_if_neq(TextColor(color));
+    for (part, mut text, mut tint) in &mut fields {
+        let (value, ink) = match part {
+            Glance::Camera => (display.camera.as_str(), TEXT),
+            Glance::Phase => (phase.as_ref(), if state == "switch" { color } else { MUTED }),
+            Glance::Advice => (display.advice.as_str(), color),
+        };
+        if text.0 != value { text.0 = value.into(); }
+        tint.set_if_neq(TextColor(ink));
     }
 }

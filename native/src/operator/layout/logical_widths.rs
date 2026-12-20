@@ -665,3 +665,6 @@ fn operator_logical_widths_bank_atlas() {
         "D11 bank scale={dpi_ok} padding={padding_matters} seams={seams} mismatches={wrong} jumps={jumps}"
     );
 }
+
+#[path = "live_glance_probe.rs"]
+mod live_glance_probe;
