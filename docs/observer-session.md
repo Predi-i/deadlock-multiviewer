@@ -7,12 +7,11 @@ program output of OBS are different things.
 
 ## Five-minute trial, no terminal
 
-1. Keep the executable next to its supplied `assets` directory. Open
-   **Deadlock Multiviewer**. You do not need to start the game or OBS for a
+1. Keep the supplied folder intact and start **Deadlock Multiviewer.exe** at its root. Do not start the engine inside `runtime` separately. You do not need to start the game or OBS for a
    recording.
-2. Select **Open Mix**, then a compatible local Deadlock `.dem`. This opens
+2. Select **Open replay…**, then a compatible local Deadlock `.dem`. This opens
    selection, not playback. Choose a section (up to two minutes) and a POV.
-   Press **Play Mix**. There is no mandatory JSON, special filename or match ID.
+   Press **Play replay**. There is no mandatory JSON, special filename or match ID.
    The app may read the prefix of a long recording and prepare game data.
    Cancel a pending load instead of starting another viewer.
 3. **SIM #N** is your local selection. Double-click any available tile to
@@ -51,7 +50,7 @@ reopen the recording before comparing counts.
 **Static start.** On an unprofiled copy of `144525386.dem`, a start at
 00:12 is before play. The game clock holds at 9.5 s, including while replay
 ticks progress. Use **+5 min** once to set 05:12 and select #1 before
-**Play Mix**. This 80 s section covers ticks 19969–25088. A later start is
+**Play replay**. This 80 s section covers ticks 19969–25088. A later start is
 specific to this recording, not an instruction to skip five minutes on
 every file. A missing preset is not a missing camera.
 

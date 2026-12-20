@@ -2,6 +2,7 @@
 import io
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -17,7 +18,7 @@ QUIET = ("offline", "Нет свежего сигнала", 0)
 COLORS = dict(switch="#ffc14a", possible="#79d6ff", prepare="#79d6ff",
               hold="#c5dad8", check="#e7e8ef", offline="#acb3bf")
 MESSAGES = {
-    "Open live match": "Открой матч в Multiviewer",
+    "Open live match": "Нет выбранного Live-матча",
     "Waiting for SourceTV": "Ждём SourceTV",
     "Waiting for one spectator": "Ждём зрителя в Deadlock",
     "Waiting for hero camera": "Выбери героя в Deadlock",
@@ -34,6 +35,69 @@ MESSAGES = {
     "Incomplete events": "Нет данных о событиях",
     "Paused": "Пауза",
 }
+
+
+def game_copy(row):
+    """Two glance fields: observed game POV, then advice. Neither is OBS Program."""
+    state, pov, target = row["state"], row.get("pov"), row.get("target")
+    def slot(n):
+        return type(n) is int and 1 <= n <= 12
+
+    verified = row.get("verified")
+    if (not slot(pov) or type(verified) not in (int, float)
+            or not math.isfinite(verified) or verified <= 0
+            or row.get("confirmed", True) is not True):
+        return None
+    if state == "hold":
+        if target is not None:
+            return None
+    elif not slot(target) or target == pov:
+        return None
+    parts = [part.strip() for part in row["text"].split("   ")]
+    action, player = parts[:2]
+    # The display string is legacy; the numeric fields are authoritative.
+    # A partial rewrite/mismatched label must not advertise the wrong target.
+    identity = player.partition(" ")[0]
+    if identity != f"#{pov if state == 'hold' else target}":
+        return None
+    if (state, action) == ("hold", "HOLD") and len(parts) == 2:
+        return "Камера игры", player
+    current = f"Игра #{pov}"
+    if (state, action) == ("switch", "SWITCH") and len(parts) == 2:
+        return current, f"Переключи на {player}"
+    if len(parts) != 3:
+        return None
+    when = parts[2]
+    rough = state == "possible"
+    digits = when.removeprefix("~")[:-1]
+    if not (when.endswith("s") and when.startswith("~") == rough and digits.isascii() and digits.isdigit()):
+        return None
+    seconds = when[:-1] + "с"
+    if (state, action) == ("possible", "WAIT"):
+        return current, f"Возможен {player} · {seconds}"
+    if (state, action) == ("prepare", "GET READY"):
+        return current, f"Готовь {player} · {seconds}"
+    if (state, action) == ("prepare", "HOLD T1"):
+        return f"{current}: держи T1", f"Возможен {player} · {seconds}"
+    return None
+
+
+def fit_strip(text, measure, pixels):
+    """Shorten only an overflowing hero name; keep verb, camera number and ETA."""
+    if measure(text) <= pixels:
+        return text
+    label, dot, eta = text.partition(" · ")
+    prefix, mark, who = label.partition("#")
+    number, space, hero = who.partition(" ")
+    if not (mark and space and number.isdigit()):
+        return text
+    basis = prefix + "#" + number
+    timing = dot + eta
+    for keep in range(len(hero) - 1, 0, -1):
+        clipped = basis + " " + hero[:keep].rstrip() + "…" + timing
+        if measure(clipped) <= pixels:
+            return clipped
+    return basis + timing
 
 
 def latest(path, now=None):
@@ -55,19 +119,18 @@ def latest(path, now=None):
             return state, "Сверь матч на ПК", 600 - age
         if state == "offline":
             return state, MESSAGES.get(line, "Проверь Multiviewer"), 600 - age
-        if not row.get("verified") or not row.get("pov"):
+        fields = game_copy(row)
+        if fields is None:
             return QUIET
         ttl = 600 - age
         if state == "switch":
-            ttl = min(ttl, int(1000 * row["remaining"]) - age)
+            remaining = row.get("remaining")
+            if type(remaining) not in (int, float) or not 0 < remaining <= 2:
+                return QUIET
+            ttl = min(ttl, int(1000 * remaining) - age)
             if ttl <= 0:
                 return QUIET
-        if state != "hold" and not row.get("target"):
-            return QUIET
-        label, _, who = line.partition("   ")
-        prefix = {"WAIT": "Готовься", "GET READY": "Готовься", "HOLD T1": "Держи T1",
-                  "SWITCH": "Переключи", "HOLD": "Сейчас"}[label]
-        return state, prefix + "   " + " ".join(who.split()), ttl
+        return state, "   ".join(fields), ttl
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, OverflowError):
         return QUIET
 
@@ -79,11 +142,11 @@ PAGE = """<!doctype html><html lang="ru"><meta charset="utf-8">
 body{background:#10141a;color:#cad3df;font:600 7vmin system-ui;display:grid;place-items:center;
 height:100dvh;margin:0;text-align:center}main{max-width:96vw}b{display:block;font-size:12vmin}
 small{font-size:4vmin;color:#96a1b0;font-weight:400}
-</style><main><small>SCENES</small><div id="state">Ждём сигнал</div><b></b></main>
+</style><main><small>LIVE SCENES</small><div id="state">Ждём сигнал</div><b></b></main>
 <script>
 const key=location.hash.slice(1),title=document.querySelector('#state'),nameEl=document.querySelector('b');
 let timer;
-function clearCue(){title.textContent='Нет свежего сигнала';nameEl.textContent='';document.body.style.color='#96a1b0'}
+function clearCue(){title.textContent='Нет свежего сигнала';nameEl.textContent='';title.style.color='#96a1b0';nameEl.style.color=''}
 document.addEventListener('visibilitychange',clearCue);
 async function update(){
  const ac=new AbortController(),start=performance.now(),abort=setTimeout(()=>ac.abort(),450);
@@ -94,7 +157,7 @@ async function update(){
   if(left<=0||document.hidden)throw Error();
   clearTimeout(timer);timer=setTimeout(clearCue,left);
   const a=text.split('   ');title.textContent=a[0];nameEl.textContent=a[1]||'';
-  document.body.style.color=color;
+  title.style.color=a[1]?'#cad3df':color;nameEl.style.color=color;
  }catch(e){clearCue()}finally{clearTimeout(abort);setTimeout(update,100)}
 }
 update();
@@ -158,23 +221,56 @@ def qr_data(url):
     return image.getvalue()
 
 
-def launch():
+def local_strip(path, cue, seen_row):
+    """Desktop only: once a journal row arrived, stale/missing input stays visibly stale."""
+    state, text, ttl = cue
+    if not seen_row and ttl <= 0:
+        try:
+            # Even a row already stale at first paint means the engine did start.
+            # A newly created/partially written file is not a report yet.
+            with path.open("rb") as stream:
+                seen_row = b"\n" in stream.read(4096)
+        except OSError:
+            pass
+    seen_row = seen_row or ttl > 0
+    if not seen_row:
+        return False, ("offline", "Запускается Multiviewer", "После обновления: несколько минут")
+    heading, _, subject = text.partition("   ")
+    return True, (state, heading if subject else "LIVE SCENES", subject or heading)
+
+
+def finish_session(status, path, session_closed, showerror):
+    if status is not None and session_closed and path.is_file():
+        try:
+            session_closed(path)
+        except (OSError, ValueError):
+            pass  # The private journal is preserved for manual reporting.
+    if status not in (None, 0):
+        note = ("Есть журнал: " + str(path)) if path.is_file() else "Журнал ещё не был создан."
+        showerror("Deadlock Multiviewer", f"Движок завершился с кодом {status}. {note}\n"
+                  "Проверь целостность комплекта по инструкции «Начать.txt».")
+    return status if status is not None else 0
+
+def launch(*, engine_dir=None, session_dir=None, popen=None, session_closed=None):
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import font as tkfont, messagebox, ttk
 
     win = tk.Tk()
     win.withdraw()
     win.title("Live Scenes")
-    log_dir = BASE / "Live Sessions"
+    engine_dir = Path(engine_dir) if engine_dir is not None else BASE
+    log_dir = Path(session_dir) if session_dir is not None else BASE / "Live Sessions"
+    popen = subprocess.Popen if popen is None else popen
     try:
         log_dir.mkdir(exist_ok=True)
         path = log_dir / (time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + ".jsonl")
-        viewer = subprocess.Popen([str(BASE / "Observer Live.exe")], cwd=BASE,
+        viewer = popen([str(engine_dir / "Observer Live.exe")], cwd=engine_dir,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                   env=dict(os.environ, DM_LIVE_SCENES_LOG=str(path)))
     except OSError as exc:
         messagebox.showerror("Live Scenes", str(exc))
-        return
+        win.destroy()
+        return 2
     server = None
     pairing = None
 
@@ -234,22 +330,42 @@ def launch():
     win.attributes("-topmost", True)
     win.geometry("+18+155")
     win.configure(bg="#111820")
-    body = tk.Label(win, bg="#111820", font=("Segoe UI", 13, "bold"), anchor="w", width=33,
-                    padx=10, pady=5)
+    # Keep both fields in a fixed footprint. Only the instruction gets the
+    # switch colour; the observed game camera is never a tally for OBS.
+    body = tk.Frame(win, bg="#111820", padx=8, pady=3)
     body.pack(side="left")
+    context = tk.Label(body, bg="#111820", fg="#cad3df", font=("Segoe UI", 9),
+                       anchor="w", width=33)
+    detail = tk.Label(body, bg="#111820", font=("Segoe UI", 12, "bold"),
+                      anchor="w", width=33)
+    context.pack(fill="x")
+    detail.pack(fill="x")
+    detail_font = tkfont.Font(root=win, font=detail.cget("font"))
+    detail_width = int(detail.cget("width")) * detail_font.measure("0")
     phone = tk.Button(win, text="Телефон", command=connect, bg="#233344", fg="#d7e5ef",
                       relief="flat", padx=7)
     phone.pack(side="right", padx=4)
     win.bind("<ButtonPress-1>", lambda e: setattr(win, "origin", (e.x_root-win.winfo_x(), e.y_root-win.winfo_y())))
-    body.bind("<B1-Motion>", lambda e: win.geometry(f"+{max(0,e.x_root-win.origin[0])}+{max(0,e.y_root-win.origin[1])}"))
+    for widget in (body, context, detail):
+        widget.bind("<B1-Motion>", lambda e: win.geometry(f"+{max(0,e.x_root-win.origin[0])}+{max(0,e.y_root-win.origin[1])}"))
     win.deiconify()
 
+    previous = None
+    seen_row = False
+
     def update():
+        nonlocal previous, seen_row
         if viewer.poll() is not None:
             win.destroy()
             return
-        state, text, ttl = latest(path)
-        body.config(text=text if path.exists() else "Запуск Multiviewer…", fg=COLORS[state])
+        cue = latest(path)
+        ttl = cue[2]
+        seen_row, display = local_strip(path, cue, seen_row)
+        if display != previous:
+            state, heading, line = display
+            context.config(text=heading)
+            detail.config(text=fit_strip(line, detail_font.measure, detail_width), fg=COLORS[state])
+            previous = display
         win.after(max(10, min(55, ttl or 55)), update)
 
     try:
@@ -259,6 +375,7 @@ def launch():
         if server:
             server.shutdown()
             server.server_close()
+    return finish_session(viewer.poll(), path, session_closed, messagebox.showerror)
 
 
 if __name__ == "__main__":

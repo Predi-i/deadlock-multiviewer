@@ -26,7 +26,7 @@ class CompanionTest(unittest.TestCase):
     def test_disconnect_clock_and_expiry(self):
         self.assertEqual(live.latest(self.path), live.QUIET)
         self.send()
-        self.assertEqual(live.latest(self.path,self.now), ("switch","Переключи   #9 Ivy",600))
+        self.assertEqual(live.latest(self.path,self.now), ("switch","Игра #1   Переключи на #9 Ivy",600))
         for dt in (-100, 600, 1010):
             self.assertEqual(live.latest(self.path, self.now+dt),live.QUIET)
         self.send(remaining=.25)
@@ -39,26 +39,83 @@ class CompanionTest(unittest.TestCase):
             stream.write(b'{"state":"off')
         self.assertEqual(live.latest(self.path,self.now),live.QUIET)
 
+    def test_local_bootstrap_is_not_a_stale_signal_and_never_resurfaces(self):
+        def read(seen=False):
+            return live.local_strip(self.path, live.latest(self.path, self.now), seen)
+        cold = (False, ("offline", "Запускается Multiviewer", "После обновления: несколько минут"))
+        stale = (True, ("offline", "LIVE SCENES", live.QUIET[1]))
+        self.assertEqual(read(), cold)
+        self.path.write_bytes(b'{"part":')
+        self.assertEqual(read(), cold)
+        self.send(ms=self.now-601)
+        self.assertEqual(read(), stale)  # app first saw a complete but expired record
+        self.send()
+        seen, display = read()
+        self.assertTrue(seen)
+        self.assertEqual(display, ("switch", "Игра #1", "Переключи на #9 Ivy"))
+        self.send(ms=self.now-601)
+        self.assertEqual(read(seen), stale)
+        self.path.unlink()
+        self.assertEqual(read(seen), stale)  # no second "starting" after a disconnect
+        self.assertEqual(live.latest(self.path, self.now), live.QUIET)
+
     def test_address_scope(self):
         for addr in ("0.0.0.0", "127.0.0.1", "8.8.8.8", "169.254.1.1", "172.32.0.1"):
             self.assertFalse(live.private_lan(addr))
         for addr in ("10.0.2.1","172.16.0.1","192.168.1.3"):
             self.assertTrue(live.private_lan(addr))
 
-    def test_messages(self):
-        for state, line, expected in [
-            ("possible", "WAIT   #4 Haze   ~3s", "Готовься"),
-            ("prepare", "GET READY   #4 Haze   4s", "Готовься"),
-            ("prepare", "HOLD T1   #4 Haze   6s", "Держи T1"),
-            ("hold", "HOLD   #1 Bebop", "Сейчас"),
-            ("check", "Check 100012345   #1 Bebop   then confirm", "Сверь матч на ПК"),
+    def test_camera_is_separate_from_offer_and_only_take_is_gold(self):
+        for state, target, line, expected in [
+            ("possible", 4, "WAIT   #4 Haze   ~3s", "Игра #1   Возможен #4 Haze · ~3с"),
+            ("prepare", 4, "GET READY   #4 Haze   4s", "Игра #1   Готовь #4 Haze · 4с"),
+            ("prepare", 4, "HOLD T1   #4 Haze   6s", "Игра #1: держи T1   Возможен #4 Haze · 6с"),
+            ("switch", 4, "SWITCH   #4 Haze", "Игра #1   Переключи на #4 Haze"),
+            ("hold", None, "HOLD   #1 Bebop", "Камера игры   #1 Bebop"),
+            ("check", None, "Check 100012345   #1 Bebop   then confirm", "Сверь матч на ПК"),
         ]:
-            self.send(state=state, text=line)
-            mode, text, ttl = live.latest(self.path,self.now)
-            self.assertEqual(mode,state)
-            self.assertTrue(text.startswith(expected))
-            self.assertNotIn("100012345", text)
-            self.assertGreater(ttl,0)
+            with self.subTest(state=state, line=line):
+                self.send(state=state, target=target, text=line)
+                self.assertEqual(live.latest(self.path, self.now), (state, expected, 600))
+                self.assertEqual(live.COLORS[state] == live.COLORS["switch"], state == "switch")
+                self.assertNotIn("100012345", expected)
+
+    def test_invalid_offer_source_and_target_are_never_shown(self):
+        for changes in [
+            {"text":"WAIT   #9 Ivy   ~2s"}, {"target":8}, {"pov":9}, {"pov":13},
+            {"pov":True}, {"target":False}, {"target":0}, {"target":13},
+            {"verified":-0.5}, {"verified":"no"}, {"verified":True}, {"verified":float("nan")},
+            {"confirmed":False}, {"confirmed":1}, {"remaining":3}, {"remaining":float("nan")},
+            {"remaining":True}, {"remaining":float("inf")},
+            {"state":"possible","text":"WAIT   #9 Ivy   3s"},
+            {"state":"prepare","text":"GET READY   #9 Ivy   ~3s"},
+            {"state":"hold","text":"HOLD   #1 Bebop","target":9},
+            {"state":"hold","text":"HOLD   #5 Bebop","target":None},
+        ]:
+            with self.subTest(changes=changes):
+                self.send(**changes)
+                self.assertEqual(live.latest(self.path,self.now), live.QUIET)
+
+    def test_interrupt_and_manual_camera_change_do_not_replay_a_switch(self):
+        self.send()
+        self.assertEqual(live.latest(self.path,self.now)[0], "switch")
+        for status in ("Camera mismatch", "Paused"):
+            self.send(state="offline", text=status, verified=None, pov=None, target=None)
+            self.assertEqual(live.latest(self.path,self.now), ("offline",live.MESSAGES[status],600))
+        self.send(state="check", text="Check 100023456   #5   then confirm", match=100023456,
+                  verified=None, pov=5, target=None)
+        self.assertEqual(live.latest(self.path,self.now), ("check","Сверь матч на ПК",600))
+        self.send(state="hold", text="HOLD   #5 Ivy", target=None, pov=5)
+        self.assertEqual(live.latest(self.path,self.now), ("hold","Камера игры   #5 Ivy",600))
+
+    def test_small_strip_never_drops_camera_number_or_timing_to_fit_hero_name(self):
+        full = "Возможен #12 The Magnificent Si · ~19с"
+        self.assertEqual(live.fit_strip(full, len, 50), full)
+        compact = live.fit_strip(full, len, 24)
+        self.assertTrue(compact.startswith("Возможен #12 "), compact)
+        self.assertTrue(compact.endswith("… · ~19с"), compact)
+        self.assertLessEqual(len(compact), 24)
+        self.assertEqual(live.fit_strip("Переключи на #12 Longname", len, 16), "Переключи на #12")
 
     def test_phone_cannot_issue_commands_or_read_private_log(self):
         client = build_opener(ProxyHandler({}))
@@ -79,7 +136,7 @@ class CompanionTest(unittest.TestCase):
         with client.open(Request(index+"cue",headers=auth),timeout=2) as r:
             color, text, ttl = json.load(r)
             self.assertEqual(color,live.COLORS["switch"])
-            self.assertEqual(text,"Переключи   #9 Ivy")
+            self.assertEqual(text,"Игра #1   Переключи на #9 Ivy")
             self.assertGreater(ttl,0)
         self.send(ms=self.now-1500)
         with client.open(Request(index+"cue",headers=auth),timeout=2) as r:
