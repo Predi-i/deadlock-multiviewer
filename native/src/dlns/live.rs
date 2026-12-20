@@ -931,3 +931,11 @@ mod tests {
         assert!(tap.seal(&sparse_demo_frame(3), false).valid);
     }
 }
+
+#[cfg(test)]
+impl Observation {
+    /// Test-only owned data from the sealed live tap; no synthetic inputs or predictions.
+    pub(crate) fn offline_numeric(self) -> (i32, Option<f64>, bool, u16, u16, Option<Box<Sample>>, Vec<Hit>, Vec<Kill>) {
+        (self.tick, self.clock, self.valid, self.eligible, self.lane_hit, self.grid, self.hits, self.kills)
+    }
+}

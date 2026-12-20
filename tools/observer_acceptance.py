@@ -71,10 +71,12 @@ def session(lines):
             last = pending = active = None
             continue
         good = type(mid) is int and mid > 0 and slot(pov) and number(verified) and verified > 0
-        bad_active = state in {"possible","prepare","switch","hold"} and (not good or ("confirmed" in row and row["confirmed"] is not True) or
+        bad_active = state in {"possible","prepare","switch","hold"} and (not good or row.get("confirmed") is not True or
                       (state != "hold" and (not slot(target) or target == pov)) or
                       (state == "switch" and (not number(rem) or not 0 < rem <= 2)))
         if bad_active:
+            if "confirmed" not in row:
+                counts["unverifiable_legacy_rows"] += 1
             counts["invalid_active_rows"] += 1
             last = pending = active = None
             continue
@@ -327,6 +329,17 @@ def rehearsal(rows, inputs):
             raise ValueError("scenario times must be strictly increasing")
         last=ms; phase=sim["phase"]; c=phases[phase];c["steps"]+=1
         epoch=sim.get("sourceEpoch")
+        # In v1 a single extra freecam challenge was emitted between the normal 8-Hz rows.
+        # It changes ONLY the HUD camera, and contains no change of source. Treating a
+        # missing field as a new epoch invented before-confirmation actions in intact logs.
+        if ("sourceEpoch" not in sim and phase=="freecam during active switch"
+                and sim.get("action")=="interrupt active switch"
+                and sim.get("expectClear") is True and sim.get("sentFrames")==0
+                and sim.get("sentHero") is None):
+            epoch=last_epoch
+            c["legacy_camera_only_input_no_source_change"]+=1
+        elif epoch is None:
+            c["unknown_source_epoch_input"]+=1
         if epoch!=last_epoch:
             has_confirmation=False;last_action=None;last_epoch=epoch
         if sim.get("confirm") is True:has_confirmation=True
@@ -388,8 +401,15 @@ def plain_session(r):
     at=lambda k: c.get(k,0)
     d=lambda item: "нет измерений" if not item["n"] else f'{item["p10"]} / {item["median"]} / {item["p90"]} с'
     active=at("switch_starts")
+    if not r["verified_prefix_s_sample_weighted"]["n"]:
+        opening="За эту сессию журнал не подтверждает ни одного интервала готовности Live. Отсутствие предложений здесь ничего не говорит о ходе матча."
+    elif not active:
+        opening="Подтверждённый сигнал был, но в этих интервалах предложений сменить камеру не зарегистрировано."
+    else:
+        opening=f"За подтверждённые интервалы зарегистрировано предложений сменить камеру: {active}. Это предложения, а не команды игре или OBS."
     return "\n".join((
         "Журнал наблюдателя (не запись OBS):",
+        opening,
         f'Строк: {at("rows")}; повреждённых: {at("malformed")}; невалидных активных: {at("invalid_active_rows")}.',
         f'Предупреждений: {at("warning_starts")}; отдельных предложений сменить камеру: {active}.',
         f'Время от первого непрерывного предупреждения до предложения, p10 / медиана / p90: {d(r["advance_before_action_s"])}.',

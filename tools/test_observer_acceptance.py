@@ -9,7 +9,7 @@ import observer_acceptance as qa
 
 
 def raw(ms, state="hold", q=None, *, mid=7, p=1, **extra):
-    row=dict(ms=ms,state=state,match=mid,pov=p,target=q,remaining=(2 if state=="switch" else None),verified=10)
+    row=dict(confirmed=True,ms=ms,state=state,match=mid,pov=p,target=q,remaining=(2 if state=="switch" else None),verified=10)
     row.update(extra)
     return json.dumps(row)
 
@@ -65,6 +65,16 @@ class Journal(unittest.TestCase):
         self.assertEqual(r["verified_prefix_s_sample_weighted"]["median"],10)
         self.assertEqual(r["source_clock_negative_rows"],1)
 
+    def test_unconfirmed_legacy_rows_do_not_count_as_recommendations(self):
+        item=json.loads(raw(0,"switch",9))
+        del item["confirmed"]
+        r=log(json.dumps(item))
+        self.assertEqual(r["counts"]["unverifiable_legacy_rows"],1)
+        self.assertEqual(r["counts"].get("switch_starts",0),0)
+        self.assertIn("не подтверждает",qa.plain_session(r))
+        self.assertIn("сигнал был",qa.plain_session(log(raw(0),raw(250))))
+        self.assertIn("не команды",qa.plain_session(log(raw(0,"switch",9))))
+
     def test_seq_gap_and_backwards_break_episode(self):
         r=log(raw(0,"prepare",9,seq=1),raw(100,"switch",9,seq=4),raw(80,p=9))
         self.assertEqual(r["nonconsecutive_sequences"],1)
@@ -92,6 +102,21 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual((c["must_clear"],c["leaked_cue"],c["lead_mismatch"],c["unconfirmed_or_bad_pov"]),(1,1,1,1))
         self.assertEqual(c["carry_visible_cue_during_must_clear"],1)
         self.assertEqual((r["rows_without_input"],r["last_unpaired_states"]),(1,{"offline":1}))
+
+    def test_camera_only_fault_does_not_invent_new_source_but_ambiguous_gap_still_invalidates(self):
+        rows=[raw(0,"hold",elapsedMs=0,confirmed=True),raw(0,"offline",elapsedMs=1),
+              raw(0,"switch",9,elapsedMs=125,confirmed=True)]
+        def input(t,phase="steady",**fields):
+            return json.dumps(dict(elapsedMs=t,phase=phase,**fields))
+        before=input(0,sourceEpoch=0,confirm=True)
+        camera=input(1,"freecam during active switch",action="interrupt active switch",
+                     sentHero=None,sentFrames=0,expectClear=True)
+        after=input(125,sourceEpoch=0)
+        t=qa.rehearsal(rows,[before,camera,after])["totals"]
+        self.assertEqual(t["legacy_camera_only_input_no_source_change"],1)
+        self.assertEqual(t.get("advice_before_epoch_confirmation",0),0)
+        self.assertEqual(qa.rehearsal(rows,[before,input(1),after])["totals"]["advice_before_epoch_confirmation"],1)
+        self.assertEqual(qa.rehearsal(rows,[before,camera,input(125,sourceEpoch=1)])["totals"]["advice_before_epoch_confirmation"],1)
 
     def test_no_positional_join(self):
         with self.assertRaises(ValueError):qa.rehearsal([raw(1,elapsedMs=0),raw(2,elapsedMs=0)],[])

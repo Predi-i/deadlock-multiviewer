@@ -97,3 +97,6 @@ fn paired_archive() -> anyhow::Result<()> {
     println!("{} matched {} paired samples", case.mid, n);
     Ok(())
 }
+
+#[path = "closed_loop.rs"]
+mod closed_loop;

@@ -17,11 +17,25 @@ use std::{
 #[test]
 #[ignore = "CPU offline: entire DM_LIVE_REHEARSAL_DEM, collision and two fresh private output files"]
 fn ordinary_dem_full_live_rehearsal() -> Result<()> {
+    full_live_rehearsal(true)
+}
+
+#[test]
+#[ignore = "CPU offline: one entire ordinary match in a predeclared multi-match cohort"]
+fn cohort_dem_full_live_rehearsal() -> Result<()> {
+    // All safety, teardown, accounting and recovery assertions below remain mandatory.
+    // Whether a particular match has enough suitable cuts to exercise expiry is DATA, not a bug.
+    // Report this separately and require actual exercised cases at corpus/strict-fixture level.
+    full_live_rehearsal(false)
+}
+
+fn full_live_rehearsal(require_active_expiry: bool) -> Result<()> {
     fn path(name: &str) -> Result<PathBuf> {
         std::env::var_os(name).map(PathBuf::from).with_context(|| name.to_owned())
     }
     let input = path("DM_LIVE_REHEARSAL_DEM")?;
-    let id: u64 = input.file_stem().and_then(|s| s.to_str()).context("numeric match filename")?.parse()?;
+    let stem = input.file_stem().and_then(|s| s.to_str()).context("numeric match filename")?;
+    let id: u64 = stem.strip_suffix(".verified").unwrap_or(stem).parse()?;
     let collision = path("DM_MIX_COLLISION")?;
     let output = path("DM_LIVE_REHEARSAL_LOG")?;
     let truth_path = path("DM_LIVE_REHEARSAL_INPUTS")?;
@@ -253,7 +267,7 @@ fn ordinary_dem_full_live_rehearsal() -> Result<()> {
             ensure!(after.test_notice() == Notice::Hold, "changing to freecam retained an actual switch");
             transport.assert_no_commands();
             writeln!(truth,"{}",serde_json::json!({"step":step,"elapsedMs":ms+1,"inputTick":tick,
-                "phase":"freecam during active switch","expectClear":true,"sentFrames":0,
+                "phase":"freecam during active switch","sourceEpoch":source_epoch,"expectClear":true,"sentFrames":0,
                 "sentHudSec":seen_clock,"sentHero":null,"clientCount":1,"confirm":false,"action":"interrupt active switch"}))?;
             interrupted_offer = true;
         }
@@ -282,11 +296,19 @@ fn ordinary_dem_full_live_rehearsal() -> Result<()> {
     ensure!(trial.test_notice() == Notice::Hold && !trial.is_armed(),"EOF left a cue active");
     transport.assert_no_commands();
     truth.flush()?;
-    ensure!(ignored_durations.iter().any(|&ms| ms>=1000),
-            "no stable ignored recommendation survived one second: {ignored_durations:?}");
+    let observed_ignored_expiry = ignored_durations.iter().any(|&ms| ms>=1000);
     println!("ignored_switch_visible_ms={ignored_durations:?}");
-    ensure!(eligible > 50 && interrupted_offer && suppressed > 0 && faults.iter().all(|n| *n>0),
-        "insufficient fixture coverage; samples armed={eligible}, faults={faults:?}");
     println!("full recorded DEM {id}, offline observer and transport: frames_decoded={count} frames_delivered={feed_count} intentionally_withheld={withheld} active_offer_cleared={interrupted_offer} ticks={first:?}..{last:?} steps={step} armed={eligible} switch_samples={switched} offers={asked} accepted={accepted} suppressed={suppressed} fault_counts={faults:?} commands=0; no game, OBS or real live session.");
+    println!("QA-RECEIPT:{}", serde_json::json!({"id":id,"decoded":count,"delivered":feed_count,"withheld":withheld,"first":first,"last":last,"samples":step,"armedSamples":eligible,"offered":asked,"acceptedScripted":accepted,"faultSamples":faults,"suppressedSamples":suppressed,"activeOfferInterrupted":interrupted_offer,"ignoredStableOneSecond":observed_ignored_expiry,"oldReceiversRevoked":old_channel_rejected,"eofSuppressed":true,"gameCommands":0}));
+    ensure!(eligible > 50 && suppressed > 0 && faults.iter().all(|n| *n>0),
+        "insufficient fixture coverage; samples armed={eligible}, faults={faults:?}");
+    if require_active_expiry {
+        ensure!(observed_ignored_expiry, "no stable ignored recommendation survived one second: {ignored_durations:?}");
+        ensure!(interrupted_offer, "no actual shown offer was forced through camera loss");
+    }
     Ok(())
 }
+
+#[cfg(test)]
+#[path="external_numeric.rs"]
+mod external_numeric;
