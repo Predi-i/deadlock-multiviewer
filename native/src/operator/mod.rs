@@ -1,3 +1,4 @@
+mod desk_view;
 mod hud;
 mod live_scenes;
 #[cfg(test)]
@@ -7,6 +8,8 @@ mod layout;
 mod rehearsal;
 #[cfg(windows)]
 mod replay_picker;
+#[cfg(windows)]
+mod source_start;
 mod watch;
 
 pub(crate) use watch::register as register_watch;
@@ -33,12 +36,14 @@ const TAKE_FLASH: Color = Color::srgb_u8(255, 115, 115);
 
 pub(crate) fn register(app: &mut App, allow_local_mix: bool) {
     live_scenes::register(app);
+    app.init_resource::<desk_view::View>()
+        .add_systems(Update, desk_view::refresh.after(rehearsal::refresh));
     #[cfg(windows)]
     if allow_local_mix {
         app.insert_non_send_resource(replay_picker::WindowThread);
         app.init_resource::<replay_picker::Picker>().add_systems(
             Update,
-            (replay_picker::update, replay_picker::refresh).chain().after(input::input).before(crate::dlns::update).before(warmup::progress),
+            (replay_picker::update, replay_picker::refresh, source_start::refresh).chain().after(input::input).before(crate::dlns::update).before(warmup::progress),
         );
     }
     #[cfg(not(windows))]
@@ -51,6 +56,8 @@ pub(crate) fn register(app: &mut App, allow_local_mix: bool) {
             Update,
             input::input
                 .after(read_feed)
+                // Apply all reconnects before matching the second click.
+                .after(bridge::poll_bridge)
                 .before(crate::dlns::update)
                 .before(crate::scene::actors::update_actors),
         )

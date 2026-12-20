@@ -140,7 +140,7 @@ pub(super) struct Lines {
     past: [Option<Past>; 2],
 }
 
-fn recent(s: &Scene, tick: i32, available: u16) -> bool {
+pub(in crate::operator) fn recent(s: &Scene, tick: i32, available: u16) -> bool {
     // At most the causal 1 s history + one incomplete 4 Hz display bin.
     s.slot < crate::SLOT_COUNT
         && available & (1 << s.slot) != 0

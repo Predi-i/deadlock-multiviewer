@@ -33,6 +33,7 @@ pub(crate) struct Trial {
     log: Option<File>,
     last_write: Option<(Instant, String)>,
     rows: u32,
+    log_origin: Option<Instant>,
 }
 
 impl Trial {
@@ -48,6 +49,7 @@ impl Trial {
             log,
             last_write: None,
             rows: 0,
+            log_origin: None,
         }
     }
 
@@ -66,6 +68,7 @@ impl Trial {
         bridge: &DeadlockBridge,
         click: bool,
         now: Instant,
+        processing_started: Instant,
     ) -> Result<f64, &'static str> {
         self.notice = Notice::Hold;
         self.current = None;
@@ -79,7 +82,7 @@ impl Trial {
             self.planner = LiveScenes::default();
             return Err("Open live match");
         }
-        if !d.signal_ok() || !d.receiving() {
+        if !d.signal_ok_at(now) || !d.receiving() {
             self.disarm();
             return Err("Waiting for SourceTV");
         }
@@ -95,7 +98,7 @@ impl Trial {
             .timeline
             .live_cue_tick_at(seconds)
             .ok_or("Syncing game clock")?;
-        self.validated(d, key, cursor, now, click && previously_shown == Some(key))
+        self.validated(d, key, cursor, now, click && previously_shown == Some(key), processing_started)
     }
 
     fn validated(
@@ -105,6 +108,7 @@ impl Trial {
         cursor: f64,
         now: Instant,
         confirm: bool,
+        processing_started: Instant,
     ) -> Result<f64, &'static str> {
         if self.source != Some(key.source) {
             self.source = Some(key.source);
@@ -143,7 +147,7 @@ impl Trial {
                 return Err("Check match ID and hero");
             }
         }
-        self.notice = self.planner.step(&proof, available, now);
+        self.notice = self.planner.step_on_frame(&proof, available, now, processing_started);
         Ok(proof.verified_secs())
     }
 
@@ -156,12 +160,12 @@ impl Trial {
         arrived: Instant,
     ) {
         let needed = self.armed != Some(key.source);
-        let r = self.validated(d, key, cursor, arrived, false);
+        let r = self.validated(d, key, cursor, arrived, false, Instant::now());
         if needed {
             assert_eq!(r, Err("Check match ID and hero"));
             assert!(self.armed.is_none());
             assert_eq!(self.offered_check.take(), Some(key));
-            assert!(self.validated(d, key, cursor, arrived, true).is_ok());
+            assert!(self.validated(d, key, cursor, arrived, true, Instant::now()).is_ok());
         } else {
             assert!(r.is_ok(), "{r:?}");
         }
@@ -173,6 +177,7 @@ impl Trial {
         &mut self,
         now: Instant,
         d: &Director,
+        bridge: &DeadlockBridge,
         line: &str,
         state: &str,
         target: Option<usize>,
@@ -193,7 +198,24 @@ impl Trial {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        // Clock separation is an estimate from fresh spectator telemetry, not the
+        // certified lookahead and not OBS or viewer latency. Never clamp a negative value.
+        let head = d.timeline.exact_live_head_time();
+        let age = d.source_age_at(now);
+        // Match the observation proof's 6s source staleness limit, not the
+        // looser 15s indicator used for reconnecting the relay.
+        let single = bridge.has_single_source(d) && d.receiving()
+            && age.is_some_and(|age| age < std::time::Duration::from_secs(6));
+        let hud = single.then(|| bridge.take_client_match_time(d.active_match, now)).flatten();
+        let raw_lead = head.zip(hud).map(|(h, c)| h - c);
+        let cursor = hud.and_then(|s| d.timeline.live_cue_tick_at(s));
+        let confirmed = bridge.camera_epoch(d).is_some_and(|k| self.armed == Some(k.source));
+        let elapsed = now.saturating_duration_since(*self.log_origin.get_or_insert(now));
         let data = serde_json::json!({
+            "seq": self.rows + 1, "elapsedMs": elapsed.as_millis() as u64,
+            "headTick": d.timeline.live_head_tick(), "headSec": head, "hudSec": hud,
+            "sourceAgeMs": age.map(|d| d.as_millis() as u64),
+            "rawLeadSec": raw_lead, "cursorTick": cursor, "confirmed": confirmed,
             "ms": unix, "match": d.active_match, "tick": d.timeline.last_tick,
             "pov": self.current.map(|i|i+1), "state": state, "text": line,
             "target": target.map(|i| i+1), "remaining": secs, "verified": signal.ok(),
@@ -205,6 +227,19 @@ impl Trial {
         self.last_write = Some((now, line.into()));
         self.rows += 1;
     }
+}
+
+#[cfg(test)]
+impl Trial {
+    /// Use the real confirmation button input and UI/log system, without opening a window.
+    pub(crate) fn attach_recorded(app: &mut App, log: File) -> Entity {
+        app.insert_resource(Self::new(Some(log)))
+            .add_systems(Update, refresh.after(crate::director::read_feed).after(bridge::poll_bridge));
+        app.world_mut().spawn((Check, Interaction::None)).id()
+    }
+    pub(crate) fn test_notice(&self) -> Notice { self.notice }
+    pub(crate) fn awaiting_check(&self) -> bool { self.offered_check.is_some() }
+    pub(crate) fn is_armed(&self) -> bool { self.armed.is_some() }
 }
 
 pub(super) fn register(app: &mut App) {
@@ -259,6 +294,9 @@ pub(super) fn spawn(root: &mut ChildSpawnerCommands, font: &TextFont) {
     });
 }
 
+#[path = "live_present.rs"]
+mod present;
+
 fn refresh(
     d: Res<Director>,
     bridge: Res<DeadlockBridge>,
@@ -267,11 +305,15 @@ fn refresh(
     mut panel: Query<&mut Node, With<Panel>>,
     mut summary: Query<(&mut Text, &mut TextColor), With<Summary>>,
     mut caption: Query<&mut Text, (With<Caption>, Without<Summary>)>,
+    #[cfg(test)] sim: Option<Res<crate::bridge::SimTime>>,
 ) {
-    let now = Instant::now();
+    let processing_started = Instant::now();
+    let now = processing_started;
+    #[cfg(test)]
+    let now = sim.as_deref().map_or(now, |s| s.0);
     let clicked = press.iter().any(|s| *s == Interaction::Pressed);
     let active = d.timeline.source == Source::Live && d.active_match.is_some() && !d.focus;
-    let signal = trial.sample(&d, &bridge, clicked, now);
+    let signal = trial.sample(&d, &bridge, clicked, now, processing_started);
     if signal.is_err() {
         trial.planner.interrupt();
     }
@@ -348,14 +390,16 @@ fn refresh(
             ),
         },
     };
-    trial.record(now, &d, &line, state, target, secs, signal);
-    let mut display = line;
-    if let Some(s) = secs {
-        display.push_str(&format!("   {s:.1}s"));
-    }
-    if let Ok(lead) = signal {
-        display.push_str(&format!("    |    +{lead:.1}s checked"));
-    }
+    trial.record(now, &d, &bridge, &line, state, target, secs, signal);
+    let (mut display, color) = if let Some(text) =
+        present::game_line(trial.current, signal.is_ok(), trial.notice, name)
+    {
+        (text, color)
+    } else if matches!(state, "offline" | "check") {
+        (line, color)
+    } else {
+        ("Game camera unconfirmed".into(), MUTED)
+    };
     if trial.log.is_none() || trial.rows >= 100_000 {
         display.push_str("   |   LOG OFF");
     }

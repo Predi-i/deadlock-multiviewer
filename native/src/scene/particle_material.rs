@@ -6,6 +6,7 @@ use bevy::{
     shader::{Shader, ShaderRef},
 };
 
+const CARD_BASIS: Handle<Shader> = uuid_handle!("154d82ba-37be-4806-b150-a1afc192886e");
 const VERTEX: Handle<Shader> = uuid_handle!("539aa2f0-697e-49c5-b252-a90a77da2757");
 
 pub(crate) type ParticleMaterial = ExtendedMaterial<StandardMaterial, ParticleCard>;
@@ -29,6 +30,7 @@ impl MaterialExtension for ParticleCard {
 }
 
 pub(super) fn register(app: &mut App) {
+    load_internal_asset!(app, CARD_BASIS, "objective_card_basis.wgsl", Shader::from_wgsl);
     load_internal_asset!(app, VERTEX, "particle_card.wgsl", Shader::from_wgsl);
     app.add_plugins(MaterialPlugin::<ParticleMaterial>::default());
 }

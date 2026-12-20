@@ -239,23 +239,62 @@ pub(crate) fn write_collision_cache<W: Write>(w: &mut W, tris: &[[Vec3; 3]]) -> 
     Ok(())
 }
 
+/// File-backed caches have an independently known byte length. Never let a forged
+/// count alone allocate an entire map. The original magic, endianness, ordering,
+/// accepted trailing data, and non-finite float bit patterns all stay unchanged.
+pub(super) fn read_collision_file(file: std::fs::File) -> Result<Vec<[Vec3; 3]>> {
+    let len = file.metadata()?.len();
+    decode_collision(&mut std::io::BufReader::with_capacity(4 * 1024 * 1024, file), Some(len))
+}
+
+#[cfg(test)]
 pub(crate) fn read_collision_cache<R: Read>(r: &mut R) -> Result<Vec<[Vec3; 3]>> {
+    decode_collision(r, None)
+}
+
+fn decode_collision<R: Read>(r: &mut R, file_len: Option<u64>) -> Result<Vec<[Vec3; 3]>> {
+    const STRIDE: usize = 36;
+    const _: () = assert!(size_of::<[Vec3; 3]>() == STRIDE);
     let mut hdr = [0u8; 8];
     r.read_exact(&mut hdr)?;
-    anyhow::ensure!(&hdr[0..4] == COLLISION_MAGIC, "Invalid collision cache magic");
-    let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-    let mut raw = vec![0u8; count * 36];
-    r.read_exact(&mut raw)?;
-    let mut tris = Vec::with_capacity(count);
-    for c in raw.chunks_exact(36) {
-        let p = |o: usize| {
-            Vec3::new(
-                f32::from_le_bytes(c[o..o + 4].try_into().unwrap()),
-                f32::from_le_bytes(c[o + 4..o + 8].try_into().unwrap()),
-                f32::from_le_bytes(c[o + 8..o + 12].try_into().unwrap()),
-            )
-        };
-        tris.push([p(0), p(12), p(24)]);
+    anyhow::ensure!(&hdr[..4] == COLLISION_MAGIC, "Invalid collision cache magic");
+    let count = u32::from_le_bytes(hdr[4..].try_into().unwrap()) as usize;
+    let bytes = count.checked_mul(STRIDE).context("Collision cache length overflow")?;
+    anyhow::ensure!(bytes <= isize::MAX as usize, "Collision cache exceeds address space");
+    if let Some(len) = file_len {
+        anyhow::ensure!(len.saturating_sub(8) >= bytes as u64, "Truncated collision cache");
+    }
+    let mut tris = Vec::new();
+    if file_len.is_some() && bytes <= 128 * 1024 * 1024 {
+        // The normal Midtown cache (~76 MiB). Fill the final aligned storage
+        // directly, without a second full-map byte buffer or per-float decoding.
+        tris.try_reserve_exact(count)?;
+        tris.resize(count, [Vec3::ZERO; 3]);
+        r.read_exact(bytemuck::cast_slice_mut(tris.as_mut_slice()))?;
+    } else {
+        // No trusted size, or an unusually large/sparse file: start <64 KiB
+        // and grow only after actual data, bounded to 4 MiB read-ahead.
+        const FIRST: usize = (64 * 1024) / STRIDE;
+        const MAX_STEP: usize = (4 * 1024 * 1024) / STRIDE;
+        while tris.len() < count {
+            let start = tris.len();
+            let step = (count - start).min(start.clamp(FIRST, MAX_STEP));
+            tris.try_reserve_exact(step)?;
+            tris.resize(start + step, [Vec3::ZERO; 3]);
+            r.read_exact(bytemuck::cast_slice_mut(&mut tris[start..]))?;
+        }
+    }
+    #[cfg(target_endian = "big")]
+    for tri in &mut tris {
+        for p in tri {
+            for axis in 0..3 {
+                p[axis] = f32::from_bits(u32::from_le(p[axis].to_bits()));
+            }
+        }
     }
     Ok(tris)
 }
+
+#[cfg(test)]
+#[path = "collision_cache_tests.rs"]
+mod collision_cache_tests;

@@ -366,6 +366,11 @@ pub(crate) fn update_objectives(
     obj_assets: ObjectiveAssets,
 ) {
     let _timing_scope = crate::perf::Phase::Objectives.enter();
+    // These are subintervals of the existing objectives scope, not extra
+    // frame costs. No timers or diagnostic I/O unless DM_PROFILE is set.
+    let stamp = || _timing_scope.as_ref().map(|_| std::time::Instant::now());
+    let (mut meta_time, mut bake_time, mut chunks_time) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let ObjectiveAssets {
         nodes: _,
         gltf_meshes,
@@ -499,7 +504,11 @@ pub(crate) fn update_objectives(
                     && let Some(gltf) = gltfs.get(gltf_id)
                     && state.patched_gltfs.insert(gltf_id)
                 {
+                    let started = stamp();
                     let meta = vpk_cache.meta(id);
+                    if let Some(started) = started {
+                        meta_time += started.elapsed();
+                    }
                     if !meta.alpha_test_materials.is_empty() {
                         for (mat_name, mat_handle) in &gltf.named_materials {
                             if meta
@@ -526,7 +535,8 @@ pub(crate) fn update_objectives(
                         .entry((gltf_id, is_breakable))
                         .or_insert_with(|| {
                             let gltf = gltfs.get(gltf_id)?;
-                            bake_gltf(
+                            let started = stamp();
+                            let result = bake_gltf(
                                 gltf,
                                 is_breakable,
                                 masks_ref,
@@ -539,7 +549,11 @@ pub(crate) fn update_objectives(
                                 &mut unit_materials,
                                 &mut buffers,
                                 director.preview_distance,
-                            )
+                            );
+                            if let Some(started) = started {
+                                bake_time += started.elapsed();
+                            }
+                            result
                         });
                     if baked.is_some()
                         && let Some((_, handle_slot)) = state.models.get_mut(&id)
@@ -927,12 +941,16 @@ pub(crate) fn update_objectives(
     }
     state.all_ready = all_ready;
     if !director.focus {
+        let started = stamp();
         state.breakable_chunks.finish_frame(
             &mut commands,
             &state.baked_models,
             &mut mesh_assets,
             director.preview_distance,
         );
+        if let Some(started) = started {
+            chunks_time = started.elapsed();
+        }
     }
     state.entities.retain(|key, visual| {
         if state.seen.contains(key) {
@@ -943,6 +961,23 @@ pub(crate) fn update_objectives(
         }
         false
     });
+    if _timing_scope.is_some()
+        && (reset || meta_time + bake_time + chunks_time >= Duration::from_millis(2))
+    {
+        eprintln!(
+            "[DM_OBJECTIVES] tick={:?} prior={:?} source={:?} epoch={} changed_epoch={} reset={} focus={} meta_us={} bake_us={} chunks_us={}",
+            timeline.last_tick,
+            prior.and_then(|(tick, _, _)| tick),
+            snapshot.source,
+            snapshot.epoch,
+            prior.is_some_and(|(_, prev, _)| prev.epoch != snapshot.epoch),
+            reset,
+            director.focus,
+            meta_time.as_micros(),
+            bake_time.as_micros(),
+            chunks_time.as_micros(),
+        );
+    }
 }
 
 #[cfg(test)]

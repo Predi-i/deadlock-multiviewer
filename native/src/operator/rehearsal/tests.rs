@@ -258,6 +258,96 @@ fn tile_gestures_cannot_cross_match_or_player_boundaries() {
 }
 
 #[test]
+fn no_take_survives_a_reconnect_since_the_first_click() {
+    let mut app = app(Some(3), None);
+    app.init_resource::<crate::alerts::AlertDirector>()
+        .add_systems(Update, crate::bridge::poll_bridge.before(input::input));
+    app.world_mut().remove_resource::<Desk>();
+    app.world_mut().resource_mut::<Director>().timeline.source = Source::Live;
+    let tile = app.world_mut().spawn((TileFrame(10), Interaction::None)).id();
+    click(&mut app, tile);
+    app.world_mut()
+        .resource_mut::<DeadlockBridge>()
+        .queue_connection_changes(&[1, 0]);
+    click(&mut app, tile);
+    let bridge = app.world().resource::<DeadlockBridge>();
+    assert_eq!(bridge.client_count, 0);
+    assert!(bridge.switch_notice().is_none());
+    click(&mut app, tile);
+    assert!(app.world().resource::<DeadlockBridge>().switch_notice().is_some());
+}
+
+#[test]
+fn motion_between_identical_tile_clicks_starts_a_new_gesture() {
+    let mut app = app(Some(3), None);
+    let mut tile = app
+        .world_mut()
+        .spawn((TileFrame(10), Node::default(), Interaction::None))
+        .id();
+    click(&mut app, tile);
+    for step in [1., 0.] {
+        *app.world_mut().get_mut::<UiGlobalTransform>(tile).unwrap() =
+            UiGlobalTransform::from_xy(step, 0.);
+        app.update();
+    }
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(3));
+    for width in [1., 0.] {
+        app.world_mut().get_mut::<ComputedNode>(tile).unwrap().size.x = width;
+        app.update();
+    }
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(3));
+    app.world_mut().despawn(tile);
+    tile = app
+        .world_mut()
+        .spawn((TileFrame(10), Node::default(), Interaction::None))
+        .id();
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(3));
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(10));
+    assert!(app.world().resource::<DeadlockBridge>().switch_notice().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn play_setup_layout_changes_interrupt_only_the_crossing_gesture() {
+    use crate::operator::replay_picker::MixPanel;
+    let mut app = app(Some(3), None);
+    let tile = app.world_mut().spawn((TileFrame(10), Interaction::None)).id();
+    let panel = app.world_mut().spawn((MixPanel, Node::default())).id();
+    let state = |app: &mut App, display, height| {
+        let w = app.world_mut();
+        w.get_mut::<Node>(panel).unwrap().display = display;
+        w.get_mut::<ComputedNode>(panel).unwrap().size.y = height;
+    };
+    state(&mut app, Display::None, 0.);
+    click(&mut app, tile);
+    state(&mut app, Display::Flex, 0.);
+    click(&mut app, tile);
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(3));
+    state(&mut app, Display::Flex, 90.);
+    click(&mut app, tile);
+    state(&mut app, Display::None, 90.);
+    click(&mut app, tile);
+    state(&mut app, Display::None, 0.);
+    click(&mut app, tile);
+    state(&mut app, Display::Flex, 90.);
+    app.update(); // no mouse event; same slot and closed state at both clicks
+    state(&mut app, Display::None, 0.);
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(3));
+    state(&mut app, Display::Flex, 90.);
+    click(&mut app, tile);
+    assert_eq!(app.world().resource::<Desk>().program(), Some(3));
+    click(&mut app, tile); // stable panel, manual control still works
+    assert_eq!(app.world().resource::<Desk>().program(), Some(10));
+    assert!(app.world().resource::<DeadlockBridge>().switch_notice().is_none());
+}
+
+#[test]
 fn unavailable_current_pov_does_not_hide_a_valid_way_out() {
     let mut app = app(Some(1), Some((10, 0.01)));
     app.world_mut().resource_mut::<Director>().timeline.shown[1]
@@ -347,6 +437,17 @@ fn monitoring_silence_is_not_a_promise_or_a_fault() {
     p.flags.ult_active = true;
     assert!(show(Phase::Monitoring, None, Some(&p)).ends_with("Ult active"));
     assert!(show(Phase::Stalled, None, Some(&p)).ends_with("Playback stalled"));
+}
+
+#[test]
+fn legacy_status_never_reuses_previous_session_text() {
+    let mut message = "#10 | Decide: 1.2s".to_owned();
+    write_review_status(&mut message, Some(11), true);
+    assert_eq!(message, "Legacy replay | SIM #12");
+    write_review_status(&mut message, Some(11), false);
+    assert_eq!(message, "Legacy replay | SIM #12 out");
+    write_review_status(&mut message, None, false);
+    assert_eq!(message, "Legacy replay");
 }
 
 #[test]
@@ -914,3 +1015,134 @@ fn stats_estimate_is_advisory_and_does_not_override_a_cue_or_switch_camera() {
     app.update();
     assert_eq!(app.world().get::<Node>(id).unwrap().display, Display::None);
 }
+
+fn compact_replay() -> App {
+    let mut a = app(Some(1), Some((10, 1.25)));
+    a.init_resource::<desk_view::View>()
+        .add_systems(Update, desk_view::refresh.after(refresh));
+    a.world_mut().spawn((Window { focused: true, ..default() }, bevy::window::PrimaryWindow));
+    a.world_mut().spawn((desk_view::Toolbar, Node::default()));
+    a.world_mut().commands().spawn(Node::default()).with_children(|row| {
+        desk_view::spawn(row, &TextFont::default());
+    });
+    a.world_mut().flush();
+    a.update();
+    a
+}
+
+fn desk_key(a: &mut App, key_code: KeyCode, repeat: bool) {
+    a.world_mut().write_message(KeyboardInput {
+        key_code,
+        logical_key: bevy::input::keyboard::Key::Space,
+        state: bevy::input::ButtonState::Pressed,
+        text: None,
+        repeat,
+        window: Entity::PLACEHOLDER,
+    });
+    a.update();
+}
+
+#[test]
+fn desk_view_preview_cannot_accept_even_a_previously_visible_offer() {
+    let mut a = compact_replay();
+    desk_key(&mut a, KeyCode::F2, false);
+    a.world_mut().insert_resource(Desk::preview_test_desk());
+    desk_key(&mut a, KeyCode::Space, false);
+    let w = a.world_mut();
+    let lines: Vec<_> = w.query::<(&desk_view::Field, &Text)>().iter(w)
+        .map(|(_, t)| t.0.as_str()).collect();
+    assert!(lines.contains(&"POSSIBLE SWITCH"), "{lines:?}");
+    assert!(lines.contains(&"Wait for cue"));
+    assert!(lines.iter().any(|s| s.starts_with("#3") && s.ends_with("~3s")));
+    assert!(!lines.iter().any(|s| s.contains("SPACE")));
+    assert!(status(w).starts_with("Possible #3"));
+    assert_eq!(w.resource::<Desk>().program(), Some(1));
+    assert!(w.resource::<Desk>().cue().is_none());
+    w.resource_mut::<Director>().timeline.shown[2].as_mut().unwrap().hidden = true;
+    a.update();
+    assert!(!status(a.world_mut()).contains("Possible"));
+}
+
+#[test]
+fn desk_view_preparation_is_read_only_until_an_action_is_presented() {
+    let mut a = compact_replay();
+    a.world_mut().insert_resource(Desk::prepared_test_desk());
+    desk_key(&mut a, KeyCode::F2, false);
+    let w = a.world_mut();
+    use desk_view::Field;
+    let fields = w.query::<(&Field, &Text)>().iter(w)
+        .map(|(f, t)| (*f, t.0.clone())).collect::<Vec<_>>();
+    assert!(fields.iter().any(|(f,t)| matches!(f, Field::State) && t == "HOLD REPLAY POV   /   T1"));
+    assert!(fields.iter().any(|(f,t)| matches!(f, Field::Action) && t.starts_with("#2")));
+    assert!(fields.iter().any(|(f,t)| matches!(f, Field::Aside) && t == "POSSIBLE NEXT POV"));
+    assert!(fields.iter().any(|(f,t)| matches!(f, Field::Alternative) && t.starts_with("#3") && t.ends_with("in 6s")));
+    assert!(!fields.iter().any(|(_,t)| t.contains("SPACE") || t.contains("FIGHT")));
+    assert!(status(w).starts_with("SIM #2: hold T1 | Possible #3"));
+    desk_key(&mut a, KeyCode::Space, false);
+    assert_eq!(a.world().resource::<Desk>().program(), Some(1));
+    assert!(a.world().resource::<Desk>().cue().is_none());
+}
+
+#[test]
+fn desk_view_shows_one_local_take_and_returns_to_setup() {
+    let mut a = compact_replay();
+    desk_key(&mut a, KeyCode::Space, false);
+    assert_eq!(a.world().resource::<Desk>().program(), Some(1));
+    desk_key(&mut a, KeyCode::F2, false);
+    {
+        let w = a.world_mut();
+        assert_eq!(w.query_filtered::<&Node, With<desk_view::Toolbar>>().single(w).unwrap().display, Display::None);
+        assert_eq!(w.query_filtered::<&Node, With<desk_view::Panel>>().single(w).unwrap().display, Display::Flex);
+        let lines: Vec<_> = w.query::<(&desk_view::Field, &Text)>().iter(w)
+            .map(|(_, t)| t.0.as_str()).collect();
+        assert!(lines.contains(&"SPACE TO SWITCH"), "{lines:?}");
+        assert!(lines.iter().any(|t| t.starts_with("#11") && t.ends_with("1.2s")), "{lines:?}");
+    }
+    desk_key(&mut a, KeyCode::Tab, false);
+    assert!(a.world().resource::<InputFocus>().0.is_none());
+    desk_key(&mut a, KeyCode::Space, true);
+    assert_eq!(a.world().resource::<Desk>().program(), Some(1));
+    desk_key(&mut a, KeyCode::Space, false);
+    assert_eq!(a.world().resource::<Desk>().program(), Some(10));
+    assert!(a.world().resource::<Desk>().cue().is_none());
+    assert!(a.world().resource::<DeadlockBridge>().switch_notice().is_none());
+    desk_key(&mut a, KeyCode::Escape, false);
+    assert!(!a.world().resource::<desk_view::View>().open);
+}
+
+#[test]
+fn desk_view_space_rejects_unseen_stale_hidden_changed_or_live_targets() {
+    let mut a = compact_replay();
+    desk_key(&mut a, KeyCode::F2, false);
+    for fault in 0..7 {
+        let w = a.world_mut();
+        w.insert_resource(Desk::for_test(Mode::Mix, Some(1), Some((10, 1.))));
+        let mut d = w.resource_mut::<Director>();
+        d.timeline.source = Source::Demo;
+        d.timeline.roster_valid = true;
+        d.timeline.shown[10].as_mut().unwrap().hidden = false;
+        d.timeline.shown[10].as_mut().unwrap().controller_index = 20;
+        w.resource_mut::<InputFocus>().0 = None;
+        w.query::<&mut Window>().single_mut(w).unwrap().focused = true;
+        w.resource_mut::<desk_view::View>().open = true;
+        a.update();
+        let w = a.world_mut();
+        match fault {
+            0 => w.resource_mut::<Director>().timeline.roster_valid = false,
+            1 => w.resource_mut::<Director>().timeline.shown[10].as_mut().unwrap().hidden = true,
+            2 => w.resource_mut::<Director>().timeline.shown[10].as_mut().unwrap().controller_index += 1,
+            3 => w.query::<&mut Window>().single_mut(w).unwrap().focused = false,
+            4 => w.insert_resource(Desk::for_test(Mode::Mix, Some(1), Some((2, 1.)))),
+            5 => {
+                let field = w.query_filtered::<Entity, With<MatchField>>().single(w).unwrap();
+                w.resource_mut::<InputFocus>().0 = Some(field);
+            }
+            _ => w.resource_mut::<Director>().timeline.source = Source::Live,
+        }
+        desk_key(&mut a, KeyCode::Space, false);
+        assert_eq!(a.world().resource::<Desk>().program(), Some(1), "fault {fault}");
+        assert!(a.world().resource::<DeadlockBridge>().switch_notice().is_none());
+    }
+    assert!(!a.world().resource::<desk_view::View>().open);
+}
+

@@ -8,6 +8,7 @@ use crate::{
 use bevy::{a11y::AccessibilityNode, ui::FocusPolicy};
 
 mod scene_strip;
+pub(super) use scene_strip::recent;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ mod tests;
 pub(super) enum Control {
     Title,
     Panel,
+    ReviewHint,
     ScenePanel,
     OtherPanel,
     StatsMessage,
@@ -84,7 +86,8 @@ pub(super) struct Suggestion<'a> {
 pub(super) fn suggestion<'a>(director: &'a Director, desk: &Desk) -> Option<Suggestion<'a>> {
     let program = desk.program()?;
     let (slot, seconds) = desk.cue()?;
-    if desk.indication().phase == Phase::StaticClock
+    if desk.review_only()
+        || desk.indication().phase == Phase::StaticClock
         || desk.mode() == Mode::Alerts
         || slot == program
         || !seconds.is_finite()
@@ -113,6 +116,7 @@ fn stats_coverage(indication: Indication) -> bool {
 fn stats_eligible(director: &Director, desk: &Desk) -> bool {
     let timeline = &director.timeline;
     active(director, desk)
+        && !desk.review_only()
         && desk.mode() == Mode::Scenes
         && desk.cue().is_none()
         && desk.preparation().is_none()
@@ -172,6 +176,16 @@ pub(super) fn controls(header: &mut ChildSpawnerCommands, font: &TextFont) {
                     }
                     button(row, Control::Emphasis, "Cue+", font);
                     button(row, Control::Skip, "Skip", font);
+                    row.spawn((
+                        Control::ReviewHint,
+                        FocusPolicy::Pass,
+                        Node {
+                            display: Display::None,
+                            align_self: AlignSelf::Center,
+                            ..default()
+                        },
+                        text("View only | Double-click a POV", font, 15., TEXT),
+                    ));
                 });
             panel
                 .spawn(Node {
@@ -181,6 +195,7 @@ pub(super) fn controls(header: &mut ChildSpawnerCommands, font: &TextFont) {
                     ..default()
                 })
                 .with_children(|row| {
+                    desk_view::toggle(row, font, false);
                     row.spawn((Label::Status, text("", font, 15., TEXT)));
                 });
         });
@@ -412,6 +427,19 @@ fn write_status(
     }
 }
 
+fn write_review_status(out: &mut String, program: Option<usize>, available: bool) {
+    use std::fmt::Write;
+
+    out.clear();
+    out.push_str("Legacy replay");
+    if let Some(slot) = program {
+        let _ = write!(out, " | SIM #{}", slot + 1);
+        if !available {
+            out.push_str(" out");
+        }
+    }
+}
+
 // Presentation only. Never change strategy, slots, the replay, or preferences.
 #[derive(Default)]
 pub(super) struct Strip {
@@ -423,6 +451,7 @@ pub(super) struct Strip {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refresh(
+    view: Option<Res<desk_view::View>>,
     director: Res<Director>,
     desk: Option<Res<Desk>>,
     mut controls: Query<(&Control, &mut Node, Option<&mut BackgroundColor>)>,
@@ -435,7 +464,9 @@ pub(super) fn refresh(
 ) {
     let Some(desk) = desk.as_deref() else { return };
     let enabled = active(&director, desk);
+    let review = enabled && desk.review_only();
     let scenes = enabled
+        && !review
         && desk.mode() == Mode::Scenes
         && desk.indication().phase != Phase::StaticClock;
     let cue = suggestion(&director, desk).filter(|_| enabled);
@@ -444,6 +475,7 @@ pub(super) fn refresh(
         .stats_reply()
         .filter(|_| stats_eligible(&director, desk));
     if enabled
+        && !review
         && presses.iter().any(|(control, interaction)| {
             matches!(control, Control::Emphasis) && *interaction == Interaction::Pressed
         })
@@ -473,7 +505,8 @@ pub(super) fn refresh(
         let show = match *control {
             Control::Title => !enabled,
             Control::Panel => enabled,
-            Control::ScenePanel => scenes,
+            Control::ReviewHint => review,
+            Control::ScenePanel => scenes && !view.as_deref().is_some_and(|v| v.open),
             Control::OtherPanel => scenes && reply.is_none(),
             Control::StatsMessage => reply.is_some(),
             Control::Stats => ask_stats && reply.is_none(),
@@ -488,6 +521,7 @@ pub(super) fn refresh(
                 }
                 enabled
             }
+            Control::Mode(_) | Control::Emphasis if review => false,
             Control::Mode(_) | Control::Emphasis => {
                 let active_button = match *control {
                     Control::Mode(mode) => mode == desk.mode(),
@@ -500,7 +534,7 @@ pub(super) fn refresh(
                         FEED
                     }));
                 }
-                continue;
+                true
             }
         };
         let display = if show { Display::Flex } else { Display::None };
@@ -529,12 +563,22 @@ pub(super) fn refresh(
         deadline(badge, c.seconds);
         let _ = write!(badge, "  #{}", c.slot + 1);
     }
-    let color = if let Some((slot, seconds, push)) = preparation(&director, desk) {
+    let color = if review {
+        let program = desk.program();
+        write_review_status(
+            status,
+            program,
+            program.is_some_and(|slot| target(&director, slot).is_some()),
+        );
+        TEXT
+    } else if let Some((slot, seconds, push)) = preparation(&director, desk) {
         use std::fmt::Write;
         status.clear();
-        let hold = if push { "T1 push" } else { "Hold" };
-        let name = director.hero_name(target(&director, slot).unwrap());
-        let _ = write!(status, "{hold} | Fight #{} {:.10} in {seconds}s", slot + 1, name);
+        if let (Some(current), Some(player)) = (desk.program(), target(&director, slot)) {
+            let (hold, next) = if push { ("hold T1", "Possible") } else { ("hold", "Standby") };
+            let name = director.hero_name(player);
+            let _ = write!(status, "SIM #{}: {hold} | {next} #{} {:.10} in {seconds}s", current + 1, slot + 1, name);
+        }
         ON_AIR_BLUE
     } else if let Some((slot, seconds)) = preview(&director, desk) {
         use std::fmt::Write;

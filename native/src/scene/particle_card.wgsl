@@ -1,3 +1,4 @@
+#import multiviewer::objective_card_basis::upright_right
 #import bevy_pbr::{
     forward_io::{Vertex, VertexOutput},
     mesh_functions,
@@ -52,7 +53,7 @@ fn vertex(input: Vertex) -> VertexOutput {
         var up = view.world_from_view[1].xyz;
         if card.x == 2.0 {
             up = vec3<f32>(0.0, 1.0, 0.0);
-            right = cross(up, view.world_from_view[2].xyz);
+            right = upright_right(view.world_from_view[2].xyz, view.world_from_view[0].xyz);
         } else if card.x == 3.0 {
             right = vec3<f32>(1.0, 0.0, 0.0);
             up = vec3<f32>(0.0, 0.0, -1.0);

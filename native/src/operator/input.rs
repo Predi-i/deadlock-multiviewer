@@ -78,10 +78,76 @@ impl FpsInput {
     }
 }
 
+/// Input is sampled before the next layout pass. Never join two clicks
+/// through a panel transition, even if the slot number stays the same.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct TileSurface<'w, 's> {
+    desk_view: Option<ResMut<'w, super::desk_view::View>>,
+    toggles: Query<'w, 's, (&'static super::desk_view::Toggle, &'static Interaction)>,
+    windows: Query<'w, 's, &'static Window, With<bevy::window::PrimaryWindow>>,
+    tiles: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static TileFrame,
+            &'static Interaction,
+            Option<&'static ComputedNode>,
+            Option<&'static UiGlobalTransform>,
+        ),
+        (Without<MatchField>, Without<FpsField>, Without<CadencePreset>),
+    >,
+    #[cfg(windows)]
+    panels: Query<
+        'w,
+        's,
+        (&'static Node, &'static ComputedNode),
+        With<super::replay_picker::MixPanel>,
+    >,
+}
+
+impl TileSurface<'_, '_> {
+    fn stable_panel(&self) -> Option<bool> {
+        #[cfg(not(windows))]
+        return Some(false);
+        #[cfg(windows)]
+        {
+            let mut visible = false;
+            for (node, bounds) in &self.panels {
+                let shown = node.display != Display::None;
+                if shown != (bounds.size().y > 0.) {
+                    return None;
+                }
+                visible |= shown;
+            }
+            Some(visible)
+        }
+    }
+
+    fn location(&self, id: Entity, panel: Option<bool>) -> Option<TileLocation> {
+        let (_, _, _, bounds, transform) = self.tiles.get(id).ok()?;
+        Some(TileLocation {
+            id,
+            size: bounds.map(ComputedNode::size),
+            transform: transform.copied(),
+            panel: panel?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TileLocation {
+    id: Entity,
+    size: Option<Vec2>,
+    transform: Option<UiGlobalTransform>,
+    panel: bool,
+}
+
 /// The two halves of a manual take must refer to the same source,
 /// session and player, even if a reconnect was drained in one update.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct TilePress {
+    location: TileLocation,
     source: Source,
     slot: usize,
     session: Option<(Option<u64>, Option<Instant>, Option<u64>)>,
@@ -89,9 +155,15 @@ pub(super) struct TilePress {
 }
 
 impl TilePress {
-    fn at(director: &Director, bridge: Option<&DeadlockBridge>, slot: usize) -> Self {
+    fn at(
+        director: &Director,
+        bridge: Option<&DeadlockBridge>,
+        slot: usize,
+        location: TileLocation,
+    ) -> Self {
         let source = director.timeline.source;
         Self {
+            location,
             source,
             slot,
             session: (source == Source::Live).then(|| (
@@ -120,10 +192,7 @@ pub(super) fn input(
         (&CadencePreset, &Interaction),
         (Without<MatchField>, Without<FpsField>, Without<TileFrame>),
     >,
-    tiles: Query<
-        (&TileFrame, &Interaction),
-        (Without<MatchField>, Without<FpsField>, Without<CadencePreset>),
-    >,
+    mut surface: TileSurface,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
@@ -131,6 +200,18 @@ pub(super) fn input(
     mut desk: Option<ResMut<Desk>>,
     controls: Query<(&rehearsal::Control, &Interaction)>,
 ) {
+    let panel = surface.stable_panel();
+    // Invalidate on an intermediate movement as well as a changed endpoint.
+    // The operator may keep selecting while a stable setup panel is open.
+    if let Some((old, at)) = *last_tile_click {
+        let current = surface.location(old.location.id, panel).and_then(|location| {
+            let (_, tile, ..) = surface.tiles.get(location.id).ok()?;
+            Some(TilePress::at(&director, bridge.as_deref(), tile.0, location))
+        });
+        if at.elapsed().as_millis() > 380 || current != Some(old) {
+            *last_tile_click = None;
+        }
+    }
     let (match_entity, match_interaction) = *match_field;
     let fps_entry = fps_field.iter().next();
     let fps_entity = fps_entry.map(|(e, _)| e);
@@ -147,7 +228,7 @@ pub(super) fn input(
             let timeline = &director.timeline;
             rehearsal_tick = timeline
                 .last_tick
-                .filter(|&t| timeline.roster_valid && (timeline.clock - t as f64).abs() <= 2.);
+                .filter(|&t| timeline.roster_valid && desk.display_current(timeline.clock, t));
             desk.sync_input(rehearsal_tick);
             for (control, interaction) in &controls {
                 if *interaction != Interaction::Pressed {
@@ -182,11 +263,15 @@ pub(super) fn input(
 
         let mut clicked_tile = false;
         if !clicked_preset {
-            for (TileFrame(slot), interaction) in &tiles {
+            for (entity, TileFrame(slot), interaction, ..) in &surface.tiles {
                 if *interaction == Interaction::Pressed {
                     clicked_tile = true;
+                    let Some(location) = surface.location(entity, panel) else {
+                        *last_tile_click = None;
+                        break;
+                    };
                     let now = Instant::now();
-                    let press = TilePress::at(&director, bridge.as_deref(), *slot);
+                    let press = TilePress::at(&director, bridge.as_deref(), *slot, location);
                     let is_double = last_tile_click.is_some_and(|(previous, prev_at)| {
                         previous == press
                             && now.saturating_duration_since(prev_at).as_millis() <= 380
@@ -257,9 +342,48 @@ pub(super) fn input(
         }
     }
 
+    let can_use_desk = panel == Some(false)
+        && surface.windows.single().is_ok_and(|w| w.focused)
+        && desk.as_deref().is_some_and(|d| super::desk_view::eligible(&director, d));
+    let mouse_down = mouse.just_pressed(MouseButton::Left);
+    if let Some(view) = surface.desk_view.as_deref_mut() {
+        if panel != Some(false) {
+            view.open = false;
+        } else if can_use_desk && mouse_down && surface.toggles.iter().any(|(t, i)| {
+            t.0 == view.open && *i == Interaction::Pressed
+        }) {
+            view.open = !view.open;
+            *last_tile_click = None;
+        }
+    }
+    let mut handled = mouse_down;
     for message in keyboard.read() {
         if message.state != ButtonState::Pressed {
             continue;
+        }
+        if let Some(view) = surface.desk_view.as_deref_mut() {
+            if view.open && message.key_code == KeyCode::Tab {
+                continue; // Hidden setup fields must never take keyboard focus.
+            }
+            if can_use_desk && !handled && !message.repeat && focus.0.is_none()
+                && matches!(message.key_code, KeyCode::F2 | KeyCode::Space | KeyCode::Escape)
+                && !keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight,
+                    KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight])
+            {
+                match message.key_code {
+                    KeyCode::F2 => view.open = !view.open,
+                    KeyCode::Escape if view.open => view.open = false,
+                    KeyCode::Space if view.open => {
+                        if let Some(desk) = desk.as_deref_mut() {
+                            view.accept(&director, desk);
+                        }
+                    }
+                    _ => continue,
+                }
+                *last_tile_click = None;
+                handled = true;
+                continue;
+            }
         }
         if message.key_code == KeyCode::Tab && !message.repeat {
             if let Some(fps_e) = fps_entity {

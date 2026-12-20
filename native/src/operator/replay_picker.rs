@@ -1,4 +1,4 @@
-//! Normal, opt-in Open Mix workflow. Reading/decoding a file never replaces a
+//! Normal, opt-in local replay workflow. Reading/decoding a file never replaces a
 //! live or local session unless the operator chooses Play and parsing succeeds.
 use super::{FEED, INPUT_EDGE, TEXT, layout::text};
 use crate::{
@@ -33,6 +33,12 @@ pub(super) struct Picker {
     worker: Option<Worker>,
     setup: Option<Setup>,
     note: Option<&'static str>,
+}
+
+impl Picker {
+    pub(super) fn engaged(&self) -> bool {
+        self.worker.is_some() || self.setup.is_some() || self.note.is_some()
+    }
 }
 
 pub(super) struct WindowThread;
@@ -88,7 +94,7 @@ struct Setup {
 }
 
 pub(super) fn button(row: &mut ChildSpawnerCommands, font: &TextFont) {
-    add_button(row, OpenMix, "Open Mix…", font, false);
+    add_button(row, OpenMix, "Open replay…", font, false);
 }
 
 pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
@@ -116,7 +122,7 @@ pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
             })
             .with_children(|row| {
                 for (action, label) in [
-                    (Action::Play, "Play Mix"),
+                    (Action::Play, "Play replay"),
                     (Action::Earlier(300), "-5 min"),
                     (Action::Earlier(30), "-30 s"),
                     (Action::Later(30), "+30 s"),
@@ -266,8 +272,9 @@ pub(super) fn update(
                 }
                 Err(error) => {
                     bevy::log::warn!("Could not prepare replay cameras: {error:#}");
-                    picker.note =
-                        Some("Replay cameras are not ready. The current view has not changed.");
+                    picker.note = Some(
+                        "Could not prepare this section. Try another part or a newer recording. The current view is unchanged.",
+                    );
                 }
             },
             Err(error) => {
@@ -376,7 +383,7 @@ fn selection_summary(setup: &Setup, note: Option<&str>) -> String {
     );
     format!(
         "{} | {} - {} | SIM {}\n{} | Total {} | Ticks {}-{}{} | Double-click a camera to switch locally.",
-        note.unwrap_or("Press Play Mix to start"),
+        note.unwrap_or("Press Play replay to start"),
         time(setup.span.start),
         time(setup.span.end),
         pov,
@@ -397,7 +404,7 @@ pub(super) fn refresh(
     if !picker.is_changed() {
         return;
     }
-    let show = picker.worker.is_some() || picker.setup.is_some() || picker.note.is_some();
+    let show = picker.engaged();
     for mut node in &mut panel {
         let display = if show { Display::Flex } else { Display::None };
         if node.display != display {
@@ -689,7 +696,7 @@ mod tests {
         };
         let summary = selection_summary(&setup, None);
         assert!(
-            summary.starts_with("Press Play Mix to start | 00:12 - 01:31 | SIM #12 PlayerOne\n")
+            summary.starts_with("Press Play replay to start | 00:12 - 01:31 | SIM #12 PlayerOne\n")
         );
         assert!(summary.contains("DemoArchive.dem | Total 52:05 | Ticks 769-5888"));
         assert_eq!(summary.lines().count(), 2);
@@ -697,7 +704,7 @@ mod tests {
         setup.pov = None;
         let error = selection_summary(&setup, Some("Try another section."));
         assert!(error.starts_with("Try another section."));
-        assert!(!error.contains("Press Play Mix"));
+        assert!(!error.contains("Press Play replay"));
         assert!(error.contains("manual POV"));
         assert!(error.contains("Preset"));
     }
@@ -755,78 +762,181 @@ mod tests {
         check(app.world_mut(), false);
     }
 
+    fn await_picker_reply(app: &mut App, seconds: u64, fixture: &str) -> Duration {
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut timings = Vec::new();
+        while app.world().resource::<Picker>().worker.is_some() {
+            assert!(
+                start.elapsed() < Duration::from_secs(seconds),
+                "loader stalled for {fixture}"
+            );
+            let update_started = Instant::now();
+            app.update();
+            timings.push(update_started.elapsed().as_micros());
+            if app.world().resource::<Picker>().worker.is_some() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let elapsed = start.elapsed();
+        timings.sort_unstable();
+        let n = timings.len();
+        assert!(n > 0);
+        println!(
+            "picker {n} update calls (us) p50={} p95={} p99={} max={}",
+            timings[n / 2],
+            timings[n * 95 / 100],
+            timings[n * 99 / 100],
+            timings[n - 1]
+        );
+        assert!(
+            app.world().resource::<Picker>().note.is_none(),
+            "cannot prepare {fixture}: {:?}",
+            app.world().resource::<Picker>().note
+        );
+        elapsed
+    }
+
+    fn check_picker_setup(
+        world: &mut World,
+        span: Span,
+        time: Option<&str>,
+        pov: usize,
+        preset: bool,
+        require_full_roster: bool,
+    ) {
+        let setup = world.resource::<Picker>().setup.as_ref().unwrap();
+        assert_eq!(setup.preset_used, preset);
+        assert!(setup.choices.iter().any(|(slot, _)| *slot == pov));
+        if require_full_roster {
+            assert_eq!(setup.choices.len(), SLOT_COUNT);
+        }
+        assert_eq!(setup.pov, Some(pov));
+        assert_eq!(setup.span, span);
+        let summary = world
+            .query_filtered::<&Text, With<MixSummary>>()
+            .single(world)
+            .unwrap();
+        if let Some(time) = time {
+            assert!(summary.0.contains(time));
+        }
+        assert!(summary.0.contains(&format!("SIM #{pov} ")));
+        assert!(
+            summary
+                .0
+                .contains(&format!("Ticks {}-{}", span.start, span.end))
+        );
+    }
+
+    fn press_picker_action(app: &mut App, matches: fn(&Action) -> bool) {
+        let world = app.world_mut();
+        let mut buttons = world.query::<(Entity, &Action, &Visibility, &mut Interaction)>();
+        let mut matching = buttons
+            .iter_mut(world)
+            .filter(|(_, action, _, _)| matches(action));
+        let (button, _, visibility, mut action) = matching.next().unwrap();
+        assert_ne!(*visibility, Visibility::Hidden);
+        *action = Interaction::Pressed;
+        assert!(matching.next().is_none());
+        app.update();
+        *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::None;
+    }
+
     #[test]
-    #[ignore = "unprofiled 144525386.dem and matching collision.bin; no GPU or game"]
-    fn real_picker_five_minutes_then_play_has_movement_in_all_slots() -> Result<()> {
+    fn first_run_distinguishes_empty_read_error_cancel_buffered_replay_and_live() {
+        use crate::operator::{input::Search, layout::GridBanks, source_start::{self, StartCard}};
+        use std::time::Instant;
+
+        let mut init = App::new();
+        init.insert_sub_app(bevy::render::RenderApp, bevy::app::SubApp::new());
+        crate::scene::warmup::register(&mut init, Instant::now(), false);
+        let mut app = App::new();
+        app.insert_non_send_resource(WindowThread)
+            .insert_resource(Director::new(default(), vec![], None))
+            .insert_resource(DeadlockBridge::disconnected_for_test())
+            .insert_resource(CameraClip::default())
+            .insert_resource(init.world_mut().remove_resource::<SceneWarmup>().unwrap())
+            .init_resource::<Picker>()
+            .init_resource::<Search>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands.spawn(Node::default()).with_children(|root| {
+                    let font = TextFont::default();
+                    button(root, &font);
+                    panel(root, &font);
+                    source_start::spawn(root, &font);
+                    root.spawn((GridBanks, Node::default()));
+                });
+            })
+            .add_systems(Update, (update, refresh, source_start::refresh).chain());
+        fn surfaces(world: &mut World) -> (Display,Display,Display) {
+            (world.query_filtered::<&Node, With<StartCard>>().single(world).unwrap().display,
+             world.query_filtered::<&Node, With<MixPanel>>().single(world).unwrap().display,
+             world.query_filtered::<&Node, With<GridBanks>>().single(world).unwrap().display)
+        }
+        let shown = Display::Flex;
+        let hidden = Display::None;
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (shown,hidden,hidden));
+        let words: Vec<_> = app.world_mut().query::<&Text>().iter(app.world()).map(|x|x.0.clone()).collect();
+        assert!(words.iter().any(|s|s=="Open replay…"));
+        assert!(words.iter().any(|s|s=="Play replay"));
+        assert!(words.iter().any(|s|s.contains("From a file:") && s.contains("From the game:")));
+
+        // Pressing Enter with invalid text is not the same as having no source.
+        app.world_mut().resource_mut::<Search>().error = Some("Invalid match ID");
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (hidden,hidden,hidden));
+        app.world_mut().resource_mut::<Search>().error = None;
+
+        // Exercise the real asynchronous error handling, not a pre-composed message.
+        let (tx,rx) = mpsc::channel();
+        app.world_mut().resource_mut::<Picker>().worker = Some(Worker {
+            result: Mutex::new(rx), control: DemoReadControl::new(Duration::from_secs(30)), inspecting: true,
+        });
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (hidden,shown,hidden));
+        tx.send(Err(anyhow::anyhow!("fixture read failure"))).unwrap();
+        app.update();
+        let world=app.world_mut();
+        assert!(world.query_filtered::<&Text, With<MixSummary>>().single(world).unwrap().0.starts_with("Could not read"));
+        assert_eq!(surfaces(world), (hidden,shown,hidden));
+        press_picker_action(&mut app, |action|matches!(action,Action::Cancel));
+        assert_eq!(surfaces(app.world_mut()), (shown,hidden,hidden));
+
+        app.world_mut().resource_mut::<DeadlockBridge>().client_count=1;
+        app.update();
+        let world=app.world_mut();
+        assert!(world.query::<&Text>().iter(world).any(|s| s.0.starts_with("A game bridge is connected")));
+        world.resource_mut::<DeadlockBridge>().client_count=0;
+        // A replay can be loaded but not latched while cameras prepare. Do not mask it.
+        let frame = Frame { tick:64, players:vec![],effects:vec![], objectives:vec![],
+            projectiles:vec![],world_props:vec![],links:vec![],native_particles:vec![],
+            world_effects:vec![],pickups:vec![],urns:vec![],urn_return:None,rifts:vec![],
+            match_time_secs:Some(1.) };
+        app.insert_resource(Director::new(default(),vec![frame],None));
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (hidden,hidden,shown));
+        // A real source epoch + receiver, with deliberately no packets or game client.
+        let (_tx,rx) = mpsc::channel();
+        app.world_mut().resource_mut::<Director>().use_live_receiver(42,None,Instant::now(),rx);
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (hidden,hidden,shown));
+        app.insert_resource(Director::new(default(),vec![],Some("fixture error".into())));
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (hidden,hidden,shown));
+        app.insert_resource(Director::new(default(),vec![],None));
+        app.update();
+        assert_eq!(surfaces(app.world_mut()), (shown,hidden,hidden));
+    }
+
+    fn open_picker_fixture(env: &str, without_preset: bool) -> Result<(App, Duration)> {
         use std::{io::BufReader, time::Instant};
 
-        fn await_reply(app: &mut App, seconds: u64) -> Duration {
-            let start = Instant::now();
-            let mut timings = Vec::new();
-            while app.world().resource::<Picker>().worker.is_some() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(seconds),
-                    "loader stalled"
-                );
-                let update_started = Instant::now();
-                app.update();
-                timings.push(update_started.elapsed().as_micros());
-                if app.world().resource::<Picker>().worker.is_some() {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            let elapsed = start.elapsed();
-            timings.sort_unstable();
-            let n = timings.len();
-            assert!(n > 0);
-            println!(
-                "picker {n} update calls (us) p50={} p95={} p99={} max={}",
-                timings[n / 2],
-                timings[n * 95 / 100],
-                timings[n * 99 / 100],
-                timings[n - 1]
-            );
-            assert_eq!(app.world().resource::<Picker>().note, None);
-            elapsed
+        let file = PathBuf::from(std::env::var_os(env).with_context(|| format!("Missing {env}"))?);
+        if without_preset {
+            ensure!(!file.with_extension("dlns.json").exists(), "unexpected preset");
         }
-        fn check_setup(world: &mut World, span: Span, time: &str) {
-            let setup = world.resource::<Picker>().setup.as_ref().unwrap();
-            assert!(!setup.preset_used);
-            assert_eq!(setup.choices.len(), SLOT_COUNT);
-            assert_eq!(setup.pov, Some(1));
-            assert_eq!(setup.span, span);
-            let summary = world
-                .query_filtered::<&Text, With<MixSummary>>()
-                .single(world)
-                .unwrap();
-            assert!(summary.0.contains(time));
-            assert!(summary.0.contains("SIM #1 "));
-            assert!(
-                summary
-                    .0
-                    .contains(&format!("Ticks {}-{}", span.start, span.end))
-            );
-        }
-        fn press(app: &mut App, matches: fn(&Action) -> bool) {
-            let world = app.world_mut();
-            let mut buttons = world.query::<(Entity, &Action, &Visibility, &mut Interaction)>();
-            let mut matching = buttons
-                .iter_mut(world)
-                .filter(|(_, action, _, _)| matches(action));
-            let (button, _, visibility, mut action) = matching.next().unwrap();
-            assert_ne!(*visibility, Visibility::Hidden);
-            *action = Interaction::Pressed;
-            assert!(matching.next().is_none());
-            app.update();
-            *app.world_mut().get_mut::<Interaction>(button).unwrap() = Interaction::None;
-        }
-
-        let file =
-            PathBuf::from(std::env::var_os("DM_MIX_SECOND_REPLAY").context("Missing DEM")?);
-        ensure!(
-            !file.with_extension("dlns.json").exists(),
-            "unexpected preset"
-        );
         let collision = std::env::var_os("DM_MIX_COLLISION").context("Missing collision.bin")?;
         let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(collision)?);
         let clip =
@@ -861,33 +971,49 @@ mod tests {
             inspect(&file, Path::new("no-global-profiles-in-this-test"), &guard).map(Reply::Inspect)
         })?;
         app.world_mut().resource_mut::<Picker>().worker = Some(worker);
-        let inspected = await_reply(&mut app, 45);
-        check_setup(
-            app.world_mut(),
-            Span {
-                start: 769,
-                end: 5888,
-            },
-            "00:12",
-        );
-        press(&mut app, |action| matches!(action, Action::Later(300)));
-        let span = Span {
-            start: 19969,
-            end: 25088,
-        };
-        check_setup(app.world_mut(), span, "05:12");
+        let inspected = await_picker_reply(&mut app, 45, env);
+        Ok((app, inspected))
+    }
+
+    fn play_picker_fixture(app: &mut App, fixture: &str) -> Duration {
         assert!(app.world().resource::<Picker>().worker.is_none());
-        press(&mut app, |action| matches!(action, Action::Play));
+        press_picker_action(app, |action| matches!(action, Action::Play));
         assert!(app.world().resource::<Picker>().worker.is_some());
         assert!(!app.world().contains_resource::<Desk>());
         // The extra time only bounds the harness. start_worker still enforces 100s.
-        let loaded = await_reply(&mut app, 110);
+        let loaded = await_picker_reply(app, 110, fixture);
         assert!(app.world().resource::<Picker>().setup.is_none());
         assert!(
             app.world()
                 .resource::<SceneWarmup>()
                 .hold_initial_rehearsal()
         );
+        loaded
+    }
+
+    #[test]
+    #[ignore = "unprofiled 144525386.dem and matching collision.bin; no GPU or game"]
+    fn real_picker_five_minutes_then_play_has_movement_in_all_slots() -> Result<()> {
+        const FIXTURE: &str = "DM_MIX_SECOND_REPLAY";
+        let (mut app, inspected) = open_picker_fixture(FIXTURE, true)?;
+        check_picker_setup(
+            app.world_mut(),
+            Span {
+                start: 769,
+                end: 5888,
+            },
+            Some("00:12"),
+            1,
+            false,
+            true,
+        );
+        press_picker_action(&mut app, |action| matches!(action, Action::Later(300)));
+        let span = Span {
+            start: 19969,
+            end: 25088,
+        };
+        check_picker_setup(app.world_mut(), span, Some("05:12"), 1, false, true);
+        let loaded = play_picker_fixture(&mut app, FIXTURE);
         let desk = app.world().resource::<Desk>();
         assert!(desk.enabled());
         assert_eq!(desk.mode(), crate::dlns::Mode::Mix);
@@ -919,6 +1045,120 @@ mod tests {
             "picker inspect {inspected:?}, play {loaded:?}, SIM #1, {span:?}, moved {moved:?}"
         );
         assert!(moved.iter().all(|&count| count >= 16), "motion: {moved:?}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "legacy 35568391.dem and matching collision.bin; no GPU, game, or window"]
+    fn real_three_tick_recording_plays_in_review_without_cues() -> Result<()> {
+        const FIXTURE: &str = "DM_MIX_LEGACY_REPLAY";
+        let (mut app, inspected) = open_picker_fixture(FIXTURE, true)?;
+        let span = Span {
+            start: 1761,
+            end: 6880,
+        };
+        check_picker_setup(app.world_mut(), span, Some("00:12"), 1, false, false);
+        let setup = app.world().resource::<Picker>().setup.as_ref().unwrap();
+        assert_eq!(
+            setup.file.file_name().and_then(|name| name.to_str()),
+            Some("35568391.dem")
+        );
+        let loaded = play_picker_fixture(&mut app, FIXTURE);
+        {
+            use crate::dlns::Mode;
+            let mut desk = app.world_mut().resource_mut::<Desk>();
+            assert!(desk.enabled());
+            assert!(desk.review_only(), "sparse snapshots are for manual review only");
+            assert_eq!(desk.program(), Some(0));
+            assert_eq!(desk.mode(), Mode::Muted);
+            desk.set_mode(Mode::Mix);
+            assert_eq!(desk.mode(), Mode::Muted, "legacy demo must not start Mix cues");
+            assert_eq!(desk.program(), Some(0), "keep the chosen manual camera");
+        }
+
+        let mut director = app.world_mut().resource_mut::<Director>();
+        let timeline = &mut director.timeline;
+        assert_eq!(timeline.source, crate::match_state::Source::Demo);
+        let frames = timeline.rehearsal_frames();
+        assert_eq!(frames.len(), 1707);
+        assert!(
+            frames.iter().map(|frame| frame.tick).eq((span.start..=span.end).step_by(3))
+        );
+
+        let mut previous: [Option<Vec3>; SLOT_COUNT] = [None; SLOT_COUNT];
+        let mut moved = [0usize; SLOT_COUNT];
+        let mut usable_slots = [false; SLOT_COUNT];
+        let mut valid_roster_ticks = 0;
+        for tick in span.start..=span.end {
+            timeline.advance(1.0 / f64::from(TICKS_PER_SEC), tick != span.start);
+            assert_eq!(timeline.clock, f64::from(tick));
+            assert_eq!(timeline.last_tick, Some(tick - (tick - span.start) % 3));
+            valid_roster_ticks += usize::from(timeline.roster_valid);
+            for (slot, player) in timeline.shown.iter().enumerate() {
+                usable_slots[slot] |= player.as_ref().is_some_and(|p| {
+                    p.hero != 0 && p.position.iter().all(|value| value.is_finite())
+                });
+                let current = player
+                    .as_ref()
+                    .filter(|player| player.alive() && !player.hidden)
+                    .map(|player| crate::spatial::world(player.position));
+                if let (Some(a), Some(b)) = (previous[slot], current) {
+                    moved[slot] += usize::from((0.03..2.0).contains(&a.distance(b)));
+                }
+                previous[slot] = current;
+            }
+        }
+        let usable = usable_slots.into_iter().filter(|slot| *slot).count();
+        println!(
+            "{FIXTURE}: inspected {inspected:?}, play {loaded:?}, REPLAY REVIEW SIM #1; \
+             1707 observed frames; requested {}..{}, final input {:?}; \
+             {usable}/{SLOT_COUNT} usable slots, valid_roster_ticks={valid_roster_ticks}, movement={moved:?}",
+            span.start, span.end, timeline.last_tick
+        );
+        // A pre-match camera may be still; a complete usable roster and an
+        // advancing playback clock are independent of motion or a match clock.
+        assert!(
+            moved.iter().any(|&count| count > 0) || usable == SLOT_COUNT,
+            "legacy demo produced neither motion nor a usable roster"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "dense 144508467.dem with preset and matching collision.bin; no GPU or game"]
+    fn real_dense_recording_still_plays_in_mix() -> Result<()> {
+        const FIXTURE: &str = "DM_MIX_KNOWN_REPLAY";
+        let (mut app, inspected) = open_picker_fixture(FIXTURE, false)?;
+        let span = Span {
+            start: 19361,
+            end: 24481,
+        };
+        check_picker_setup(app.world_mut(), span, None, 10, true, true);
+        let loaded = play_picker_fixture(&mut app, FIXTURE);
+        let desk = app.world().resource::<Desk>();
+        assert!(desk.enabled());
+        assert!(!desk.review_only());
+        assert_eq!(desk.mode(), crate::dlns::Mode::Mix);
+        assert_eq!(desk.program(), Some(9));
+        let mut director = app.world_mut().resource_mut::<Director>();
+        let timeline = &mut director.timeline;
+        assert_eq!(timeline.source, crate::match_state::Source::Demo);
+        assert!(
+            timeline.rehearsal_frames().iter().map(|frame| frame.tick).eq(span.start..=span.end)
+        );
+
+        let mut valid = 0;
+        for tick in span.start..=span.end {
+            timeline.advance(1.0 / f64::from(TICKS_PER_SEC), tick != span.start);
+            assert_eq!(timeline.last_tick, Some(tick));
+            valid += usize::from(timeline.roster_valid);
+        }
+        assert!(valid > 0, "dense control lost the valid roster");
+        println!(
+            "{FIXTURE}: inspected {inspected:?}, play {loaded:?}, MIX SIM #10; \
+             {} observed frames; valid_roster_ticks={valid}",
+            span.len()
+        );
         Ok(())
     }
 

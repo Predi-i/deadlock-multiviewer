@@ -143,10 +143,7 @@ fn try_load_from_cache(dir: &Path, expected: &MapCacheFingerprint) -> Result<Opt
         4 * 1024 * 1024,
         File::open(dir.join("lightmap.bin"))?,
     ))?;
-    let collision_tris = physics::read_collision_cache(&mut BufReader::with_capacity(
-        4 * 1024 * 1024,
-        File::open(dir.join("collision.bin"))?,
-    ))?;
+    let collision_tris = physics::read_collision_file(File::open(dir.join("collision.bin"))?)?;
     let ziplines: Vec<ZiplineRoute> =
         serde_json::from_slice(&fs::read(dir.join("ziplines.json"))?)?;
 
@@ -282,7 +279,7 @@ pub(crate) fn load_or_build_collision(assets_dir: &Path) -> Result<Vec<[Vec3; 3]
     if let Some(cached_fp) = read_cached_fingerprint(&dir)
         && fingerprint_matches(&cached_fp, &expected)
         && let Ok(f) = File::open(dir.join("collision.bin"))
-        && let Ok(tris) = physics::read_collision_cache(&mut BufReader::with_capacity(4 * 1024 * 1024, f))
+        && let Ok(tris) = physics::read_collision_file(f)
     {
         return Ok(tris);
     }

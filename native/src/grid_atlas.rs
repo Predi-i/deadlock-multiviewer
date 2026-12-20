@@ -328,6 +328,22 @@ impl AtlasProjectiles {
     }
 }
 
+// These unit-quad materials expand in the vertex shader, not in their mesh's
+// local XY plane. The original OBB can be completely outside a view while
+// a visible corner of the rotated ground ring or upright beam is inside.
+fn objective_card_bounds(mode: u8, card: f32, local: &Aabb, transform: &Affine3A) -> Option<Sphere> {
+    if mode != MODE_PARTICLE || !(card == 1.0 || card == 2.0 || card == 3.0) {
+        return None;
+    }
+    let extent = local.center.abs() + local.half_extents;
+    let x = extent.x * transform.matrix3.x_axis.length();
+    let y = extent.y * transform.matrix3.y_axis.length();
+    Some(Sphere {
+        center: transform.translation,
+        radius: (x * x + y * y).sqrt(),
+    })
+}
+
 fn particle_preview_distance(distance: f32, radius: f32) -> f32 {
     if radius <= 4.0 {
         distance.min(45.0)
@@ -2820,7 +2836,10 @@ fn prepare_grid_atlas(
         // Keep heroes, big objectives, ziplines, and large effects at full preview_distance (95m),
         // while culling sub-pixel distant troopers/breakables/small particle batches past ~50m.
         let bounds_pre = item.aabb.map(|aabb| {
-            let (world_center, radius) = if let Some(part) = item.health_bar {
+            let card = objective_card_bounds(item.mode, item.extra[0], &aabb, &item.world_affine);
+            let (world_center, radius) = if let Some(bounds) = card.as_ref() {
+                (Vec3::from(bounds.center), bounds.radius)
+            } else if let Some(part) = item.health_bar {
                 part.range_bounds(&item.world_from_local)
             } else {
                 let center = Vec3::from(item.world_affine.transform_point3a(aabb.center));
@@ -2853,7 +2872,7 @@ fn prepare_grid_atlas(
                     .max(0.001);
                 test_aabb.half_extents += Vec3A::splat(item.skin_margin / min_scale);
             }
-            (world_center, radius, max_d2, test_aabb)
+            (world_center, radius, max_d2, test_aabb, card.is_none())
         });
 
         let mut pushed_instance = false;
@@ -2878,7 +2897,7 @@ fn prepare_grid_atlas(
             } else {
                 (&item.world_from_local, &item.world_affine)
             };
-            if let Some((world_center, radius, max_d2, test_aabb)) = bounds_pre {
+            if let Some((world_center, radius, max_d2, test_aabb, use_obb)) = bounds_pre {
                 if world_center.distance_squared(slot.pos) > max_d2 {
                     continue;
                 }
@@ -2898,7 +2917,7 @@ fn prepare_grid_atlas(
                 if sphere_outside {
                     continue;
                 }
-                if !slot.frustum.intersects_obb(&test_aabb, affine, true, false) {
+                if use_obb && !slot.frustum.intersects_obb(&test_aabb, affine, true, false) {
                     continue;
                 }
             }
@@ -3948,6 +3967,30 @@ mod projectile_tests;
 mod tests {
     use super::*;
     use bevy::camera::CameraProjection;
+
+    #[test]
+    fn objective_card_bounds_preserve_corners_that_local_obb_rejects() {
+        let local = Aabb::from_min_max(Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0));
+        let center = Vec3::new(5.1, 0.0, -4.0);
+        let transform = Affine3A::from_scale_rotation_translation(
+            Vec3::new(1.0, 4.0, 1.0), Quat::IDENTITY, center,
+        );
+        let frustum = Frustum::from_clip_from_world(&Mat4::perspective_infinite_reverse_rh(
+            std::f32::consts::FRAC_PI_2, 1.0, 0.1,
+        ));
+        assert!(!frustum.intersects_obb(&local, &transform, true, false));
+        // Real Rift/Urn card mode 3 rotates local Y into world -Z.
+        let visible_corner = center + Vec3::new(0.5, 0.0, -2.0);
+        assert!(frustum.intersects_sphere(&Sphere { center: visible_corner.into(), radius: 0.0 }, false));
+        for mode in [1.0, 2.0, 3.0] {
+            let b = objective_card_bounds(MODE_PARTICLE, mode, &local, &transform).unwrap();
+            assert!(frustum.intersects_sphere(&b, false));
+            assert!((b.radius - visible_corner.distance(center)).abs() < 1e-5);
+        }
+        for (mesh, card) in [(MODE_PARTICLE, 0.0), (MODE_PARTICLE, 4.0), (MODE_SKINNED_LIT, 2.0), (MODE_S2_PARTICLE, 2.0)] {
+            assert!(objective_card_bounds(mesh, card, &local, &transform).is_none());
+        }
+    }
 
     #[test]
     fn guarded_mesh_draw_range_excludes_allocation_padding() {

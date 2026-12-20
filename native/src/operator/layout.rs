@@ -6,6 +6,9 @@ use crate::{
 };
 use bevy::{a11y::AccessibilityNode, render::render_resource::Extent3d, ui::FocusPolicy};
 
+#[derive(Component)]
+pub(super) struct GridBanks;
+
 pub(crate) fn setup(
     mut commands: Commands,
     director: Res<Director>,
@@ -57,12 +60,15 @@ pub(crate) fn setup(
         ))
         .with_children(|root| {
             if trial.is_some() && !director.focus { live_scenes::spawn(root, &semibold); }
-            root.spawn(Node {
+            if rehearsal_ui && !director.focus {
+                desk_view::spawn(root, &semibold);
+            }
+            root.spawn((desk_view::Toolbar, Node {
                 align_items: AlignItems::FlexStart,
                 justify_content: JustifyContent::SpaceBetween,
                 column_gap: px(16),
                 ..default()
-            })
+            }))
             .with_children(|header| {
                 let mut title = accesskit::Node::new(accesskit::Role::Heading);
                 title.set_level(1);
@@ -97,6 +103,7 @@ pub(crate) fn setup(
             #[cfg(windows)]
             if show_picker && !director.focus {
                 super::replay_picker::panel(root, &regular);
+                super::source_start::spawn(root, &regular);
             }
 
             if director.focus {
@@ -124,12 +131,12 @@ pub(crate) fn setup(
                 return;
             }
 
-            root.spawn(Node {
+            root.spawn((GridBanks, Node {
                 flex_grow: 1.,
                 min_height: px(0),
                 column_gap: px(16),
                 ..default()
-            })
+            }))
             .with_children(|banks| {
                 for team in 0..2 {
                     banks
@@ -594,6 +601,9 @@ pub(super) fn text(value: &str, font: &TextFont, size: f32, color: Color) -> imp
         TextLayout::new_with_no_wrap(),
     )
 }
+
+#[cfg(all(test, windows))]
+mod logical_widths;
 
 #[cfg(test)]
 mod replay_grid;
