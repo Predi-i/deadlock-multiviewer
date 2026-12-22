@@ -3,6 +3,8 @@ mod animation;
 mod bullet_travel;
 mod carried_souls;
 mod hero_appearance;
+#[cfg(test)]
+mod death_notice;
 pub(super) mod demo_window;
 pub(super) mod entities;
 pub(super) mod events;
