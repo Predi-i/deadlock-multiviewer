@@ -206,12 +206,45 @@ impl Events {
 }
 
 #[derive(Clone, Copy)]
-struct ObjectiveObservation {
+pub(super) struct ObjectiveObservation {
     tick: i32,
+    entity_index: i32,
     serial: u32,
     kind: ObjectiveKind,
     hp: i32,
     max_hp: i32,
+}
+
+impl ObjectiveObservation {
+    fn tracks(kind: ObjectiveKind) -> bool {
+        matches!(
+            kind,
+            ObjectiveKind::Walker | ObjectiveKind::MidBoss | ObjectiveKind::Patron
+        )
+    }
+
+    pub(super) fn read(tick: i32, o: &Objective) -> Option<Self> {
+        // Normalized healthless geometry carries 1/1 as a rendering sentinel.
+        // No measured HP pool means no evidence of damage.
+        (Self::tracks(o.kind) && o.max_hp > 1 && (0..=o.max_hp).contains(&o.hp))
+            .then_some(Self {
+                tick,
+                entity_index: o.entity_index,
+                serial: o.serial,
+                kind: o.kind,
+                hp: o.hp,
+                max_hp: o.max_hp,
+            })
+    }
+
+    pub(super) fn damaged_since(self, prev: Self) -> bool {
+        prev.tick.checked_add(super::window::STEP) == Some(self.tick)
+            && prev.entity_index == self.entity_index
+            && prev.serial == self.serial
+            && prev.kind == self.kind
+            && prev.max_hp == self.max_hp
+            && prev.hp > self.hp
+    }
 }
 
 #[derive(Default)]
@@ -219,32 +252,15 @@ pub(super) struct ObjectiveHistory(HashMap<i32, ObjectiveObservation>);
 
 impl ObjectiveHistory {
     fn damaged(&mut self, tick: i32, o: &Objective) -> bool {
-        if !matches!(
-            o.kind,
-            ObjectiveKind::Walker | ObjectiveKind::MidBoss | ObjectiveKind::Patron
-        ) {
+        let Some(now) = ObjectiveObservation::read(tick, o) else {
+            if ObjectiveObservation::tracks(o.kind) {
+                self.0.remove(&o.entity_index);
+            }
             return false;
-        }
-        // HP=1/max=1 represents a healthless renderable shell in normalized
-        // frames. Never use that sentinel (or invalid telemetry) as damage.
-        if o.max_hp <= 1 || !(0..=o.max_hp).contains(&o.hp) {
-            self.0.remove(&o.entity_index);
-            return false;
-        }
-        let now = ObjectiveObservation {
-            tick,
-            serial: o.serial,
-            kind: o.kind,
-            hp: o.hp,
-            max_hp: o.max_hp,
         };
-        self.0.insert(o.entity_index, now).is_some_and(|prev| {
-            prev.tick.checked_add(super::window::STEP) == Some(tick)
-                && prev.serial == now.serial
-                && prev.kind == now.kind
-                && prev.max_hp == now.max_hp
-                && prev.hp > now.hp
-        })
+        self.0
+            .insert(o.entity_index, now)
+            .is_some_and(|prev| now.damaged_since(prev))
     }
 
     pub(super) fn sample(&mut self, frame: &Frame) -> [bool; SLOT_COUNT] {

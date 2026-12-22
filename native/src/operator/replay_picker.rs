@@ -15,7 +15,14 @@ use crate::{
     scene::warmup::SceneWarmup,
 };
 use anyhow::{Context, Result, ensure};
-use bevy::{a11y::AccessibilityNode, prelude::*, ui::FocusPolicy};
+use bevy::{
+    a11y::{AccessibilityNode, ActionRequest},
+    camera::RenderTarget,
+    ecs::{message::MessageCursor, system::SystemParam},
+    prelude::*,
+    ui::{ComputedNode, ComputedUiTargetCamera, FocusPolicy},
+    window::{PrimaryWindow, WindowRef},
+};
 use serde::Deserialize;
 use std::{
     fs::File,
@@ -94,7 +101,7 @@ struct Setup {
 }
 
 pub(super) fn button(row: &mut ChildSpawnerCommands, font: &TextFont) {
-    add_button(row, OpenMix, "Open replay…", font, false);
+    add_button(row, OpenMix, "Open replay…", font, false, false);
 }
 
 pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
@@ -135,7 +142,7 @@ pub(super) fn panel(root: &mut ChildSpawnerCommands, font: &TextFont) {
                     (Action::Pov, "Change POV"),
                     (Action::Cancel, "Cancel"),
                 ] {
-                    add_button(row, action, label, font, matches!(action, Action::Play));
+                    add_button(row, action, label, font, matches!(action, Action::Play), true);
                 }
             });
     });
@@ -147,9 +154,14 @@ fn add_button(
     label: &str,
     font: &TextFont,
     primary: bool,
+    initially_hidden: bool,
 ) {
     let mut accessibility = accesskit::Node::new(accesskit::Role::Button);
     accessibility.set_label(label);
+    accessibility.add_action(accesskit::Action::Click);
+    if initially_hidden {
+        accessibility.set_hidden();
+    }
     row.spawn((
         action,
         Button,
@@ -225,21 +237,128 @@ fn prepare_play(
     Ok(Reply::Play(ready))
 }
 
+#[derive(Clone, Copy)]
+enum PickerPress {
+    Open,
+    Control(Action),
+}
+
+impl PickerPress {
+    fn available(self, picker: &Picker) -> bool {
+        match self {
+            Self::Open => picker.worker.is_none(),
+            Self::Control(Action::Cancel) => picker.engaged(),
+            Self::Control(_) => picker.worker.is_none() && picker.setup.is_some(),
+        }
+    }
+}
+
+#[derive(SystemParam)]
+pub(super) struct AccessiblePicker<'w, 's> {
+    // Winit registers and publishes this queue. CPU-only worlds need no Winit.
+    messages: Option<Res<'w, Messages<ActionRequest>>>,
+    cursor: Local<'s, MessageCursor<ActionRequest>>,
+    windows: Query<'w, 's, (Entity, &'static Window, Has<PrimaryWindow>)>,
+    cameras: Query<'w, 's, (&'static Camera, &'static RenderTarget)>,
+    controls: Query<
+        'w, 's,
+        (
+            &'static AccessibilityNode,
+            &'static Node,
+            &'static ComputedNode,
+            &'static ComputedUiTargetCamera,
+            &'static Visibility,
+            &'static InheritedVisibility,
+            Has<OpenMix>,
+            Option<&'static Action>,
+        ),
+        With<Button>,
+    >,
+}
+
+impl AccessiblePicker<'_, '_> {
+    fn choose(&mut self, picker: &Picker, allowed: bool, mouse: Option<PickerPress>) -> Option<PickerPress> {
+        let Some(messages) = self.messages.as_deref() else { return mouse };
+        // Bevy's public ActionRequest has a target node, but no originating window.
+        // Fail closed if there is not exactly one visible primary application window.
+        let window = self.windows.single().ok()
+            .filter(|(_, wnd, primary)| *primary && wnd.visible)
+            .map(|(entity, _, _)| entity);
+        let mut chosen = mouse;
+        for ActionRequest(request) in self.cursor.read(messages) {
+            // Always consume the entire batch, including duplicates and clicks
+            // received while hidden/loading. Never replay a stale click after Cancel.
+            let Some(window) = window.filter(|_| allowed && chosen.is_none()) else { continue };
+            if request.action != accesskit::Action::Click || request.data.is_some() {
+                continue;
+            }
+            let Some(entity) = Entity::try_from_bits(request.target.0) else { continue };
+            let Ok((node, ui, layout, target, visibility, inherited, open, action)) =
+                self.controls.get(entity)
+            else {
+                continue;
+            };
+            if *visibility == Visibility::Hidden || !inherited.get() || ui.display == Display::None
+                || node.is_hidden() || !node.supports_action(accesskit::Action::Click)
+                || !layout.size().is_finite() || layout.is_empty()
+            {
+                continue;
+            }
+            let Some(camera) = target.get() else { continue };
+            let Ok((camera, target)) = self.cameras.get(camera) else { continue };
+            let on_window = match target {
+                RenderTarget::Window(WindowRef::Primary) => true,
+                RenderTarget::Window(WindowRef::Entity(entity)) => *entity == window,
+                _ => false,
+            };
+            if !camera.is_active || !on_window {
+                continue;
+            }
+            let press = match (open, action) {
+                (true, None) => Some(PickerPress::Open),
+                (false, Some(&action)) => Some(PickerPress::Control(action)),
+                _ => None,
+            };
+            chosen = press.filter(|press| press.available(picker));
+        }
+        chosen
+    }
+}
+
 pub(super) fn update(
     _thread: NonSend<WindowThread>,
     mut commands: Commands,
     button: Query<&Interaction, (With<OpenMix>, Changed<Interaction>)>,
     actions: Query<(&Action, &Interaction), Changed<Interaction>>,
+    mut accessible: AccessiblePicker,
     mut picker: ResMut<Picker>,
     mut director: ResMut<Director>,
     bridge: Res<DeadlockBridge>,
     clip: Res<CameraClip>,
     mut warmup: ResMut<SceneWarmup>,
 ) {
-    let action = actions.iter().find_map(|(&action, interaction)| {
-        (*interaction == Interaction::Pressed).then_some(action)
-    });
-    if matches!(action, Some(Action::Cancel)) || !can_rehearse(&director, &bridge) {
+    let allowed = can_rehearse(&director, &bridge);
+    // Keep the normal mouse route independent. If the OS also delivered an
+    // accessibility request this frame, it cannot invoke a second operation.
+    let mut mouse = None;
+    for (&action, interaction) in &actions {
+        let press = PickerPress::Control(action);
+        if *interaction == Interaction::Pressed && press.available(&picker) {
+            mouse.get_or_insert(press);
+            if matches!(action, Action::Cancel) {
+                mouse = Some(press);
+                break;
+            }
+        }
+    }
+    if !matches!(mouse, Some(PickerPress::Control(Action::Cancel)))
+        && PickerPress::Open.available(&picker)
+        && button.iter().any(|value| *value == Interaction::Pressed)
+    {
+        mouse = Some(PickerPress::Open);
+    }
+    let pressed = accessible.choose(&picker, allowed, mouse);
+    if matches!(pressed, Some(PickerPress::Control(Action::Cancel))) || !allowed {
         if let Some(worker) = picker.worker.take() {
             worker.control.cancel();
         }
@@ -292,7 +411,7 @@ pub(super) fn update(
         }
         return;
     }
-    if button.iter().any(|value| *value == Interaction::Pressed) {
+    if matches!(pressed, Some(PickerPress::Open)) {
         match crate::platform::pick_rehearsal_demo() {
             Ok(Some(file)) => {
                 let profiles = director.assets.join("rehearsals");
@@ -315,7 +434,7 @@ pub(super) fn update(
         }
         return;
     }
-    let Some(action) = action else { return };
+    let Some(PickerPress::Control(action)) = pressed else { return };
     let Some(setup) = &mut picker.setup else {
         return;
     };
@@ -843,6 +962,147 @@ mod tests {
                 .0
                 .contains(&format!("Ticks {}-{}", span.start, span.end))
         );
+    }
+
+
+    #[test]
+    fn accessible_picker_uses_one_visible_current_action_and_drains_denied_requests() {
+        use bevy::{
+            app::{HierarchyPropagatePlugin, PropagateSet},
+            ui::{IsDefaultUiCamera, UiScale, UiTargetCamera, update::propagate_ui_target_cameras},
+        };
+
+        // Observe the production message selector without opening a native dialog.
+        // Existing picker integration tests still exercise normal mouse/worker/Play.
+        #[derive(Resource)]
+        struct Decision {
+            allowed: bool,
+            mouse: Option<PickerPress>,
+            actual: Option<PickerPress>,
+        }
+        let mut app = App::new();
+        app.add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate))
+            .init_resource::<UiScale>()
+            .init_resource::<Picker>()
+            .add_message::<ActionRequest>()
+            .insert_resource(Decision { allowed: true, mouse: None, actual: None })
+            .add_systems(
+                Update,
+                |mut inputs: AccessiblePicker, picker: Res<Picker>, mut decision: ResMut<Decision>| {
+                    let mouse = decision.mouse.take();
+                    decision.actual = inputs.choose(&picker, decision.allowed, mouse);
+                },
+            )
+            .add_systems(PostUpdate, propagate_ui_target_cameras)
+            .configure_sets(
+                PostUpdate,
+                PropagateSet::<ComputedUiTargetCamera>::default().after(propagate_ui_target_cameras),
+            );
+
+        let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        let camera = app.world_mut().spawn((Camera::default(), IsDefaultUiCamera)).id();
+
+        fn control(world: &mut World, camera: Entity, component: impl Component) -> Entity {
+            let mut node = accesskit::Node::new(accesskit::Role::Button);
+            node.add_action(accesskit::Action::Click);
+            world.spawn((
+                component,
+                Button,
+                Node::default(),
+                ComputedNode { size: Vec2::new(72., 32.), ..default() },
+                InheritedVisibility::VISIBLE,
+                UiTargetCamera(camera),
+                AccessibilityNode(node),
+            )).id()
+        }
+        fn send(app: &mut App, node: Entity, action: accesskit::Action) {
+            app.world_mut().resource_mut::<Messages<ActionRequest>>().write(ActionRequest(
+                accesskit::ActionRequest {
+                    target: accesskit::NodeId(node.to_bits()),
+                    action,
+                    data: None,
+                }
+            ));
+        }
+        fn expect(app: &mut App, predicate: impl FnOnce(Option<PickerPress>) -> bool) {
+            app.update();
+            assert!(predicate(app.world().resource::<Decision>().actual));
+        }
+
+        let open = control(app.world_mut(), camera, OpenMix);
+        let length = control(app.world_mut(), camera, Action::Length);
+        let pov = control(app.world_mut(), camera, Action::Pov);
+        let cancel = control(app.world_mut(), camera, Action::Cancel);
+        expect(&mut app, |p| p.is_none()); // CPU initialization of real target propagation
+        assert_eq!(app.world().get::<ComputedUiTargetCamera>(open).unwrap().get(),Some(camera));
+
+        let click = accesskit::Action::Click;
+        send(&mut app, length, click); // no setup: invalid even if stale geometry is present
+        send(&mut app, open, accesskit::Action::Focus);
+        send(&mut app, open, click);
+        send(&mut app, open, click);
+        expect(&mut app, |p| matches!(p, Some(PickerPress::Open)));
+        expect(&mut app, |p| p.is_none());
+
+        let range = ReplayRange::new(1, 20000).unwrap();
+        app.world_mut().resource_mut::<Picker>().setup = Some(Setup {
+            file: "ordinary.dem".into(), first: 1, range, span: range.default_span(),
+            pov: Some(1), choices: vec![(1, "Bebop".into()), (2, "Ivy".into())], preset_used: false,
+        });
+        send(&mut app, length, click);
+        send(&mut app, pov, click);
+        expect(&mut app, |p| matches!(p, Some(PickerPress::Control(Action::Length))));
+        expect(&mut app, |p| p.is_none());
+
+        app.world_mut().resource_mut::<Decision>().mouse = Some(PickerPress::Control(Action::Pov));
+        send(&mut app, length, click);
+        expect(&mut app, |p| matches!(p, Some(PickerPress::Control(Action::Pov))));
+        expect(&mut app, |p| p.is_none());
+
+        app.world_mut().get_mut::<AccessibilityNode>(length).unwrap().set_hidden();
+        send(&mut app, length, click);
+        expect(&mut app, |p| p.is_none());
+        app.world_mut().get_mut::<AccessibilityNode>(length).unwrap().clear_hidden();
+        expect(&mut app, |p| p.is_none());
+
+        let foreign = app.world_mut().spawn_empty().id();
+        *app.world_mut().get_mut::<RenderTarget>(camera).unwrap() =
+            RenderTarget::Window(WindowRef::Entity(foreign));
+        send(&mut app, pov, click);
+        expect(&mut app, |p| p.is_none());
+        *app.world_mut().get_mut::<RenderTarget>(camera).unwrap() =
+            RenderTarget::Window(WindowRef::Primary);
+        let other = app.world_mut().spawn(Window::default()).id();
+        send(&mut app, pov, click);
+        expect(&mut app, |p| p.is_none()); // request has no window provenance
+        app.world_mut().despawn(other);
+        app.world_mut().get_mut::<Window>(window).unwrap().visible = false;
+        send(&mut app, pov, click);
+        expect(&mut app, |p| p.is_none());
+        app.world_mut().get_mut::<Window>(window).unwrap().visible = true;
+        expect(&mut app, |p| p.is_none());
+
+        let (worker_tx, worker_rx) = mpsc::sync_channel(1);
+        app.world_mut().resource_mut::<Picker>().worker = Some(Worker {
+            result: Mutex::new(worker_rx),
+            control: DemoReadControl::new(Duration::from_secs(2)),
+            inspecting: true,
+        });
+        send(&mut app, pov, click);
+        send(&mut app, cancel, click);
+        expect(&mut app, |p| matches!(p, Some(PickerPress::Control(Action::Cancel))));
+        drop(worker_tx);
+        expect(&mut app, |p| p.is_none());
+
+        app.world_mut().resource_mut::<Decision>().allowed = false;
+        send(&mut app, cancel, click);
+        expect(&mut app, |p| p.is_none());
+        app.world_mut().resource_mut::<Decision>().allowed = true;
+        expect(&mut app, |p| p.is_none());
+
+        app.world_mut().despawn(cancel);
+        send(&mut app, cancel, click);
+        expect(&mut app, |p| p.is_none());
     }
 
     fn press_picker_action(app: &mut App, matches: fn(&Action) -> bool) {

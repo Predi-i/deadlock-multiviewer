@@ -1,12 +1,11 @@
 //! Manual, advisory check for a five-second graphics insert. No output to
 //! OBS. "Low" means no qualifying pressure was observed, never "safe".
 //! The operator still decides whether to show anything.
-use super::window::{RESERVE, Recording, clock_ok, lineup};
-use crate::{
-    SLOT_COUNT,
-    match_state::{Frame, ObjectiveKind},
-    spatial::world,
+use super::{
+    ingest::ObjectiveObservation,
+    window::{RESERVE, Recording, clock_ok, lineup},
 };
+use crate::{SLOT_COUNT, match_state::Frame, spatial::world};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StatsReply {
@@ -165,20 +164,18 @@ impl Recording {
 
 fn major_objective(before: &Frame, now: &Frame) -> bool {
     now.objectives.iter().any(|obj| {
-        matches!(
-            obj.kind,
-            ObjectiveKind::Walker | ObjectiveKind::MidBoss | ObjectiveKind::Patron
-        ) && obj.hp >= 0
-            && before.objectives.iter().any(|p| {
-                p.entity_index == obj.entity_index
-                    && p.serial == obj.serial
-                    && p.kind == obj.kind
-                    && p.hp > obj.hp
-            })
-            && now
-                .players
-                .iter()
-                .any(|p| world(p.position).distance(world(obj.position)) <= 20.)
+        let Some(current) = ObjectiveObservation::read(now.tick, obj) else {
+            return false;
+        };
+        // Share the HP evidence, not the policy for which POV to recommend.
+        before.objectives.iter().any(|p| {
+            p.entity_index == obj.entity_index
+                && ObjectiveObservation::read(before.tick, p)
+                    .is_some_and(|prev| current.damaged_since(prev))
+        }) && now
+            .players
+            .iter()
+            .any(|p| world(p.position).distance(world(obj.position)) <= 20.)
     })
 }
 
@@ -192,6 +189,7 @@ mod tests {
             planner::{Hit, Kill, Sample},
         },
         ingest::sparse_demo_frame,
+        match_state::{Objective, ObjectiveKind},
     };
 
     fn example() -> (Vec<Frame>, Recording) {
@@ -281,6 +279,56 @@ mod tests {
         assert_eq!(r.stats(&f, now + 1, min + GRID), Busy);
         r.events.boss_stamps.clear();
         assert_eq!(r.stats(&f, now + 1, min + GRID), Low);
+    }
+
+    #[test]
+    fn stats_graphic_requires_a_valid_contiguous_objective_hp_drop() {
+        let (mut frames, r) = example();
+        let now = HISTORY;
+        let prior = now - GRID;
+        let min = now + FUTURE + RESERVE as usize;
+        let shell = Objective {
+            entity_index: 99,
+            serial: 12,
+            kind: ObjectiveKind::Patron,
+            team: 2,
+            position: frames[now].players[0].position,
+            hp: 900,
+            max_hp: 1000,
+            model: None,
+            rotation: None,
+            scale: None,
+            phase: Default::default(),
+            mesh_group_mask: u64::MAX,
+        };
+        frames[prior].objectives = vec![shell];
+        frames[now].objectives = vec![Objective {
+            hp: 1,
+            max_hp: 1,
+            ..shell
+        }];
+        assert_eq!(
+            r.stats(&frames, now, min),
+            StatsReply::Low,
+            "1/1 is not a measured health pool"
+        );
+        frames[now].objectives[0] = Objective { hp: 0, ..shell };
+        assert_eq!(
+            r.stats(&frames, now, min),
+            StatsReply::Busy,
+            "explicit terminal zero on a valid pool is evidence"
+        );
+        frames[now].objectives[0].serial += 1;
+        assert_eq!(r.stats(&frames, now, min), StatsReply::Low);
+        frames[now].objectives[0].serial = shell.serial;
+        frames[prior - GRID].objectives = vec![shell];
+        frames[prior].objectives.clear();
+        assert_eq!(
+            r.stats(&frames, now, min),
+            StatsReply::Low,
+            "cannot span an absent objective sample"
+        );
+        assert!(!major_objective(&frames[prior - GRID], &frames[now]));
     }
 
     #[test]
