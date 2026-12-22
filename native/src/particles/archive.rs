@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     hash::{Hash, Hasher},
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -932,7 +931,6 @@ impl ProjectileModelBootstraps {
 }
 
 pub(crate) struct VpkParticleArchive {
-    vpk_path: PathBuf,
     vpk: Arc<VpkArchive>,
     core_vpk: Option<Arc<VpkArchive>>,
     paths: Arc<ResourcePaths>,
@@ -942,22 +940,16 @@ pub(crate) struct VpkParticleArchive {
 
 impl VpkParticleArchive {
     pub(crate) fn open_default() -> Option<Self> {
-        let vpk_path = crate::vpk::pak01_path()?;
         let vpk = crate::vpk::shared_pak01()?;
-        Some(Self::from_vpk(vpk_path, vpk))
-    }
-
-    pub(crate) fn from_vpk(vpk_path: PathBuf, vpk: Arc<VpkArchive>) -> Self {
         let core_vpk = crate::vpk::shared_core_pak01();
         let paths = ResourcePaths::for_archive(&vpk, PathScope::Particles);
-        Self {
-            vpk_path,
+        Some(Self {
             vpk,
             core_vpk,
             paths,
             systems: HashMap::new(),
             projectile_bootstraps: ProjectileModelBootstraps::default(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -1022,7 +1014,6 @@ impl VpkParticleArchive {
     /// Share the parsed directories and path indexes, but not compiled systems.
     pub(crate) fn clone_for_worker(&self) -> Self {
         Self {
-            vpk_path: self.vpk_path.clone(),
             vpk: Arc::clone(&self.vpk),
             core_vpk: self.core_vpk.as_ref().map(Arc::clone),
             paths: Arc::clone(&self.paths),
@@ -1138,7 +1129,9 @@ impl VpkParticleArchive {
 
     pub(crate) fn decode_model(&self, path: &str) -> Result<RenderModel> {
         let compiled = compiled_path(&normalize_canonical(path));
-        source2_model::decode_model_render_model(&self.vpk_path, &compiled)
+        // Models use the same mounted index as the particle paths and workers.
+        // Restart the process after a Deadlock update; do not reopen just this asset.
+        source2_model::decode_model_render_model_from_archive(&self.vpk, &compiled)
             .with_context(|| format!("Decoding particle model {compiled}"))
     }
 
@@ -3330,6 +3323,21 @@ fn compiled_path(canonical: &str) -> String {
 #[cfg(test)]
 mod authored_inputs {
     use super::*;
+
+    #[test]
+    #[ignore = "mounted, unchanged Deadlock VPKs; no replay or rendering"]
+    fn worker_retains_mounted_vpk_index() {
+        let mounted = VpkParticleArchive::open_default().expect("installed particle archive");
+        let worker = mounted.clone_for_worker();
+        assert!(Arc::ptr_eq(&mounted.vpk, &worker.vpk));
+        assert!(Arc::ptr_eq(&mounted.paths, &worker.paths));
+        match (&mounted.core_vpk, &worker.core_vpk) {
+            (Some(p), Some(w)) => assert!(Arc::ptr_eq(p, w)),
+            (None, None) => {}
+            _ => panic!("worker changed core archive selection"),
+        }
+        assert!(worker.systems.is_empty());
+    }
 
     #[test]
     #[ignore = "mounted game: strict root-to-child D04 authoring, no demo"]

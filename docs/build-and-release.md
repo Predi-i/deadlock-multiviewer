@@ -4,7 +4,7 @@
 
 Use Windows x64, Rust with Cargo and a working MSVC toolchain, and PowerShell 7. The verified development build used Rust 1.96 and Node.js 24.16. Node.js is needed for capture and export tools. Install a Protocol Buffers compiler for Haste; the compiler can be on PATH or set in `PROTOC`. Asset preparation also uses Source 2 Viewer CLI, FFmpeg and DirectXTex's `texconv`. The built Multiviewer is a Windows executable and can run from a package with its sibling `assets` directory.
 
-Cargo currently resolves two libraries from adjacent source checkouts. Use this directory layout.
+Cargo resolves several libraries from adjacent source checkouts. Use this directory layout.
 
 ```text
 workspace/
@@ -14,13 +14,20 @@ workspace/
   deadlock-mod-manager/
     packages/
       source2-model/
+  dmv-source2-model-archiveapi-next/
+    packages/
+      source2-model/
+      vpk-parser/
 ```
 
 | Dependency | Checkout and observed revision |
 | --- | --- |
 | Haste for `native/` and `extractor/` | Local checkout at `8ec2a871691b476faeb02e53e62922e8d26f28a4`, based on [blukai/haste](https://github.com/blukai/haste) `d2cdbf2cc13cadf12ec6c6b765f689a5894a6b36`. The local commits expose Deadlock serializers, entity serials and visibility-leave events. |
 | Source 2 model parser for `map-extractor/` | [Predi-i/deadlock-mod-manager](https://github.com/Predi-i/deadlock-mod-manager), `d8df58c2d473e1480162eafaa52ac87961032274` |
+| Source 2 model parser for this `native/` candidate | Pinned sibling worktree `dmv-source2-model-archiveapi-next` at `1a20e983d578d87c8ff5d94bf84b36bf44192fc6`, a one-file API exposure over `d6017693fb65b090e829448a2409e830d06bc873`. Its `vpk-parser` is unchanged. |
 | Bevy renderer | Cargo-locked Bevy 0.18.1 with the checked-in `native/vendor/bevy_pbr` patch |
+
+Verify the exact sibling revision with `git -C ../dmv-source2-model-archiveapi-next rev-parse HEAD` before building this candidate. This is a local pin; do not change the original source checkout to satisfy it. Native particle workers share the process's mounted Citadel/Core indexes. Close Multiviewer before replacing VPKs, and restart after a Steam update; neither switching matches nor a missing asset triggers a new particle mount.
 
 From the repository root, build and test using the checked-in lockfiles:
 

@@ -12,7 +12,8 @@ haste = { path = "../../reference/haste", features = ["broadcast", "deadlock"] }
 image = { version = "0.25", default-features = false }
 lz4_flex = "0.11"
 meshopt = "0.6.2"
-source2-model = { path = "../../deadlock-mod-manager/packages/source2-model" }
+# Local archive-API pin: 1a20e983d578d87c8ff5d94bf84b36bf44192fc6 (see docs/build-and-release.md).
+source2-model = { path = "../../dmv-source2-model-archiveapi-next/packages/source2-model" }
 prost = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "native-tls"] }
 serde = { version = "1", features = ["derive"] }

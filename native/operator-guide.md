@@ -2,6 +2,8 @@
 
 Sign in to Steam on the same Windows account with Deadlock installed. Open `DeadlockMultiviewer.exe` with the `assets` folder beside it.
 
+Close Multiviewer before updating or switching your Deadlock installation. If Steam already updated Deadlock while Multiviewer was open, restart Multiviewer before loading another match or replay. Particle files use one mounted set per process; reopening a match does not reload the installed files.
+
 1. Click **Match ID** or press Tab to focus the field.
 2. Type or paste the numeric ID of an active Deadlock match, or paste its Valve SourceTV link.
 3. Press Enter to search. The status below the field reports the result.

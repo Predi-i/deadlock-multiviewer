@@ -3229,6 +3229,8 @@ fn eval_particle_rgba(
 #[cfg(test)]
 mod batch_visibility_tests;
 
+#[cfg(test)]
+mod archive_worker_tests;
 #[cfg(all(test, windows))]
 mod effect_test;
 
