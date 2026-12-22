@@ -33,6 +33,10 @@ fn full_live_rehearsal(require_active_expiry: bool) -> Result<()> {
     fn path(name: &str) -> Result<PathBuf> {
         std::env::var_os(name).map(PathBuf::from).with_context(|| name.to_owned())
     }
+    // Distinct off-air delivery scenario, never an attempt to alter an upstream spectator delay.
+    // The operator telemetry is still sampled from recorded PAST frames and all runtime proof requirements stay on.
+    let lead_profile = std::env::var("DM_LIVE_REHEARSAL_LEAD").unwrap_or_else(|_| "standard".into());
+    ensure!(matches!(lead_profile.as_str(), "standard" | "limited-variable"), "unknown synthetic lead profile");
     let input = path("DM_LIVE_REHEARSAL_DEM")?;
     let stem = input.file_stem().and_then(|s| s.to_str()).context("numeric match filename")?;
     let id: u64 = stem.strip_suffix(".verified").unwrap_or(stem).parse()?;
@@ -168,8 +172,15 @@ fn full_live_rehearsal(require_active_expiry: bool) -> Result<()> {
             }
         }
         feed_count += delivered;
-        let lead = if (680..702).contains(&at_seconds) { 5 } else { 20 };
-        let playhead = tick - 64*lead;
+        let lead_ticks = if (680..702).contains(&at_seconds) { 5*64 }
+            else if lead_profile=="limited-variable" {
+                // In a 6-minute cycle, hold 12s, drift to 17s over a minute, hold, drift back.
+                // Progress stays monotone away from the deliberately forced short-lead fault.
+                let cycle=offset.rem_euclid(360*64);
+                let delta=(cycle-60*64).clamp(0,60*64).min((300*64-cycle).clamp(0,60*64));
+                12*64 + delta/12
+            } else { 20*64 };
+        let playhead = tick - lead_ticks;
         let sensor = clocks.iter().rev().find(|(t,..)| *t <= playhead).copied();
         let phase = match at_seconds {
             450..=454 => "freecam", 470..=475 => "two spectators",
@@ -299,7 +310,7 @@ fn full_live_rehearsal(require_active_expiry: bool) -> Result<()> {
     let observed_ignored_expiry = ignored_durations.iter().any(|&ms| ms>=1000);
     println!("ignored_switch_visible_ms={ignored_durations:?}");
     println!("full recorded DEM {id}, offline observer and transport: frames_decoded={count} frames_delivered={feed_count} intentionally_withheld={withheld} active_offer_cleared={interrupted_offer} ticks={first:?}..{last:?} steps={step} armed={eligible} switch_samples={switched} offers={asked} accepted={accepted} suppressed={suppressed} fault_counts={faults:?} commands=0; no game, OBS or real live session.");
-    println!("QA-RECEIPT:{}", serde_json::json!({"id":id,"decoded":count,"delivered":feed_count,"withheld":withheld,"first":first,"last":last,"samples":step,"armedSamples":eligible,"offered":asked,"acceptedScripted":accepted,"faultSamples":faults,"suppressedSamples":suppressed,"activeOfferInterrupted":interrupted_offer,"ignoredStableOneSecond":observed_ignored_expiry,"oldReceiversRevoked":old_channel_rejected,"eofSuppressed":true,"gameCommands":0}));
+    println!("QA-RECEIPT:{}", serde_json::json!({"id":id,"syntheticLeadProfile":lead_profile,"decoded":count,"delivered":feed_count,"withheld":withheld,"first":first,"last":last,"samples":step,"armedSamples":eligible,"offered":asked,"acceptedScripted":accepted,"faultSamples":faults,"suppressedSamples":suppressed,"activeOfferInterrupted":interrupted_offer,"ignoredStableOneSecond":observed_ignored_expiry,"oldReceiversRevoked":old_channel_rejected,"eofSuppressed":true,"gameCommands":0}));
     ensure!(eligible > 50 && suppressed > 0 && faults.iter().all(|n| *n>0),
         "insufficient fixture coverage; samples armed={eligible}, faults={faults:?}");
     if require_active_expiry {

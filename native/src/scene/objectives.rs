@@ -423,6 +423,10 @@ pub(crate) fn update_objectives(
     {
         return;
     }
+    // Within one offline recording, static breakable geometry was baked once per asset.
+    // The usual per-snapshot reconciliation still sees every live object/key/cell.
+    let reuse_chunks = same_grid_demo_rewind(prior.map(|(t, p, _)| (t,p)),
+        timeline.last_tick, snapshot, state.last_focus, director.focus);
     state.last_clock = timeline.clock;
     state.last_focus = director.focus;
     let mut all_ready = !timeline.objectives.is_empty();
@@ -434,7 +438,9 @@ pub(crate) fn update_objectives(
                 }
             });
         }
-        state.breakable_chunks.clear(&mut commands);
+        if !reuse_chunks {
+            state.breakable_chunks.clear(&mut commands);
+        }
     }
     state.tick = timeline.last_tick;
     state.drawn = Some(snapshot);
@@ -442,7 +448,7 @@ pub(crate) fn update_objectives(
     if director.focus {
         state.breakable_chunks.clear(&mut commands);
     } else {
-        state.breakable_chunks.begin_frame();
+        state.breakable_chunks.begin_frame(reuse_chunks);
     }
     let next = timeline
         .next_frame()
@@ -980,10 +986,35 @@ pub(crate) fn update_objectives(
     }
 }
 
+fn same_grid_demo_rewind(
+    prior: Option<(Option<i32>, ParticleStamp)>, tick: Option<i32>,
+    current: ParticleStamp, was_focus: bool, is_focus: bool,
+) -> bool {
+    use crate::match_state::Source;
+    !was_focus && !is_focus && current.source == Source::Demo
+        && prior.is_some_and(|(prev_tick, prev)| prev.epoch == current.epoch
+            && prev.source == current.source
+            && prev_tick.zip(tick).is_some_and(|(a,b)| b < a))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn static_chunks_can_only_survive_a_backward_jump_inside_the_same_grid_demo() {
+        use crate::match_state::Source;
+        let old=ParticleStamp{source:Source::Demo,epoch:11,latch:71};
+        let now=ParticleStamp{latch:83,..old};
+        let old=Some((Some(105),old));
+        assert!(same_grid_demo_rewind(old, Some(93), now, false,false));
+        for (tick,stamp,was,focus) in [
+            (Some(106),now,false,false), (Some(105),now,false,false), (None,now,false,false),
+            (Some(93),ParticleStamp{epoch:12,..now},false,false),
+            (Some(93),ParticleStamp{source:Source::Live,..now},false,false),
+            (Some(93),now,true,false), (Some(93),now,false,true),
+        ] { assert!(!same_grid_demo_rewind(old,tick,stamp,was,focus)); }
+        assert!(!same_grid_demo_rewind(None,Some(93),now,false,false));
+    }
     #[test]
     fn model_pose_faces_source_movement_heading() {
         let trooper = Objective {

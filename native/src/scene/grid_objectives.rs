@@ -20,6 +20,7 @@ pub(super) struct BakedStaticPart {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    colors: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
     material: Handle<GridActorMaterial>,
 }
@@ -263,13 +264,22 @@ fn extract_static_part(
         None => (0..positions.len() as u32).collect(),
     };
 
-    let (positions, normals, uvs, indices) =
-        simplify_breakable_part(positions, normals, uvs, indices);
+    // Bevy imports glTF RGB/RGBA (UNORM8, UNORM16, or FLOAT) as linear
+    // Float32x4. Preserve all channels, including authored mask/blend alpha.
+    // Implicit white and an explicitly all-white attribute need no buffer.
+    let colors = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+        Some(VertexAttributeValues::Float32x4(v)) if v.len() == positions.len()
+            && v.iter().any(|rgba| *rgba != [1.; 4]) => Some(v.clone()),
+        _ => None,
+    };
+    let (positions, normals, uvs, colors, indices) =
+        simplify_breakable_part(positions, normals, uvs, colors, indices);
 
     Some(BakedStaticPart {
         positions,
         normals,
         uvs,
+        colors,
         indices,
         material,
     })
@@ -282,13 +292,14 @@ fn simplify_breakable_part(
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    colors: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
-) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>) {
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Option<Vec<[f32; 4]>>, Vec<u32>) {
     const MIN_TRIS: usize = 160;
     let tris = indices.len() / 3;
     let vcount = positions.len();
     if tris <= MIN_TRIS || vcount == 0 || normals.len() != vcount || uvs.len() != vcount {
-        return (positions, normals, uvs, indices);
+        return (positions, normals, uvs, colors, indices);
     }
     let target_tris = (tris * 20 / 100).max(120);
     let pos_bytes: &[u8] = unsafe {
@@ -298,7 +309,7 @@ fn simplify_breakable_part(
         )
     };
     let Ok(adapter) = meshopt::VertexDataAdapter::new(pos_bytes, 12, 0) else {
-        return (positions, normals, uvs, indices);
+        return (positions, normals, uvs, colors, indices);
     };
     let mut attrs = Vec::with_capacity(vcount * 2);
     for uv in &uvs {
@@ -318,12 +329,13 @@ fn simplify_breakable_part(
         None,
     );
     if simplified.len() < 3 || simplified.len() * 10 >= indices.len() * 9 {
-        return (positions, normals, uvs, indices);
+        return (positions, normals, uvs, colors, indices);
     }
     let mut old_to_new = vec![u32::MAX; vcount];
     let mut new_pos = Vec::with_capacity(vcount / 3);
     let mut new_norm = Vec::with_capacity(vcount / 3);
     let mut new_uv = Vec::with_capacity(vcount / 3);
+    let mut new_colors = colors.as_ref().map(|_| Vec::with_capacity(vcount / 3));
     let mut new_idx = Vec::with_capacity(simplified.len());
     for &old_i in &simplified {
         let oi = old_i as usize;
@@ -333,13 +345,16 @@ fn simplify_breakable_part(
             new_pos.push(positions[oi]);
             new_norm.push(normals[oi]);
             new_uv.push(uvs[oi]);
+            if let (Some(out), Some(input)) = (&mut new_colors, &colors) {
+                out.push(input[oi]);
+            }
             ni
         } else {
             old_to_new[oi]
         };
         new_idx.push(mapped);
     }
-    (new_pos, new_norm, new_uv, new_idx)
+    (new_pos, new_norm, new_uv, new_colors, new_idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,6 +678,7 @@ fn cell_for(pos: Vec3) -> (i32, i32) {
 
 #[derive(Default)]
 pub(super) struct BreakableChunks {
+    exact_pose: bool,
     entries: HashMap<(i32, u32), BreakableEntry>,
     seen: HashSet<(i32, u32)>,
     dirty_cells: HashSet<(i32, i32)>,
@@ -681,7 +697,10 @@ impl BreakableChunks {
         }
     }
 
-    pub(super) fn begin_frame(&mut self) {
+    pub(super) fn begin_frame(&mut self, exact_pose: bool) {
+        // A backward jump used to recreate every mesh at its exact pose. Keep those
+        // semantics even for sub-epsilon changes the normal forward path tolerates.
+        self.exact_pose = exact_pose;
         self.seen.clear();
     }
 
@@ -698,7 +717,7 @@ impl BreakableChunks {
             if prev.model_id == model_id
                 && prev.model_asset == model_asset
                 && prev.cell == cell
-                && pose_close(&prev.pose, &pose)
+                && (if self.exact_pose { prev.pose == pose } else { pose_close(&prev.pose, &pose) })
             {
                 return;
             }
@@ -769,7 +788,7 @@ impl BreakableChunks {
 
             let mut by_mat: HashMap<
                 AssetId<GridActorMaterial>,
-                (Handle<GridActorMaterial>, Vec<&BreakableEntry>, usize),
+                (Handle<GridActorMaterial>, bool),
             > = HashMap::new();
             for &entry in cell_entries {
                 let Some(Some(BakedGridModel::Breakable(model))) =
@@ -777,17 +796,16 @@ impl BreakableChunks {
                 else {
                     continue;
                 };
-                for (part_idx, part) in model.parts.iter().enumerate() {
-                    let bucket = by_mat
-                        .entry(part.material.id())
-                        .or_insert_with(|| (part.material.clone(), Vec::new(), part_idx));
-                    let _ = part_idx;
-                    bucket.1.push(entry);
+                for part in &model.parts {
+                    let bucket = by_mat.entry(part.material.id())
+                        .or_insert_with(|| (part.material.clone(), false));
+                    bucket.1 |= part.colors.is_some();
                 }
             }
 
             let mut spawned = Vec::new();
-            for (mat_id, (mat_handle, _entries, _)) in by_mat {
+            for (mat_id, (mat_handle, uses_colors)) in by_mat {
+                let mut colors: Option<Vec<[f32; 4]>> = uses_colors.then(Vec::new);
                 let mut positions: Vec<[f32; 3]> = Vec::new();
                 let mut normals: Vec<[f32; 3]> = Vec::new();
                 let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -820,6 +838,13 @@ impl BreakableChunks {
                             );
                             uvs.push(uv);
                         }
+                        if let Some(colors) = &mut colors {
+                            match &part.colors {
+                                Some(rgba) => colors.extend_from_slice(rgba),
+                                // Same material bucket may contain untinted primitives.
+                                None => colors.resize(colors.len() + part.positions.len(), [1.; 4]),
+                            }
+                        }
                         indices.extend(part.indices.iter().map(|&idx| base + idx));
                     }
                 }
@@ -835,6 +860,9 @@ impl BreakableChunks {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
                 mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+                if let Some(colors) = colors {
+                    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+                }
                 if use_u16 {
                     mesh.insert_indices(Indices::U16(
                         indices.into_iter().map(|i| i as u16).collect(),
@@ -860,4 +888,68 @@ impl BreakableChunks {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod chunk_rewind {
+    use super::*;
+    use bevy::asset::uuid_handle;
+    const A: Handle<Gltf> = uuid_handle!("e84d3af0-d1fa-4ea6-9aa3-e02961200c01");
+    const B: Handle<Gltf> = uuid_handle!("e84d3af0-d1fa-4ea6-9aa3-e02961200c02");
+    const MA: Handle<GridActorMaterial> = uuid_handle!("ac9bbf3c-d1fa-4ea6-9aa3-e02961200c41");
+    const MB: Handle<GridActorMaterial> = uuid_handle!("ac9bbf3c-d1fa-4ea6-9aa3-e02961200c42");
+    type Item=(i32,u32,u64,Handle<Gltf>,Transform);
+    fn report(snapshot:&[Item], cached:&mut BreakableChunks, world:&mut World, meshes:&mut Assets<Mesh>,
+        models: &HashMap<(AssetId<Gltf>,bool),Option<BakedGridModel>>,rewind:bool) -> Vec<(String, Vec<u32>)> {
+        cached.begin_frame(rewind);
+        for (i,s,m,asset,p) in snapshot {
+            cached.upsert((*i,*s),*m,asset.id(),*p);
+        }
+        cached.finish_frame(&mut world.commands(),models,meshes,95.);
+        world.flush();
+        // Ordered vertices of each triangle (including normal/UV), grouped by material;
+        // asset/entity ids and unrelated hash map bucket iteration are not geometry.
+        let mut triangles=Vec::new();
+        for (h,m) in world.query::<(&Mesh3d,&MeshMaterial3d<GridActorMaterial>)>().iter(world) {
+            let mesh=meshes.get(&h.0).unwrap();
+            let positions=mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+            let normals=mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().as_float3().unwrap();
+            let Some(VertexAttributeValues::Float32x2(uv))=mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {panic!("missing UVs")};
+            let indices:Vec<_>=mesh.indices().unwrap().iter().collect();
+            for tri in indices.chunks_exact(3) {
+                let mut packed=Vec::new();
+                for &i in tri {
+                    packed.extend(positions[i].into_iter().chain(normals[i]).chain(uv[i]).map(f32::to_bits));
+                }
+                triangles.push((format!("{:?}",m.0.id()),packed));
+            }
+        }
+        triangles.sort_unstable(); triangles
+    }
+    #[test]
+    fn rewind_meshes_match_a_fresh_bake_with_stable_changed_moved_removed_and_new_props() {
+        let model=|z:f32,material:Handle<GridActorMaterial>|Some(BakedGridModel::Breakable(BakedBreakableModel {
+            parts:vec![BakedStaticPart {positions:vec![[0.,0.,z],[1.,0.,z],[1.,1.,z]],
+            normals:vec![[0.,0.,1.];3],uvs:vec![[0.,0.],[1.,0.],[1.,1.]],colors:None,indices:vec![0,1,2],material}]
+        }));
+        let models=HashMap::from([((A.id(),true),model(0.,MA)),((B.id(),true),model(2.,MB))]);
+        let make=|i,x| (i,1,42,A,Transform::from_xyz(x,0.,0.));
+        let before=[make(1,1.),make(2,34.),make(3,67.),make(4,99.),make(5,131.),make(6,164.)];
+        let mut after=vec![before[0].clone(),before[1].clone(),before[2].clone(),before[3].clone(),before[5].clone(),make(7,198.)];
+        after[1].3=B;                   // same key/model_id, different baked art
+        after[2].4=Transform::from_xyz(230.,0.,0.).with_rotation(Quat::from_rotation_y(0.7)); // moved cells
+        after[3].4.translation.x+=0.0001; // below normal pose_close threshold
+        after[4].1=2; after[4].2=777;    // same entity index reused with different serial
+        let mut cached=BreakableChunks::default(); let mut w=World::new(); let mut meshes=Assets::<Mesh>::default();
+        let initial=report(&before,&mut cached,&mut w,&mut meshes,&models,false);
+        let same_entity=cached.cell_entities[&(0,0)][0];
+        let actual=report(&after,&mut cached,&mut w,&mut meshes,&models,true);
+        assert_eq!(cached.cell_entities[&(0,0)][0],same_entity);
+        assert_ne!(initial,actual);
+        let reference=report(&after,&mut Default::default(),&mut World::new(),&mut Assets::<Mesh>::default(),&models,false);
+        assert_eq!(actual,reference);
+        assert_eq!(actual.len(),after.len());
+    }
+
+    include!("breakable_art_tests.rs");
 }

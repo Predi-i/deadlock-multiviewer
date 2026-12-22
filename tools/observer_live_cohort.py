@@ -51,7 +51,7 @@ def run(args):
         if conflict(win.pid_images()):raise RuntimeError("another game, build, renderer or recording is active; batch not started/resumed")
         p=chosen[mid];dest=args.out/str(mid);dest.mkdir(exist_ok=False)
         ident=sha(p); start=time.monotonic()
-        env=dict(os.environ,DM_LIVE_REHEARSAL_DEM=str(p),DM_LIVE_REHEARSAL_LOG=str(dest/"journal.jsonl"),DM_LIVE_REHEARSAL_INPUTS=str(dest/"inputs.jsonl"),DM_MIX_COLLISION=str(args.collision.resolve()))
+        env=dict(os.environ,DM_LIVE_REHEARSAL_LEAD=args.lead,DM_LIVE_REHEARSAL_DEM=str(p),DM_LIVE_REHEARSAL_LOG=str(dest/"journal.jsonl"),DM_LIVE_REHEARSAL_INPUTS=str(dest/"inputs.jsonl"),DM_MIX_COLLISION=str(args.collision.resolve()))
         result={"match":mid,"dem_sha256":ident,"test_sha256":args.sha.lower(),"scope":"real recording and native ingest, synthetic transport and HUD; no real client or OBS","ok":False}
         try:
             with (dest/"runner.log").open("xb") as log:
@@ -69,6 +69,7 @@ def run(args):
             if len(records)!=1:raise RuntimeError("missing/duplicate native receipt")
             with (dest/"journal.jsonl").open("rb") as r,(dest/"inputs.jsonl").open("rb") as i: audit=rehearsal(r,i)
             with (dest/"journal.jsonl").open("rb") as r: report=session(r)
+            if records[0].get("syntheticLeadProfile")!=args.lead:raise ValueError("unverified transport scenario")
             result["native"]=records[0];result["scenario"]=validate(records[0],audit,mid)
             result["paired"]=audit["totals"];result["session"]=report;result["ok"]=True
         except Exception as error:
@@ -81,5 +82,5 @@ def run(args):
 if __name__=="__main__":
     q=argparse.ArgumentParser(description=__doc__)
     for n in ("manifest","out","collision","test-exe"):q.add_argument("--"+n,type=Path,required=True)
-    q.add_argument("--sha",required=True);q.add_argument("--timeout",type=int,default=2400);q.add_argument("ids",nargs="+",type=int)
+    q.add_argument("--lead",choices=["standard","limited-variable"],default="standard");q.add_argument("--sha",required=True);q.add_argument("--timeout",type=int,default=2400);q.add_argument("ids",nargs="+",type=int)
     raise SystemExit(run(q.parse_args()))
