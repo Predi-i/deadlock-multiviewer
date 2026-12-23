@@ -668,3 +668,45 @@ fn operator_logical_widths_bank_atlas() {
 
 #[path = "live_glance_probe.rs"]
 mod live_glance_probe;
+
+#[test]
+#[ignore = "CPU-only Barlow and production status geometry; no window or GPU"]
+fn source_status_line_fits_without_a_second_row() {
+    let mut app = mount(false);
+    for (width, height, dpi) in [(938, 570, 1.), (1280, 720, 1.), (1280, 720, 1.25)] {
+        size(&mut app, width, height, dpi);
+        for copy in [
+            hud::NO_SOURCE_STATUS,
+            "SIM · Preparing replay views",
+            "SIM · Double-click a view",
+            "Feed lost · Click Match ID, then Enter",
+            "Live feed · Multiple clients",
+            "Live feed · Game camera unconfirmed",
+            "Live feed · Clock paused or out of sync",
+            "Live feed · Waiting for match ID",
+            "Live feed · Game camera #12",
+        ] {
+            // Paint wording in the shipped status control. Proof of source
+            // identity and actual Windows interaction are independent gates.
+            app.world_mut().resource_mut::<input::Search>().error = Some(copy);
+            for _ in 0..4 {
+                app.update();
+            }
+            let w = app.world_mut();
+            let (entity, t, info, block) = w.query_filtered::<
+                (Entity, &Text, &TextLayoutInfo, &ComputedTextBlock), With<MatchStatus>
+            >().single(w).unwrap();
+            assert_eq!(t.0, copy);
+            assert!(shown(w, entity));
+            assert_eq!(block.buffer().layout_runs().count(), 1, "{width} {height} {dpi}: {copy}");
+            let origin = bounds(w, entity).min;
+            let glyphs = info.glyphs.iter().map(|g| Rect::from_center_size(origin + g.position, g.size))
+                .reduce(|a, b| a.union(b)).expect("visible match status must have shaped glyphs");
+            let screen = Rect::new(0., 0., width as f32 * dpi, height as f32 * dpi);
+            let parent = w.get::<ChildOf>(entity).unwrap().parent();
+            assert!(beyond(glyphs, bounds(w, parent)).max_element() <= 1.
+                && beyond(glyphs, screen).max_element() <= 1., "{width} {height} {dpi}: {copy}");
+            assert!(block.buffer().layout_runs().all(|r| r.glyphs.iter().all(|g| g.glyph_id != 0)));
+        }
+    }
+}

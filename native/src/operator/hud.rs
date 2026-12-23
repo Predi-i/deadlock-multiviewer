@@ -12,6 +12,8 @@ use crate::{
 };
 use bevy::{a11y::AccessibilityNode, ecs::system::SystemParam, input_focus::InputFocus};
 
+pub(super) const NO_SOURCE_STATUS: &str = "No source · Choose replay or match";
+
 #[derive(SystemParam)]
 pub(super) struct PerfHudQueries<'w, 's> {
     fps_field: Query<
@@ -80,8 +82,7 @@ pub(super) struct PerfHudQueries<'w, 's> {
 pub(super) fn refresh(
     (director, bridge): (Res<Director>, Option<Res<DeadlockBridge>>),
     perf: Res<PerformanceSettings>,
-    map: Res<MidtownReady>,
-    warmup: Res<warmup::SceneWarmup>,
+    (map, warmup, desk): (Res<MidtownReady>, Res<warmup::SceneWarmup>, Option<Res<Desk>>),
     search: Res<Search>,
     fps_input: Res<FpsInput>,
     focus: Res<InputFocus>,
@@ -121,6 +122,8 @@ pub(super) fn refresh(
     let perf_ui_changed = *last_perf_state != Some((perf.cadence, perf.fps_cap));
     let any_ui_dirty = perf_ui_changed
         || director.is_changed()
+        || bridge.as_ref().is_some_and(|bridge| bridge.is_changed())
+        || desk.as_ref().is_some_and(|desk| desk.is_changed())
         || map.is_changed()
         || warmup.is_changed()
         || search.is_changed()
@@ -231,52 +234,17 @@ pub(super) fn refresh(
     }
 
     let ready = map.ready() && warmup.show_preview(&director);
-    let sync_status;
-    let status_text = if let Some(error) = search.error {
-        error
-    } else if map.failed() {
-        "Could not load Midtown."
-    } else if director.active_match.is_some() && (!director.receiving() || !director.signal_ok()) {
-        if director.receiving() && director.timeline.last_tick.is_some() {
-            "Live signal lost. Press Enter to retry."
-        } else {
-            &director.status
-        }
-    } else if !ready {
-        "Preparing cameras…"
-    } else if let Some(notice) = bridge.as_deref().and_then(DeadlockBridge::switch_notice) {
-        notice
-    } else if director.active_match.is_some() {
-        let bridge = bridge.as_deref();
-        if bridge.is_some_and(|b| b.client_count > 1) {
-            "Multiple clients: POV uncertain"
-        } else if let Some(bridge) = bridge.filter(|b| b.client_count > 0 && b.connected) {
-            sync_status = feed_summary(&director, bridge, now);
-            &sync_status
-        } else if bridge.is_some_and(|bridge| bridge.client_count > 0) {
-            "Deadlock bridge connected · waiting for match clock"
-        } else {
-            "Waiting for Deadlock Panorama bridge"
-        }
-    } else if director.timeline.last_tick.is_some() {
-        "Recorded match"
-    } else if director.status.is_empty() {
-        if search.value.is_empty() {
-            "Type a match ID or paste a SourceTV link"
-        } else {
-            "Press Enter to open"
-        }
-    } else {
-        &director.status
-    };
+    let status_text = source_status(
+        &director, bridge.as_deref(), desk.as_deref(), &search, map.failed(), ready, now,
+    );
     let (mut text, mut announcement) = status.into_inner();
-    if text.0 != status_text {
-        // A live region must not repeat a 10 Hz countdown. Report the
-        // state transition, not every change in the fractional lead.
-        if spoken_status(&text.0) != spoken_status(status_text) {
-            announcement.0.set_label(spoken_status(status_text));
+    if text.0.as_str() != status_text.as_ref() {
+        if let Some(camera) = status_text.strip_prefix("Live feed · Game camera ") {
+            announcement.0.set_label(format!("SourceTV game camera {camera}. Match ID not verified by game."));
+        } else {
+            announcement.0.set_label(status_text.as_ref());
         }
-        text.0 = status_text.to_owned();
+        text.0 = status_text.into_owned();
     }
 
     for (PreviewImage(slot), mut visibility) in &mut feeds {
@@ -304,55 +272,141 @@ pub(super) fn refresh(
     }
 }
 
-fn spoken_status(status: &str) -> &str {
-    if let Some((_, reason)) = status.strip_prefix("Feed +").and_then(|s|s.split_once(" | ")) {
-        if reason.starts_with('#') && reason.ends_with("checked | ID?") {
-            "Camera and feed checked. Match ID not verified by game."
+fn source_status<'a>(
+    director: &'a Director,
+    bridge: Option<&'a DeadlockBridge>,
+    desk: Option<&Desk>,
+    search: &Search,
+    map_failed: bool,
+    grid_ready: bool,
+    now: std::time::Instant,
+) -> std::borrow::Cow<'a, str> {
+    let tl = &director.timeline;
+    let message = if let Some(error) = search.error {
+        error
+    } else if map_failed {
+        "Could not load Midtown."
+    } else if tl.source == Source::Live
+        && director.active_match.is_none()
+        && director.active_relay.is_some()
+    {
+        "Live feed · Waiting for match ID"
+    } else if tl.source == Source::Live && director.active_match.is_some() {
+        // A connected relay can be waiting for playable frames; this never
+        // describes the SIM or proves what is on air in OBS.
+        if !director.receiving() || !director.signal_ok_at(now) {
+            if director.receiving() && director.source_age_at(now).is_some() {
+                "Feed lost · Click Match ID, then Enter"
+            } else if director.status.is_empty() {
+                "Live feed · Waiting for SourceTV"
+            } else {
+                &director.status
+            }
+        } else if !grid_ready {
+            "Live feed · Preparing views"
+        } else if let Some(notice) = bridge.and_then(DeadlockBridge::switch_notice) {
+            notice
+        } else if bridge.is_some_and(|b| b.client_count > 1) {
+            "Live feed · Multiple clients"
+        } else if let Some(b) = bridge.filter(|b| b.client_count == 1 && b.connected) {
+            return feed_summary(director, b, now);
+        } else if bridge.is_some_and(|b| b.client_count > 0) {
+            "Live feed · Waiting for game clock"
         } else {
-            reason
+            "Live feed · Waiting for game bridge"
         }
+    } else if tl.source == Source::Demo
+        && (tl.last_tick.is_some() || !tl.rehearsal_frames().is_empty())
+    {
+        let can_choose_view = desk.is_some_and(|desk| {
+            rehearsal::active(director, desk)
+                && tl.last_tick.is_some_and(|t| tl.roster_valid && desk.display_current(tl.clock, t))
+                && (0..crate::SLOT_COUNT).any(|s| rehearsal::target(director, s).is_some())
+        });
+        if !grid_ready || tl.last_tick.is_none() {
+            "SIM · Preparing replay views"
+        } else if can_choose_view {
+            "SIM · Double-click a view"
+        } else {
+            "SIM · Recording"
+        }
+    } else if !director.status.is_empty() {
+        &director.status
+    } else if search.value.is_empty() {
+        NO_SOURCE_STATUS
     } else {
-        status
+        "Press Enter to open match"
+    };
+    message.into()
+}
+
+/// SourceTV can be healthy without a verified game camera. Only the same
+/// source, clock and roster proof can label one. Raw/verified lead stays in
+/// the existing Live Scenes journal for diagnosis.
+fn feed_summary(
+    director: &Director,
+    bridge: &DeadlockBridge,
+    now: std::time::Instant,
+) -> std::borrow::Cow<'static, str> {
+    if !bridge.is_spectator {
+        return "Live feed · Join as spectator".into();
+    }
+    if !bridge.has_single_source(director) {
+        return "Live feed · Game camera unconfirmed".into();
+    }
+    let Some(seconds) = bridge.take_client_match_time(director.active_match, now) else {
+        return "Live feed · Waiting for game clock".into();
+    };
+    let timeline = &director.timeline;
+    let Some(cursor) = timeline.live_cue_tick_at(seconds) else {
+        return "Live feed · Buffering match".into();
+    };
+    let camera = bridge.camera_epoch(director);
+    let pov = camera.map(|key| key.slot);
+    if timeline.live_head_time().is_none() {
+        return "Live feed · Waiting for SourceTV clock".into();
+    }
+    match director.observations.verify(cursor, pov, now) {
+        Ok(proof) if camera.is_some_and(|key| key.agrees_with(&proof)) => {
+            format!("Live feed · Game camera #{}", proof.slot() + 1).into()
+        }
+        Ok(_) => "Live feed · Game camera mismatch".into(),
+        Err(reason) => format!("Live feed · {}", reason.description()).into(),
     }
 }
 
 #[test]
-fn live_announcements_follow_status_changes_not_the_relay_sawtooth() {
-    assert_eq!(spoken_status("Feed +20.0s | #2 19.7s checked | ID?"),
-        spoken_status("Feed +17.1s | #10 16.7s checked | ID?"));
-    assert_eq!(spoken_status("Feed +16.2s | Short lead"), "Short lead");
-    assert_eq!(spoken_status("POV unconfirmed"), "POV unconfirmed");
-}
-
-/// Read-only status: only one bridge may supply a camera identity. Its
-/// playhead is a game clock estimate, not the output of an OBS scene.
-fn feed_summary(director: &Director, bridge: &DeadlockBridge, now: std::time::Instant) -> String {
-    if !bridge.is_spectator {
-        return "Waiting for spectator mode".into();
-    }
-    if !bridge.has_single_source(director) {
-        return "Waiting for camera confirmation".into();
-    }
-    let Some(seconds) = bridge.take_client_match_time(director.active_match, now) else {
-        return "Waiting for a moving client clock".into();
+fn source_status_distinguishes_empty_replay_wait_and_live_without_a_pose() {
+    let now = std::time::Instant::now();
+    let mut d = Director::new(default(), Vec::new(), None);
+    let mut search = Search::default();
+    let display = |d: &Director, search: &Search, grid_ready| {
+        source_status(d, None, None, search, false, grid_ready, now).into_owned()
     };
-    let timeline = &director.timeline;
-    let Some(cursor) = timeline.live_cue_tick_at(seconds) else {
-        return "Clock received: buffering match".into();
-    };
-    let camera = bridge.camera_epoch(director);
-    let pov = camera.map(|key| key.slot);
-    let Some(head) = timeline.live_head_time() else {
-        return "Waiting for a SourceTV clock".into();
-    };
-    let raw = head - seconds;
-    match director.observations.verify(cursor, pov, now) {
-        Ok(proof) if !camera.is_some_and(|key| key.agrees_with(&proof)) => {
-            "POV mismatch: check game camera".into()
-        }
-        Ok(proof) => format!("Feed +{raw:.1}s | #{} {:.1}s checked | ID?", proof.slot()+1, proof.verified_secs()),
-        Err(reason) => format!("Feed +{raw:.1}s | {}", reason.description()),
-    }
+    assert_eq!(display(&d, &search, false), NO_SOURCE_STATUS);
+    search.value = "123".into();
+    assert_eq!(display(&d, &search, false), "Press Enter to open match");
+    search.value.clear();
+    d.timeline.last_tick = Some(123);
+    assert_eq!(display(&d, &search, false), "SIM · Preparing replay views");
+    assert_eq!(display(&d, &search, true), "SIM · Recording"); // No Desk that could honor a click.
+    d.timeline.reset(Source::Live);
+    d.active_match = Some(123);
+    assert_eq!(display(&d, &search, false), "Live feed · Waiting for SourceTV");
+    assert_eq!(display(&d, &search, true), "Live feed · Waiting for SourceTV");
+    assert_eq!(
+        feed_summary(&d, &DeadlockBridge::disconnected_for_test(), now),
+        "Live feed · Join as spectator",
+    );
+    // A selected relay without a match identity is not yet a camera
+    // confirmation. Explicitly exercising the intermediate state opens no connection.
+    d.active_match = None;
+    d.active_relay = Some(crate::ingest::Relay { match_id: 123, url: String::new() });
+    assert_eq!(display(&d, &search, true), "Live feed · Waiting for match ID");
+    d.timeline.reset(Source::Demo);
+    assert_eq!(display(&d, &search, true), NO_SOURCE_STATUS);
+    search.error = Some("Invalid Match ID");
+    assert_eq!(display(&d, &search, true), "Invalid Match ID");
 }
 
 fn confirmed_live_pov(director: &Director, bridge: &DeadlockBridge) -> Option<usize> {

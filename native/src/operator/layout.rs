@@ -358,11 +358,11 @@ fn match_search(header: &mut ChildSpawnerCommands, regular: &TextFont) {
                 });
             let mut status = accesskit::Node::new(accesskit::Role::Status);
             status.set_live(accesskit::Live::Polite);
-            status.set_label("Type a match ID or paste a SourceTV link");
+            status.set_label(hud::NO_SOURCE_STATUS);
             search.spawn((
                 MatchStatus,
                 AccessibilityNode(status),
-                Text::new("Type a match ID or paste a SourceTV link"),
+                Text::new(hud::NO_SOURCE_STATUS),
                 regular.clone().with_font_size(14.),
                 TextColor(MUTED),
             ));

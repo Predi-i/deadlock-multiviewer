@@ -12,8 +12,8 @@ pub(super) struct StartCard;
 #[derive(Component)]
 pub(super) struct PathHint;
 
-const IDLE_HINT: &str = "From a file: Open replay…, choose a .dem, then Play replay. Double-clicks stay in the replay. Deadlock must be installed, but can stay closed.\n\nFrom the game: join as a spectator with the camera bridge configured. Enter the Match ID or SourceTV link above. Press Enter; confirm match and hero. Double-click a tile to switch your game camera. Suggestions never switch it.";
-const BRIDGE_HINT: &str = "A game bridge is connected, but no match is selected here. Enter the same Match ID or SourceTV link above and press Enter. Check the match and hero in Deadlock. Double-clicking a Live tile changes your game camera; suggestions never do.\n\nFor a local .dem instead, disconnect the game bridge first.";
+const IDLE_HINT: &str = "REPLAY: Open replay…, choose a .dem, then Play replay. Double-click a view to change camera in the recording. Deadlock must be installed, but can stay closed.\n\nLIVE: Join as a spectator with the camera bridge. Enter the Match ID or SourceTV link and press Enter. Check the match and hero in Deadlock. Double-click a tile to change the game camera. Suggestions never switch it.";
+const BRIDGE_HINT: &str = "LIVE: The game bridge is connected. Enter the match ID or SourceTV link and press Enter. Check the match and hero in Deadlock. Double-click a tile to change the game camera. Suggestions never switch it.\n\nREPLAY: Disconnect the game bridge before opening a local .dem.";
 
 pub(super) fn spawn(root: &mut ChildSpawnerCommands, font: &TextFont) {
     root.spawn((
