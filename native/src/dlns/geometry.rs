@@ -1,6 +1,6 @@
 //! Static 4 Hz POV opportunities, not a reconstruction of OBS or the render rig.
 //! See tools/dlns_geometry.py, dlns_views.py and the camera portion of dlns_probe.py.
-use super::planner::Sample;
+use super::Sample;
 use crate::{
     SLOT_COUNT,
     camera_clip::CameraClip,

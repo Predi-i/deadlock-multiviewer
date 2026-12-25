@@ -202,8 +202,16 @@ impl Timeline {
         self.buffer.push_back(frame);
     }
 
+    pub(crate) fn live_first_tick(&self) -> Option<f64> {
+        self.buffer.front().map(|frame| f64::from(frame.tick))
+    }
+
     pub(crate) fn live_head_tick(&self) -> Option<f64> {
         self.buffer.back().map(|frame| f64::from(frame.tick))
+    }
+
+    pub(crate) fn live_earliest_time(&self) -> Option<f64> {
+        self.live_clock_samples.front().map(|&(secs, _)| secs)
     }
 
     /// Current head only. An earlier valid clock can still support historical
@@ -962,41 +970,6 @@ mod tests {
         assert_eq!(t.clock, before);
         t.advance_with_client_clock(dt, true, Some(103.));
         assert_eq!(t.clock, 6592., "relock immediately after missing HUD");
-    }
-
-    #[test]
-    fn live_clock_phase_keeps_raw_multicue_guard_and_both_deliveries() {
-        use crate::alerts::{AlertDirector, TakeCueState, TakePhase};
-        let mut alerts = AlertDirector::default();
-        let mut kills = frame(6592, 103.);
-        for slot in [1, 2] {
-            kills.effects.push(Effect {
-                tick: kills.tick,
-                kind: EffectKind::Kill,
-                team: 2,
-                slot: Some(slot),
-                target_slot: Some(slot + 6),
-                amount: 0,
-                position: [0.; 3],
-                angles: [0.; 2],
-                ability_name: None,
-                shot: Default::default(),
-            });
-        }
-        alerts.ingest_live_frame(&kills, Some(1));
-        let mut state = TakeCueState::default();
-        let mut t = phase_fixture(7962, 8);
-        t.advance_with_client_clock(0., true, Some(100.75));
-        // A fresh raw bridge read may precede the corresponding render. Even
-        // a confirmed live angle must not spend either cut during disagreement.
-        let raw = t.live_cue_tick_at(101.75);
-        let all = [true; SLOT_COUNT];
-        let paused = state.update_for_display(&alerts, Some(1), (raw, t.clock), Some(6), &all, 0.);
-        assert_eq!(paused, [None; SLOT_COUNT]);
-        t.advance_with_client_clock(1., true, Some(101.75));
-        let resumed = state.update_for_display(&alerts, Some(1), (raw, t.clock), None, &all, 1.);
-        assert_eq!(resumed[6], Some(TakePhase::Now { flash: true }));
-        assert_eq!(resumed[7], Some(TakePhase::Now { flash: true }));
     }
 
     #[test]

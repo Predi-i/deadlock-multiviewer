@@ -1,0 +1,449 @@
+//! Built-in, zero-dependency Phone Companion HTTP mirror.
+//! Serves a Dark Cockpit 2x6 mirror page on LAN (opt-in only, off by default)
+//! directly from Rust — eliminating the external Python/Tkinter launcher and
+//! 55ms JSONL disk-tailing hack completely.
+
+use crate::{
+    SLOT_COUNT,
+    bridge::DeadlockBridge,
+    director::{Director, Source},
+    dlns::radar::{Cue, RadarState},
+};
+use bevy::prelude::*;
+use serde::Serialize;
+use std::{
+    net::{IpAddr, Ipv4Addr, UdpSocket},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct PhoneSnapshot {
+    pub live: bool,
+    pub match_time: String,
+    pub lead_secs: Option<f32>,
+    pub live_slot: Option<usize>,
+    pub primary: Option<Cue>,
+    pub secondary: Option<usize>,
+    pub heroes: Vec<PhoneSlot>,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct PhoneSlot {
+    pub slot: usize,
+    pub hero: String,
+    pub alive: bool,
+    pub hp_pct: u8,
+}
+
+#[derive(Resource)]
+pub(crate) struct PhoneMirror {
+    pub enabled: bool,
+    pub url: Option<String>,
+    state: Arc<Mutex<String>>,
+    stop: Option<Arc<AtomicBool>>,
+    jump_rx: Option<Mutex<mpsc::Receiver<usize>>>,
+}
+
+impl Default for PhoneMirror {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            state: Arc::new(Mutex::new("{}".into())),
+            stop: None,
+            jump_rx: None,
+        }
+    }
+}
+
+impl PhoneMirror {
+    pub(crate) fn start(&mut self) {
+        if self.enabled {
+            return;
+        }
+        let ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let state_bg = Arc::clone(&self.state);
+        let (jump_tx, jump_rx) = mpsc::channel::<usize>();
+        let (port_tx, port_rx) = mpsc::channel::<Option<u16>>();
+
+        thread::Builder::new()
+            .name("phone-mirror".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = port_tx.send(None);
+                    return;
+                };
+                rt.block_on(async move {
+                    let bind_addr = format!("0.0.0.0:47822");
+                    let listener = match TcpListener::bind(&bind_addr).await {
+                        Ok(l) => l,
+                        Err(_) => match TcpListener::bind("0.0.0.0:0").await {
+                            Ok(l) => l,
+                            Err(_) => {
+                                let _ = port_tx.send(None);
+                                return;
+                            }
+                        },
+                    };
+                    let port = listener.local_addr().ok().map(|a| a.port());
+                    let _ = port_tx.send(port);
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        if let Ok(Ok((stream, _))) = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            listener.accept(),
+                        )
+                        .await
+                        {
+                            let st = Arc::clone(&state_bg);
+                            let tx = jump_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = handle_http(stream, st, tx).await;
+                            });
+                        }
+                    }
+                });
+            })
+            .ok();
+
+        if let Ok(Some(port)) = port_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            self.enabled = true;
+            self.url = Some(format!("http://{ip}:{port}/"));
+            self.stop = Some(stop);
+            self.jump_rx = Some(Mutex::new(jump_rx));
+            bevy::log::info!("Phone mirror listening on http://{ip}:{port}/");
+        } else {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.enabled = false;
+        self.url = None;
+        self.jump_rx = None;
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        if self.enabled {
+            self.stop();
+        } else {
+            self.start();
+        }
+    }
+}
+
+impl Drop for PhoneMirror {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl PhoneMirror {
+
+    pub(crate) fn drain_jumps(&mut self) -> Vec<usize> {
+        let Some(rx) = &mut self.jump_rx else {
+            return Vec::new();
+        };
+        let rx = rx.get_mut().expect("main thread");
+        let mut out = Vec::new();
+        while let Ok(slot) = rx.try_recv() {
+            if slot < SLOT_COUNT {
+                out.push(slot);
+            }
+        }
+        out
+    }
+}
+
+pub(super) fn sync_phone(
+    mut director: ResMut<Director>,
+    mut bridge: Option<ResMut<DeadlockBridge>>,
+    radar: Res<RadarState>,
+    mut phone: ResMut<PhoneMirror>,
+    mut last_push: Local<Option<std::time::Instant>>,
+) {
+    if !phone.enabled {
+        return;
+    }
+    // Handle tap-to-jump commands from phone.
+    for slot in phone.drain_jumps() {
+        if director.demo_stream.is_some() {
+            director.demo_pov = Some(slot);
+        } else if let (Some(player), Some(b)) = (
+            director.timeline.shown[slot].as_ref(),
+            bridge.as_deref_mut(),
+        ) {
+            let target = director
+                .timeline
+                .newest_live_player(slot)
+                .filter(|newest| player.same_player(newest))
+                .unwrap_or(player);
+            b.spectate_player(slot, target, director.hero_name(target));
+        }
+    }
+
+    let now = std::time::Instant::now();
+    if last_push.is_some_and(|t| now.duration_since(t).as_millis() < 100) {
+        return;
+    }
+    *last_push = Some(now);
+
+    let live_slot = if director.demo_stream.is_some() {
+        director.demo_pov
+    } else {
+        bridge.as_deref().and_then(|b| b.unique_target(&director))
+    };
+
+    let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
+    let match_time = format!("{:02}:{:02}", secs / 60, secs % 60);
+
+    let heroes = (0..SLOT_COUNT)
+        .map(|slot| {
+            if let Some(p) = director.timeline.shown[slot].as_ref() {
+                let pct = if p.alive() && p.max_hp > 0 {
+                    ((p.hp.max(0) as i64 * 100) / p.max_hp as i64).clamp(0, 100) as u8
+                } else {
+                    0
+                };
+                PhoneSlot {
+                    slot,
+                    hero: director.hero_name(p).to_owned(),
+                    alive: p.alive(),
+                    hp_pct: pct,
+                }
+            } else {
+                PhoneSlot {
+                    slot,
+                    hero: format!("#{}", slot + 1),
+                    alive: false,
+                    hp_pct: 0,
+                }
+            }
+        })
+        .collect();
+
+    let snap = PhoneSnapshot {
+        live: director.timeline.source == Source::Live
+            && (director.active_match.is_some() || director.demo_stream.is_some()),
+        match_time,
+        lead_secs: radar.lead_secs,
+        live_slot,
+        primary: radar.primary,
+        secondary: radar.secondary,
+        heroes,
+    };
+
+    if let Ok(json) = serde_json::to_string(&snap)
+        && let Ok(mut guard) = phone.state.lock()
+    {
+        *guard = json;
+    }
+}
+
+fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+async fn handle_http(
+    mut stream: TcpStream,
+    state: Arc<Mutex<String>>,
+    jump_tx: mpsc::Sender<usize>,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 2048];
+    let n = stream.read(&mut buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path = parts.next().unwrap_or("/");
+
+    if method == "GET" && path.starts_with("/api/state") {
+        let body = state.lock().map(|g| g.clone()).unwrap_or_else(|_| "{}".into());
+        write_resp(&mut stream, "200 OK", "application/json", body.as_bytes()).await
+    } else if method == "POST" && let Some(slot_str) = path.strip_prefix("/api/jump/") {
+        if let Ok(slot) = slot_str.parse::<usize>()
+            && slot < SLOT_COUNT
+        {
+            let _ = jump_tx.send(slot);
+            return write_resp(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await;
+        }
+        write_resp(&mut stream, "400 Bad Request", "text/plain", b"bad slot").await
+    } else if method == "GET" && path == "/" {
+        write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", PHONE_HTML.as_bytes()).await
+    } else {
+        write_resp(&mut stream, "404 Not Found", "text/plain", b"Not Found").await
+    }
+}
+
+async fn write_resp(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await
+}
+
+const PHONE_HTML: &str = r#"<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Deadlock Multiviewer</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{background:#080a0f;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;height:100dvh;display:flex;flex-direction:column;padding:8px;gap:8px;overflow:hidden}
+.top{height:28px;display:flex;align-items:center;justify-content:space-between;padding:0 8px;background:#0b0e14;border:1px solid #1e2430;border-radius:6px;font-size:13px;font-variant-numeric:tabular-nums}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#64748b;margin-right:6px}
+.dot.live{background:#22c55e}
+.grid{flex:1;display:grid;grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(6,1fr);gap:6px;min-height:0}
+@media(orientation:landscape){.grid{grid-template-columns:repeat(6,1fr);grid-template-rows:repeat(2,1fr)}}
+.tile{position:relative;background:#11151d;border:1.5px solid #232936;border-radius:6px;padding:8px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;transition:border-color .18s,opacity .22s}
+.tile.dim1{opacity:.80}.tile.dim2{opacity:.56}.tile.dead{opacity:.35}
+.tile.live{border:2px solid #7dd3fc;opacity:1}
+.tile.cue1{border:2.5px solid #ffb020;opacity:1}
+.tile.cue2{border:3px solid #ffd166;box-shadow:0 0 14px rgba(255,176,32,.35);opacity:1}
+.tile.sec{border:1.5px solid rgba(255,176,32,.45)}
+.row{display:flex;justify-content:space-between;align-items:center}
+.num{font-weight:700;font-size:15px;padding:1px 6px;border-radius:4px;background:rgba(11,14,20,.8)}
+.tile.live .num{background:#7dd3fc;color:#080a0f}
+.tag{font-size:11px;font-weight:800;padding:2px 6px;border-radius:4px;background:#ffb020;color:#0b0e14;letter-spacing:.04em}
+.tile.cue2 .tag{background:#ffd166}
+.livepill{font-size:10px;font-weight:700;color:#7dd3fc;border:1px solid rgba(125,211,252,.5);padding:1px 5px;border-radius:4px}
+.hero{font-size:13px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile.live .hero,.tile.cue1 .hero,.tile.cue2 .hero{color:#fff;font-weight:600}
+.bar{position:absolute;left:0;bottom:0;height:4px;background:#ffb020;transition:width .12s linear}
+.tile.cue2 .bar{background:#ffd166}
+.jump{height:52px;border:none;border-radius:8px;background:#ffb020;color:#080a0f;font-size:16px;font-weight:800;letter-spacing:.03em;display:none}
+.jump.show{display:block}
+</style></head><body>
+<div class="top"><div><span id="dot" class="dot"></span><span id="st">IDLE</span> <span id="tm" style="margin-left:6px;color:#cbd5e1">00:00</span></div><div id="ld" style="color:#64748b"></div></div>
+<div id="grid" class="grid"></div>
+<button id="jump" class="jump"></button>
+<script>
+const grid=document.getElementById('grid'),jumpBtn=document.getElementById('jump');
+let curCue=null;
+for(let i=0;i<12;i++){
+  const d=document.createElement('div');d.className='tile';d.dataset.s=i;
+  d.onclick=()=>fetch('/api/jump/'+i,{method:'POST'});
+  d.innerHTML='<div class="row"><span class="num">'+(i+1)+'</span><span class="r"></span></div><div class="hero">#'+(i+1)+'</div><div class="bar" style="width:0"></div>';
+  grid.appendChild(d);
+}
+jumpBtn.onclick=()=>{if(curCue!=null)fetch('/api/jump/'+curCue.slot,{method:'POST'})};
+async function tick(){
+  try{
+    const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
+    document.getElementById('dot').className='dot'+(s.live?' live':'');
+    document.getElementById('st').textContent=s.live?'LIVE':'IDLE';
+    document.getElementById('tm').textContent=s.match_time||'00:00';
+    document.getElementById('ld').textContent=s.lead_secs!=null?('+'+Math.round(s.lead_secs)+'s'):'';
+    curCue=s.primary||null;
+    const dimCls=curCue?(curCue.phase==='heads_up'?'dim1':'dim2'):'';
+    const tiles=grid.children;
+    for(let i=0;i<12;i++){
+      const el=tiles[i],h=(s.heroes&&s.heroes[i])||{hero:'#'+(i+1),alive:false};
+      const isLive=s.live_slot===i,isCue=curCue&&curCue.slot===i,isSec=s.secondary===i;
+      let cls='tile';
+      if(isCue)cls+=(curCue.phase==='heads_up'?' cue1':' cue2');
+      else if(isLive)cls+=' live';
+      else if(isSec)cls+=' sec';
+      else if(!h.alive)cls+=' dead';
+      else if(dimCls)cls+=' '+dimCls;
+      el.className=cls;
+      el.querySelector('.hero').textContent=h.hero;
+      const right=el.querySelector('.r');
+      if(isCue)right.innerHTML='<span class="tag">'+curCue.kind+'</span>';
+      else if(isLive)right.innerHTML='<span class="livepill">LIVE</span>';
+      else if(isSec)right.innerHTML='<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#ffb020;opacity:.75"></span>';
+      else right.innerHTML='';
+      el.querySelector('.bar').style.width=isCue?Math.round(curCue.progress*100)+'%':'0%';
+    }
+    if(curCue){
+      const name=(s.heroes&&s.heroes[curCue.slot])?s.heroes[curCue.slot].hero:('#'+(curCue.slot+1));
+      jumpBtn.textContent='JUMP TO #'+(curCue.slot+1)+' '+name+' · '+curCue.kind;
+      jumpBtn.className='jump show';
+    }else{jumpBtn.className='jump';}
+  }catch(_){}
+}
+setInterval(tick,140);tick();
+</script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_http_serves_html_state_and_jump_commands() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+            let addr = listener.local_addr().expect("addr");
+            let state = Arc::new(Mutex::new(r#"{"live":true}"#.to_owned()));
+            let (tx, rx) = mpsc::channel();
+
+            let req = |raw: &'static [u8]| {
+                let st = Arc::clone(&state);
+                let tx = tx.clone();
+                let l = Arc::clone(&listener);
+                async move {
+                    let server = tokio::spawn(async move {
+                        let (stream, _) = l.accept().await.expect("accept");
+                        handle_http(stream, st, tx).await.expect("handle");
+                    });
+                    let mut c = TcpStream::connect(addr).await.expect("connect");
+                    c.write_all(raw).await.expect("write");
+                    let mut out = Vec::new();
+                    c.read_to_end(&mut out).await.expect("read");
+                    server.await.expect("server join");
+                    String::from_utf8_lossy(&out).into_owned()
+                }
+            };
+
+            let html = req(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            assert!(html.starts_with("HTTP/1.1 200 OK"));
+            assert!(html.contains("Deadlock Multiviewer"));
+
+            let json = req(b"GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            assert!(json.starts_with("HTTP/1.1 200 OK"));
+            assert!(json.ends_with(r#"{"live":true}"#));
+
+            let ok_jump = req(b"POST /api/jump/5 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            assert!(ok_jump.starts_with("HTTP/1.1 200 OK"));
+            assert_eq!(rx.try_recv().ok(), Some(5));
+
+            let bad_jump = req(b"POST /api/jump/99 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            assert!(bad_jump.starts_with("HTTP/1.1 400 Bad Request"));
+            assert!(rx.try_recv().is_err());
+        });
+    }
+}

@@ -247,10 +247,7 @@ impl Fixture {
 #[test]
 #[ignore = "read-only test: caller provides two DEMs and installed particle archive"]
 fn real_rehearsal_effects_match_independent_prewarm() -> anyhow::Result<()> {
-    use crate::{
-        dlns::{Options, selection::Span},
-        ingest::DemoReadControl,
-    };
+    use crate::ingest::replay_demo_window;
     use std::path::PathBuf;
     let mut warm = Fixture::default();
     let (idle, _) = warm.prepare(&[], &[]);
@@ -277,12 +274,7 @@ fn real_rehearsal_effects_match_independent_prewarm() -> anyhow::Result<()> {
     ] {
         let path = PathBuf::from(std::env::var_os(name).expect("provide the local demo"));
         let parse = Instant::now();
-        let (frames, _) = Options::load_local(
-            &path,
-            Span { start, end },
-            Some(1),
-            DemoReadControl::new(Duration::from_secs(100)),
-        )?;
+        let frames = replay_demo_window(&path, &format!("{start}:{end}"))?;
         let parse = parse.elapsed();
         let timeline = Timeline::new(frames);
         let scan = Instant::now();

@@ -234,7 +234,6 @@ fn retrying_a_match_reuses_the_address_from_the_failed_feed() {
     let mut app = App::new();
     app.init_resource::<Time>()
         .init_resource::<MidtownReady>()
-        .init_resource::<crate::alerts::AlertDirector>()
         .insert_resource(crate::bridge::DeadlockBridge::disconnected_for_test())
         .insert_resource(director)
         .add_systems(Update, read_feed);

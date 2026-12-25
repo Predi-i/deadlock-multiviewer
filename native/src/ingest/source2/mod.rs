@@ -90,9 +90,7 @@ impl FrameSink {
     fn push(&mut self, frame: Frame, ctx: &Context) -> bool {
         match self {
             Self::Channel { tx, stop, tap } => {
-                #[cfg(test)]
-                let mut stamp = None;
-                let observed = tap.as_deref_mut().map(|tap| {
+                let observed = tap.as_deref_mut().and_then(|tap| {
                     let poses = frame.tick % 16 != 1
                         || frame.players.iter().all(|p| {
                             ctx.entities().and_then(|entities| {
@@ -103,19 +101,8 @@ impl FrameSink {
                                 ))
                             }) == Some(true)
                         });
-                    #[cfg(test)]
-                    {
-                        stamp = super::live::replayed_relay::timing::mark();
-                    }
-                    let lane = if frame.tick % 16 == 1 {
-                        demo_window::objective_ids(&frame, ctx, entities::NPC_GUARDIAN)
-                    } else {
-                        Vec::new()
-                    };
-                    tap.seal_with_lane(&frame, poses, lane)
+                    tap.seal_with_lane(&frame, poses, Vec::new())
                 });
-                #[cfg(test)]
-                let _seal = super::live::replayed_relay::timing::seal(frame.tick, stamp);
                 send(tx, stop, Message::Frame(frame, observed))
             }
             Self::Collect(frames) => {

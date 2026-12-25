@@ -99,6 +99,15 @@ pub(crate) fn profile_demo_frames(path: &Path,
         tx: std::sync::mpsc::SyncSender<crate::ingest::Message>, stop: Arc<AtomicBool>) -> Result<()> {
     scan_with_sink(path, open_demo(path)?, FrameSink::Channel {tx,stop,tap:None}).map(|_| ())
 }
+pub(crate) fn stream_demo_observed(
+    path: &Path,
+    tx: std::sync::mpsc::SyncSender<crate::ingest::Message>,
+    stop: Arc<AtomicBool>,
+    clip: Option<crate::camera_clip::CameraClip>,
+) -> Result<()> {
+    let tap = clip.map(|c| Box::new(crate::dlns::live::Tap::new(c)));
+    scan_with_sink(path, open_demo(path)?, FrameSink::Channel { tx, stop, tap }).map(|_| ())
+}
 pub(crate) fn profile_demo_last(path: &Path) -> Result<i32> {
     let mut demo = open_demo(path)?;
     Ok(demo.file_info()?.playback_ticks())

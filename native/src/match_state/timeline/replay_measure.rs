@@ -1,14 +1,13 @@
 //! Presentation microbenchmark. Count backing stores from the actual cloned
 //! values, not from OS page faults or estimates of the system allocator.
 use crate::{
-    dlns::{Options, selection::Span},
-    ingest::DemoReadControl,
+    ingest::replay_demo_window,
     match_state::{Frame, Timeline},
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Default, Debug)]
@@ -111,12 +110,7 @@ fn compare_latch_on_the_same_recording() -> anyhow::Result<()> {
         ("DM_MIX_UNPROFILED_REPLAY", 769, 5888),
     ] {
         let path = PathBuf::from(std::env::var_os(name).expect("provide the local demo"));
-        let (frames, _) = Options::load_local(
-            &path,
-            Span { start, end },
-            Some(1),
-            DemoReadControl::new(Duration::from_secs(100)),
-        )?;
+        let frames = replay_demo_window(&path, &format!("{start}:{end}"))?;
         let mut original = Stores::default();
         let mut transient = Stores::default();
         let mut jumps = Vec::new();

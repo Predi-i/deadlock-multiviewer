@@ -7,21 +7,12 @@ pub(crate) mod watch_log;
 
 pub(crate) use live::{Relay, resolve_relay, run_live, run_observed};
 pub(crate) use rehearsal::replay_frames;
-#[cfg(windows)]
-pub(crate) use source2::local_replay::{ReplayInfo, inspect_local_replay};
-#[cfg(all(test, windows))]
-pub(crate) use source2::local_replay::ReplayPlayer;
-#[cfg(test)]
-pub(crate) use source2::demo_window::tests::sparse_frame as sparse_demo_frame;
 pub(crate) use source2::demo_window::{
-    CombatKind, CombatPacket, DemoReadControl, PawnId, replay_cue_audit_window,
-    replay_demo_window, scan_combat_window_controlled, profile_demo_frames, profile_demo_last,
+    CombatKind, CombatPacket, PawnId, profile_demo_frames, profile_demo_last,
+    replay_cue_audit_window, replay_demo_window, stream_demo_observed,
 };
 #[cfg(test)]
-pub(crate) use source2::{
-    demo_window::recorded_kelvin_cue_window,
-    ingest_tests::{scan_demo, scan_demo_through},
-};
+pub(crate) use source2::{demo_window::recorded_kelvin_cue_window, ingest_tests::scan_demo};
 #[cfg(windows)]
 pub(crate) use steam::{find_deadlock, run_lookup_worker};
 

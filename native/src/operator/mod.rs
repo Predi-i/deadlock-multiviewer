@@ -1,15 +1,13 @@
-mod desk_view;
+//! Dark Cockpit Spotlight operator UI.
+//! 2 semantic colors only (Ice-Cyan LIVE + Luminous Amber CUE), selective
+//! dimming scrim instead of rainbow borders, spatial bottom progress bar
+//! without stressful countdown digits, and a 30 px chrome bar leaving ~95%
+//! of the monitor for the 12 static 3D camera tiles.
+
 mod hud;
-mod live_scenes;
-#[cfg(test)]
-pub(crate) use live_scenes::Trial;
 mod input;
 mod layout;
-mod rehearsal;
-#[cfg(windows)]
-mod replay_picker;
-#[cfg(windows)]
-mod source_start;
+pub(crate) mod phone;
 mod watch;
 
 pub(crate) use watch::register as register_watch;
@@ -17,38 +15,67 @@ pub(crate) use watch::register as register_watch;
 use crate::{
     bridge,
     director::read_feed,
+    dlns::radar,
     scene::{self, warmup},
 };
 use bevy::prelude::*;
 
-pub(crate) const BACKGROUND: Color = Color::srgb_u8(24, 25, 28);
-const FEED: Color = Color::srgb_u8(16, 17, 19);
-const EDGE: Color = Color::srgb_u8(63, 65, 72);
-const ACTIVE_CHIP: Color = Color::srgb_u8(52, 56, 66);
-const TEXT: Color = Color::srgb_u8(240, 240, 242);
-const MUTED: Color = Color::srgb_u8(172, 174, 182);
-const INPUT_EDGE: Color = Color::srgb_u8(117, 120, 130);
-const ON_AIR_BLUE: Color = Color::srgb_u8(56, 189, 248);
+// Dark Cockpit palette
+pub(crate) const BACKGROUND: Color = Color::srgb_u8(8, 10, 15); // #080A0F
+const TOP_BAR_BG: Color = Color::srgb_u8(11, 14, 20); // #0B0E14
+const PANEL_BG: Color = Color::srgb_u8(17, 21, 29); // #11151D
+const FEED: Color = Color::srgb_u8(14, 17, 23);
+const EDGE: Color = Color::srgb_u8(26, 32, 44); // #1A202C (fixed 3px idle frame)
+const CHROME_EDGE: Color = Color::srgb_u8(30, 36, 48); // #1E2430
+const ACTIVE_CHIP: Color = Color::srgb_u8(42, 50, 66);
+const TEXT: Color = Color::srgb_u8(248, 250, 252); // #F8FAFC
+const TEXT_SOFT: Color = Color::srgba_u8(226, 232, 240, 184);
+const MUTED: Color = Color::srgb_u8(148, 163, 184); // #94A3B8
+const DIM_TEXT: Color = Color::srgb_u8(100, 116, 139); // #64748B
+const INPUT_EDGE: Color = Color::srgb_u8(71, 85, 105);
 
-const TAKE_AMBER: Color = Color::srgb_u8(245, 158, 11);
-const TAKE_RED: Color = Color::srgb_u8(239, 34, 49);
-const TAKE_FLASH: Color = Color::srgb_u8(255, 115, 115);
+// Semantic colors (strictly 2!)
+const LIVE_CYAN: Color = Color::srgb_u8(125, 211, 252); // #7DD3FC
+const LIVE_CYAN_BG: Color = Color::srgba_u8(125, 211, 252, 46);
+const LIVE_CYAN_BORDER: Color = Color::srgba_u8(125, 211, 252, 128);
+const CUE_AMBER: Color = Color::srgb_u8(255, 176, 32); // #FFB020
+const CUE_PRIME: Color = Color::srgb_u8(255, 209, 102); // #FFD166
+const CUE_BLOOM: Color = Color::srgb_u8(255, 243, 196); // #FFF3C4
+const CUE_SECONDARY: Color = Color::srgba_u8(255, 176, 32, 102);
+const STATUS_GREEN: Color = Color::srgb_u8(34, 197, 94);
+const STATUS_WARN: Color = Color::srgb_u8(245, 158, 11);
+const HP_LOW_RED: Color = Color::srgb_u8(239, 68, 68);
+const HP_NEUTRAL: Color = Color::srgba_u8(203, 213, 225, 115);
 
-pub(crate) fn register(app: &mut App, allow_local_mix: bool) {
-    live_scenes::register(app);
-    app.init_resource::<desk_view::View>()
-        .add_systems(Update, desk_view::refresh.after(rehearsal::refresh));
-    #[cfg(windows)]
-    if allow_local_mix {
-        app.insert_non_send_resource(replay_picker::WindowThread);
-        app.init_resource::<replay_picker::Picker>().add_systems(
-            Update,
-            (replay_picker::update, replay_picker::refresh, source_start::refresh).chain().after(input::input).before(crate::dlns::update).before(warmup::progress),
-        );
+// Subtle team accents (3px outer edge only)
+const TEAM_HK: Color = Color::srgba_u8(217, 155, 56, 115);
+const TEAM_AM: Color = Color::srgba_u8(74, 144, 217, 115);
+
+#[derive(Resource)]
+pub(crate) struct UiSettings {
+    pub settings_open: bool,
+    pub show_cue_tags: bool,
+    pub double_click_guard: bool,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            settings_open: false,
+            show_cue_tags: true,
+            double_click_guard: false, // Single-click default for 0ms tournament switching
+        }
     }
-    #[cfg(not(windows))]
-    let _ = allow_local_mix;
+}
+
+pub(crate) fn register(app: &mut App, start_phone: bool) {
+    let mut phone_mirror = phone::PhoneMirror::default();
+    if start_phone {
+        phone_mirror.start();
+    }
     app.init_resource::<bevy::input_focus::InputFocus>()
+        .init_resource::<UiSettings>()
+        .insert_resource(phone_mirror)
         .init_resource::<input::Search>()
         .init_resource::<input::FpsInput>()
         .add_systems(Startup, layout::setup.after(scene::setup))
@@ -56,64 +83,101 @@ pub(crate) fn register(app: &mut App, allow_local_mix: bool) {
             Update,
             input::input
                 .after(read_feed)
-                // Apply all reconnects before matching the second click.
                 .after(bridge::poll_bridge)
-                .before(crate::dlns::update)
+                .after(radar::update_radar)
                 .before(crate::scene::actors::update_actors),
         )
         .add_systems(
             Update,
-            (hud::refresh, hud::refresh_tiles, rehearsal::refresh)
+            (hud::refresh, hud::refresh_tiles, phone::sync_phone)
                 .chain()
                 .after(input::input)
-                .after(crate::dlns::update)
+                .after(radar::update_radar)
                 .after(bridge::poll_bridge)
                 .after(warmup::progress),
         )
-        .add_systems(Update, (layout::fit_grids, layout::fit_targets).chain());
+        .add_systems(Update, layout::fit_targets);
 }
 
+// Top bar & settings components
+#[derive(Component)]
+struct StatusDot;
+#[derive(Component)]
+struct StatusText;
+#[derive(Component)]
+struct ClockText;
+#[derive(Component)]
+struct LeadText;
 #[derive(Component)]
 struct MatchField;
-
 #[derive(Component)]
 struct MatchValue;
-
 #[derive(Component)]
-struct MatchStatus;
-
+struct MatchNotice;
+#[derive(Component)]
+struct MuteCueButton;
+#[derive(Component)]
+struct MuteCueLabel;
+#[derive(Component)]
+struct PhoneButton;
+#[derive(Component)]
+struct PhoneLabel;
+#[derive(Component)]
+struct SettingsButton;
+#[derive(Component)]
+struct SettingsDrawer;
 #[derive(Component)]
 struct FpsField;
-
 #[derive(Component)]
 struct FpsValue;
-
 #[derive(Component)]
 struct FpsStatus;
-
 #[derive(Component, Clone, Copy)]
 struct CadencePreset(crate::perf::TileCadence);
-
 #[derive(Component)]
-struct CadenceStatus;
+struct ToggleTagsButton;
+#[derive(Component)]
+struct ToggleTagsLabel;
+#[derive(Component)]
+struct ToggleClickButton;
+#[derive(Component)]
+struct ToggleClickLabel;
+#[derive(Component)]
+struct OpenDemoButton;
+#[derive(Component)]
+struct DemoPauseButton;
+#[derive(Component)]
+struct DemoPauseLabel;
+#[derive(Component)]
+struct BridgeHealthText;
+#[derive(Component)]
+struct PhoneUrlText;
 
+// Tile components (5 Z-layers)
 #[derive(Component)]
 struct PreviewImage(usize);
-
-#[derive(Component)]
-struct CameraGrid;
-
-#[derive(Component)]
-struct HeroName(usize);
-
 #[derive(Component, Clone, Copy)]
 struct TileFrame(usize);
-
 #[derive(Component, Clone, Copy)]
-struct TileTimerBar(usize);
-
+struct TileScrim(usize);
 #[derive(Component, Clone, Copy)]
-struct TileOnAir(usize);
+struct TileProgressTrack(usize);
+#[derive(Component, Clone, Copy)]
+struct TileProgressFill(usize);
+#[derive(Component, Clone, Copy)]
+struct TileSlotPill(usize);
+#[derive(Component, Clone, Copy)]
+struct TileSlotText(usize);
+#[derive(Component, Clone, Copy)]
+struct TileRightBadge(usize);
+#[derive(Component, Clone, Copy)]
+struct TileRightText(usize);
+#[derive(Component, Clone, Copy)]
+struct TileSecondaryDot(usize);
+#[derive(Component, Clone, Copy)]
+struct HeroName(usize);
+#[derive(Component, Clone, Copy)]
+struct TileHpFill(usize);
 
 #[cfg(test)]
 mod tests {
@@ -126,13 +190,11 @@ mod tests {
         s1.initialize(&mut world);
         let mut s2 = bevy::ecs::system::IntoSystem::into_system(hud::refresh);
         s2.initialize(&mut world);
-        let mut s3 = bevy::ecs::system::IntoSystem::into_system(layout::fit_grids);
+        let mut s3 = bevy::ecs::system::IntoSystem::into_system(layout::fit_targets);
         s3.initialize(&mut world);
-        let mut s4 = bevy::ecs::system::IntoSystem::into_system(layout::fit_targets);
+        let mut s4 = bevy::ecs::system::IntoSystem::into_system(hud::refresh_tiles);
         s4.initialize(&mut world);
-        let mut s5 = bevy::ecs::system::IntoSystem::into_system(hud::refresh_tiles);
+        let mut s5 = bevy::ecs::system::IntoSystem::into_system(phone::sync_phone);
         s5.initialize(&mut world);
-        let mut s6 = bevy::ecs::system::IntoSystem::into_system(rehearsal::refresh);
-        s6.initialize(&mut world);
     }
 }

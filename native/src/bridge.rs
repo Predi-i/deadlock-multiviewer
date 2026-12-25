@@ -1,6 +1,5 @@
 use crate::{
     TICKS_PER_SECOND,
-    alerts::AlertDirector,
     director::{Director, Source},
     match_state::Player,
 };
@@ -57,6 +56,8 @@ enum InboundMessage {
         spectating_hero_id: Option<u32>,
         #[serde(default)]
         is_spectator: bool,
+        #[serde(default)]
+        is_freecam: bool,
     },
     Pong {},
 }
@@ -71,6 +72,7 @@ enum BridgeEvent {
         spectating_hero: Option<String>,
         spectating_hero_id: Option<u32>,
         is_spectator: bool,
+        is_freecam: bool,
     },
 }
 
@@ -111,12 +113,6 @@ pub(crate) struct CameraEpoch {
     generation: u64,
 }
 
-impl CameraEpoch {
-    pub(crate) fn agrees_with(self, proof: &crate::dlns::live::Verified<'_>) -> bool {
-        proof.matches_actor(self.slot, self.controller, self.hero)
-    }
-}
-
 #[derive(Resource)]
 pub(crate) struct DeadlockBridge {
     cmd_tx: broadcast::Sender<String>,
@@ -124,6 +120,7 @@ pub(crate) struct DeadlockBridge {
     pub(crate) client_count: usize,
     pub(crate) connected: bool,
     pub(crate) is_spectator: bool,
+    pub(crate) is_freecam: bool,
     pub(crate) spectating_name: Option<String>,
     pub(crate) spectating_hero: Option<String>,
     pub(crate) spectating_hero_id: Option<u32>,
@@ -189,6 +186,7 @@ impl DeadlockBridge {
             client_count: 0,
             connected: false,
             is_spectator: false,
+            is_freecam: false,
             spectating_name: None,
             spectating_hero: None,
             spectating_hero_id: None,
@@ -216,6 +214,7 @@ impl DeadlockBridge {
     fn clear_live_state(&mut self) {
         self.invalidate_observer();
         self.is_spectator = false;
+        self.is_freecam = false;
         self.spectating_name = None;
         self.spectating_hero = None;
         self.spectating_hero_id = None;
@@ -326,7 +325,7 @@ impl DeadlockBridge {
     /// The bridge may report localized labels as well as a numeric ID.
     /// A missing label is not a contradiction. An exact label belonging
     /// solely to a *different* player in this roster is.
-    fn unique_target(&self,director:&Director) -> Option<usize> {
+    pub(crate) fn unique_target(&self, director: &Director) -> Option<usize> {
         let roster=&director.timeline.shown;
         let mut matched=roster.iter().enumerate().filter_map(|(slot, p)|{
             let p=p.as_ref()?;
@@ -353,7 +352,7 @@ impl DeadlockBridge {
     }
 
     pub(crate) fn is_spectating(&self, player: &Player, hero_name: &str) -> bool {
-        if !self.connected || !self.is_spectator {
+        if !self.connected || !self.is_spectator || self.is_freecam {
             return false;
         }
         if let Some(hero_id) = self.spectating_hero_id.filter(|&id| id > 0) {
@@ -382,22 +381,6 @@ impl DeadlockBridge {
                 seconds,
                 changed_at: now,
             });
-        }
-    }
-
-    fn update_alert_clock(&self, mv_secs: Option<f64>, now: Instant, alerts: &mut AlertDirector) {
-        if let (Some(mv_secs), Some(client_clock)) = (mv_secs, self.client_clock) {
-            let client_secs = client_clock.seconds_at(now);
-            let was_synced = alerts.lead_synced;
-            alerts.update_lead_from_client(mv_secs, client_secs);
-            if !was_synced && alerts.lead_synced {
-                bevy::log::info!(
-                    "Deadlock clock synced: Multiviewer {mv_secs:.2}s, client {client_secs:.2}s, lead {:+.2}s",
-                    alerts.lead_secs
-                );
-            }
-        } else if alerts.lead_synced {
-            alerts.clear_client_sync();
         }
     }
 
@@ -435,9 +418,8 @@ impl DeadlockBridge {
 pub(crate) struct SimTime(pub(crate) Instant);
 
 pub(crate) fn poll_bridge(
-    director: Res<Director>,
+    mut director: ResMut<Director>,
     mut bridge: ResMut<DeadlockBridge>,
-    mut alerts: ResMut<AlertDirector>,
     #[cfg(test)] sim: Option<Res<SimTime>>,
 ) {
     let now = Instant::now();
@@ -448,7 +430,6 @@ pub(crate) fn poll_bridge(
         bridge.opened_at = director.opened_at;
         bridge.clear_live_state();
         bridge.switch_notice = None;
-        alerts.clear_client_sync();
     }
     {
         let rx = bridge
@@ -468,7 +449,6 @@ pub(crate) fn poll_bridge(
                         bridge.client_count = count;
                         bridge.connected = false;
                         bridge.clear_live_state();
-                        alerts.clear_client_sync();
                     }
                 }
                 BridgeEvent::Sync {
@@ -478,6 +458,7 @@ pub(crate) fn poll_bridge(
                     spectating_hero,
                     spectating_hero_id,
                     is_spectator,
+                    is_freecam,
                 } => {
                     if bridge.client_count != 1
                         || bridge.opened_at.is_some_and(|start| received < start)
@@ -493,21 +474,26 @@ pub(crate) fn poll_bridge(
                             || s > prior.seconds + elapsed + 2.)
                     }) || bridge.last_heartbeat.is_some_and(|at|
                         received.saturating_duration_since(at).as_secs_f32() > HEARTBEAT_TIMEOUT_SECS);
+                    let eff_id = (!is_freecam).then(|| spectating_hero_id.filter(|&id| id > 0)).flatten();
+                    let eff_name = (!is_freecam).then(|| spectating.as_deref().filter(|s| !s.is_empty())).flatten();
+                    let eff_hero = (!is_freecam).then(|| spectating_hero.as_deref().filter(|s| !s.is_empty())).flatten();
                     if discontinuity || bridge.is_spectator != is_spectator {
                         bridge.invalidate_observer();
-                    } else if bridge.spectating_hero_id != spectating_hero_id.filter(|&id|id>0)
-                        || bridge.spectating_name.as_deref() != spectating.as_deref().filter(|s|!s.is_empty())
-                        || bridge.spectating_hero.as_deref()!=spectating_hero.as_deref().filter(|s|!s.is_empty())
+                    } else if bridge.is_freecam != is_freecam
+                        || bridge.spectating_hero_id != eff_id
+                        || bridge.spectating_name.as_deref() != eff_name
+                        || bridge.spectating_hero.as_deref() != eff_hero
                     {
-                        bridge.camera_generation=bridge.camera_generation.wrapping_add(1);
+                        bridge.camera_generation = bridge.camera_generation.wrapping_add(1);
                     }
                     bridge.connected = true;
                     bridge.is_spectator = is_spectator;
+                    bridge.is_freecam = is_freecam;
                     // Preserve receive time: a blocked renderer may drain
                     // several seconds of obsolete heartbeats in one update.
                     bridge.last_heartbeat = Some(received);
                     bridge.record_client_clock(match_secs, received);
-                    if is_spectator {
+                    if is_spectator && !is_freecam {
                         bridge.spectating_name = spectating.filter(|s| !s.is_empty());
                         bridge.spectating_hero = spectating_hero.filter(|s| !s.is_empty());
                         bridge.spectating_hero_id = spectating_hero_id.filter(|&id| id > 0);
@@ -528,26 +514,21 @@ pub(crate) fn poll_bridge(
     {
         bridge.connected = false;
         bridge.clear_live_state();
-        alerts.clear_client_sync();
     }
 
-    if director.timeline.source == Source::Live {
+    if director.timeline.source == Source::Live && director.demo_stream.is_none() {
         let client_secs = bridge.client_match_time(director.active_match, now);
         let client_tick = client_secs.and_then(|secs| director.timeline.live_tick_at(secs));
         if let (Some(tip), Some(tick)) = (director.timeline.live_head_tick(), client_tick) {
-            let was_synced = alerts.lead_synced;
-            alerts.update_lead_from_client(tip / TICKS_PER_SECOND, tick / TICKS_PER_SECOND);
-            if !was_synced && alerts.lead_synced {
-                bevy::log::info!(
-                    "SourceTV display clock locked; feed is {:.1}s ahead",
-                    alerts.lead_secs
-                );
+            let lead = ((tip - tick) / TICKS_PER_SECOND) as f32;
+            if (-300.0..=300.0).contains(&lead) {
+                director.lead_secs = Some(lead);
+            } else {
+                director.lead_secs = None;
             }
-        } else if alerts.lead_synced {
-            alerts.clear_client_sync();
+        } else {
+            director.lead_secs = None;
         }
-    } else {
-        bridge.update_alert_clock(director.timeline.match_time_secs(), now, &mut alerts);
     }
     bridge.confirm_switch(&director, now);
 }
@@ -827,6 +808,7 @@ fn handle_ws_text_at(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>, receive
             spectating_hero,
             spectating_hero_id,
             is_spectator,
+            is_freecam,
         } => {
             let match_secs = game_time
                 .filter(|v| v.is_finite() && *v > 0.0)
@@ -838,6 +820,7 @@ fn handle_ws_text_at(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>, receive
                 spectating_hero: spectating_hero.map(|s| s.trim().to_owned()),
                 spectating_hero_id: spectating_hero_id.filter(|&id| id > 0),
                 is_spectator,
+                is_freecam,
             });
         }
         InboundMessage::Pong {} => {}
@@ -1051,133 +1034,6 @@ const BRIDGE_HTML: &str = r#"<!doctype html>
 "#;
 
 #[cfg(test)]
-#[path = "bridge_off_air.rs"]
-mod off_air;
-
-/// Join the same transport, HUD parser and observer state used by the
-/// application, without a socket, game client or external commands. The
-/// captured feed arrival and the simulated spectator clock are distinct.
-#[cfg(test)]
-pub(crate) fn verify_recorded_handoff(
-    timeline: crate::match_state::Timeline,
-    monitor: crate::dlns::live::Monitor,
-    arrived: Instant,
-) {
-    use std::time::Duration;
-    let mut director = Director::new(Default::default(), Vec::new(), None);
-    director.timeline = timeline;
-    director.observations = monitor;
-    // Keep the simulated source opening before both measured and
-    // simulated receipt times, even on a particularly slow debug build.
-    director.opened_at = Some(Instant::now().min(arrived));
-    director.active_match = Some(147950421); // recording identity, never sent to the game
-    let mut app = App::new();
-    let (tx, mut commands) = broadcast::channel(8);
-    let (events, rx) = mpsc::channel();
-    app.insert_resource(director)
-        .insert_resource(DeadlockBridge::new(tx, rx))
-        .insert_resource(AlertDirector::default())
-        .add_systems(Update, poll_bridge);
-
-    let (clock, cursor, choices) = {
-        let mut d = app.world_mut().resource_mut::<Director>();
-        let head = d.timeline.live_head_time().unwrap();
-        let clock = (head - 20.).floor();
-        let cursor = d.timeline.live_cue_tick_at(clock).unwrap();
-        d.timeline.advance_with_client_clock(0., true, Some(clock));
-        let choices = (0..crate::SLOT_COUNT)
-            .filter(|&s| d.observations.verify(cursor, Some(s), arrived).is_ok())
-            .map(|s| (s, d.timeline.shown[s].as_ref().unwrap().hero))
-            .collect::<Vec<_>>();
-        (clock, cursor, choices)
-    };
-    assert!(choices.len() >= 2, "recorded relay should expose at least two playable cameras");
-    use off_air::{Gesture, Practice, Status};
-    let mut practice = Practice::default();
-    let mut trial = crate::operator::Trial::new(None);
-    let mut source = None;
-    let mut old = None;
-    let report = |hero| {
-        let payload = serde_json::json!({
-            "type":"sync",
-            "clock_text": format!("{}:{:02}", clock as u64 / 60, clock as u64 % 60),
-            "is_spectator":true, "spectating_hero_id":hero
-        });
-        handle_ws_text(payload.to_string().as_bytes(), &events);
-    };
-    events.send(BridgeEvent::ClientCount(1)).unwrap();
-    for &(slot,hero) in &choices {
-        report(hero);
-        app.update();
-        let bridge = app.world().resource::<DeadlockBridge>();
-        let d = app.world().resource::<Director>();
-        let epoch = bridge.camera_epoch(d).expect("reported camera must map to this roster");
-        assert_eq!(epoch.slot, slot);
-        assert_eq!(epoch.hero, hero);
-        assert_eq!(*source.get_or_insert(epoch.source), epoch.source);
-        assert_ne!(old, Some(epoch), "manual moves must revoke any previous offer");
-        old = Some(epoch);
-        let received = bridge.last_heartbeat.unwrap();
-        let secs = bridge.take_client_match_time(d.active_match, received).unwrap();
-        // Repeated reports of one whole second stay in that second.
-        assert!((clock..=clock+1.).contains(&secs));
-        let tick = d.timeline.live_cue_tick_at(clock).unwrap();
-        assert_eq!(tick, cursor);
-        let checked = d.observations.verify(tick, Some(epoch.slot), arrived).unwrap();
-        assert_eq!(checked.slot(),slot);
-        assert!(epoch.agrees_with(&checked), "client and captured roster");
-        assert!(!(CameraEpoch { hero: u32::MAX, ..epoch }).agrees_with(&checked));
-        assert!(!(CameraEpoch { controller: 0, ..epoch }).agrees_with(&checked));
-        assert!(checked.verified_secs() >= 16.);
-        trial.check_recorded(d, epoch, cursor, arrived);
-        let mut step = |gesture| {
-            practice.observe(gesture, Some(epoch), Some(&checked), arrived)
-        };
-        if slot == choices[0].0 {
-            assert_eq!(step(Gesture::Observe), Status::CheckMatchAndHero);
-            assert_eq!(step(Gesture::PressCheck), Status::CheckMatchAndHero);
-            assert_eq!(step(Gesture::ReleaseCheck), Status::OperatorChecked);
-        } else {
-            // A new angle can inherit the manually checked source only.
-            assert_eq!(step(Gesture::Observe), Status::MatchOnly);
-        }
-        assert!(bridge.take_client_match_time(d.active_match,
-            received + Duration::from_secs(2)).is_none());
-    }
-    events.send(BridgeEvent::ClientCount(2)).unwrap();
-    report(choices[0].1);
-    events.send(BridgeEvent::ClientCount(1)).unwrap();
-    app.update();
-    let key = |a:&App| a.world().resource::<DeadlockBridge>().camera_epoch(a.world().resource::<Director>());
-    assert_eq!(key(&app),None);
-    report(choices[0].1);
-    app.update();
-    assert_ne!(Some(key(&app).unwrap().source),source);
-    let joined = key(&app).unwrap();
-    let d = app.world().resource::<Director>();
-    let fresh = d.observations.verify(cursor, Some(joined.slot), arrived).unwrap();
-    trial.check_recorded(d, joined, cursor, arrived);
-    assert_eq!(
-        practice.observe(Gesture::Observe, Some(joined), Some(&fresh), arrived),
-        Status::CheckMatchAndHero
-    );
-    assert_eq!(
-        practice.observe(Gesture::PressCheck, Some(joined), Some(&fresh), arrived),
-        Status::CheckMatchAndHero
-    );
-    assert_eq!(
-        practice.observe(Gesture::ReleaseCheck, Some(joined), None, arrived),
-        Status::Unavailable
-    );
-    assert_eq!(
-        practice.observe(Gesture::ReleaseCheck, Some(joined), Some(&fresh), arrived),
-        Status::CheckMatchAndHero
-    );
-    assert!(matches!(commands.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
-    println!("captured relay + simulated HUD: {} camera identities, reconnect invalidated, commands=0", choices.len());
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1310,38 +1166,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_hud_clock_does_not_make_a_paused_client_advance() {
-        use std::time::Duration;
-
-        let (tx, _) = broadcast::channel(8);
-        let (_, events) = mpsc::channel();
-        let mut bridge = DeadlockBridge::new(tx, events);
-        let mut alerts = AlertDirector::default();
-        let start = Instant::now();
-        let paused = start + Duration::from_secs(3);
-
-        bridge.record_client_clock(Some(0.0), start);
-        bridge.update_alert_clock(Some(120.0), start, &mut alerts);
-        assert!(!alerts.lead_synced);
-        bridge.record_client_clock(Some(100.0), start);
-        bridge.update_alert_clock(
-            Some(120.25),
-            start + Duration::from_millis(250),
-            &mut alerts,
-        );
-        assert_eq!(alerts.lead_secs, 20.0);
-        bridge.record_client_clock(Some(100.0), paused);
-        bridge.update_alert_clock(Some(123.0), paused, &mut alerts);
-        assert_eq!(alerts.lead_secs, 22.0);
-        bridge.record_client_clock(Some(101.0), paused);
-        bridge.update_alert_clock(Some(123.0), paused, &mut alerts);
-        assert_eq!(alerts.lead_secs, 22.0);
-        bridge.clear_live_state();
-        bridge.update_alert_clock(Some(123.0), paused, &mut alerts);
-        assert!(!alerts.lead_synced);
-    }
-
-    #[test]
     fn take_clock_expires_when_heartbeats_repeat_the_same_second() {
         use std::time::Duration;
 
@@ -1392,7 +1216,6 @@ mod tests {
         let (feed, rx) = mpsc::channel();
         app.insert_resource(d)
             .insert_resource(DeadlockBridge::new(tx, rx))
-            .insert_resource(AlertDirector::default())
             .add_systems(Update, poll_bridge);
         let packet = |at| BridgeEvent::Sync {
             received: at,
@@ -1401,6 +1224,7 @@ mod tests {
             spectating_hero: None,
             spectating_hero_id: Some(10),
             is_spectator: true,
+            is_freecam: false,
         };
         let observed = |app: &App| {
             let b = app.world().resource::<DeadlockBridge>();
@@ -1450,11 +1274,10 @@ mod tests {
         let (tx,feed)=mpsc::channel();
         app.insert_resource(d)
             .insert_resource(DeadlockBridge::new(commands,feed))
-            .insert_resource(AlertDirector::default())
             .add_systems(Update,poll_bridge);
         let sync=|id,name:Option<&str>,seconds,is_spectator|BridgeEvent::Sync{
             received:Instant::now(), match_secs:Some(seconds), spectating:name.map(str::to_string),
-            spectating_hero:None,spectating_hero_id:Some(id),is_spectator
+            spectating_hero:None,spectating_hero_id:Some(id),is_spectator,is_freecam:false
         };
         let key=|a:&App| a.world().resource::<DeadlockBridge>().camera_epoch(a.world().resource::<Director>());
         tx.send(BridgeEvent::ClientCount(1)).unwrap();
@@ -1531,6 +1354,7 @@ mod tests {
                 spectating_hero,
                 spectating_hero_id,
                 is_spectator,
+                is_freecam,
             } => {
                 assert!(received <= Instant::now());
                 assert_eq!(match_secs, Some(1020.0));
@@ -1538,8 +1362,64 @@ mod tests {
                 assert_eq!(spectating_hero, None);
                 assert_eq!(spectating_hero_id, Some(17));
                 assert!(is_spectator);
+                assert!(!is_freecam);
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn freecam_clears_spectating_target_and_blocks_is_spectating() {
+        let mut app = App::new();
+        let mut d = Director::new(std::path::PathBuf::new(), Vec::new(), None);
+        d.active_match = Some(100);
+        d.opened_at = Some(Instant::now());
+        d.timeline.shown[0] = Some(test_player(1, 11, 245, 14, "Alpha"));
+        let (commands, _rx) = broadcast::channel(8);
+        let (tx, feed) = mpsc::channel();
+        app.insert_resource(d)
+            .insert_resource(DeadlockBridge::new(commands, feed))
+            .add_systems(Update, poll_bridge);
+
+        tx.send(BridgeEvent::ClientCount(1)).unwrap();
+        tx.send(BridgeEvent::Sync {
+            received: Instant::now(),
+            match_secs: Some(120.0),
+            spectating: Some("Alpha".into()),
+            spectating_hero: None,
+            spectating_hero_id: Some(14),
+            is_spectator: true,
+            is_freecam: false,
+        })
+        .unwrap();
+        app.update();
+        {
+            let b = app.world().resource::<DeadlockBridge>();
+            let d = app.world().resource::<Director>();
+            assert_eq!(b.unique_target(d), Some(0));
+            assert!(!b.is_freecam);
+        }
+
+        // Entering freecam: even if a stale name/hero_id arrives, bridge must clear POV.
+        tx.send(BridgeEvent::Sync {
+            received: Instant::now(),
+            match_secs: Some(121.0),
+            spectating: Some("Alpha".into()),
+            spectating_hero: None,
+            spectating_hero_id: Some(14),
+            is_spectator: true,
+            is_freecam: true,
+        })
+        .unwrap();
+        app.update();
+        {
+            let b = app.world().resource::<DeadlockBridge>();
+            let d = app.world().resource::<Director>();
+            assert!(b.is_freecam);
+            assert_eq!(b.unique_target(d), None);
+            assert!(b.camera_epoch(d).is_none());
+            assert!(b.spectating_name.is_none());
+            assert!(b.spectating_hero_id.is_none());
         }
     }
 

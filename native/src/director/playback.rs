@@ -1,6 +1,5 @@
 use super::Director;
 use crate::{
-    alerts::AlertDirector,
     app::BoundedDemo,
     bridge::DeadlockBridge,
     ingest::Message,
@@ -39,7 +38,6 @@ pub(crate) fn read_feed(
     warmup: Option<Res<SceneWarmup>>,
     bounded_demo: Option<Res<BoundedDemo>>,
     mut director: ResMut<Director>,
-    mut alerts: ResMut<AlertDirector>,
     bridge: Res<DeadlockBridge>,
     #[cfg(test)] mut stamps: Option<ResMut<ReceiptProbe>>,
     #[cfg(test)] sim: Option<Res<crate::bridge::SimTime>>,
@@ -70,23 +68,26 @@ pub(crate) fn read_feed(
                     #[cfg(test)]
                     let received = stamps.is_some().then(Instant::now);
                     if d.last_ingress_tick.is_none_or(|last| last < frame.tick) {
-                        if d.last_ingress_tick.is_none() {
-                            alerts.clear();
-                        }
                         d.last_ingress_tick = Some(frame.tick);
                         if let Some(observation) = observation {
                             d.last_arrival = observation.arrived;
                             d.observations.push(observation);
                         } else {
                             d.last_arrival = Some(Instant::now());
-                            d.observations.clear();
                         }
-                        alerts.ingest_live_frame(&frame, d.active_match);
                         d.timeline.push_live(frame);
                         #[cfg(test)]
                         if let (Some(q), Some(at)) = (&mut stamps, received) {
                             q.0.push((d.last_ingress_tick.unwrap(), at, Instant::now()));
                         }
+                    }
+                    // For local `.dem` streaming, keep a ~22s lookahead ahead of the playhead.
+                    if d.demo_stream.is_some()
+                        && let (Some(first), Some(head)) =
+                            (d.timeline.live_first_tick(), d.timeline.live_head_tick())
+                        && head - d.timeline.clock.max(first) >= 22.0 * crate::TICKS_PER_SECOND
+                    {
+                        break;
                     }
                 }
             }
@@ -94,10 +95,12 @@ pub(crate) fn read_feed(
     }
     if disconnected {
         d.receiver = None;
-        d.last_arrival = None;
-        d.timeline.reset(super::Source::Live);
-        d.observations.clear();
-        alerts.clear();
+        if d.demo_stream.is_none() {
+            d.last_arrival = None;
+            d.timeline.reset(super::Source::Live);
+            d.observations.clear();
+            d.lead_secs = None;
+        }
     }
     let mut delta = time.delta_secs_f64();
     if let Some(tick) = d.capture_tick {
@@ -110,14 +113,32 @@ pub(crate) fn read_feed(
     // Load the first roster and camera pose while holding the rehearsal clock.
     let map_ready = map.ready() && !starting_rehearsal;
     if d.timeline.source == super::Source::Live {
-        let now = Instant::now();
-        #[cfg(test)]
-        let now = sim.as_deref().map_or(now, |s| s.0);
-        d.timeline.advance_with_client_clock(
-            delta,
-            map_ready,
-            bridge.client_match_time(d.active_match, now),
-        );
+        if d.demo_stream.is_some() {
+            // Streamed `.dem` quick-test mode: play 20s behind decoded head.
+            if !d.demo_paused {
+                let target_secs = if let Some(head_s) = d.timeline.exact_live_head_time() {
+                    let earliest_s = d.timeline.live_earliest_time().unwrap_or(0.0);
+                    let desired = (head_s - 20.0).max(earliest_s);
+                    let cur = d.timeline.match_time_secs().unwrap_or(desired);
+                    Some((cur + delta).min(desired))
+                } else {
+                    None
+                };
+                d.timeline.advance_with_client_clock(delta, map_ready, target_secs);
+            }
+            if let (Some(head), Some(shown)) = (d.timeline.live_head_tick(), d.timeline.last_tick) {
+                d.lead_secs = Some(((head - f64::from(shown)) / crate::TICKS_PER_SECOND).max(0.0) as f32);
+            }
+        } else {
+            let now = Instant::now();
+            #[cfg(test)]
+            let now = sim.as_deref().map_or(now, |s| s.0);
+            d.timeline.advance_with_client_clock(
+                delta,
+                map_ready,
+                bridge.client_match_time(d.active_match, now),
+            );
+        }
     } else {
         let auditing = bounded_demo.is_some()
             && (cue_audit_model().is_some() || cue_audit_particles());

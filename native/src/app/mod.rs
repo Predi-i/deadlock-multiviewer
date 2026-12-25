@@ -2,11 +2,11 @@ mod options;
 pub(crate) use options::default_assets;
 
 use crate::{
-    alerts::{self, AlertDirector},
     animation,
     bridge::{self, DeadlockBridge},
     camera_clip, cameras, diagnostics,
     director::{Director, read_feed},
+    dlns::radar,
     ingest, map_vpk, operator, perf, platform,
     scene::{self, actors, effects, map, objectives},
 };
@@ -68,7 +68,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         screenshot,
         capture_tick,
         replay_file,
-        rehearsal,
+        phone,
         preview_distance,
         uncapped,
         fps_cap_override,
@@ -77,10 +77,14 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         seconds,
         profile_full_replay,
     } = options::Options::parse()?;
-    let allow_local_mix = replay_file.is_none() && live.is_none() && relay.is_none()
-        && !follow_watch && !rehearsal.requested() && focus_slot.is_none()
-        && report.is_none() && screenshot.is_none();
     let explicit_replay = replay_file.is_some() && live.is_none() && relay.is_none();
+    let auto_watch = !follow_watch
+        && live.is_none()
+        && relay.is_none()
+        && replay_file.is_none()
+        && report.is_none()
+        && screenshot.is_none()
+        && focus_slot.is_none();
     let allow_no_focus = follow_watch || explicit_replay || report.is_some();
     let no_focus = std::env::var("DM_NO_FOCUS").ok();
     let default_replay = {
@@ -94,7 +98,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     // Recorded input is opt-in. The regular app opens with an empty camera grid.
     let demo_window = std::env::var_os("DM_DEMO_WINDOW");
     if profile_full_replay {
-        anyhow::ensure!(report.is_some() && explicit_replay && !follow_watch && !rehearsal.requested()
+        anyhow::ensure!(report.is_some() && explicit_replay && !follow_watch
             && screenshot.is_none() && capture_tick.is_none() && demo_window.is_none() && focus_slot.is_none()
             && replay_file.as_ref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("dem")),
             "--profile-full-replay requires only a local .dem, --benchmark and the normal Grid; no live source or capture");
@@ -109,22 +113,26 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
                 .then_some(default_replay)
         })
     };
+    let stream_dem_path = if !profile_full_replay
+        && demo_window.is_none()
+        && report.is_none()
+        && screenshot.is_none()
+        && replay_path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dem"))
+    {
+        replay_path.clone()
+    } else {
+        None
+    };
     perf::phase::checkpoint("options", launched_at);
     let mut cue_audit = None;
-    let mut trial = None;
     let full_match = if profile_full_replay {
         Some(diagnostics::full_replay::FullReplay::open(replay_path.as_deref().expect("checked local replay"))?)
     } else {None};
-    let (replay, replay_error) = if full_match.is_some() {
+    let (replay, replay_error) = if full_match.is_some() || stream_dem_path.is_some() {
         (Vec::new(), None)
-    } else if rehearsal.requested() {
-        anyhow::ensure!(
-            explicit_replay && !follow_watch && demo_window.is_none() && focus_slot.is_none(),
-            "DLNS requires a Grid --replay-file <match-id.dem> without live input or DM_DEMO_WINDOW"
-        );
-        let (frames, config) = rehearsal.load(replay_path.as_deref())?;
-        trial = Some(config);
-        (frames, None)
     } else if let Some(window) = &demo_window {
         let Some(path) = replay_path.as_deref().filter(|_| report.is_some()) else {
             anyhow::bail!(
@@ -182,8 +190,6 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     perf::phase::checkpoint("map", launched_at);
     let camera_clip = camera_clip::CameraClip::from_triangles(loaded_map.collision_tris);
     perf::phase::checkpoint("bvh", launched_at);
-    let desk = trial.map(|config| crate::dlns::Desk::new(config, &replay, &camera_clip)).transpose()?;
-    perf::phase::checkpoint("desk", launched_at);
     let pending_map = map::PendingMapData(Some(map::PendingMapPayload {
         clusters: loaded_map.clusters,
         vis: loaded_map.vis,
@@ -202,6 +208,8 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         director.open_relay(relay);
     } else if let Some(match_id) = live {
         director.open_match(match_id);
+    } else if let Some(dem) = stream_dem_path {
+        director.open_demo_stream(dem);
     }
 
     let initial_fps_cap = if let Some(explicit) = fps_cap_override {
@@ -240,11 +248,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
 
     let mut app = App::new();
     if let Some(full)=full_match { full.register(&mut app); }
-    if let Some(desk) = desk {
-        app.insert_resource(desk);
-    }
-    app.add_systems(Update, crate::dlns::update.after(bridge::poll_bridge)
-        .run_if(resource_exists::<crate::dlns::Desk>));
+    app.init_resource::<radar::RadarState>();
     if demo_window.is_some() {
         app.insert_resource(BoundedDemo { cue_audit });
     }
@@ -314,7 +318,6 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     .insert_resource(pending_map)
     .insert_resource(hero_stances)
     .insert_resource(director)
-    .init_resource::<AlertDirector>()
     // No bridge port, commands or client state for an offline benchmark.
     // Keep the normal viewer and watched/live benchmarks unchanged.
     .insert_resource(if detached_benchmark(report.is_some(), explicit_replay, follow_watch) {
@@ -326,8 +329,8 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         Update,
         (
             read_feed,
-            alerts::update_alerts,
             bridge::poll_bridge,
+            radar::update_radar,
             actors::update_actors,
             cameras::update_cameras,
             effects::update_effects,
@@ -348,9 +351,11 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     scene::register(&mut app);
     scene::warmup::register(&mut app, launched_at, report.is_some());
     animation::register(&mut app);
-    operator::register(&mut app, allow_local_mix);
+    operator::register(&mut app, phone);
     if follow_watch {
         operator::register_watch(&mut app, ingest::watch_log::path()?);
+    } else if auto_watch && let Ok(path) = ingest::watch_log::path() {
+        operator::register_watch(&mut app, path);
     }
     diagnostics::register(&mut app, report, screenshot, capture_tick, seconds);
     perf::phase::checkpoint("plugins", launched_at);

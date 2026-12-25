@@ -166,7 +166,7 @@ pub(crate) fn pick_rehearsal_demo() -> anyhow::Result<Option<std::path::PathBuf>
     };
 
     let filter: Vec<u16> = "Deadlock replay (*.dem)\0*.dem\0\0".encode_utf16().collect();
-    let title: Vec<u16> = "Choose a local replay for Mix\0".encode_utf16().collect();
+    let title: Vec<u16> = "Open Deadlock replay (.dem)\0".encode_utf16().collect();
     let mut file = vec![0u16; 32_768];
     let mut options = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

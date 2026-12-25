@@ -162,37 +162,48 @@
         let heroName = "";
         let heroId = null;
 
-        const card = findSpectatorCard(topBar);
-        if (card) {
-            const badge = card.FindChildTraverse("HeroBadge");
-            if (badge && badge.IsValid()) {
-                const parsedId = Number(badge.heroid);
-                if (Number.isInteger(parsedId) && parsedId > 0) {
-                    heroId = parsedId;
+        const isRoaming = Boolean(specBar && specBar.IsValid() && specBar.BHasClass("spectateModeRoaming"));
+        const isSpectatingUnit = Boolean(specBar && specBar.IsValid() && specBar.BHasClass("spectatingUnit"));
+
+        if (!isRoaming) {
+            const card = findSpectatorCard(topBar);
+            if (card) {
+                const badge = card.FindChildTraverse("HeroBadge");
+                if (badge && badge.IsValid()) {
+                    const parsedId = Number(badge.heroid);
+                    if (Number.isInteger(parsedId) && parsedId > 0) {
+                        heroId = parsedId;
+                    }
+                }
+                const names = card.FindChild("PlayerNameNWContainer");
+                const pLabels = names?.FindChildrenWithClassTraverse("PlayerName");
+                if (pLabels && pLabels.length > 0 && pLabels[0].text) {
+                    playerName = stripHtml(pLabels[0].text);
+                }
+                const hLabels = names?.FindChildrenWithClassTraverse("HeroName");
+                if (hLabels && hLabels.length > 0 && hLabels[0].text) {
+                    heroName = stripHtml(hLabels[0].text);
                 }
             }
-            const names = card.FindChild("PlayerNameNWContainer");
-            const pLabels = names?.FindChildrenWithClassTraverse("PlayerName");
-            if (pLabels && pLabels.length > 0 && pLabels[0].text) {
-                playerName = stripHtml(pLabels[0].text);
-            }
-            const hLabels = names?.FindChildrenWithClassTraverse("HeroName");
-            if (hLabels && hLabels.length > 0 && hLabels[0].text) {
-                heroName = stripHtml(hLabels[0].text);
+
+            if (!playerName && isSpectatingUnit && specBar && specBar.IsValid()) {
+                const target = specBar.FindChildTraverse("spectate_target");
+                if (target && target.IsValid()) {
+                    const labels = target.FindChildrenWithClassTraverse("playerName");
+                    if (labels && labels.length > 0 && labels[0].text) {
+                        playerName = stripHtml(labels[0].text);
+                    }
+                }
             }
         }
 
-        if (!playerName && specBar && specBar.IsValid()) {
-            const target = specBar.FindChildTraverse("spectate_target");
-            if (target && target.IsValid()) {
-                const labels = target.FindChildrenWithClassTraverse("playerName");
-                if (labels && labels.length > 0 && labels[0].text) {
-                    playerName = stripHtml(labels[0].text);
-                }
-            }
-        }
-
-        return { playerName, heroName, heroId, hasTarget: Boolean(card || playerName) };
+        return {
+            playerName,
+            heroName,
+            heroId,
+            hasTarget: Boolean(!isRoaming && (playerName || heroId)),
+            isFreecam: isRoaming,
+        };
     }
 
     function bindHud() {
@@ -225,8 +236,8 @@
             ? stripHtml(clockLabel.text)
             : "";
 
-        const { playerName, heroName, heroId, hasTarget } = readSpectatorTarget(topBar, specBar);
-        const isSpectator = hasTarget || Boolean(isObserving(root));
+        const { playerName, heroName, heroId, hasTarget, isFreecam } = readSpectatorTarget(topBar, specBar);
+        const isSpectator = hasTarget || isFreecam || Boolean(isObserving(root));
         return {
             type: "sync",
             clock_text: isSpectator && clockText ? clockText : null,
@@ -234,6 +245,7 @@
             spectating_hero: heroName || null,
             spectating_hero_id: heroId,
             is_spectator: isSpectator,
+            is_freecam: isFreecam,
         };
     }
 
@@ -256,7 +268,7 @@
             }
         }
 
-        const stateKey = `${state.clock_text || ""}|${state.spectating_hero_id || 0}|${state.spectating || ""}|${state.spectating_hero || ""}|${state.is_spectator ? 1 : 0}`;
+        const stateKey = `${state.clock_text || ""}|${state.spectating_hero_id || 0}|${state.spectating || ""}|${state.spectating_hero || ""}|${state.is_spectator ? 1 : 0}|${state.is_freecam ? 1 : 0}`;
         const now = Date.now();
         if (!force && stateKey === lastSentKey && now - lastSentMs < HEARTBEAT_INTERVAL_MS) {
             return;

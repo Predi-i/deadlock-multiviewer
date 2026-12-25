@@ -28,8 +28,12 @@ pub(crate) fn register(app: &mut App, path: PathBuf) {
 fn poll(
     mut watch: ResMut<Watch>,
     mut director: ResMut<Director>,
+    mut radar: ResMut<crate::dlns::radar::RadarState>,
     mut search: ResMut<input::Search>,
 ) {
+    if director.demo_stream.is_some() {
+        return;
+    }
     let now = Instant::now();
     if now < watch.next_poll {
         return;
@@ -43,6 +47,7 @@ fn poll(
             search.select_all = false;
             search.error = None;
             search.relay = Some(relay.clone());
+            radar.clear();
             director.open_relay(relay);
         }
         Ok(None) => {
