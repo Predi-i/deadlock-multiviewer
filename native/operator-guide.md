@@ -30,13 +30,13 @@ When a cue appears:
 
 | Action | Control |
 | --- | --- |
-| Switch Deadlock camera | **Left-click** any tile (optional Double-click guard in **Settings**) |
+| Switch Deadlock camera | **Left-click** any tile |
 | Jump to Active Cue | **`Space`** |
 | Dismiss current cue (15s) | **Right-click** the tile or press **`Esc`** |
 | Direct camera jump | **`F1`–`F12`** (all 12 slots) or **`1`–`6`** (slots 1–6) |
-| Mute cues / Radar mode | Top-right **`Cues ON`** or **Settings → `Radar: Balanced` / `Calm 0%`** (0% active-fight interruptions) |
-| Phone Companion Mirror | Click **`Phone`** in the top-right bar, then click the LAN URL in **Settings** to copy it (supports tap-to-jump, `DISMISS`, and `CUES ON/OFF`) |
-| Offline `.dem` quick-test | Open **Settings → Test .dem…** to stream a local replay with simulated +20s lookahead (`Pause`/`Resume`, `1x`/`2x` speed, and `Stop` in Settings) |
+| Radar mode / Mute | Click **`Radar: Balanced`** in the header to cycle **`Balanced` → `Calm 0%` → `OFF`** |
+| Phone Companion Mirror | Click **`Phone`** in the header, then click the LAN URL below it to copy (supports tap-to-jump, `DISMISS`, and `CUES ON/OFF`) |
+| Offline `.dem` quick-test | Click **`.dem`** in the header to stream a local replay with simulated +20s lookahead (`Pause`/`Resume`, `1x`/`2x`, `Stop`) |
 
 ## Bridge & Freecam Notes
 

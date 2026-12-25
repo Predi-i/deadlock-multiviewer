@@ -116,13 +116,23 @@ fn read_cached_fingerprint(dir: &Path) -> Option<MapCacheFingerprint> {
 }
 
 fn fingerprint_matches(cached: &MapCacheFingerprint, expected: &MapCacheFingerprint) -> bool {
+    if std::env::var_os("DM_REBUILD_MAP").is_some() {
+        return false;
+    }
+    // Only invalidate when `dl_midtown.vpk` itself changes (or cache version bumps).
+    // Daily Deadlock hotfixes frequently touch `pak01_dir.vpk` by a few KB without changing Midtown.
     cached.version == expected.version
         && cached.map_vpk_len == expected.map_vpk_len
         && cached.map_vpk_mtime_ns == expected.map_vpk_mtime_ns
-        && cached.pak_vpk_len == expected.pak_vpk_len
-        && cached.pak_vpk_mtime_ns == expected.pak_vpk_mtime_ns
-        && cached.core_vpk_stamp == expected.core_vpk_stamp
         && cached.albedo_page_count > 0
+}
+
+pub(crate) fn is_cache_warm(assets_dir: &Path) -> bool {
+    let Ok((_, _, expected)) = current_vpk_stamp() else {
+        return false;
+    };
+    let dir = cache_dir(assets_dir);
+    read_cached_fingerprint(&dir).is_some_and(|cached| fingerprint_matches(&cached, &expected))
 }
 
 fn try_load_from_cache(dir: &Path, expected: &MapCacheFingerprint) -> Result<Option<LoadedMapCache>> {

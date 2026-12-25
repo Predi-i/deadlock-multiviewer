@@ -31,7 +31,7 @@ Deadlock Multiviewer receives Valve SourceTV broadcast fragments **19–25 secon
 4. **Observer-Aware Suppression & Two Modes**
    - Measures immediate (`±2.0s`) and near-window (`-2.0s..+4.0s`) combat on the observer's current camera (`DeadlockBridge` or demo POV).
    - **Balanced (default):** Suppresses ordinary fights when the observer is busy; allows **Major Escalation** (multi-kills, `5+` player teamfight kills, or contested Mid Boss) over light poke (`<35%` HP, `0` kills).
-   - **Calm 0% (Settings toggle):** Lowers escalation threshold to `0.22` (`0.0%` active-fight interruption rate across all 18 DLNS matches).
+   - **Calm 0% (header toggle):** Lowers escalation threshold to `0.22` (`0.0%` active-fight interruption rate across all 18 DLNS matches).
 
 5. **Best Surviving Camera Selection & Calm 2-Phase Lifecycle**
    - Scores every non-current camera on kill framing (`+36` next kill, `+22` subsequent, `+10` both killer & victim, `+8` killer POV), proportional post-kill survival penalty (`-24` if the camera dies within `2.0s`), and continuous combat coverage (`1.35×` bonus when framing both teams).
@@ -64,6 +64,6 @@ Lead sensitivity across `16s`, `20s`, and `24s` stays on a flat plateau (`16.1 /
 
 - **Two semantic colors only:** Ice-Cyan `#7DD3FC` (`LIVE`) and Luminous Amber-Gold `#FFB020 → #FFD166` (`CUE`).
 - **Selective dimming scrim:** Non-featured tiles smoothly dim (`16%` in `HeadsUp`, `34%` in `Prime`/`Active`, `58%` for dead heroes) so the eye locks onto the bright un-dimmed `CUE` and `LIVE` tiles with zero blinking or visual clutter.
-- **Zero layout jitter:** Fixed `3px` tile frame borders prevent 3D viewport resizes when cues activate or clear.
-- **Single-click switching + hotkeys:** Left-click tile (optional double-click guard), `Space` to jump to active cue, Right-click or `Esc` to dismiss (`15s`), `F1–F12` / `1–6` for direct slot selection.
+- **Zero layout jitter:** Fixed `2px` tile frame borders prevent 3D viewport resizes when cues activate or clear.
+- **Single-click switching + hotkeys:** Left-click tile, `Space` to jump to active cue, Right-click or `Esc` to dismiss (`15s`), `F1–F12` / `1–6` for direct slot selection.
 - **Built-in Phone Companion:** Native Rust HTTP server (`Phone` button or `--phone`) serving a responsive Dark Cockpit mirror with tap-to-jump, `DISMISS`, `CUES ON/OFF`, and subtle mobile haptic pulse on `Prime`.

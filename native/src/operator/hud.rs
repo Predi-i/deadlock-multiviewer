@@ -1,6 +1,4 @@
-//! Dark Cockpit Spotlight HUD & Tile renderer.
-//! Implements smooth scrim lerping (zero jarring pops), one-shot 260 ms arrival
-//! bloom (zero strobe/blinking), spatial progress bar, and instant auto-resolve.
+//! Header status refresh & calm Spotlight tile cue renderer on the original 32cef34 UI.
 
 use super::{
     input::{FpsInput, Search},
@@ -11,30 +9,38 @@ use crate::{
     SLOT_COUNT,
     bridge::DeadlockBridge,
     director::{Director, Source},
-    dlns::radar::{CuePhase, RadarState},
+    dlns::radar::{CuePhase, RadarMode, RadarState},
     perf::PerformanceSettings,
     scene::map::MidtownReady,
 };
 use bevy::{ecs::system::SystemParam, input_focus::InputFocus};
 
-#[derive(SystemParam)]
-pub(super) struct TopBarQueries<'w, 's> {
-    dot: Query<'w, 's, &'static mut BackgroundColor, With<StatusDot>>,
-    match_field: Query<'w, 's, (Entity, &'static mut BorderColor), With<MatchField>>,
-    labels: Query<'w, 's, (&'static HudLabel, &'static mut Text, &'static mut TextColor)>,
-}
+pub(super) const NO_SOURCE_STATUS: &str = "Open a live match in Deadlock Watch or enter a Match ID.";
 
 #[derive(SystemParam)]
-pub(super) struct SettingsQueries<'w, 's> {
-    drawer: Query<'w, 's, &'static mut Node, (With<SettingsDrawer>, Without<DemoControlChip>)>,
-    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<SettingsDrawer>)>,
+pub(super) struct HeaderQueries<'w, 's> {
+    match_field: Query<'w, 's, (Entity, &'static mut BorderColor), (With<MatchField>, Without<FpsField>)>,
+    fps_field: Query<'w, 's, (Entity, &'static mut BorderColor), (With<FpsField>, Without<MatchField>)>,
     cadence_btns: Query<
         'w,
         's,
         (&'static CadencePreset, &'static mut BackgroundColor),
-        (Without<StatusDot>, Without<FpsField>),
+        (Without<RadarModeButton>, Without<PhoneButton>),
     >,
-    fps_field: Query<'w, 's, (Entity, &'static mut BorderColor), (With<FpsField>, Without<MatchField>)>,
+    radar_btn: Query<
+        'w,
+        's,
+        &'static mut BackgroundColor,
+        (With<RadarModeButton>, Without<CadencePreset>, Without<PhoneButton>),
+    >,
+    phone_btn: Query<
+        'w,
+        's,
+        &'static mut BackgroundColor,
+        (With<PhoneButton>, Without<CadencePreset>, Without<RadarModeButton>),
+    >,
+    demo_chips: Query<'w, 's, &'static mut Node, With<DemoControlChip>>,
+    labels: Query<'w, 's, (&'static HudLabel, &'static mut Text, &'static mut TextColor)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -49,244 +55,201 @@ pub(super) fn refresh(
     search: Res<Search>,
     fps_input: Res<FpsInput>,
     focus: Res<InputFocus>,
-    mut top: TopBarQueries,
-    mut drawer: SettingsQueries,
+    mut header: HeaderQueries,
     mut feeds: Query<(&PreviewImage, &mut Visibility)>,
 ) {
-    let is_live = director.timeline.source == Source::Live && director.active_match.is_some();
     let is_demo = director.demo_stream.is_some();
-    let signal_ok = director.signal_ok();
     let now = std::time::Instant::now();
 
-    let (dot_color, st_str, st_color) = if is_demo {
-        (
-            if director.demo_paused { STATUS_WARN } else { LIVE_CYAN },
-            if director.demo_paused { "PAUSED" } else { "DEMO" },
-            if director.demo_paused { STATUS_WARN } else { LIVE_CYAN },
-        )
-    } else if is_live && signal_ok {
-        (STATUS_GREEN, "LIVE", TEXT)
-    } else if is_live {
-        (STATUS_WARN, "SYNC", STATUS_WARN)
-    } else {
-        (DIM_TEXT, "IDLE", MUTED)
-    };
-    if let Ok(mut bg) = top.dot.single_mut() {
-        bg.0 = dot_color;
-    }
-
-    let match_focused = top
+    let match_focused = header
         .match_field
         .single_mut()
         .ok()
         .is_some_and(|(entity, mut border)| {
             let focused = focus.0 == Some(entity);
-            border.set_if_neq(BorderColor::all(if focused { LIVE_CYAN } else { CHROME_EDGE }));
+            border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { INPUT_EDGE }));
+            focused
+        });
+    let fps_focused = header
+        .fps_field
+        .single_mut()
+        .ok()
+        .is_some_and(|(entity, mut border)| {
+            let focused = focus.0 == Some(entity);
+            border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { INPUT_EDGE }));
             focused
         });
 
-    if let Ok(mut node) = drawer.drawer.single_mut() {
-        let want = if settings.settings_open {
-            Display::Flex
+    for (CadencePreset(preset), mut bg) in &mut header.cadence_btns {
+        bg.0 = if *preset == perf.cadence {
+            ACTIVE_CHIP
         } else {
-            Display::None
+            Color::NONE
         };
-        if node.display != want {
-            node.display = want;
+    }
+    if let Ok(mut bg) = header.radar_btn.single_mut() {
+        bg.0 = if radar.muted { Color::NONE } else { ACTIVE_CHIP };
+    }
+    if let Ok(mut bg) = header.phone_btn.single_mut() {
+        bg.0 = if phone.enabled { ACTIVE_CHIP } else { Color::NONE };
+    }
+
+    let demo_disp = if is_demo { Display::Flex } else { Display::None };
+    for mut node in &mut header.demo_chips {
+        if node.display != demo_disp {
+            node.display = demo_disp;
         }
     }
 
-    let mut fps_focused = false;
-    if settings.settings_open {
-        for (CadencePreset(preset), mut bg) in &mut drawer.cadence_btns {
-            bg.0 = if *preset == perf.cadence {
-                ACTIVE_CHIP
-            } else {
-                Color::NONE
-            };
-        }
-        fps_focused = drawer
-            .fps_field
-            .single_mut()
-            .ok()
-            .is_some_and(|(entity, mut border)| {
-                let focused = focus.0 == Some(entity);
-                border.set_if_neq(BorderColor::all(if focused { LIVE_CYAN } else { INPUT_EDGE }));
-                focused
-            });
-        let demo_disp = if is_demo { Display::Flex } else { Display::None };
-        for mut node in &mut drawer.demo_chips {
-            if node.display != demo_disp {
-                node.display = demo_disp;
-            }
-        }
-    }
-
-    let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
-    let clock_str = format!("{:02}:{:02}", secs / 60, secs % 60);
-    let lead_str = radar
-        .lead_secs
-        .filter(|&l| l >= 0.5)
-        .map_or_else(String::new, |l| format!("+{:.0}s", l.round()));
     let match_shown = if match_focused {
         let (a, b) = search.value.split_at(search.caret.min(search.value.len()));
         format!("{a}|{b}")
-    } else if search.value.is_empty() {
-        "Match ID / URL".into()
     } else {
         search.value.clone()
     };
-    let match_col = if search.value.is_empty() && !match_focused {
-        DIM_TEXT
-    } else {
-        TEXT
-    };
-    let notice_str = if let Some(err) = search.error {
+
+    let match_status = if !map.ready() && !map.status.is_empty() {
+        map.status.clone()
+    } else if map.failed() && !map.status.is_empty() {
+        map.status.clone()
+    } else if let Some(err) = search.error {
         err.to_owned()
     } else if let Some(msg) = bridge.as_deref().and_then(|b| b.switch_notice()) {
         msg.to_owned()
-    } else if !map.ready() {
-        "Loading Midtown…".to_owned()
-    } else if !director.status.is_empty() && (!is_live || !signal_ok) {
+    } else if is_demo {
+        let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
+        let lead = radar
+            .lead_secs
+            .filter(|&l| l >= 0.5)
+            .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
+        format!(
+            "{} · {:02}:{:02}{lead}",
+            if director.demo_paused { "Paused" } else { "Demo" },
+            secs / 60,
+            secs % 60
+        )
+    } else if director.timeline.source == Source::Live && director.active_match.is_some() {
+        let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
+        let lead = radar
+            .lead_secs
+            .filter(|&l| l >= 0.5)
+            .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
+        if director.signal_ok() {
+            format!("Live · {:02}:{:02}{lead}", secs / 60, secs % 60)
+        } else if !director.status.is_empty() {
+            director.status.clone()
+        } else {
+            "Connecting to SourceTV…".to_owned()
+        }
+    } else if !director.status.is_empty() {
         director.status.clone()
     } else {
-        String::new()
+        NO_SOURCE_STATUS.to_owned()
     };
+
     let fps_shown = if fps_focused {
         let (a, b) = fps_input.value.split_at(fps_input.caret.min(fps_input.value.len()));
         format!("{a}|{b}")
     } else {
         fps_input.value.clone()
     };
-    let fps_stat_str = if let Some(err) = fps_input.error {
+    let fps_status = if let Some(err) = fps_input.error {
         err.to_owned()
-    } else {
+    } else if perf.live_fps > 0.5 {
         format!("{:.0} fps", perf.live_fps)
-    };
-    let (bridge_str, bridge_col) = match bridge.as_deref() {
-        Some(b) if b.connected && b.is_freecam => ("Bridge: Freecam", STATUS_WARN),
-        Some(b) if b.connected && b.is_spectator => ("Bridge: Spectator OK", STATUS_GREEN),
-        Some(b) if b.connected => ("Bridge: Connected (not spectating)", STATUS_WARN),
-        _ => ("Bridge: Offline", MUTED),
-    };
-    let (phone_url_str, phone_url_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
-        ("Phone URL copied!".to_owned(), LIVE_CYAN)
-    } else if let Some(url) = phone.url.as_deref() {
-        (format!("Phone: {url} (click to copy)"), LIVE_CYAN)
     } else {
-        ("Phone: Off".to_owned(), DIM_TEXT)
+        "0 = uncapped".to_owned()
+    };
+    let cadence_status = format!("Tiles · {}", perf.cadence.subtitle());
+
+    let (radar_str, radar_col) = if radar.muted {
+        ("Radar: OFF", STATUS_WARN)
+    } else {
+        (
+            radar.mode.label(),
+            if radar.mode == RadarMode::Calm { ON_AIR_BLUE } else { TEXT },
+        )
+    };
+    let (tools_status, tools_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
+        ("Phone URL copied!".to_owned(), ON_AIR_BLUE)
+    } else if let Some(url) = phone.url.as_deref() {
+        (format!("Phone: {url} (click to copy)"), ON_AIR_BLUE)
+    } else {
+        match bridge.as_deref() {
+            Some(b) if b.connected && b.is_freecam => ("Bridge: Freecam".to_owned(), STATUS_WARN),
+            Some(b) if b.connected && b.is_spectator => ("Bridge: Spectator OK".to_owned(), MUTED),
+            Some(b) if b.connected => ("Bridge: Connected".to_owned(), MUTED),
+            _ => ("Space=Jump · RMB/Esc=Dismiss".to_owned(), MUTED),
+        }
     };
 
-    for (label, mut txt, mut col) in &mut top.labels {
+    for (label, mut txt, mut col) in &mut header.labels {
         match label {
-            HudLabel::Status => {
-                if txt.0 != st_str {
-                    txt.0 = st_str.into();
-                }
-                col.0 = st_color;
-            }
-            HudLabel::Clock => {
-                if txt.0 != clock_str {
-                    txt.0 = clock_str.clone();
-                }
-            }
-            HudLabel::Lead => {
-                if txt.0 != lead_str {
-                    txt.0 = lead_str.clone();
-                }
-            }
             HudLabel::MatchValue => {
                 if txt.0 != match_shown {
                     txt.0 = match_shown.clone();
                 }
-                col.0 = match_col;
             }
-            HudLabel::MatchNotice => {
-                if txt.0 != notice_str {
-                    txt.0 = notice_str.clone();
+            HudLabel::MatchStatus => {
+                if txt.0 != match_status {
+                    txt.0 = match_status.clone();
+                }
+                col.0 = if !map.ready() || map.failed() || search.error.is_some() {
+                    STATUS_WARN
+                } else {
+                    MUTED
+                };
+            }
+            HudLabel::FpsValue => {
+                if txt.0 != fps_shown {
+                    txt.0 = fps_shown.clone();
                 }
             }
-            HudLabel::MuteCue => {
-                let s = if radar.muted { "Cues OFF" } else { "Cues ON" };
-                if txt.0 != s {
-                    txt.0 = s.into();
+            HudLabel::FpsStatus => {
+                if txt.0 != fps_status {
+                    txt.0 = fps_status.clone();
                 }
-                col.0 = if radar.muted { STATUS_WARN } else { MUTED };
+            }
+            HudLabel::CadenceStatus => {
+                if txt.0 != cadence_status {
+                    txt.0 = cadence_status.clone();
+                }
+            }
+            HudLabel::RadarMode => {
+                if txt.0 != radar_str {
+                    txt.0 = radar_str.into();
+                }
+                col.0 = radar_col;
             }
             HudLabel::Phone => {
                 let s = if phone.enabled { "Phone ON" } else { "Phone" };
                 if txt.0 != s {
                     txt.0 = s.into();
                 }
-                col.0 = if phone.enabled { LIVE_CYAN } else { MUTED };
+                col.0 = if phone.enabled { ON_AIR_BLUE } else { MUTED };
             }
-            HudLabel::FpsValue if settings.settings_open => {
-                if txt.0 != fps_shown {
-                    txt.0 = fps_shown.clone();
-                }
-            }
-            HudLabel::FpsStatus if settings.settings_open => {
-                if txt.0 != fps_stat_str {
-                    txt.0 = fps_stat_str.clone();
-                }
-            }
-            HudLabel::RadarMode if settings.settings_open => {
-                let s = radar.mode.label();
-                if txt.0 != s {
-                    txt.0 = s.into();
-                }
-                col.0 = if radar.mode == crate::dlns::radar::RadarMode::Calm {
-                    LIVE_CYAN
-                } else {
-                    MUTED
-                };
-            }
-            HudLabel::Tags if settings.settings_open => {
-                let s = if settings.show_cue_tags { "Tags: ON" } else { "Tags: OFF" };
-                if txt.0 != s {
-                    txt.0 = s.into();
-                }
-            }
-            HudLabel::Click if settings.settings_open => {
-                let s = if settings.double_click_guard {
-                    "Click: Double"
-                } else {
-                    "Click: Single"
-                };
-                if txt.0 != s {
-                    txt.0 = s.into();
-                }
-            }
-            HudLabel::DemoPause if settings.settings_open => {
+            HudLabel::DemoPause => {
                 let s = if director.demo_paused { "Resume" } else { "Pause" };
                 if txt.0 != s {
                     txt.0 = s.into();
                 }
             }
-            HudLabel::DemoSpeed if settings.settings_open => {
+            HudLabel::DemoSpeed => {
                 let s = if director.demo_speed > 1.5 { "2x" } else { "1x" };
                 if txt.0 != s {
                     txt.0 = s.into();
                 }
-                col.0 = if director.demo_speed > 1.5 { LIVE_CYAN } else { MUTED };
+                col.0 = if director.demo_speed > 1.5 { ON_AIR_BLUE } else { MUTED };
             }
-            HudLabel::BridgeHealth if settings.settings_open => {
-                if txt.0 != bridge_str {
-                    txt.0 = bridge_str.into();
+            HudLabel::ToolsStatus => {
+                if txt.0 != tools_status {
+                    txt.0 = tools_status.clone();
                 }
-                col.0 = bridge_col;
+                col.0 = tools_col;
             }
-            HudLabel::PhoneUrl if settings.settings_open => {
-                if txt.0 != phone_url_str {
-                    txt.0 = phone_url_str.clone();
-                }
-                col.0 = phone_url_col;
-            }
-            _ => {}
         }
     }
 
-    // Show/hide 3D tile preview images when players exist
     for (PreviewImage(slot), mut vis) in &mut feeds {
         let has_player = director.timeline.shown.get(*slot).and_then(|p| p.as_ref()).is_some();
         vis.set_if_neq(if has_player {
@@ -312,12 +275,11 @@ pub(super) struct TileQueries<'w, 's> {
         (&'static TileFrame, &'static mut BorderColor),
         (
             Without<TileScrim>,
-            Without<TileProgressTrack>,
-            Without<TileProgressFill>,
-            Without<TileSlotPill>,
-            Without<TileRightBadge>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
             Without<TileSecondaryDot>,
-            Without<TileHpFill>,
+            Without<HeroCaption>,
         ),
     >,
     scrims: Query<
@@ -326,113 +288,80 @@ pub(super) struct TileQueries<'w, 's> {
         (&'static TileScrim, &'static mut BackgroundColor),
         (
             Without<TileFrame>,
-            Without<TileProgressTrack>,
-            Without<TileProgressFill>,
-            Without<TileSlotPill>,
-            Without<TileRightBadge>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
             Without<TileSecondaryDot>,
-            Without<TileHpFill>,
+            Without<HeroCaption>,
         ),
     >,
-    tracks: Query<
+    bars: Query<
         'w,
         's,
-        (&'static TileProgressTrack, &'static mut Visibility, &'static mut Node),
+        (&'static TileTimerBar, &'static mut Visibility, &'static mut Node, &'static mut BackgroundColor),
         (
             Without<TileFrame>,
             Without<TileScrim>,
-            Without<TileProgressFill>,
-            Without<TileSlotPill>,
-            Without<TileRightBadge>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
             Without<TileSecondaryDot>,
-            Without<TileHpFill>,
+            Without<HeroCaption>,
         ),
     >,
-    fills: Query<
+    on_air: Query<
         'w,
         's,
-        (&'static TileProgressFill, &'static mut Node, &'static mut BackgroundColor),
+        (&'static TileOnAir, &'static mut Visibility),
         (
             Without<TileFrame>,
             Without<TileScrim>,
-            Without<TileProgressTrack>,
-            Without<TileSlotPill>,
-            Without<TileRightBadge>,
+            Without<TileTimerBar>,
+            Without<TileCueBadge>,
             Without<TileSecondaryDot>,
-            Without<TileHpFill>,
+            Without<HeroCaption>,
         ),
     >,
-    slot_pills: Query<
+    cue_badges: Query<
         'w,
         's,
-        (&'static TileSlotPill, &'static mut BackgroundColor),
+        (&'static TileCueBadge, &'static mut Visibility, &'static mut BackgroundColor),
         (
             Without<TileFrame>,
             Without<TileScrim>,
-            Without<TileProgressTrack>,
-            Without<TileProgressFill>,
-            Without<TileRightBadge>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
             Without<TileSecondaryDot>,
-            Without<TileHpFill>,
+            Without<HeroCaption>,
         ),
     >,
-    slot_texts: Query<
-        'w,
-        's,
-        (&'static TileSlotText, &'static mut TextColor),
-        (Without<TileRightText>, Without<HeroName>),
-    >,
-    right_badges: Query<
-        'w,
-        's,
-        (
-            &'static TileRightBadge,
-            &'static mut Visibility,
-            &'static mut BackgroundColor,
-            &'static mut BorderColor,
-        ),
-        (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileProgressTrack>,
-            Without<TileProgressFill>,
-            Without<TileSlotPill>,
-            Without<TileSecondaryDot>,
-            Without<TileHpFill>,
-        ),
-    >,
-    right_texts: Query<
-        'w,
-        's,
-        (&'static TileRightText, &'static mut Text, &'static mut TextColor),
-        (Without<TileSlotText>, Without<HeroName>),
-    >,
+    cue_texts: Query<'w, 's, (&'static TileCueText, &'static mut Text), Without<HeroName>>,
     sec_dots: Query<
         'w,
         's,
         (&'static TileSecondaryDot, &'static mut Visibility),
-        (Without<TileProgressTrack>, Without<TileRightBadge>),
-    >,
-    heroes: Query<
-        'w,
-        's,
-        (&'static HeroName, &'static mut Text, &'static mut TextColor),
-        (Without<TileSlotText>, Without<TileRightText>),
-    >,
-    hp_fills: Query<
-        'w,
-        's,
-        (&'static TileHpFill, &'static mut Node, &'static mut BackgroundColor),
         (
             Without<TileFrame>,
             Without<TileScrim>,
-            Without<TileProgressTrack>,
-            Without<TileProgressFill>,
-            Without<TileSlotPill>,
-            Without<TileRightBadge>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
+            Without<HeroCaption>,
+        ),
+    >,
+    captions: Query<
+        'w,
+        's,
+        (&'static HeroCaption, &'static mut Visibility),
+        (
+            Without<TileFrame>,
+            Without<TileScrim>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
             Without<TileSecondaryDot>,
         ),
     >,
+    heroes: Query<'w, 's, (&'static HeroName, &'static mut Text), Without<TileCueText>>,
 }
 
 pub(super) fn refresh_tiles(
@@ -440,7 +369,6 @@ pub(super) fn refresh_tiles(
     director: Res<Director>,
     bridge: Option<Res<DeadlockBridge>>,
     radar: Res<RadarState>,
-    settings: Res<UiSettings>,
     mut anim: Local<TileAnimState>,
     mut q: TileQueries,
 ) {
@@ -460,7 +388,7 @@ pub(super) fn refresh_tiles(
     let primary = radar.primary;
     let secondary = radar.secondary;
 
-    // Trigger one-shot 260ms bloom pulse strictly when entering HeadsUp or Prime (NO blinking!)
+    // One-shot 260ms bloom strictly when entering HeadsUp or Prime (zero blinking!)
     let cue_key = primary.map(|c| (c.slot, c.phase));
     if cue_key != anim.last_cue_key {
         if let Some((_, phase)) = cue_key
@@ -474,49 +402,37 @@ pub(super) fn refresh_tiles(
         anim.bloom_timer = (anim.bloom_timer - dt).max(0.0);
     }
     let bloom_t = (anim.bloom_timer / 0.26).clamp(0.0, 1.0);
-    let bloom_ease = bloom_t * bloom_t * bloom_t; // cubic ease-out decay
+    let bloom_ease = bloom_t * bloom_t * bloom_t;
 
-    // Background dimming scrim level for non-featured tiles
     let bg_dim = match primary.map(|c| c.phase) {
         None => 0.0,
         Some(CuePhase::HeadsUp) => 0.16,
         Some(CuePhase::Prime | CuePhase::Active) => 0.34,
     };
 
-    // Per-slot alive & HP info
-    let mut alive = [false; SLOT_COUNT];
-    let mut hp_ratio = [0.0f32; SLOT_COUNT];
-    for slot in 0..SLOT_COUNT {
-        if let Some(p) = director.timeline.shown[slot].as_ref() {
-            alive[slot] = p.alive();
-            if p.alive() && p.max_hp > 0 {
-                hp_ratio[slot] = (p.hp.max(0) as f32 / p.max_hp as f32).clamp(0.0, 1.0);
-            }
-        }
-    }
-
-    // Smoothly lerp scrims (~250ms settle)
     let alpha_step = 1.0 - (-dt / 0.12).exp();
     for slot in 0..SLOT_COUNT {
+        let player = director.timeline.shown[slot].as_ref();
         let is_live = live_slot == Some(slot);
         let is_cue = primary.is_some_and(|c| c.slot == slot);
-        let has_player = director.timeline.shown[slot].is_some();
-        let target = if has_player && !alive[slot] {
-            0.58
-        } else if is_cue || is_live {
-            0.0
+        let target = if let Some(p) = player {
+            if !p.alive() {
+                0.52
+            } else if is_cue || is_live {
+                0.0
+            } else {
+                bg_dim
+            }
         } else {
-            bg_dim
+            0.0
         };
         anim.scrim_alpha[slot] += (target - anim.scrim_alpha[slot]) * alpha_step;
     }
 
-    // Layer 1: Scrim overlays
     for (TileScrim(slot), mut bg) in &mut q.scrims {
-        bg.0 = Color::srgba(0.024, 0.031, 0.047, anim.scrim_alpha[*slot]);
+        bg.0 = Color::srgba(0.03, 0.04, 0.05, anim.scrim_alpha[*slot]);
     }
 
-    // Layer 2: Frame borders (fixed 3px thickness so 3D viewport never shifts/resizes!)
     for (TileFrame(slot), mut border) in &mut q.frames {
         let is_live = live_slot == Some(*slot);
         let is_sec = secondary == Some(*slot);
@@ -531,7 +447,7 @@ pub(super) fn refresh_tiles(
                 base
             }
         } else if is_live {
-            LIVE_CYAN
+            ON_AIR_BLUE
         } else if is_sec {
             CUE_SECONDARY
         } else {
@@ -540,79 +456,50 @@ pub(super) fn refresh_tiles(
         border.set_if_neq(BorderColor::all(color));
     }
 
-    // Layer 3: Spatial bottom progress bar (ONLY on Primary CUE)
-    for (TileProgressTrack(slot), mut vis, mut node) in &mut q.tracks {
+    for (TileTimerBar(slot), mut vis, mut node, mut bg) in &mut q.bars {
         if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             vis.set_if_neq(Visibility::Inherited);
-            let h = if cue.phase == CuePhase::HeadsUp { px(3) } else { px(4) };
-            if node.height != h {
-                node.height = h;
-            }
-        } else {
-            vis.set_if_neq(Visibility::Hidden);
-        }
-    }
-    for (TileProgressFill(slot), mut node, mut bg) in &mut q.fills {
-        if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             node.width = percent((cue.progress.clamp(0.0, 1.0) * 100.0).max(2.0));
             bg.0 = if cue.phase == CuePhase::HeadsUp {
                 CUE_AMBER
             } else {
                 CUE_PRIME
             };
+        } else {
+            vis.set_if_neq(Visibility::Hidden);
         }
     }
 
-    // Layer 4a: Slot number pill (inverted Ice-Cyan anchor on LIVE)
-    for (TileSlotPill(slot), mut bg) in &mut q.slot_pills {
-        bg.0 = if live_slot == Some(*slot) {
-            LIVE_CYAN
+    for (TileOnAir(slot), mut vis) in &mut q.on_air {
+        let show = live_slot == Some(*slot) && director.timeline.shown[*slot].is_some();
+        vis.set_if_neq(if show {
+            Visibility::Inherited
         } else {
-            Color::srgba_u8(11, 14, 20, 200)
-        };
-    }
-    for (TileSlotText(slot), mut col) in &mut q.slot_texts {
-        col.0 = if live_slot == Some(*slot) {
-            BACKGROUND
-        } else {
-            TEXT
-        };
+            Visibility::Hidden
+        });
     }
 
-    // Layer 4b: Top-Right badge (1-word tag on Primary CUE, or quiet LIVE pill)
-    for (TileRightBadge(slot), mut vis, mut bg, mut border) in &mut q.right_badges {
-        if let Some(cue) = primary.filter(|c| c.slot == *slot && settings.show_cue_tags) {
+    for (TileCueBadge(slot), mut vis, mut bg) in &mut q.cue_badges {
+        if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             vis.set_if_neq(Visibility::Inherited);
             bg.0 = if cue.phase == CuePhase::HeadsUp {
                 CUE_AMBER
             } else {
                 CUE_PRIME
             };
-            border.set_if_neq(BorderColor::all(Color::NONE));
-        } else if live_slot == Some(*slot) {
-            vis.set_if_neq(Visibility::Inherited);
-            bg.0 = LIVE_CYAN_BG;
-            border.set_if_neq(BorderColor::all(LIVE_CYAN_BORDER));
         } else {
             vis.set_if_neq(Visibility::Hidden);
         }
     }
-    for (TileRightText(slot), mut txt, mut col) in &mut q.right_texts {
-        if let Some(cue) = primary.filter(|c| c.slot == *slot && settings.show_cue_tags) {
+    for (TileCueText(slot), mut txt) in &mut q.cue_texts {
+        if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             let label = cue.kind.label();
             if txt.0 != label {
                 txt.0 = label.into();
             }
-            col.0 = TOP_BAR_BG;
-        } else if live_slot == Some(*slot) {
-            if txt.0 != "LIVE" {
-                txt.0 = "LIVE".into();
-            }
-            col.0 = LIVE_CYAN;
         }
     }
 
-    // Layer 4c: Secondary cue dot
     for (TileSecondaryDot(slot), mut vis) in &mut q.sec_dots {
         let show = secondary == Some(*slot)
             && live_slot != Some(*slot)
@@ -624,24 +511,20 @@ pub(super) fn refresh_tiles(
         });
     }
 
-    // Layer 4d: Hero name + quiet 2px HP sliver
-    for (HeroName(slot), mut txt, mut col) in &mut q.heroes {
+    for (HeroCaption(slot), mut vis) in &mut q.captions {
+        let show = director.timeline.shown[*slot].is_some();
+        vis.set_if_neq(if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+    for (HeroName(slot), mut txt) in &mut q.heroes {
         let name = director.timeline.shown[*slot]
             .as_ref()
             .map_or("", |p| director.hero_name(p));
         if txt.0 != name {
             txt.0 = name.to_owned();
         }
-        let bright = live_slot == Some(*slot) || primary.is_some_and(|c| c.slot == *slot);
-        col.0 = if bright { TEXT } else { TEXT_SOFT };
-    }
-    for (TileHpFill(slot), mut node, mut bg) in &mut q.hp_fills {
-        let r = hp_ratio[*slot];
-        node.width = percent(r * 100.0);
-        bg.0 = if r > 0.0 && r < 0.25 {
-            HP_LOW_RED
-        } else {
-            HP_NEUTRAL
-        };
     }
 }

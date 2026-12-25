@@ -185,31 +185,26 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         );
     }
     perf::phase::checkpoint("replay", launched_at);
-    let loaded_map = map_vpk::load_or_build_map(&assets)?;
-    perf::phase::checkpoint("map", launched_at);
-    let camera_clip = camera_clip::CameraClip::from_triangles(loaded_map.collision_tris);
-    perf::phase::checkpoint("bvh", launched_at);
-    let pending_map = map::PendingMapData(Some(map::PendingMapPayload {
-        clusters: loaded_map.clusters,
-        vis: loaded_map.vis,
-        albedo_pages: loaded_map.albedo_pages,
-        lightmap: loaded_map.lightmap,
-        ziplines: loaded_map.ziplines,
-    }));
+    // Validate Deadlock VPK presence immediately (<1ms), then load/build Midtown asynchronously
+    // so the window opens immediately even after a Deadlock map update.
+    let _ = map_vpk::midtown_vpk_paths()?;
+    let pending_source = if let Some(relay) = relay {
+        Some(map::PendingStartSource::Relay(relay))
+    } else if let Some(match_id) = live {
+        Some(map::PendingStartSource::Match(match_id))
+    } else if let Some(dem) = stream_dem_path {
+        Some(map::PendingStartSource::DemoStream(dem))
+    } else {
+        None
+    };
+    let map_loader = map::AsyncMapLoader::spawn_background(assets.clone(), pending_source);
+    let camera_clip = camera_clip::CameraClip::default();
     let hero_stances = animation::HeroStances::load(&assets);
     let mut director = Director::new(assets.clone(), replay, replay_error);
-    director.observer_clip = Some(camera_clip.clone());
     director.capture_tick = capture_tick;
     director.focus = focus_slot.is_some();
     director.preview_distance = preview_distance;
     director.selected = focus_slot.unwrap_or(0);
-    if let Some(relay) = relay {
-        director.open_relay(relay);
-    } else if let Some(match_id) = live {
-        director.open_match(match_id);
-    } else if let Some(dem) = stream_dem_path {
-        director.open_demo_stream(dem);
-    }
 
     let initial_fps_cap = if let Some(explicit) = fps_cap_override {
         explicit
@@ -314,7 +309,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     ))
     .insert_resource(ClearColor(operator::BACKGROUND))
     .insert_resource(camera_clip)
-    .insert_resource(pending_map)
+    .insert_resource(map_loader)
     .insert_resource(hero_stances)
     .insert_resource(director)
     // No bridge port, commands or client state for an offline benchmark.

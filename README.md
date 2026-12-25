@@ -59,9 +59,10 @@ Broadcast tools fail when they demand reading text or decoding rainbow borders m
 - **Strictly 2 semantic colors** — **Ice-Cyan** (`#7DD3FC`) anchors the `LIVE` camera; **Luminous Amber-Gold** (`#FFB020 → #FFD166`) spotlights the single recommended `CUE` with a one-shot `260ms` arrival bloom (zero blinking or strobe).
 - **Selective Dimming Scrim** — Instead of thick noisy borders, non-featured tiles smoothly dim (`16%` during `HeadsUp`, `34%` during `Prime`/`Active`), letting peripheral vision lock onto `LIVE` and `CUE` in `<150ms`.
 - **Spatial Progress Clock (No Countdown Stress)** — A `3–4px` bottom-edge amber bar fills `0% → 65%` during early Heads-Up and `65% → 100%` into the Prime cut window.
-- **Zero-Jitter Layout** — Fixed `3px` frame borders ensure 3D viewports never shift or resize when cues activate. ~95% of the monitor stays dedicated to 3D video under a `32px` top bar.
-- **Instant Auto-Resolve & Calm Mode** — Switching to the cued hero (or any participant in the same fight) clears the spotlight immediately. Toggle **`Radar: Calm 0%`** in Settings for strictly `0.0%` active-fight interruptions.
-- **Built-In Phone Companion Mirror** — Click **`Phone`** (or launch with `--phone`) to serve a zero-dependency LAN Dark Cockpit mirror directly from Rust — with tap-to-jump, `DISMISS`, `CUES ON/OFF`, and subtle mobile haptic pulse on `Prime`.
+- **Zero-Jitter Framing** — Fixed `2px` frame borders ensure 3D viewports never shift or resize when cues activate, preserving the familiar Hidden King / Archmother adaptive `2×3` / `3×2` layout.
+- **Instant Startup & Resilient Cache** — Midtown loads asynchronously after the window opens (so you immediately see status even after a Deadlock map update), and the cache only rebuilds when `dl_midtown.vpk` actually changes — daily `pak01_dir.vpk` hotfixes never force a 2-minute rebuild.
+- **Instant Auto-Resolve & Calm Mode** — Switching to the cued hero (or any participant in the same fight) clears the spotlight immediately. Click **`Radar: Balanced`** in the header to cycle **`Balanced` → `Calm 0%` → `OFF`**.
+- **Built-In Phone Companion Mirror** — Click **`Phone`** (or launch with `--phone`) to serve a zero-dependency LAN mirror directly from Rust — with tap-to-jump, `DISMISS`, `CUES ON/OFF`, and subtle mobile haptic pulse on `Prime`.
 
 ---
 
@@ -125,7 +126,7 @@ flowchart LR
 3. Run `DeadlockMultiviewer.exe` (keep the sibling `assets/` directory next to the executable; first launch after a Deadlock update automatically builds the local Midtown cache).
 4. Open any live match in Deadlock **Watch** — Multiviewer automatically attaches to the SourceTV relay from `console.log`.
    - Or click **Match ID** in the top bar, paste a Match ID or Valve SourceTV URL, and press `Enter`.
-5. **No live match right now?** Open **Settings → Test .dem…** to stream any local `.dem` replay with simulated `+20s` lookahead (`Pause`/`Resume`, `1x`/`2x` speed, `Stop`).
+5. **No live match right now?** Click **`.dem`** in the header to stream any local `.dem` replay with simulated `+20s` lookahead (`Pause`/`Resume`, `1x`/`2x` speed, `Stop`).
 
 ---
 
@@ -133,14 +134,13 @@ flowchart LR
 
 | Action | Control |
 | --- | --- |
-| Switch Deadlock camera | **Left-click** any tile *(optional Double-click guard in Settings)* |
+| Switch Deadlock camera | **Left-click** any tile |
 | Jump to Active Cue | **`Space`** |
 | Dismiss current cue (15s) | **Right-click** tile or **`Esc`** |
 | Direct camera jump | **`F1`–`F12`** (slots 1–12) or **`1`–`6`** (slots 1–6) |
-| Mute all cues | Top-right **`Cues ON`** button |
-| Switch Radar strictness | **Settings → `Radar: Balanced` / `Radar: Calm 0%`** |
-| Phone Companion Mirror | Top-right **`Phone`** button *(click LAN URL in Settings to copy)* |
-| Offline `.dem` quick-test | **Settings → `Test .dem…`** (`Pause`, `1x`/`2x`, `Stop`) |
+| Radar mode / Mute | Click **`Radar: Balanced`** in the header (`Balanced` → `Calm 0%` → `OFF`) |
+| Phone Companion Mirror | Click **`Phone`** in the header *(click the LAN URL underneath to copy)* |
+| Offline `.dem` quick-test | Click **`.dem`** in the header (`Pause`, `1x`/`2x`, `Stop`) |
 
 ---
 

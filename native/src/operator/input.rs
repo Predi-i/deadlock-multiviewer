@@ -1,16 +1,16 @@
-//! Fast tournament interaction:
-//! - Single-click (or optional double-click in Settings) on any tile -> spec_target
-//! - Right-click on cue tile / Esc -> instant Dismiss (15s)
-//! - Space -> Jump to Active Cue (works in both Live and .dem quick-test!)
-//! - 1-6 / F1-F12 -> direct camera jump
-//! - Settings drawer & quick .dem file picker for offline testing
+//! Tournament input handling for the original 32cef34 header + fast Spotlight cues:
+//! - Left-click any tile -> switch Deadlock camera (`spec_target`)
+//! - Right-click any tile / Esc -> instant Dismiss (15s)
+//! - Space -> Jump to Active Cue
+//! - F1-F12 / 1-6 -> direct slot jump
+//! - Radar button cycles: Balanced -> Calm 0% -> OFF -> Balanced
 
 use super::{phone::PhoneMirror, *};
 use crate::{
     SLOT_COUNT,
     bridge::DeadlockBridge,
     director::Director,
-    dlns::radar::RadarState,
+    dlns::radar::{RadarMode, RadarState},
     ingest::Relay,
     perf::{PerformanceSettings, parse_fps_cap},
 };
@@ -84,25 +84,17 @@ pub(super) struct ButtonQueries<'w, 's> {
     tiles: Query<'w, 's, (&'static TileFrame, &'static Interaction)>,
     match_field: Query<'w, 's, (Entity, &'static Interaction), With<MatchField>>,
     fps_field: Query<'w, 's, (Entity, &'static Interaction), With<FpsField>>,
-    mute_btn: Query<'w, 's, &'static Interaction, With<MuteCueButton>>,
-    phone_btn: Query<'w, 's, &'static Interaction, With<PhoneButton>>,
-    settings_btn: Query<'w, 's, &'static Interaction, With<SettingsButton>>,
     cadence_btns: Query<'w, 's, (&'static CadencePreset, &'static Interaction)>,
-    radar_mode_btn: Query<'w, 's, &'static Interaction, With<ToggleRadarModeButton>>,
-    tags_btn: Query<'w, 's, &'static Interaction, With<ToggleTagsButton>>,
-    click_btn: Query<'w, 's, &'static Interaction, With<ToggleClickButton>>,
+    radar_btn: Query<'w, 's, &'static Interaction, With<RadarModeButton>>,
+    phone_btn: Query<'w, 's, &'static Interaction, With<PhoneButton>>,
     demo_btn: Query<'w, 's, &'static Interaction, With<OpenDemoButton>>,
     demo_pause_btn: Query<'w, 's, &'static Interaction, With<DemoPauseButton>>,
     demo_speed_btn: Query<'w, 's, &'static Interaction, With<DemoSpeedButton>>,
     demo_stop_btn: Query<'w, 's, &'static Interaction, With<DemoStopButton>>,
-    copy_phone_btn: Query<'w, 's, &'static Interaction, With<CopyPhoneUrlButton>>,
+    tools_status_btn: Query<'w, 's, &'static Interaction, With<ToolsStatusButton>>,
 }
 
-fn switch_to_slot(
-    slot: usize,
-    director: &mut Director,
-    bridge: Option<&mut DeadlockBridge>,
-) {
+fn switch_to_slot(slot: usize, director: &mut Director, bridge: Option<&mut DeadlockBridge>) {
     if slot >= SLOT_COUNT {
         return;
     }
@@ -134,7 +126,6 @@ pub(super) fn input(
     mut settings: ResMut<UiSettings>,
     mut phone: ResMut<PhoneMirror>,
     mut perf: Option<ResMut<PerformanceSettings>>,
-    mut last_click: Local<Option<(usize, Instant)>>,
     btns: ButtonQueries,
 ) {
     let now = Instant::now();
@@ -143,7 +134,7 @@ pub(super) fn input(
     let match_entity = match_entry.map(|(e, _)| e);
     let fps_entity = fps_entry.map(|(e, _)| e);
 
-    // Right-click on any hovered tile -> instant Dismiss of that cue!
+    // Right-click on any hovered tile -> instant Dismiss (15s)
     if mouse.just_pressed(MouseButton::Right) {
         for (TileFrame(slot), interaction) in &btns.tiles {
             if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
@@ -157,24 +148,21 @@ pub(super) fn input(
         let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
         let mut handled_ui = false;
 
-        if btns.mute_btn.iter().any(|i| *i == Interaction::Pressed) {
-            radar.muted = !radar.muted;
+        if btns.radar_btn.iter().any(|i| *i == Interaction::Pressed) {
+            // Cycle: Balanced -> Calm 0% -> OFF -> Balanced
+            if radar.muted {
+                radar.muted = false;
+                if radar.mode != RadarMode::Balanced {
+                    radar.toggle_mode();
+                }
+            } else if radar.mode == RadarMode::Balanced {
+                radar.toggle_mode();
+            } else {
+                radar.muted = true;
+            }
             handled_ui = true;
         } else if btns.phone_btn.iter().any(|i| *i == Interaction::Pressed) {
             phone.toggle();
-            handled_ui = true;
-        } else if btns.settings_btn.iter().any(|i| *i == Interaction::Pressed) {
-            settings.settings_open = !settings.settings_open;
-            handled_ui = true;
-        } else if btns.radar_mode_btn.iter().any(|i| *i == Interaction::Pressed) {
-            radar.toggle_mode();
-            handled_ui = true;
-        } else if btns.tags_btn.iter().any(|i| *i == Interaction::Pressed) {
-            settings.show_cue_tags = !settings.show_cue_tags;
-            handled_ui = true;
-        } else if btns.click_btn.iter().any(|i| *i == Interaction::Pressed) {
-            settings.double_click_guard = !settings.double_click_guard;
-            *last_click = None;
             handled_ui = true;
         } else if btns.demo_pause_btn.iter().any(|i| *i == Interaction::Pressed) {
             if director.demo_stream.is_some() {
@@ -192,7 +180,7 @@ pub(super) fn input(
                 director.stop_demo_stream();
             }
             handled_ui = true;
-        } else if btns.copy_phone_btn.iter().any(|i| *i == Interaction::Pressed) {
+        } else if btns.tools_status_btn.iter().any(|i| *i == Interaction::Pressed) {
             if let Some(url) = phone.url.as_deref()
                 && crate::platform::set_clipboard_text(url)
             {
@@ -204,7 +192,6 @@ pub(super) fn input(
             if let Ok(Some(path)) = crate::platform::pick_rehearsal_demo() {
                 radar.clear();
                 director.open_demo_stream(path);
-                settings.settings_open = false;
             }
             handled_ui = true;
         } else if let Some(perf) = perf.as_deref_mut() {
@@ -217,29 +204,12 @@ pub(super) fn input(
             }
         }
 
-        // Camera tile click (Single-click by default for 0ms latency, optional Double-click guard)
         let mut clicked_tile = false;
         if !handled_ui {
             for (TileFrame(slot), interaction) in &btns.tiles {
                 if *interaction == Interaction::Pressed {
                     clicked_tile = true;
-                    let fire = if settings.double_click_guard {
-                        let is_double = last_click.is_some_and(|(prev, at)| {
-                            prev == *slot && now.saturating_duration_since(at).as_millis() <= 380
-                        });
-                        if is_double {
-                            *last_click = None;
-                            true
-                        } else {
-                            *last_click = Some((*slot, now));
-                            false
-                        }
-                    } else {
-                        true
-                    };
-                    if fire {
-                        switch_to_slot(*slot, &mut director, bridge.as_deref_mut());
-                    }
+                    switch_to_slot(*slot, &mut director, bridge.as_deref_mut());
                     break;
                 }
             }
@@ -267,28 +237,21 @@ pub(super) fn input(
             && focus.0 != fps_entity
             && let Some(perf) = perf.as_deref_mut()
             && fps_input.dirty
+            && !fps_input.commit(perf)
         {
-            if !fps_input.commit(perf) {
-                fps_input.sync_from_cap(perf.fps_cap);
-            }
+            fps_input.sync_from_cap(perf.fps_cap);
         }
     }
 
-    // Keyboard shortcuts when NOT typing in an input field
     if focus.0.is_none() {
-        if keys.just_pressed(KeyCode::Space) {
-            if let Some(cue) = radar.primary {
-                switch_to_slot(cue.slot, &mut director, bridge.as_deref_mut());
-            }
+        if keys.just_pressed(KeyCode::Space)
+            && let Some(cue) = radar.primary
+        {
+            switch_to_slot(cue.slot, &mut director, bridge.as_deref_mut());
         }
         if keys.just_pressed(KeyCode::Escape) {
-            if settings.settings_open {
-                settings.settings_open = false;
-            } else {
-                radar.dismiss_active(now);
-            }
+            radar.dismiss_active(now);
         }
-        // Direct slot hotkeys: F1..F12 (and 1..6 for quick Team 1 access)
         const FKEYS: [KeyCode; SLOT_COUNT] = [
             KeyCode::F1,
             KeyCode::F2,
@@ -321,14 +284,20 @@ pub(super) fn input(
                 switch_to_slot(slot, &mut director, bridge.as_deref_mut());
             }
         }
-        keyboard.clear();
-        return;
     }
 
-    // Text field editing (Match ID or FPS)
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    let in_match = focus.0 == match_entity && match_entity.is_some();
-    let in_fps = focus.0 == fps_entity && fps_entity.is_some();
+    if keys.just_pressed(KeyCode::Tab) {
+        focus.0 = match (focus.0, match_entity, fps_entity) {
+            (Some(cur), Some(m), Some(f)) if cur == m => Some(f),
+            (Some(cur), Some(m), Some(f)) if cur == f => Some(m),
+            (_, Some(m), _) => Some(m),
+            _ => None,
+        };
+    }
+
+    let in_match = match_entity.is_some() && focus.0 == match_entity;
+    let in_fps = fps_entity.is_some() && focus.0 == fps_entity;
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
 
     for msg in keyboard.read() {
         if msg.state != ButtonState::Pressed {
@@ -390,10 +359,10 @@ pub(super) fn input(
                     focus.0 = None;
                 }
                 Key::Enter => {
-                    if let Some(perf) = perf.as_deref_mut() {
-                        if fps_input.commit(perf) {
-                            focus.0 = None;
-                        }
+                    if let Some(perf) = perf.as_deref_mut()
+                        && fps_input.commit(perf)
+                    {
+                        focus.0 = None;
                     }
                 }
                 Key::Backspace => {

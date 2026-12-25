@@ -1,8 +1,7 @@
-//! Dark Cockpit Spotlight operator UI.
-//! 2 semantic colors only (Ice-Cyan LIVE + Luminous Amber CUE), selective
-//! dimming scrim instead of rainbow borders, spatial bottom progress bar
-//! without stressful countdown digits, and a 30 px chrome bar leaving ~95%
-//! of the monitor for the 12 static 3D camera tiles.
+//! Original Multiviewer UI (32cef34 layout & visual identity) paired with
+//! the new calm Interest Radar cue UX (Cyan LIVE + Amber-Gold Spotlight CUE +
+//! selective dimming during active cues + spatial progress bar) and built-in
+//! LAN Phone Mirror.
 
 mod hud;
 mod input;
@@ -20,54 +19,26 @@ use crate::{
 };
 use bevy::prelude::*;
 
-// Dark Cockpit palette
-pub(crate) const BACKGROUND: Color = Color::srgb_u8(8, 10, 15); // #080A0F
-const TOP_BAR_BG: Color = Color::srgb_u8(11, 14, 20); // #0B0E14
-const PANEL_BG: Color = Color::srgb_u8(17, 21, 29); // #11151D
-const FEED: Color = Color::srgb_u8(14, 17, 23);
-const EDGE: Color = Color::srgb_u8(26, 32, 44); // #1A202C (fixed 3px idle frame)
-const CHROME_EDGE: Color = Color::srgb_u8(30, 36, 48); // #1E2430
-const ACTIVE_CHIP: Color = Color::srgb_u8(42, 50, 66);
-const TEXT: Color = Color::srgb_u8(248, 250, 252); // #F8FAFC
-const TEXT_SOFT: Color = Color::srgba_u8(226, 232, 240, 184);
-const MUTED: Color = Color::srgb_u8(148, 163, 184); // #94A3B8
-const DIM_TEXT: Color = Color::srgb_u8(100, 116, 139); // #64748B
-const INPUT_EDGE: Color = Color::srgb_u8(71, 85, 105);
+// Original 32cef34 palette
+pub(crate) const BACKGROUND: Color = Color::srgb_u8(24, 25, 28);
+const FEED: Color = Color::srgb_u8(16, 17, 19);
+const EDGE: Color = Color::srgb_u8(63, 65, 72);
+const ACTIVE_CHIP: Color = Color::srgb_u8(52, 56, 66);
+const TEXT: Color = Color::srgb_u8(240, 240, 242);
+const MUTED: Color = Color::srgb_u8(172, 174, 182);
+const INPUT_EDGE: Color = Color::srgb_u8(117, 120, 130);
+const ON_AIR_BLUE: Color = Color::srgb_u8(56, 189, 248);
 
-// Semantic colors (strictly 2!)
-const LIVE_CYAN: Color = Color::srgb_u8(125, 211, 252); // #7DD3FC
-const LIVE_CYAN_BG: Color = Color::srgba_u8(125, 211, 252, 46);
-const LIVE_CYAN_BORDER: Color = Color::srgba_u8(125, 211, 252, 128);
-const CUE_AMBER: Color = Color::srgb_u8(255, 176, 32); // #FFB020
-const CUE_PRIME: Color = Color::srgb_u8(255, 209, 102); // #FFD166
-const CUE_BLOOM: Color = Color::srgb_u8(255, 243, 196); // #FFF3C4
-const CUE_SECONDARY: Color = Color::srgba_u8(255, 176, 32, 102);
-const STATUS_GREEN: Color = Color::srgb_u8(34, 197, 94);
+// Calm 2-color cue semantics (Cyan LIVE + Luminous Amber-Gold CUE)
+const CUE_AMBER: Color = Color::srgb_u8(245, 158, 11);
+const CUE_PRIME: Color = Color::srgb_u8(255, 209, 102);
+const CUE_BLOOM: Color = Color::srgb_u8(255, 243, 196);
+const CUE_SECONDARY: Color = Color::srgba_u8(245, 158, 11, 120);
 const STATUS_WARN: Color = Color::srgb_u8(245, 158, 11);
-const HP_LOW_RED: Color = Color::srgb_u8(239, 68, 68);
-const HP_NEUTRAL: Color = Color::srgba_u8(203, 213, 225, 115);
 
-// Subtle team accents (3px outer edge only)
-const TEAM_HK: Color = Color::srgba_u8(217, 155, 56, 115);
-const TEAM_AM: Color = Color::srgba_u8(74, 144, 217, 115);
-
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub(crate) struct UiSettings {
-    pub settings_open: bool,
-    pub show_cue_tags: bool,
-    pub double_click_guard: bool,
     pub phone_copied_until: Option<std::time::Instant>,
-}
-
-impl Default for UiSettings {
-    fn default() -> Self {
-        Self {
-            settings_open: false,
-            show_cue_tags: true,
-            double_click_guard: false, // Single-click default for 0ms tournament switching
-            phone_copied_until: None,
-        }
-    }
 }
 
 pub(crate) fn register(app: &mut App, start_phone: bool) {
@@ -98,32 +69,20 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
                 .after(bridge::poll_bridge)
                 .after(warmup::progress),
         )
-        .add_systems(Update, layout::fit_targets);
+        .add_systems(Update, (layout::fit_grids, layout::fit_targets).chain());
 }
 
-// Top bar & settings components
-#[derive(Component)]
-struct StatusDot;
+// Header controls
 #[derive(Component)]
 struct MatchField;
-#[derive(Component)]
-struct MuteCueButton;
-#[derive(Component)]
-struct PhoneButton;
-#[derive(Component)]
-struct SettingsButton;
-#[derive(Component)]
-struct SettingsDrawer;
 #[derive(Component)]
 struct FpsField;
 #[derive(Component, Clone, Copy)]
 struct CadencePreset(crate::perf::TileCadence);
 #[derive(Component)]
-struct ToggleRadarModeButton;
+struct RadarModeButton;
 #[derive(Component)]
-struct ToggleTagsButton;
-#[derive(Component)]
-struct ToggleClickButton;
+struct PhoneButton;
 #[derive(Component)]
 struct OpenDemoButton;
 #[derive(Component)]
@@ -135,29 +94,25 @@ struct DemoSpeedButton;
 #[derive(Component)]
 struct DemoStopButton;
 #[derive(Component)]
-struct CopyPhoneUrlButton;
+struct ToolsStatusButton;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum HudLabel {
-    Status,
-    Clock,
-    Lead,
     MatchValue,
-    MatchNotice,
-    MuteCue,
-    Phone,
+    MatchStatus,
     FpsValue,
     FpsStatus,
+    CadenceStatus,
     RadarMode,
-    Tags,
-    Click,
+    Phone,
     DemoPause,
     DemoSpeed,
-    BridgeHealth,
-    PhoneUrl,
+    ToolsStatus,
 }
 
-// Tile components (5 Z-layers)
+// Grid & tile components
+#[derive(Component)]
+struct CameraGrid;
 #[derive(Component)]
 struct PreviewImage(usize);
 #[derive(Component, Clone, Copy)]
@@ -165,23 +120,19 @@ struct TileFrame(usize);
 #[derive(Component, Clone, Copy)]
 struct TileScrim(usize);
 #[derive(Component, Clone, Copy)]
-struct TileProgressTrack(usize);
+struct TileTimerBar(usize);
 #[derive(Component, Clone, Copy)]
-struct TileProgressFill(usize);
+struct TileOnAir(usize);
 #[derive(Component, Clone, Copy)]
-struct TileSlotPill(usize);
+struct TileCueBadge(usize);
 #[derive(Component, Clone, Copy)]
-struct TileSlotText(usize);
-#[derive(Component, Clone, Copy)]
-struct TileRightBadge(usize);
-#[derive(Component, Clone, Copy)]
-struct TileRightText(usize);
+struct TileCueText(usize);
 #[derive(Component, Clone, Copy)]
 struct TileSecondaryDot(usize);
 #[derive(Component, Clone, Copy)]
-struct HeroName(usize);
+struct HeroCaption(usize);
 #[derive(Component, Clone, Copy)]
-struct TileHpFill(usize);
+struct HeroName(usize);
 
 #[cfg(test)]
 mod tests {
@@ -194,11 +145,13 @@ mod tests {
         s1.initialize(&mut world);
         let mut s2 = bevy::ecs::system::IntoSystem::into_system(hud::refresh);
         s2.initialize(&mut world);
-        let mut s3 = bevy::ecs::system::IntoSystem::into_system(layout::fit_targets);
+        let mut s3 = bevy::ecs::system::IntoSystem::into_system(layout::fit_grids);
         s3.initialize(&mut world);
-        let mut s4 = bevy::ecs::system::IntoSystem::into_system(hud::refresh_tiles);
+        let mut s4 = bevy::ecs::system::IntoSystem::into_system(layout::fit_targets);
         s4.initialize(&mut world);
-        let mut s5 = bevy::ecs::system::IntoSystem::into_system(phone::sync_phone);
+        let mut s5 = bevy::ecs::system::IntoSystem::into_system(hud::refresh_tiles);
         s5.initialize(&mut world);
+        let mut s6 = bevy::ecs::system::IntoSystem::into_system(phone::sync_phone);
+        s6.initialize(&mut world);
     }
 }

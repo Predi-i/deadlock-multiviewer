@@ -30,8 +30,9 @@ fn poll(
     mut director: ResMut<Director>,
     mut radar: ResMut<crate::dlns::radar::RadarState>,
     mut search: ResMut<input::Search>,
+    map: Res<crate::scene::map::MidtownReady>,
 ) {
-    if director.demo_stream.is_some() {
+    if director.demo_stream.is_some() || !map.ready() {
         return;
     }
     let now = Instant::now();

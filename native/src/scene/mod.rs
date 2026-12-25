@@ -36,10 +36,12 @@ pub(crate) struct TeamGlow {
 }
 
 pub(crate) fn register(app: &mut App) {
-    app.add_systems(Startup, setup).add_systems(
-        PostUpdate,
-        (shrink_grid_textures, shrink_grid_meshes).after(bevy::asset::AssetEventSystems),
-    );
+    app.add_systems(Startup, setup)
+        .add_systems(Update, map::poll_async_map.before(crate::director::read_feed))
+        .add_systems(
+            PostUpdate,
+            (shrink_grid_textures, shrink_grid_meshes).after(bevy::asset::AssetEventSystems),
+        );
     actors::health::register(app);
     hero_bounds::register(app);
     crate::particles::register(app);
@@ -471,14 +473,12 @@ pub(crate) fn setup(
     mut commands: Commands,
     director: Res<Director>,
     assets: Res<AssetServer>,
-    mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut card_materials: ResMut<Assets<particle_material::ParticleMaterial>>,
-    mut pending_map: ResMut<map::PendingMapData>,
+    map_loader: Res<map::AsyncMapLoader>,
 ) {
-    let zipline_routes = map::spawn(&mut commands, &mut images, pending_map.0.take());
-    crate::ziplines::spawn(&mut commands, &mut meshes, &mut materials, zipline_routes);
+    map::spawn(&mut commands, map_loader.initial_status.clone());
     let glow = TeamGlow {
         amber: materials.add(StandardMaterial {
             base_color: AMBER,
