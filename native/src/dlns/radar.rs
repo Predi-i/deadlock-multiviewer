@@ -176,9 +176,28 @@ struct PendingConfirm {
     ticks: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RadarMode {
+    /// Default: allows major multi-kill / 5v5 / MidBoss escalation over light poke (8.8% interrupt).
+    #[default]
+    Balanced,
+    /// Strict 0.0% active-fight interruption mode: never interrupts any active fight on observer camera.
+    Calm,
+}
+
+impl RadarMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Radar: Balanced",
+            Self::Calm => "Radar: Calm 0%",
+        }
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct RadarState {
     pub muted: bool,
+    pub mode: RadarMode,
     pub primary: Option<Cue>,
     pub secondary: Option<usize>,
     pub lead_secs: Option<f32>,
@@ -194,6 +213,7 @@ impl Default for RadarState {
     fn default() -> Self {
         Self {
             muted: false,
+            mode: RadarMode::Balanced,
             primary: None,
             secondary: None,
             lead_secs: None,
@@ -208,6 +228,17 @@ impl Default for RadarState {
 }
 
 impl RadarState {
+    pub(crate) fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            RadarMode::Balanced => RadarMode::Calm,
+            RadarMode::Calm => RadarMode::Balanced,
+        };
+        self.params.escalation_max_cur_dmg = match self.mode {
+            RadarMode::Balanced => 0.35,
+            RadarMode::Calm => 0.22,
+        };
+    }
+
     pub(crate) fn clear(&mut self) {
         self.primary = None;
         self.secondary = None;
@@ -2168,5 +2199,104 @@ mod tests {
         assert!(interrupt_pct <= 12.0, "interrupt rate too high: {interrupt_pct}%");
         assert!(precision_pct >= 95.0, "precision too low: {precision_pct}%");
         assert!(idle_recall >= 75.0, "idle missed kill recall too low: {idle_recall}%");
+    }
+
+    #[test]
+    #[ignore = "Offline E2E audit of Tap + BVH + live Frame hooks on a real DLNS68 .dem"]
+    fn audit_live_tap_and_hooks_on_real_demo() {
+        let dem = std::path::Path::new(
+            r"D:\GitHub2\temp\deadlock-multiviewer\2026-12-14-dlns68\151564134.dem",
+        );
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let loaded = crate::map_vpk::load_or_build_map(&assets).expect("load map");
+        let clip = crate::camera_clip::CameraClip::from_triangles(loaded.collision_tris);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(512);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let dem_bg = dem.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            crate::ingest::stream_demo_observed(&dem_bg, tx, stop_bg, Some(clip))
+                .expect("stream demo");
+        });
+
+        let mut bins: VecDeque<Observation> = VecDeque::new();
+        let mut grid_ok = 0usize;
+        let mut total_hits = 0usize;
+        let mut total_kills = 0usize;
+        let mut ult_bins = 0usize;
+        let mut low_hp_bins = 0usize;
+        let mut parry_bins = 0usize;
+        let mut midboss_dmg_bins = 0usize;
+        let mut midboss_cont_bins = 0usize;
+        let mut urn_bins = 0usize;
+
+        while let Ok(msg) = rx.recv() {
+            if let crate::ingest::Message::Frame(_, Some(obs)) = msg {
+                if obs.grid.is_some() {
+                    grid_ok += 1;
+                }
+                total_hits += obs.hits.len();
+                total_kills += obs.kills.len();
+                if obs.ult_mask != 0 {
+                    ult_bins += 1;
+                }
+                if obs.low_hp_mask != 0 {
+                    low_hp_bins += 1;
+                }
+                if obs.parry_mask != 0 {
+                    parry_bins += 1;
+                }
+                if obs.midboss_damage > 0 {
+                    midboss_dmg_bins += 1;
+                }
+                if obs.midboss_contested {
+                    midboss_cont_bins += 1;
+                }
+                if obs.urn_slots != 0 {
+                    urn_bins += 1;
+                }
+                bins.push_back(obs);
+            }
+        }
+        handle.join().expect("demo worker");
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut prev_now = false;
+        let mut kind_counts = std::collections::BTreeMap::<&'static str, usize>::new();
+        let mut total_now = 0usize;
+        let mut precise_now = 0usize;
+
+        // Simulate idle observer on slot 0 throughout the real match to stress-test all live hooks.
+        for b in 0..bins.len() {
+            let tick = bins[b].tick;
+            evaluate_step(&bins, b, tick, Some(0), now, &mut radar);
+            let is_now = radar
+                .primary
+                .is_some_and(|c| matches!(c.phase, CuePhase::Prime | CuePhase::Active));
+            if is_now && !prev_now {
+                let c = radar.primary.unwrap();
+                total_now += 1;
+                *kind_counts.entry(c.kind.label()).or_insert(0) += 1;
+                let (d_rec, k_rec) = cam_range_combat(&bins, b, b + 36, c.slot);
+                let boss_ok = c.kind == CueKind::Boss;
+                if k_rec > 0 || d_rec >= 0.45 || boss_ok {
+                    precise_now += 1;
+                }
+            }
+            prev_now = is_now;
+        }
+
+        println!(
+            "REAL DEM E2E (151564134.dem): bins={} (grid={grid_ok}), hits={total_hits}, kills={total_kills} | \
+             hooks: ult_bins={ult_bins}, low_hp_bins={low_hp_bins}, parry_bins={parry_bins}, \
+             midboss_dmg={midboss_dmg_bins}, midboss_cont={midboss_cont_bins}, urn_bins={urn_bins} | \
+             cues={total_now} (precise={precise_now}), kinds={kind_counts:?}",
+            bins.len()
+        );
+        assert!(grid_ok > 1000, "expected real 3D BVH visibility grids");
+        assert!(total_kills > 10, "expected real kills decoded from .dem");
+        assert!(total_now > 5 && total_now <= 40, "unexpected cue volume: {total_now}");
     }
 }

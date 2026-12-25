@@ -19,15 +19,24 @@ use std::{
         mpsc,
     },
     thread,
+    time::Instant,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhoneCommand {
+    Jump(usize),
+    Dismiss,
+    ToggleMute,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct PhoneSnapshot {
     pub live: bool,
+    pub muted: bool,
     pub match_time: String,
     pub lead_secs: Option<f32>,
     pub live_slot: Option<usize>,
@@ -50,7 +59,7 @@ pub(crate) struct PhoneMirror {
     pub url: Option<String>,
     state: Arc<Mutex<String>>,
     stop: Option<Arc<AtomicBool>>,
-    jump_rx: Option<Mutex<mpsc::Receiver<usize>>>,
+    cmd_rx: Option<Mutex<mpsc::Receiver<PhoneCommand>>>,
 }
 
 impl Default for PhoneMirror {
@@ -60,7 +69,7 @@ impl Default for PhoneMirror {
             url: None,
             state: Arc::new(Mutex::new("{}".into())),
             stop: None,
-            jump_rx: None,
+            cmd_rx: None,
         }
     }
 }
@@ -74,7 +83,7 @@ impl PhoneMirror {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let state_bg = Arc::clone(&self.state);
-        let (jump_tx, jump_rx) = mpsc::channel::<usize>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<PhoneCommand>();
         let (port_tx, port_rx) = mpsc::channel::<Option<u16>>();
 
         thread::Builder::new()
@@ -88,8 +97,8 @@ impl PhoneMirror {
                     return;
                 };
                 rt.block_on(async move {
-                    let bind_addr = format!("0.0.0.0:47822");
-                    let listener = match TcpListener::bind(&bind_addr).await {
+                    let bind_addr = "0.0.0.0:47822";
+                    let listener = match TcpListener::bind(bind_addr).await {
                         Ok(l) => l,
                         Err(_) => match TcpListener::bind("0.0.0.0:0").await {
                             Ok(l) => l,
@@ -109,7 +118,7 @@ impl PhoneMirror {
                         .await
                         {
                             let st = Arc::clone(&state_bg);
-                            let tx = jump_tx.clone();
+                            let tx = cmd_tx.clone();
                             tokio::spawn(async move {
                                 let _ = handle_http(stream, st, tx).await;
                             });
@@ -123,7 +132,7 @@ impl PhoneMirror {
             self.enabled = true;
             self.url = Some(format!("http://{ip}:{port}/"));
             self.stop = Some(stop);
-            self.jump_rx = Some(Mutex::new(jump_rx));
+            self.cmd_rx = Some(Mutex::new(cmd_rx));
             bevy::log::info!("Phone mirror listening on http://{ip}:{port}/");
         } else {
             stop.store(true, Ordering::Relaxed);
@@ -136,7 +145,7 @@ impl PhoneMirror {
         }
         self.enabled = false;
         self.url = None;
-        self.jump_rx = None;
+        self.cmd_rx = None;
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -146,6 +155,18 @@ impl PhoneMirror {
             self.start();
         }
     }
+
+    fn drain_commands(&mut self) -> Vec<PhoneCommand> {
+        let Some(rx) = &mut self.cmd_rx else {
+            return Vec::new();
+        };
+        let rx = rx.get_mut().expect("main thread");
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
 }
 
 impl Drop for PhoneMirror {
@@ -154,51 +175,41 @@ impl Drop for PhoneMirror {
     }
 }
 
-impl PhoneMirror {
-
-    pub(crate) fn drain_jumps(&mut self) -> Vec<usize> {
-        let Some(rx) = &mut self.jump_rx else {
-            return Vec::new();
-        };
-        let rx = rx.get_mut().expect("main thread");
-        let mut out = Vec::new();
-        while let Ok(slot) = rx.try_recv() {
-            if slot < SLOT_COUNT {
-                out.push(slot);
-            }
-        }
-        out
-    }
-}
-
 pub(super) fn sync_phone(
     mut director: ResMut<Director>,
     mut bridge: Option<ResMut<DeadlockBridge>>,
-    radar: Res<RadarState>,
+    mut radar: ResMut<RadarState>,
     mut phone: ResMut<PhoneMirror>,
-    mut last_push: Local<Option<std::time::Instant>>,
+    mut last_push: Local<Option<Instant>>,
 ) {
     if !phone.enabled {
         return;
     }
-    // Handle tap-to-jump commands from phone.
-    for slot in phone.drain_jumps() {
-        if director.demo_stream.is_some() {
-            director.demo_pov = Some(slot);
-        } else if let (Some(player), Some(b)) = (
-            director.timeline.shown[slot].as_ref(),
-            bridge.as_deref_mut(),
-        ) {
-            let target = director
-                .timeline
-                .newest_live_player(slot)
-                .filter(|newest| player.same_player(newest))
-                .unwrap_or(player);
-            b.spectate_player(slot, target, director.hero_name(target));
+    let now = Instant::now();
+    // Handle tap-to-jump, dismiss, and mute commands from phone.
+    for cmd in phone.drain_commands() {
+        match cmd {
+            PhoneCommand::Jump(slot) if slot < SLOT_COUNT => {
+                if director.demo_stream.is_some() {
+                    director.demo_pov = Some(slot);
+                } else if let (Some(player), Some(b)) = (
+                    director.timeline.shown[slot].as_ref(),
+                    bridge.as_deref_mut(),
+                ) {
+                    let target = director
+                        .timeline
+                        .newest_live_player(slot)
+                        .filter(|newest| player.same_player(newest))
+                        .unwrap_or(player);
+                    b.spectate_player(slot, target, director.hero_name(target));
+                }
+            }
+            PhoneCommand::Dismiss => radar.dismiss_active(now),
+            PhoneCommand::ToggleMute => radar.muted = !radar.muted,
+            _ => {}
         }
     }
 
-    let now = std::time::Instant::now();
     if last_push.is_some_and(|t| now.duration_since(t).as_millis() < 100) {
         return;
     }
@@ -241,6 +252,7 @@ pub(super) fn sync_phone(
     let snap = PhoneSnapshot {
         live: director.timeline.source == Source::Live
             && (director.active_match.is_some() || director.demo_stream.is_some()),
+        muted: radar.muted,
         match_time,
         lead_secs: radar.lead_secs,
         live_slot,
@@ -268,7 +280,7 @@ fn detect_lan_ipv4() -> Option<Ipv4Addr> {
 async fn handle_http(
     mut stream: TcpStream,
     state: Arc<Mutex<String>>,
-    jump_tx: mpsc::Sender<usize>,
+    cmd_tx: mpsc::Sender<PhoneCommand>,
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 2048];
     let n = stream.read(&mut buf).await?;
@@ -287,10 +299,16 @@ async fn handle_http(
         if let Ok(slot) = slot_str.parse::<usize>()
             && slot < SLOT_COUNT
         {
-            let _ = jump_tx.send(slot);
+            let _ = cmd_tx.send(PhoneCommand::Jump(slot));
             return write_resp(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await;
         }
         write_resp(&mut stream, "400 Bad Request", "text/plain", b"bad slot").await
+    } else if method == "POST" && path == "/api/dismiss" {
+        let _ = cmd_tx.send(PhoneCommand::Dismiss);
+        write_resp(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await
+    } else if method == "POST" && path == "/api/mute" {
+        let _ = cmd_tx.send(PhoneCommand::ToggleMute);
+        write_resp(&mut stream, "200 OK", "application/json", br#"{"ok":true}"#).await
     } else if method == "GET" && path == "/" {
         write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", PHONE_HTML.as_bytes()).await
     } else {
@@ -320,17 +338,20 @@ const PHONE_HTML: &str = r#"<!doctype html>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 body{background:#080a0f;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;height:100dvh;display:flex;flex-direction:column;padding:8px;gap:8px;overflow:hidden}
-.top{height:28px;display:flex;align-items:center;justify-content:space-between;padding:0 8px;background:#0b0e14;border:1px solid #1e2430;border-radius:6px;font-size:13px;font-variant-numeric:tabular-nums}
+.top{height:30px;display:flex;align-items:center;justify-content:space-between;padding:0 8px;background:#0b0e14;border:1px solid #1e2430;border-radius:6px;font-size:13px;font-variant-numeric:tabular-nums}
+.topr{display:flex;align-items:center;gap:8px}
+.chip{border:1px solid #232936;background:transparent;color:#94a3b8;font-size:11px;font-weight:700;padding:2px 7px;border-radius:4px}
+.chip.off{color:#f59e0b;border-color:rgba(245,158,11,.45)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#64748b;margin-right:6px}
 .dot.live{background:#22c55e}
 .grid{flex:1;display:grid;grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(6,1fr);gap:6px;min-height:0}
 @media(orientation:landscape){.grid{grid-template-columns:repeat(6,1fr);grid-template-rows:repeat(2,1fr)}}
-.tile{position:relative;background:#11151d;border:1.5px solid #232936;border-radius:6px;padding:8px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;transition:border-color .18s,opacity .22s}
-.tile.dim1{opacity:.80}.tile.dim2{opacity:.56}.tile.dead{opacity:.35}
-.tile.live{border:2px solid #7dd3fc;opacity:1}
-.tile.cue1{border:2.5px solid #ffb020;opacity:1}
-.tile.cue2{border:3px solid #ffd166;box-shadow:0 0 14px rgba(255,176,32,.35);opacity:1}
-.tile.sec{border:1.5px solid rgba(255,176,32,.45)}
+.tile{position:relative;background:#11151d;border:2px solid #1a202c;border-radius:6px;padding:8px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;transition:border-color .18s,opacity .22s}
+.tile.dim1{opacity:.82}.tile.dim2{opacity:.56}.tile.dead{opacity:.35}
+.tile.live{border-color:#7dd3fc;opacity:1}
+.tile.cue1{border-color:#ffb020;opacity:1}
+.tile.cue2{border-color:#ffd166;box-shadow:0 0 14px rgba(255,176,32,.35);opacity:1}
+.tile.sec{border-color:rgba(255,176,32,.45)}
 .row{display:flex;justify-content:space-between;align-items:center}
 .num{font-weight:700;font-size:15px;padding:1px 6px;border-radius:4px;background:rgba(11,14,20,.8)}
 .tile.live .num{background:#7dd3fc;color:#080a0f}
@@ -341,15 +362,25 @@ body{background:#080a0f;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFo
 .tile.live .hero,.tile.cue1 .hero,.tile.cue2 .hero{color:#fff;font-weight:600}
 .bar{position:absolute;left:0;bottom:0;height:4px;background:#ffb020;transition:width .12s linear}
 .tile.cue2 .bar{background:#ffd166}
-.jump{height:52px;border:none;border-radius:8px;background:#ffb020;color:#080a0f;font-size:16px;font-weight:800;letter-spacing:.03em;display:none}
-.jump.show{display:block}
+.actions{display:none;gap:8px;height:52px}
+.actions.show{display:flex}
+.jump{flex:1;border:none;border-radius:8px;background:#ffb020;color:#080a0f;font-size:15px;font-weight:800;letter-spacing:.03em}
+.dismiss{width:92px;border:1px solid #334155;border-radius:8px;background:#11151d;color:#cbd5e1;font-size:13px;font-weight:700}
 </style></head><body>
-<div class="top"><div><span id="dot" class="dot"></span><span id="st">IDLE</span> <span id="tm" style="margin-left:6px;color:#cbd5e1">00:00</span></div><div id="ld" style="color:#64748b"></div></div>
+<div class="top">
+  <div><span id="dot" class="dot"></span><span id="st">IDLE</span> <span id="tm" style="margin-left:6px;color:#cbd5e1">00:00</span></div>
+  <div class="topr"><span id="ld" style="color:#64748b"></span><button id="mute" class="chip">CUES ON</button></div>
+</div>
 <div id="grid" class="grid"></div>
-<button id="jump" class="jump"></button>
+<div id="actions" class="actions">
+  <button id="jump" class="jump"></button>
+  <button id="dismiss" class="dismiss">DISMISS</button>
+</div>
 <script>
-const grid=document.getElementById('grid'),jumpBtn=document.getElementById('jump');
-let curCue=null;
+const grid=document.getElementById('grid'),actions=document.getElementById('actions'),
+      jumpBtn=document.getElementById('jump'),dismissBtn=document.getElementById('dismiss'),
+      muteBtn=document.getElementById('mute');
+let curCue=null,lastPrimeKey='';
 for(let i=0;i<12;i++){
   const d=document.createElement('div');d.className='tile';d.dataset.s=i;
   d.onclick=()=>fetch('/api/jump/'+i,{method:'POST'});
@@ -357,6 +388,8 @@ for(let i=0;i<12;i++){
   grid.appendChild(d);
 }
 jumpBtn.onclick=()=>{if(curCue!=null)fetch('/api/jump/'+curCue.slot,{method:'POST'})};
+dismissBtn.onclick=()=>fetch('/api/dismiss',{method:'POST'});
+muteBtn.onclick=()=>fetch('/api/mute',{method:'POST'});
 async function tick(){
   try{
     const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
@@ -364,7 +397,12 @@ async function tick(){
     document.getElementById('st').textContent=s.live?'LIVE':'IDLE';
     document.getElementById('tm').textContent=s.match_time||'00:00';
     document.getElementById('ld').textContent=s.lead_secs!=null?('+'+Math.round(s.lead_secs)+'s'):'';
+    muteBtn.textContent=s.muted?'CUES OFF':'CUES ON';
+    muteBtn.className='chip'+(s.muted?' off':'');
     curCue=s.primary||null;
+    const pKey=curCue&&(curCue.phase==='prime'||curCue.phase==='active')?(curCue.slot+':'+curCue.kind):'';
+    if(pKey&&pKey!==lastPrimeKey){try{navigator.vibrate&&navigator.vibrate(35);}catch(_){}}
+    lastPrimeKey=pKey;
     const dimCls=curCue?(curCue.phase==='heads_up'?'dim1':'dim2'):'';
     const tiles=grid.children;
     for(let i=0;i<12;i++){
@@ -387,9 +425,9 @@ async function tick(){
     }
     if(curCue){
       const name=(s.heroes&&s.heroes[curCue.slot])?s.heroes[curCue.slot].hero:('#'+(curCue.slot+1));
-      jumpBtn.textContent='JUMP TO #'+(curCue.slot+1)+' '+name+' · '+curCue.kind;
-      jumpBtn.className='jump show';
-    }else{jumpBtn.className='jump';}
+      jumpBtn.textContent='JUMP #'+(curCue.slot+1)+' '+name+' · '+curCue.kind;
+      actions.className='actions show';
+    }else{actions.className='actions';}
   }catch(_){}
 }
 setInterval(tick,140);tick();
@@ -400,7 +438,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phone_http_serves_html_state_and_jump_commands() {
+    fn phone_http_serves_html_state_and_commands() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -408,7 +446,7 @@ mod tests {
         rt.block_on(async {
             let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
             let addr = listener.local_addr().expect("addr");
-            let state = Arc::new(Mutex::new(r#"{"live":true}"#.to_owned()));
+            let state = Arc::new(Mutex::new(r#"{"live":true,"muted":false}"#.to_owned()));
             let (tx, rx) = mpsc::channel();
 
             let req = |raw: &'static [u8]| {
@@ -435,11 +473,19 @@ mod tests {
 
             let json = req(b"GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(json.starts_with("HTTP/1.1 200 OK"));
-            assert!(json.ends_with(r#"{"live":true}"#));
+            assert!(json.ends_with(r#"{"live":true,"muted":false}"#));
 
             let ok_jump = req(b"POST /api/jump/5 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(ok_jump.starts_with("HTTP/1.1 200 OK"));
-            assert_eq!(rx.try_recv().ok(), Some(5));
+            assert_eq!(rx.try_recv().ok(), Some(PhoneCommand::Jump(5)));
+
+            let ok_dismiss = req(b"POST /api/dismiss HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            assert!(ok_dismiss.starts_with("HTTP/1.1 200 OK"));
+            assert_eq!(rx.try_recv().ok(), Some(PhoneCommand::Dismiss));
+
+            let ok_mute = req(b"POST /api/mute HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            assert!(ok_mute.starts_with("HTTP/1.1 200 OK"));
+            assert_eq!(rx.try_recv().ok(), Some(PhoneCommand::ToggleMute));
 
             let bad_jump = req(b"POST /api/jump/99 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             assert!(bad_jump.starts_with("HTTP/1.1 400 Bad Request"));

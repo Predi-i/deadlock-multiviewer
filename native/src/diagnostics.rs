@@ -69,7 +69,10 @@ pub(crate) fn register(
         app.insert_resource(ReadyCapture {
             path,
             ready_seconds: 0.,
+            cue_seconds: 0.,
             saved: false,
+            done: false,
+            wait_for_cue: std::env::var_os("DM_CAPTURE_ON_CUE").is_some(),
         })
         .add_systems(Update, capture_when_ready);
     }
@@ -123,7 +126,10 @@ struct RigCoverage {
 struct ReadyCapture {
     path: PathBuf,
     ready_seconds: f32,
+    cue_seconds: f32,
     saved: bool,
+    done: bool,
+    wait_for_cue: bool,
 }
 
 fn capture_window(commands: &mut Commands, path: PathBuf) -> Entity {
@@ -157,13 +163,19 @@ fn capture_when_ready(
     mut commands: Commands,
     time: Res<Time<Real>>,
     assets: Res<AssetServer>,
-    director: Res<Director>,
+    mut director: ResMut<Director>,
+    radar: Res<crate::dlns::radar::RadarState>,
     map: Res<MidtownReady>,
     warmup: Res<SceneWarmup>,
     rigs: Query<&animation::Motion>,
     actors: Query<&Actor>,
     mut capture: ResMut<ReadyCapture>,
+    mut exit: MessageWriter<AppExit>,
 ) {
+    if capture.done {
+        exit.write(AppExit::Success);
+        return;
+    }
     if capture.saved
         || !map.ready_for_capture(&director)
         || !warmup.capture_ready(&director)
@@ -172,8 +184,32 @@ fn capture_when_ready(
         return;
     }
     capture.ready_seconds = steady_elapsed(capture.ready_seconds, time.delta_secs());
-    if capture.ready_seconds >= 4. {
-        capture_window(&mut commands, capture.path.clone());
+    let trigger = if capture.wait_for_cue {
+        let on_cue = radar
+            .primary
+            .is_some_and(|c| matches!(c.phase, crate::dlns::radar::CuePhase::Prime | crate::dlns::radar::CuePhase::Active));
+        if on_cue {
+            director.demo_speed = 1.0;
+            capture.cue_seconds += time.delta_secs();
+            capture.cue_seconds >= 0.45
+        } else {
+            if director.demo_stream.is_some() {
+                director.demo_speed = 4.0;
+            }
+            capture.cue_seconds = 0.;
+            capture.ready_seconds >= 90.
+        }
+    } else {
+        capture.ready_seconds >= 4.
+    };
+    if trigger {
+        let shot = capture_window(&mut commands, capture.path.clone());
+        commands.entity(shot).observe(
+            |_ev: On<bevy::render::view::screenshot::ScreenshotCaptured>,
+             mut cap: ResMut<ReadyCapture>| {
+                cap.done = true;
+            },
+        );
         capture.saved = true;
     }
 }

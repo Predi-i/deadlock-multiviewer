@@ -34,6 +34,50 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 #[cfg(windows)]
+pub fn set_clipboard_text(text: &str) -> bool {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(mem).cast::<u16>();
+        if dst.is_null() {
+            GlobalFree(mem);
+            CloseClipboard();
+            return false;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(mem);
+        let ok = !SetClipboardData(13, mem).is_null(); // CF_UNICODETEXT
+        if !ok {
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard_text(_text: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
 pub fn startup_error(message: &str) {
     use std::ptr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};

@@ -97,29 +97,8 @@ impl SceneWarmup {
         !self.initial_ready
     }
 
-    pub(crate) fn show_preview(&self, director: &Director) -> bool {
-        self.initial_ready || self.capture_ready(director)
-    }
-
     pub(crate) fn capture_ready(&self, director: &Director) -> bool {
         self.ready_modes[usize::from(director.focus)]
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn restart_for_local_rehearsal(&mut self) {
-        self.ready_modes = [false; 2];
-        self.preparation = default();
-        self.requested = false;
-        self.launched_at = Instant::now();
-        self.initial_ready = false;
-        self.main_at = None;
-        self.map_at = None;
-        self.upload = default();
-        self.gpu_at = None;
-        self.timeout_at = None;
-        self.frames.clear();
-        self.max_pending = 0;
-        *self.render.work() = Work::default();
     }
 
     pub(crate) fn report(&self) -> serde_json::Value {

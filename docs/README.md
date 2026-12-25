@@ -2,12 +2,7 @@
 
 | Guide | Contents |
 | --- | --- |
-| [Six-agent parity plan](parity/README.md) | Local baseline, 84 original tasks, six mandatory migrations, ownership and resumption |
-| [Signature slots and VFX priorities](parity/roster.md) | All 168 main slots, eight development slots and cumulative operator coverage |
-| [Parity verification](parity/verification.md) | Real replay selectors, command examples, controls and integrated acceptance |
-| [Parity audit](parity-audit.md) | Historical resource inventory and known limitations |
-| [Ability evidence](ability-evidence.md) | Recorded interactions and per-tick expectations |
-| [VFX automation](vfx-automation.md) and [batch audit](vfx-batch-audit.md) | Reference simulation, particle graph analysis and historical measurements |
+| [Interest Radar & Dark Cockpit UI](interest-radar.md) | Event/Story Radar math, 18-match DLNS benchmark, Calm 0% vs Balanced modes, and Dark Cockpit Spotlight UX |
 | [Architecture and operator flow](architecture.md) | Components, source selection, match timing, live match lookup and camera layout |
 | [Expanding the replay renderer](rendering-expansion.md) | Target module boundaries, content catalog, fidelity limits and incremental migration |
 | [Replaying ability effects](ability-effects.md) | SourceTV particle signals, reference abilities, scaling, attachment and twelve-camera budgets |

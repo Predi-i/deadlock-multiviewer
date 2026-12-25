@@ -116,7 +116,6 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     let stream_dem_path = if !profile_full_replay
         && demo_window.is_none()
         && report.is_none()
-        && screenshot.is_none()
         && replay_path
             .as_ref()
             .and_then(|p| p.extension())

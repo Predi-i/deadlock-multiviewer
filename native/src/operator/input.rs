@@ -88,10 +88,14 @@ pub(super) struct ButtonQueries<'w, 's> {
     phone_btn: Query<'w, 's, &'static Interaction, With<PhoneButton>>,
     settings_btn: Query<'w, 's, &'static Interaction, With<SettingsButton>>,
     cadence_btns: Query<'w, 's, (&'static CadencePreset, &'static Interaction)>,
+    radar_mode_btn: Query<'w, 's, &'static Interaction, With<ToggleRadarModeButton>>,
     tags_btn: Query<'w, 's, &'static Interaction, With<ToggleTagsButton>>,
     click_btn: Query<'w, 's, &'static Interaction, With<ToggleClickButton>>,
     demo_btn: Query<'w, 's, &'static Interaction, With<OpenDemoButton>>,
     demo_pause_btn: Query<'w, 's, &'static Interaction, With<DemoPauseButton>>,
+    demo_speed_btn: Query<'w, 's, &'static Interaction, With<DemoSpeedButton>>,
+    demo_stop_btn: Query<'w, 's, &'static Interaction, With<DemoStopButton>>,
+    copy_phone_btn: Query<'w, 's, &'static Interaction, With<CopyPhoneUrlButton>>,
 }
 
 fn switch_to_slot(
@@ -162,6 +166,9 @@ pub(super) fn input(
         } else if btns.settings_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.settings_open = !settings.settings_open;
             handled_ui = true;
+        } else if btns.radar_mode_btn.iter().any(|i| *i == Interaction::Pressed) {
+            radar.toggle_mode();
+            handled_ui = true;
         } else if btns.tags_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.show_cue_tags = !settings.show_cue_tags;
             handled_ui = true;
@@ -172,6 +179,24 @@ pub(super) fn input(
         } else if btns.demo_pause_btn.iter().any(|i| *i == Interaction::Pressed) {
             if director.demo_stream.is_some() {
                 director.demo_paused = !director.demo_paused;
+            }
+            handled_ui = true;
+        } else if btns.demo_speed_btn.iter().any(|i| *i == Interaction::Pressed) {
+            if director.demo_stream.is_some() {
+                director.toggle_demo_speed();
+            }
+            handled_ui = true;
+        } else if btns.demo_stop_btn.iter().any(|i| *i == Interaction::Pressed) {
+            if director.demo_stream.is_some() {
+                radar.clear();
+                director.stop_demo_stream();
+            }
+            handled_ui = true;
+        } else if btns.copy_phone_btn.iter().any(|i| *i == Interaction::Pressed) {
+            if let Some(url) = phone.url.as_deref()
+                && crate::platform::set_clipboard_text(url)
+            {
+                settings.phone_copied_until = Some(now + std::time::Duration::from_secs(2));
             }
             handled_ui = true;
         } else if btns.demo_btn.iter().any(|i| *i == Interaction::Pressed) {

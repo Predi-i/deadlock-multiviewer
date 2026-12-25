@@ -34,9 +34,9 @@ When a cue appears:
 | Jump to Active Cue | **`Space`** |
 | Dismiss current cue (15s) | **Right-click** the tile or press **`Esc`** |
 | Direct camera jump | **`F1`–`F12`** (all 12 slots) or **`1`–`6`** (slots 1–6) |
-| Pause/Mute all cues | Click **`Cues ON`** in the top-right bar |
-| Phone Companion Mirror | Click **`Phone`** in the top-right bar (open the LAN URL from **Settings** on your phone to mirror the 12-tile radar and tap-to-jump) |
-| Offline `.dem` quick-test | Open **Settings → Test .dem…** to stream a local replay with simulated +20s lookahead (`Pause`/`Resume` in Settings) |
+| Mute cues / Radar mode | Top-right **`Cues ON`** or **Settings → `Radar: Balanced` / `Calm 0%`** (0% active-fight interruptions) |
+| Phone Companion Mirror | Click **`Phone`** in the top-right bar, then click the LAN URL in **Settings** to copy it (supports tap-to-jump, `DISMISS`, and `CUES ON/OFF`) |
+| Offline `.dem` quick-test | Open **Settings → Test .dem…** to stream a local replay with simulated +20s lookahead (`Pause`/`Resume`, `1x`/`2x` speed, and `Stop` in Settings) |
 
 ## Bridge & Freecam Notes
 

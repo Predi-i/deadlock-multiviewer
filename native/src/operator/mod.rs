@@ -56,6 +56,7 @@ pub(crate) struct UiSettings {
     pub settings_open: bool,
     pub show_cue_tags: bool,
     pub double_click_guard: bool,
+    pub phone_copied_until: Option<std::time::Instant>,
 }
 
 impl Default for UiSettings {
@@ -64,6 +65,7 @@ impl Default for UiSettings {
             settings_open: false,
             show_cue_tags: true,
             double_click_guard: false, // Single-click default for 0ms tournament switching
+            phone_copied_until: None,
         }
     }
 }
@@ -103,55 +105,57 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
 #[derive(Component)]
 struct StatusDot;
 #[derive(Component)]
-struct StatusText;
-#[derive(Component)]
-struct ClockText;
-#[derive(Component)]
-struct LeadText;
-#[derive(Component)]
 struct MatchField;
-#[derive(Component)]
-struct MatchValue;
-#[derive(Component)]
-struct MatchNotice;
 #[derive(Component)]
 struct MuteCueButton;
 #[derive(Component)]
-struct MuteCueLabel;
-#[derive(Component)]
 struct PhoneButton;
-#[derive(Component)]
-struct PhoneLabel;
 #[derive(Component)]
 struct SettingsButton;
 #[derive(Component)]
 struct SettingsDrawer;
 #[derive(Component)]
 struct FpsField;
-#[derive(Component)]
-struct FpsValue;
-#[derive(Component)]
-struct FpsStatus;
 #[derive(Component, Clone, Copy)]
 struct CadencePreset(crate::perf::TileCadence);
 #[derive(Component)]
-struct ToggleTagsButton;
+struct ToggleRadarModeButton;
 #[derive(Component)]
-struct ToggleTagsLabel;
+struct ToggleTagsButton;
 #[derive(Component)]
 struct ToggleClickButton;
 #[derive(Component)]
-struct ToggleClickLabel;
-#[derive(Component)]
 struct OpenDemoButton;
+#[derive(Component)]
+struct DemoControlChip;
 #[derive(Component)]
 struct DemoPauseButton;
 #[derive(Component)]
-struct DemoPauseLabel;
+struct DemoSpeedButton;
 #[derive(Component)]
-struct BridgeHealthText;
+struct DemoStopButton;
 #[derive(Component)]
-struct PhoneUrlText;
+struct CopyPhoneUrlButton;
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HudLabel {
+    Status,
+    Clock,
+    Lead,
+    MatchValue,
+    MatchNotice,
+    MuteCue,
+    Phone,
+    FpsValue,
+    FpsStatus,
+    RadarMode,
+    Tags,
+    Click,
+    DemoPause,
+    DemoSpeed,
+    BridgeHealth,
+    PhoneUrl,
+}
 
 // Tile components (5 Z-layers)
 #[derive(Component)]

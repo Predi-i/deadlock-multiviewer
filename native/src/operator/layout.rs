@@ -91,10 +91,10 @@ pub(crate) fn setup(
                             },
                             BackgroundColor(DIM_TEXT),
                         ));
-                        status.spawn((StatusText, text("IDLE", &semibold, 12., MUTED)));
+                        status.spawn((HudLabel::Status, text("IDLE", &semibold, 12., MUTED)));
                     });
-                    left.spawn((ClockText, text("00:00", &semibold, 13., TEXT)));
-                    left.spawn((LeadText, text("", &regular, 12., DIM_TEXT)));
+                    left.spawn((HudLabel::Clock, text("00:00", &semibold, 13., TEXT)));
+                    left.spawn((HudLabel::Lead, text("", &regular, 12., DIM_TEXT)));
 
                     // Compact Match ID / SourceTV URL field
                     left.spawn((
@@ -117,10 +117,10 @@ pub(crate) fn setup(
                     ))
                     .with_children(|field| {
                         field.spawn((FocusPolicy::Pass, text("ID", &semibold, 11., DIM_TEXT)));
-                        field.spawn((FocusPolicy::Pass, MatchValue, text("", &regular, 12., TEXT)));
+                        field.spawn((FocusPolicy::Pass, HudLabel::MatchValue, text("", &regular, 12., TEXT)));
                     });
 
-                    left.spawn((MatchNotice, text("", &regular, 12., MUTED)));
+                    left.spawn((HudLabel::MatchNotice, text("", &regular, 12., MUTED)));
                 });
 
                 // Right: quiet icon-style action chips [Cues] [Phone] [Settings]
@@ -130,8 +130,8 @@ pub(crate) fn setup(
                     ..default()
                 })
                 .with_children(|right| {
-                    bar_chip(right, MuteCueButton, MuteCueLabel, "Cues ON", &semibold);
-                    bar_chip(right, PhoneButton, PhoneLabel, "Phone", &semibold);
+                    bar_chip(right, MuteCueButton, HudLabel::MuteCue, "Cues ON", &semibold);
+                    bar_chip(right, PhoneButton, HudLabel::Phone, "Phone", &semibold);
                     right
                         .spawn((
                             SettingsButton,
@@ -378,12 +378,12 @@ fn spawn_settings_drawer(
                 ))
                 .with_children(|f| {
                     f.spawn((FocusPolicy::Pass, text("FPS", regular, 11., DIM_TEXT)));
-                    f.spawn((FocusPolicy::Pass, FpsValue, text(&fps_str, regular, 12., TEXT)));
+                    f.spawn((FocusPolicy::Pass, HudLabel::FpsValue, text(&fps_str, regular, 12., TEXT)));
                 });
-                g.spawn((FpsStatus, text("", regular, 11., DIM_TEXT)));
+                g.spawn((HudLabel::FpsStatus, text("", regular, 11., DIM_TEXT)));
             });
 
-        // Group 2: UX toggles + Quick .dem test
+        // Group 2: Radar mode + UX toggles + Quick .dem test
         drawer
             .spawn(Node {
                 align_items: AlignItems::Center,
@@ -393,15 +393,22 @@ fn spawn_settings_drawer(
             .with_children(|g| {
                 bar_chip(
                     g,
+                    ToggleRadarModeButton,
+                    HudLabel::RadarMode,
+                    "Radar: Balanced",
+                    semibold,
+                );
+                bar_chip(
+                    g,
                     ToggleTagsButton,
-                    ToggleTagsLabel,
+                    HudLabel::Tags,
                     if settings.show_cue_tags { "Tags: ON" } else { "Tags: OFF" },
                     semibold,
                 );
                 bar_chip(
                     g,
                     ToggleClickButton,
-                    ToggleClickLabel,
+                    HudLabel::Click,
                     if settings.double_click_guard {
                         "Click: Double"
                     } else {
@@ -427,10 +434,31 @@ fn spawn_settings_drawer(
                 .with_children(|btn| {
                     btn.spawn((FocusPolicy::Pass, text("Test .dem…", semibold, 11., TEXT)));
                 });
-                bar_chip(g, DemoPauseButton, DemoPauseLabel, "Pause", semibold);
+                demo_chip(g, DemoPauseButton, HudLabel::DemoPause, "Pause", semibold);
+                demo_chip(g, DemoSpeedButton, HudLabel::DemoSpeed, "1x", semibold);
+                g.spawn((
+                    DemoStopButton,
+                    DemoControlChip,
+                    Interaction::None,
+                    Node {
+                        display: Display::None,
+                        height: px(22),
+                        padding: UiRect::horizontal(px(8)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                    BorderColor::all(CHROME_EDGE),
+                    BackgroundColor(Color::NONE),
+                ))
+                .with_children(|btn| {
+                    btn.spawn((FocusPolicy::Pass, text("Stop", semibold, 11., STATUS_WARN)));
+                });
             });
 
-        // Group 3: Bridge health + Phone LAN URL
+        // Group 3: Bridge health + clickable Phone LAN URL
         drawer
             .spawn(Node {
                 align_items: AlignItems::Center,
@@ -438,8 +466,26 @@ fn spawn_settings_drawer(
                 ..default()
             })
             .with_children(|g| {
-                g.spawn((BridgeHealthText, text("Bridge: Offline", regular, 11., MUTED)));
-                g.spawn((PhoneUrlText, text("Phone: Off", regular, 11., DIM_TEXT)));
+                g.spawn((HudLabel::BridgeHealth, text("Bridge: Offline", regular, 11., MUTED)));
+                g.spawn((
+                    CopyPhoneUrlButton,
+                    Interaction::None,
+                    Node {
+                        height: px(22),
+                        padding: UiRect::horizontal(px(6)),
+                        border_radius: BorderRadius::all(px(3)),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                ))
+                .with_children(|btn| {
+                    btn.spawn((
+                        FocusPolicy::Pass,
+                        HudLabel::PhoneUrl,
+                        text("Phone: Off", regular, 11., DIM_TEXT),
+                    ));
+                });
                 g.spawn(text(
                     "Keys: Space=Jump · RMB/Esc=Dismiss · 1-6/F1-F12=Slot",
                     regular,
@@ -448,6 +494,36 @@ fn spawn_settings_drawer(
                 ));
             });
     });
+}
+
+fn demo_chip(
+    parent: &mut ChildSpawnerCommands,
+    btn_marker: impl Component,
+    label_marker: HudLabel,
+    initial: &str,
+    font: &TextFont,
+) {
+    parent
+        .spawn((
+            btn_marker,
+            DemoControlChip,
+            Interaction::None,
+            Node {
+                display: Display::None,
+                height: px(22),
+                padding: UiRect::horizontal(px(8)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(3)),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BorderColor::all(CHROME_EDGE),
+            BackgroundColor(Color::NONE),
+        ))
+        .with_children(|btn| {
+            btn.spawn((FocusPolicy::Pass, label_marker, text(initial, font, 11., MUTED)));
+        });
 }
 
 fn camera_tile(
@@ -626,7 +702,8 @@ fn camera_tile(
                 .spawn((
                     FocusPolicy::Pass,
                     Node {
-                        width: px(48),
+                        width: percent(100),
+                        min_width: px(48),
                         height: px(2),
                         ..default()
                     },

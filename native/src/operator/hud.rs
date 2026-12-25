@@ -20,159 +20,14 @@ use bevy::{ecs::system::SystemParam, input_focus::InputFocus};
 #[derive(SystemParam)]
 pub(super) struct TopBarQueries<'w, 's> {
     dot: Query<'w, 's, &'static mut BackgroundColor, With<StatusDot>>,
-    status_text: Query<
-        'w,
-        's,
-        (&'static mut Text, &'static mut TextColor),
-        (
-            With<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    clock_text: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<ClockText>,
-            Without<StatusText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    lead_text: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<LeadText>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
     match_field: Query<'w, 's, (Entity, &'static mut BorderColor), With<MatchField>>,
-    match_value: Query<
-        'w,
-        's,
-        (&'static mut Text, &'static mut TextColor),
-        (
-            With<MatchValue>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    match_notice: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<MatchNotice>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    mute_label: Query<
-        'w,
-        's,
-        (&'static mut Text, &'static mut TextColor),
-        (
-            With<MuteCueLabel>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    phone_label: Query<
-        'w,
-        's,
-        (&'static mut Text, &'static mut TextColor),
-        (
-            With<PhoneLabel>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
+    labels: Query<'w, 's, (&'static HudLabel, &'static mut Text, &'static mut TextColor)>,
 }
 
 #[derive(SystemParam)]
 pub(super) struct SettingsQueries<'w, 's> {
-    drawer: Query<'w, 's, &'static mut Node, With<SettingsDrawer>>,
+    drawer: Query<'w, 's, &'static mut Node, (With<SettingsDrawer>, Without<DemoControlChip>)>,
+    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<SettingsDrawer>)>,
     cadence_btns: Query<
         'w,
         's,
@@ -180,159 +35,6 @@ pub(super) struct SettingsQueries<'w, 's> {
         (Without<StatusDot>, Without<FpsField>),
     >,
     fps_field: Query<'w, 's, (Entity, &'static mut BorderColor), (With<FpsField>, Without<MatchField>)>,
-    fps_value: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<FpsValue>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    fps_status: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<FpsStatus>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    tags_label: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<ToggleTagsLabel>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    click_label: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<ToggleClickLabel>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    demo_pause_btn: Query<
-        'w,
-        's,
-        &'static mut Node,
-        (With<DemoPauseButton>, Without<SettingsDrawer>),
-    >,
-    demo_pause_label: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<DemoPauseLabel>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<BridgeHealthText>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    bridge_health: Query<
-        'w,
-        's,
-        (&'static mut Text, &'static mut TextColor),
-        (
-            With<BridgeHealthText>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<PhoneUrlText>,
-        ),
-    >,
-    phone_url: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<PhoneUrlText>,
-            Without<StatusText>,
-            Without<ClockText>,
-            Without<LeadText>,
-            Without<MatchValue>,
-            Without<MatchNotice>,
-            Without<MuteCueLabel>,
-            Without<PhoneLabel>,
-            Without<FpsValue>,
-            Without<FpsStatus>,
-            Without<ToggleTagsLabel>,
-            Without<ToggleClickLabel>,
-            Without<DemoPauseLabel>,
-            Without<BridgeHealthText>,
-        ),
-    >,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,6 +56,7 @@ pub(super) fn refresh(
     let is_live = director.timeline.source == Source::Live && director.active_match.is_some();
     let is_demo = director.demo_stream.is_some();
     let signal_ok = director.signal_ok();
+    let now = std::time::Instant::now();
 
     let (dot_color, st_str, st_color) = if is_demo {
         (
@@ -371,30 +74,7 @@ pub(super) fn refresh(
     if let Ok(mut bg) = top.dot.single_mut() {
         bg.0 = dot_color;
     }
-    if let Ok((mut txt, mut col)) = top.status_text.single_mut() {
-        if txt.0 != st_str {
-            txt.0 = st_str.into();
-        }
-        col.0 = st_color;
-    }
-    if let Ok(mut txt) = top.clock_text.single_mut() {
-        let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
-        let next = format!("{:02}:{:02}", secs / 60, secs % 60);
-        if txt.0 != next {
-            txt.0 = next;
-        }
-    }
-    if let Ok(mut txt) = top.lead_text.single_mut() {
-        let next = radar
-            .lead_secs
-            .filter(|&l| l >= 0.5)
-            .map_or_else(String::new, |l| format!("+{:.0}s", l.round()));
-        if txt.0 != next {
-            txt.0 = next;
-        }
-    }
 
-    // Match ID field
     let match_focused = top
         .match_field
         .single_mut()
@@ -404,60 +84,7 @@ pub(super) fn refresh(
             border.set_if_neq(BorderColor::all(if focused { LIVE_CYAN } else { CHROME_EDGE }));
             focused
         });
-    if let Ok((mut txt, mut col)) = top.match_value.single_mut() {
-        let shown = if match_focused {
-            let (a, b) = search.value.split_at(search.caret.min(search.value.len()));
-            format!("{a}|{b}")
-        } else if search.value.is_empty() {
-            "Match ID / URL".into()
-        } else {
-            search.value.clone()
-        };
-        if txt.0 != shown {
-            txt.0 = shown;
-        }
-        col.0 = if search.value.is_empty() && !match_focused {
-            DIM_TEXT
-        } else {
-            TEXT
-        };
-    }
 
-    // Compact notice (errors or transient bridge messages only)
-    if let Ok(mut txt) = top.match_notice.single_mut() {
-        let next = if let Some(err) = search.error {
-            err.to_owned()
-        } else if let Some(msg) = bridge.as_deref().and_then(|b| b.switch_notice()) {
-            msg.to_owned()
-        } else if !map.ready() {
-            "Loading Midtown…".to_owned()
-        } else if !director.status.is_empty() && (!is_live || !signal_ok) {
-            director.status.clone()
-        } else {
-            String::new()
-        };
-        if txt.0 != next {
-            txt.0 = next;
-        }
-    }
-
-    // Top-right button labels
-    if let Ok((mut txt, mut col)) = top.mute_label.single_mut() {
-        let label = if radar.muted { "Cues OFF" } else { "Cues ON" };
-        if txt.0 != label {
-            txt.0 = label.into();
-        }
-        col.0 = if radar.muted { STATUS_WARN } else { MUTED };
-    }
-    if let Ok((mut txt, mut col)) = top.phone_label.single_mut() {
-        let label = if phone.enabled { "Phone ON" } else { "Phone" };
-        if txt.0 != label {
-            txt.0 = label.into();
-        }
-        col.0 = if phone.enabled { LIVE_CYAN } else { MUTED };
-    }
-
-    // Settings drawer
     if let Ok(mut node) = drawer.drawer.single_mut() {
         let want = if settings.settings_open {
             Display::Flex
@@ -468,6 +95,8 @@ pub(super) fn refresh(
             node.display = want;
         }
     }
+
+    let mut fps_focused = false;
     if settings.settings_open {
         for (CadencePreset(preset), mut bg) in &mut drawer.cadence_btns {
             bg.0 = if *preset == perf.cadence {
@@ -476,7 +105,7 @@ pub(super) fn refresh(
                 Color::NONE
             };
         }
-        let fps_focused = drawer
+        fps_focused = drawer
             .fps_field
             .single_mut()
             .ok()
@@ -485,72 +114,175 @@ pub(super) fn refresh(
                 border.set_if_neq(BorderColor::all(if focused { LIVE_CYAN } else { INPUT_EDGE }));
                 focused
             });
-        if let Ok(mut txt) = drawer.fps_value.single_mut() {
-            let shown = if fps_focused {
-                let (a, b) = fps_input.value.split_at(fps_input.caret.min(fps_input.value.len()));
-                format!("{a}|{b}")
-            } else {
-                fps_input.value.clone()
-            };
-            if txt.0 != shown {
-                txt.0 = shown;
+        let demo_disp = if is_demo { Display::Flex } else { Display::None };
+        for mut node in &mut drawer.demo_chips {
+            if node.display != demo_disp {
+                node.display = demo_disp;
             }
         }
-        if let Ok(mut txt) = drawer.fps_status.single_mut() {
-            let next = if let Some(err) = fps_input.error {
-                err.to_owned()
-            } else {
-                format!("{:.0} fps", perf.live_fps)
-            };
-            if txt.0 != next {
-                txt.0 = next;
+    }
+
+    let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
+    let clock_str = format!("{:02}:{:02}", secs / 60, secs % 60);
+    let lead_str = radar
+        .lead_secs
+        .filter(|&l| l >= 0.5)
+        .map_or_else(String::new, |l| format!("+{:.0}s", l.round()));
+    let match_shown = if match_focused {
+        let (a, b) = search.value.split_at(search.caret.min(search.value.len()));
+        format!("{a}|{b}")
+    } else if search.value.is_empty() {
+        "Match ID / URL".into()
+    } else {
+        search.value.clone()
+    };
+    let match_col = if search.value.is_empty() && !match_focused {
+        DIM_TEXT
+    } else {
+        TEXT
+    };
+    let notice_str = if let Some(err) = search.error {
+        err.to_owned()
+    } else if let Some(msg) = bridge.as_deref().and_then(|b| b.switch_notice()) {
+        msg.to_owned()
+    } else if !map.ready() {
+        "Loading Midtown…".to_owned()
+    } else if !director.status.is_empty() && (!is_live || !signal_ok) {
+        director.status.clone()
+    } else {
+        String::new()
+    };
+    let fps_shown = if fps_focused {
+        let (a, b) = fps_input.value.split_at(fps_input.caret.min(fps_input.value.len()));
+        format!("{a}|{b}")
+    } else {
+        fps_input.value.clone()
+    };
+    let fps_stat_str = if let Some(err) = fps_input.error {
+        err.to_owned()
+    } else {
+        format!("{:.0} fps", perf.live_fps)
+    };
+    let (bridge_str, bridge_col) = match bridge.as_deref() {
+        Some(b) if b.connected && b.is_freecam => ("Bridge: Freecam", STATUS_WARN),
+        Some(b) if b.connected && b.is_spectator => ("Bridge: Spectator OK", STATUS_GREEN),
+        Some(b) if b.connected => ("Bridge: Connected (not spectating)", STATUS_WARN),
+        _ => ("Bridge: Offline", MUTED),
+    };
+    let (phone_url_str, phone_url_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
+        ("Phone URL copied!".to_owned(), LIVE_CYAN)
+    } else if let Some(url) = phone.url.as_deref() {
+        (format!("Phone: {url} (click to copy)"), LIVE_CYAN)
+    } else {
+        ("Phone: Off".to_owned(), DIM_TEXT)
+    };
+
+    for (label, mut txt, mut col) in &mut top.labels {
+        match label {
+            HudLabel::Status => {
+                if txt.0 != st_str {
+                    txt.0 = st_str.into();
+                }
+                col.0 = st_color;
             }
-        }
-        if let Ok(mut txt) = drawer.tags_label.single_mut() {
-            let label = if settings.show_cue_tags { "Tags: ON" } else { "Tags: OFF" };
-            if txt.0 != label {
-                txt.0 = label.into();
+            HudLabel::Clock => {
+                if txt.0 != clock_str {
+                    txt.0 = clock_str.clone();
+                }
             }
-        }
-        if let Ok(mut txt) = drawer.click_label.single_mut() {
-            let label = if settings.double_click_guard {
-                "Click: Double"
-            } else {
-                "Click: Single"
-            };
-            if txt.0 != label {
-                txt.0 = label.into();
+            HudLabel::Lead => {
+                if txt.0 != lead_str {
+                    txt.0 = lead_str.clone();
+                }
             }
-        }
-        if let Ok(mut node) = drawer.demo_pause_btn.single_mut() {
-            node.display = if is_demo { Display::Flex } else { Display::None };
-        }
-        if let Ok(mut txt) = drawer.demo_pause_label.single_mut() {
-            let label = if director.demo_paused { "Resume" } else { "Pause" };
-            if txt.0 != label {
-                txt.0 = label.into();
+            HudLabel::MatchValue => {
+                if txt.0 != match_shown {
+                    txt.0 = match_shown.clone();
+                }
+                col.0 = match_col;
             }
-        }
-        if let Ok((mut txt, mut col)) = drawer.bridge_health.single_mut() {
-            let (s, c) = match bridge.as_deref() {
-                Some(b) if b.connected && b.is_freecam => ("Bridge: Freecam", STATUS_WARN),
-                Some(b) if b.connected && b.is_spectator => ("Bridge: Spectator OK", STATUS_GREEN),
-                Some(b) if b.connected => ("Bridge: Connected (not spectating)", STATUS_WARN),
-                _ => ("Bridge: Offline", MUTED),
-            };
-            if txt.0 != s {
-                txt.0 = s.into();
+            HudLabel::MatchNotice => {
+                if txt.0 != notice_str {
+                    txt.0 = notice_str.clone();
+                }
             }
-            col.0 = c;
-        }
-        if let Ok(mut txt) = drawer.phone_url.single_mut() {
-            let next = phone
-                .url
-                .as_deref()
-                .map_or_else(|| "Phone: Off".to_owned(), |u| format!("Phone: {u}"));
-            if txt.0 != next {
-                txt.0 = next;
+            HudLabel::MuteCue => {
+                let s = if radar.muted { "Cues OFF" } else { "Cues ON" };
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+                col.0 = if radar.muted { STATUS_WARN } else { MUTED };
             }
+            HudLabel::Phone => {
+                let s = if phone.enabled { "Phone ON" } else { "Phone" };
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+                col.0 = if phone.enabled { LIVE_CYAN } else { MUTED };
+            }
+            HudLabel::FpsValue if settings.settings_open => {
+                if txt.0 != fps_shown {
+                    txt.0 = fps_shown.clone();
+                }
+            }
+            HudLabel::FpsStatus if settings.settings_open => {
+                if txt.0 != fps_stat_str {
+                    txt.0 = fps_stat_str.clone();
+                }
+            }
+            HudLabel::RadarMode if settings.settings_open => {
+                let s = radar.mode.label();
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+                col.0 = if radar.mode == crate::dlns::radar::RadarMode::Calm {
+                    LIVE_CYAN
+                } else {
+                    MUTED
+                };
+            }
+            HudLabel::Tags if settings.settings_open => {
+                let s = if settings.show_cue_tags { "Tags: ON" } else { "Tags: OFF" };
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+            }
+            HudLabel::Click if settings.settings_open => {
+                let s = if settings.double_click_guard {
+                    "Click: Double"
+                } else {
+                    "Click: Single"
+                };
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+            }
+            HudLabel::DemoPause if settings.settings_open => {
+                let s = if director.demo_paused { "Resume" } else { "Pause" };
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+            }
+            HudLabel::DemoSpeed if settings.settings_open => {
+                let s = if director.demo_speed > 1.5 { "2x" } else { "1x" };
+                if txt.0 != s {
+                    txt.0 = s.into();
+                }
+                col.0 = if director.demo_speed > 1.5 { LIVE_CYAN } else { MUTED };
+            }
+            HudLabel::BridgeHealth if settings.settings_open => {
+                if txt.0 != bridge_str {
+                    txt.0 = bridge_str.into();
+                }
+                col.0 = bridge_col;
+            }
+            HudLabel::PhoneUrl if settings.settings_open => {
+                if txt.0 != phone_url_str {
+                    txt.0 = phone_url_str.clone();
+                }
+                col.0 = phone_url_col;
+            }
+            _ => {}
         }
     }
 

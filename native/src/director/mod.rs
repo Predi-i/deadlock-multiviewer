@@ -40,6 +40,7 @@ pub(crate) struct Director {
     pub(crate) demo_stream: Option<PathBuf>,
     pub(crate) demo_pov: Option<usize>,
     pub(crate) demo_paused: bool,
+    pub(crate) demo_speed: f64,
     pub(crate) lead_secs: Option<f32>,
     pub(crate) focus: bool,
     pub(crate) preview_distance: f32,
@@ -66,6 +67,7 @@ impl Director {
             demo_stream: None,
             demo_pov: None,
             demo_paused: false,
+            demo_speed: 1.0,
             lead_secs: None,
             focus: false,
             preview_distance: 95.,
@@ -106,6 +108,7 @@ impl Director {
         self.demo_stream = None;
         self.demo_pov = None;
         self.demo_paused = false;
+        self.demo_speed = 1.0;
         self.lead_secs = None;
         self.receiver = Some(Mutex::new(rx));
     }
@@ -127,6 +130,7 @@ impl Director {
         self.demo_stream = Some(path.clone());
         self.demo_pov = Some(0);
         self.demo_paused = false;
+        self.demo_speed = 1.0;
         self.lead_secs = Some(20.0);
         self.receiver = Some(Mutex::new(rx));
         let stop = Arc::new(AtomicBool::new(false));
@@ -151,6 +155,27 @@ impl Director {
                 let _ = tx.send(Message::Status(status));
             }
         });
+    }
+
+    pub(crate) fn toggle_demo_speed(&mut self) {
+        self.demo_speed = if self.demo_speed < 1.5 { 2.0 } else { 1.0 };
+    }
+
+    pub(crate) fn stop_demo_stream(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.receiver = None;
+        self.timeline.reset(Source::Live);
+        self.observations.clear();
+        self.last_arrival = None;
+        self.last_ingress_tick = None;
+        self.demo_stream = None;
+        self.demo_pov = None;
+        self.demo_paused = false;
+        self.demo_speed = 1.0;
+        self.lead_secs = None;
+        self.status.clear();
     }
 
     fn open_feed(&mut self, match_id: u64, relay: Option<ingest::Relay>) {

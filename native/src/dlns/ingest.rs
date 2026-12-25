@@ -140,28 +140,40 @@ impl ObjectiveHistory {
                 if delta > 0 {
                     out.midboss_damage = out.midboss_damage.saturating_add(delta);
                 }
-                let mut team2 = false;
-                let mut team3 = false;
-                for player in &frame.players {
-                    if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
-                        && slot < SLOT_COUNT
-                        && player.alive()
-                        && !player.hidden
-                        && world(player.position).distance(point) <= 28.0
-                    {
-                        if delta > 0 {
-                            out.objective_mask[slot] = true;
-                        }
-                        out.midboss_slots |= 1u16 << slot;
-                        if player.team == 2 {
-                            team2 = true;
-                        } else if player.team == 3 {
-                            team3 = true;
+                let boss_engaged = delta > 0
+                    || (objective.max_hp > 0 && objective.hp < objective.max_hp * 98 / 100);
+                if boss_engaged {
+                    let mut team2 = false;
+                    let mut team3 = false;
+                    for player in &frame.players {
+                        if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
+                            && slot < SLOT_COUNT
+                            && player.alive()
+                            && !player.hidden
+                        {
+                            let p = world(player.position);
+                            let dx = p.x - point.x;
+                            let dz = p.z - point.z;
+                            let dy = (p.y - point.y).abs();
+                            // Actual MidBoss pit bounds (exclude mid-lane bridge/rooftops above).
+                            if dy <= 6.5 && (dx * dx + dz * dz) <= 18.0 * 18.0 {
+                                if delta > 0 {
+                                    out.objective_mask[slot] = true;
+                                }
+                                out.midboss_slots |= 1u16 << slot;
+                                if player.team == 2 {
+                                    team2 = true;
+                                } else if player.team == 3 {
+                                    team3 = true;
+                                }
+                            }
                         }
                     }
-                }
-                if team2 && team3 {
-                    out.midboss_contested = true;
+                    let boss_low =
+                        objective.max_hp > 0 && objective.hp <= objective.max_hp * 55 / 100;
+                    if (team2 && team3) || (boss_low && delta > 0 && out.midboss_slots != 0) {
+                        out.midboss_contested = true;
+                    }
                 }
             } else if delta > 0 {
                 for player in &frame.players {

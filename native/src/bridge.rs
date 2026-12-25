@@ -23,6 +23,7 @@ use tokio::{
 pub(crate) const BRIDGE_PORT: u16 = 47821;
 const HEARTBEAT_TIMEOUT_SECS: f32 = 6.0;
 // The HUD clock has whole-second granularity, plus a little delivery jitter.
+#[cfg(test)]
 const TAKE_CLOCK_MAX_AGE_SECS: f64 = 1.5;
 const SWITCH_CONFIRM_SECS: f32 = 3.0;
 const MAX_WS_PAYLOAD: usize = 65_536;
@@ -97,6 +98,7 @@ impl ClientClock {
 /// Local identities for a manual check, NOT a game-supplied match ID.
 /// Compare the full value on press/release, the source after acceptance,
 /// and the full value again for a pending recommendation.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SourceEpoch {
     pub(crate) selected_match: u64,
@@ -104,6 +106,7 @@ pub(crate) struct SourceEpoch {
     generation: u64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CameraEpoch {
     pub(crate) source: SourceEpoch,
@@ -291,6 +294,7 @@ impl DeadlockBridge {
         self.client_clock.map(|clock| clock.seconds_at(now))
     }
 
+    #[cfg(test)]
     pub(crate) fn take_client_match_time(
         &self,
         match_id: Option<u64>,
@@ -312,6 +316,7 @@ impl DeadlockBridge {
     /// Camera telemetry is a separate condition from a connected clock.
     /// This is a match selected in the viewer, not a match ID attested by
     /// the game: the current Panorama protocol carries no match identifier.
+    #[cfg(test)]
     pub(crate) fn has_single_source(&self, director: &Director) -> bool {
         self.connected
             && self.client_count == 1
@@ -340,6 +345,7 @@ impl DeadlockBridge {
         Some(slot)
     }
 
+    #[cfg(test)]
     pub(crate) fn camera_epoch(&self,director:&Director) -> Option<CameraEpoch> {
         if !self.has_single_source(director) {return None;}
         let slot=self.unique_target(director)?;

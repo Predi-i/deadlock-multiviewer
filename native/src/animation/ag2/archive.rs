@@ -1,17 +1,13 @@
 use crate::source2_resource::resource_id;
 use crate::vpk::{PathScope, ResourcePaths};
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 use bevy::prelude::{Quat, Vec3};
 use source2_model::{
     kv3::{KvValue, parse as decode_kv3},
     resource::Resource as S2Resource,
     vpk_extract::VpkArchive,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 #[inline]
 pub(crate) fn norm_quat(q: Quat) -> Quat {

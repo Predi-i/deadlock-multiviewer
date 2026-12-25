@@ -58,14 +58,6 @@ impl TileCadence {
         }
     }
 
-    pub(crate) fn subtitle(self) -> &'static str {
-        match self {
-            Self::Full => "12/frame",
-            Self::Balanced => "6/frame · 384p",
-            Self::Low => "4/frame · 256p",
-        }
-    }
-
     /// Maximum atlas tile resolution allowed for this preset (exact 16:10 multiples of 64x16).
     pub(crate) fn max_tile_size(self) -> UVec2 {
         match self {

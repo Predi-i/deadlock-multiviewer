@@ -10,7 +10,6 @@ use haste::{
     entities::DeltaHeader,
     parser::{Context, Parser, Visitor},
 };
-use prost::Message as _;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
