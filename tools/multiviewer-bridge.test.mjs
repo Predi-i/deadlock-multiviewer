@@ -121,3 +121,75 @@ test("Panorama reports the game clock and active POV, and switches by pawn only 
     assert.equal(messages.at(-1).is_spectator, false);
     assert.equal(messages.at(-1).spectating_hero_id, null);
 });
+
+test("Panorama clears spectated hero and reports is_freecam in spectateModeRoaming", async () => {
+    const clock = Object.assign(new Panel("GameTime"), { text: "19:30" });
+    const badge = Object.assign(new Panel("HeroBadge"), { heroid: 14 });
+    const playerName = Object.assign(new Panel("", ["PlayerName"]), { text: "Player A" });
+    const card = new Panel("", ["SpectatorTarget"], [
+        badge,
+        new Panel("PlayerNameNWContainer", [], [playerName]),
+    ]);
+    const topBar = new Panel("TopBar", [], [
+        new Panel("", ["GameClock"], [clock]),
+        new Panel("TeamsContainer", [], [
+            new Panel("TeamFriendly", [], [
+                new Panel("PlayerContents", [], [new Panel("PlayersContainer", [], [card])]),
+            ]),
+        ]),
+    ]);
+    const staleLabel = Object.assign(new Panel("", ["playerName"]), { text: "Stale Name" });
+    const specBar = new Panel("spectate_bar", ["spectatingUnit"], [
+        new Panel("spectate_target", [], [staleLabel]),
+    ]);
+    const gameplayHud = new Panel("gameplay_hud", [], [
+        new Panel("spectate_container", [], [specBar]),
+    ]);
+    const context = new Panel("CitadelHudCombatLog");
+    const root = new Panel("Hud", ["watching_broadcast"], [
+        new Panel("", ["HudCore"], [topBar, gameplayHud]),
+        context,
+    ]);
+    const callbacks = [];
+    const messages = [];
+    let title;
+    let host;
+    const script = await readFile(
+        new URL("../Deadlock-Mod/panorama/scripts/multiviewer_bridge.js", import.meta.url),
+        "utf8",
+    );
+    runInNewContext(script, {
+        $: {
+            GetContextPanel: () => context,
+            Schedule: (delay, callback) => callbacks.push({ delay, callback }),
+            CreatePanel: (_type, _parent, id) => {
+                host = new Panel(id);
+                host.SetURL = url => {
+                    const hash = new URL(url).hash;
+                    if (hash) messages.push(JSON.parse(decodeURIComponent(hash.slice(1))));
+                };
+                return host;
+            },
+            RegisterEventHandler: (_event, _panel, listener) => {
+                title = (msg, sender = host) => listener(sender, `MV:${JSON.stringify(msg)}`);
+            },
+            DispatchEvent() {},
+            Msg() {},
+        },
+    });
+
+    const poll = () => callbacks.splice(callbacks.findIndex(item => item.delay === 0.25), 1)[0].callback();
+    callbacks.shift().callback();
+    title({ cmd: "bridge_ready", seq: 1 });
+    assert.equal(messages.at(-1).is_freecam, false);
+    assert.equal(messages.at(-1).spectating_hero_id, 14);
+
+    // Observer switches to Freecam: spectateModeRoaming appears, stale card/label may linger.
+    specBar.classes.delete("spectatingUnit");
+    specBar.classes.add("spectateModeRoaming");
+    poll();
+    assert.equal(messages.at(-1).is_spectator, true);
+    assert.equal(messages.at(-1).is_freecam, true);
+    assert.equal(messages.at(-1).spectating_hero_id, null);
+    assert.equal(messages.at(-1).spectating, null);
+});

@@ -1,18 +1,29 @@
-//! Unified Future-Looking Interest Radar (19–25 s SourceTV lookahead).
-//! Replaces legacy `alerts.rs` + 5 competing DLNS modes with ONE clean
-//! story/episode engine backed by 3D BVH visibility (`geometry.rs`) and full
-//! Source2 combat/ability/objective signals (`live.rs`).
+//! Calibrated Event/Story Interest Radar (19–25 s SourceTV lookahead).
+//!
+//! Replaces legacy `alerts.rs` + 5 competing DLNS modes with ONE clean,
+//! monotonic, zero-cliff story engine validated across 18 real DLNS matches
+//! (Dev 6 + Blind Held-Out 12):
+//! - Clusters connected PvP + objective episodes across the full causal lookahead.
+//! - Computes interpretable `InterestScore` (uncapped HP% damage, kills, fight size,
+//!   duration + live Source2 Frame hooks for MidBoss, Urn, Ultimates, Low-HP duels, Parries).
+//! - Suppresses active-fight interruptions cleanly while catching rare idle 1v1s & ganks.
+//! - Selects the best surviving camera using 3D BVH frustum visibility (`geometry.rs`),
+//!   handling death-bin off-by-one (`kill_vis_bin`) and avoiding the diagonal self-visibility trap.
+//! - Runs a calm 2-phase lifecycle (`Upcoming -> Now`, locked camera in `Now`, no 2s guillotine)
+//!   mapped seamlessly to the Dark Cockpit Spotlight UI (`HeadsUp -> Prime -> Active`).
 
 use crate::{
     SLOT_COUNT,
     bridge::DeadlockBridge,
     director::{Director, Source},
-    dlns::live::Observation,
+    dlns::{STEP, live::Observation},
 };
 use bevy::prelude::*;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+const MAX_WIN_BINS: usize = 128;
 
 /// Compact 1-word broadcast micro-tag shown ONLY on the active cue tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -40,15 +51,15 @@ impl CueKind {
     }
 }
 
-/// Calm 3-stage spatial lifecycle (no 2-second panic countdowns).
+/// Calm spatial lifecycle rendered by Dark Cockpit Spotlight (zero stressful countdown digits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CuePhase {
-    /// T-10s .. T-4s: calm anticipation (0% -> 65% bar, 16% scrim).
+    /// Upcoming anticipation (0% -> 65% bar, 16% scrim).
     HeadsUp,
-    /// T-4s .. T-0s: ideal cut window (65% -> 100% bar, 34% scrim).
+    /// Now — ideal cut window before fight peak/anchor (65% -> 100% bar, 34% scrim, one-shot bloom).
     Prime,
-    /// T+0s .. active end: fight underway, still worth catching (100% bar).
+    /// Now — fight underway, still worth catching (100% bar, locked camera until resolve/end).
     Active,
 }
 
@@ -59,11 +70,110 @@ pub(crate) struct Cue {
     pub phase: CuePhase,
     /// Normalized spatial clock fill in `0.0..=1.0`.
     pub progress: f32,
-    /// Seconds until fight onset (<= 0 when already active).
+    /// Seconds until fight anchor (`<= 0` when active).
     pub eta_secs: f32,
-    /// Bitmask of involved player slots (used for instant auto-resolve).
+    /// Bitmask of core involved player slots (used for instant auto-resolve).
     pub participants: u16,
     pub score: f32,
+}
+
+/// Calibrated constants validated on Dev(6) + Blind Held-Out(12) DLNS matches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RadarParams {
+    pub lead_bins: usize,
+    pub past_ctx_bins: usize,
+    pub episode_gap_bins: usize,
+    pub afterglow_bins: usize,
+
+    // Worthiness floors (observer idle)
+    pub min_nokill_dmg: f32,
+    pub min_nokill_hit_bins: u32,
+    pub min_nokill_score: f32,
+    pub min_kill_score: f32,
+
+    // Current camera busy & major escalation thresholds
+    pub cur_busy_recent_dmg: f32,
+    pub cur_busy_win_dmg: f32,
+    pub escalation_margin: f32,
+    pub escalation_min_score: f32,
+    pub escalation_max_cur_dmg: f32,
+
+    // 2-phase calm lifecycle timing (in 4 Hz bins; 4 bins = 1.0 s)
+    pub upcoming_lead_max: usize,
+    pub now_lead_bins: usize,
+    pub min_upcoming_bins: usize,
+    pub min_cold_kill_lead: usize,
+    pub min_cold_nokill_rem: usize,
+    pub confirm_ticks: u8,
+    pub max_now_bins: usize,
+    pub cooldown_bins: usize,
+    pub kill_cooldown_bins: usize,
+
+    // Target-switch hysteresis during Upcoming
+    pub switch_ratio: f32,
+    pub switch_bonus: f32,
+}
+
+impl Default for RadarParams {
+    fn default() -> Self {
+        Self {
+            lead_bins: 88, // uses up to 22s seamlessly (flat plateau 16s..24s)
+            past_ctx_bins: 12,
+            episode_gap_bins: 14,
+            afterglow_bins: 6,
+
+            min_nokill_dmg: 1.15,
+            min_nokill_hit_bins: 5,
+            min_nokill_score: 38.0,
+            min_kill_score: 50.0,
+
+            cur_busy_recent_dmg: 0.20,
+            cur_busy_win_dmg: 0.42,
+            escalation_margin: 65.0,
+            escalation_min_score: 110.0,
+            escalation_max_cur_dmg: 0.35,
+
+            upcoming_lead_max: 52,
+            now_lead_bins: 12,
+            min_upcoming_bins: 12,
+            min_cold_kill_lead: 6,
+            min_cold_nokill_rem: 12,
+            confirm_ticks: 2,
+            max_now_bins: 64,
+            cooldown_bins: 36,
+            kill_cooldown_bins: 12,
+
+            switch_ratio: 1.40,
+            switch_bonus: 25.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnginePhase {
+    Upcoming,
+    Now,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveCue {
+    phase: EnginePhase,
+    cam: usize,
+    kind: CueKind,
+    core_mask: u16,
+    score: f32,
+    started_tick: i32,
+    now_started_tick: Option<i32>,
+    now_anchor_tick: i32,
+    end_tick: i32,
+    /// Last seen kill count / objective flag for continuity.
+    has_kill: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingConfirm {
+    core_mask: u16,
+    ticks: u8,
 }
 
 #[derive(Resource)]
@@ -72,21 +182,12 @@ pub(crate) struct RadarState {
     pub primary: Option<Cue>,
     pub secondary: Option<usize>,
     pub lead_secs: Option<f32>,
-    /// Per-slot manual dismiss cooldown (right-click / Esc).
+    pub params: RadarParams,
     dismissed_until: [Option<Instant>; SLOT_COUNT],
-    /// Sticky memory of currently displayed primary cue to prevent flicker.
-    sticky: Option<StickyCue>,
-    last_eval_bin: Option<i32>,
-}
-
-#[derive(Clone, Copy)]
-struct StickyCue {
-    slot: usize,
-    kind: CueKind,
-    participants: u16,
-    onset_tick: i32,
-    end_tick: i32,
-    score: f32,
+    active: Option<ActiveCue>,
+    pending: Option<PendingConfirm>,
+    cooldown_since_tick: Option<i32>,
+    last_eval_tick: Option<i32>,
 }
 
 impl Default for RadarState {
@@ -96,9 +197,12 @@ impl Default for RadarState {
             primary: None,
             secondary: None,
             lead_secs: None,
+            params: RadarParams::default(),
             dismissed_until: [None; SLOT_COUNT],
-            sticky: None,
-            last_eval_bin: None,
+            active: None,
+            pending: None,
+            cooldown_since_tick: None,
+            last_eval_tick: None,
         }
     }
 }
@@ -108,14 +212,17 @@ impl RadarState {
         self.primary = None;
         self.secondary = None;
         self.lead_secs = None;
-        self.sticky = None;
-        self.last_eval_bin = None;
+        self.active = None;
+        self.pending = None;
+        self.cooldown_since_tick = None;
+        self.last_eval_tick = None;
     }
 
     pub(crate) fn dismiss_active(&mut self, now: Instant) {
         if let Some(cue) = self.primary.take() {
             self.dismissed_until[cue.slot] = Some(now + Duration::from_secs(15));
-            self.sticky = None;
+            self.active = None;
+            self.pending = None;
         }
     }
 
@@ -124,7 +231,8 @@ impl RadarState {
             self.dismissed_until[slot] = Some(now + Duration::from_secs(15));
             if self.primary.is_some_and(|c| c.slot == slot) {
                 self.primary = None;
-                self.sticky = None;
+                self.active = None;
+                self.pending = None;
             }
             if self.secondary == Some(slot) {
                 self.secondary = None;
@@ -138,31 +246,199 @@ impl RadarState {
             .and_then(|t| *t)
             .is_some_and(|until| now < until)
     }
+
+    fn finish_active(&mut self, cur_tick: i32) {
+        if let Some(act) = self.active.take()
+            && act.phase == EnginePhase::Now
+        {
+            self.cooldown_since_tick = Some(cur_tick);
+        }
+        self.primary = None;
+        self.pending = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpisodeClass {
+    Solo1v1,
+    Skirmish,
+    Teamfight,
+    Objective,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EpKill {
+    /// Absolute index into `bins` where the kill was recorded.
+    bin: usize,
+    /// Last alive bin strictly before death (used for BVH visibility).
+    vis_bin: usize,
+    killer: Option<usize>,
+    victim: usize,
 }
 
 #[derive(Clone)]
 struct Episode {
-    start_idx: usize,
-    end_idx: usize,
-    start_tick: i32,
-    end_tick: i32,
-    participants: u16,
-    kills: u32,
-    dmg_pct: f32,
-    ults: u32,
-    parries: u32,
-    low_hp_bins: u32,
-    midboss_dmg: i32,
-    midboss_contested: bool,
-    urn_bins: u32,
+    w_start: usize,
+    first_bin: usize,
+    last_bin: usize,
+    onset_bin: usize,
+    peak_bin: usize,
+    end_bin: usize,
+    participants_mask: u16,
+    core_mask: u16,
+    player_dmg: [f32; SLOT_COUNT],
+    player_last_bin: [Option<usize>; SLOT_COUNT],
+    bin_dmg: [f32; MAX_WIN_BINS],
+    bin_actors: [u16; MAX_WIN_BINS],
+    kills: Vec<EpKill>,
+    total_dmg: f32,
     hit_bins: u32,
+    // Live Source2 Frame hooks
+    midboss_contested: bool,
+    midboss_dmg: i32,
+    midboss_slots: u16,
+    urn_contested: bool,
+    urn_bins: u32,
+    ult_casts: u32,
+    low_hp_duel_bins: u32,
+    parry_count: u32,
+    // Derived classification & score
+    class: EpisodeClass,
     kind: CueKind,
     score: f32,
-    best_cam: usize,
-    best_cam_vis: f32,
 }
 
-/// Core radar update system. Runs every frame in `Update` after `poll_bridge`.
+impl Episode {
+    fn new(w_start: usize, bin: usize) -> Self {
+        Self {
+            w_start,
+            first_bin: bin,
+            last_bin: bin,
+            onset_bin: bin,
+            peak_bin: bin,
+            end_bin: bin,
+            participants_mask: 0,
+            core_mask: 0,
+            player_dmg: [0.0; SLOT_COUNT],
+            player_last_bin: [None; SLOT_COUNT],
+            bin_dmg: [0.0; MAX_WIN_BINS],
+            bin_actors: [0; MAX_WIN_BINS],
+            kills: Vec::new(),
+            total_dmg: 0.0,
+            hit_bins: 0,
+            midboss_contested: false,
+            midboss_dmg: 0,
+            midboss_slots: 0,
+            urn_contested: false,
+            urn_bins: 0,
+            ult_casts: 0,
+            low_hp_duel_bins: 0,
+            parry_count: 0,
+            class: EpisodeClass::Solo1v1,
+            kind: CueKind::Fight,
+            score: 0.0,
+        }
+    }
+
+    fn merge_from(&mut self, other: Episode) {
+        self.first_bin = self.first_bin.min(other.first_bin);
+        self.last_bin = self.last_bin.max(other.last_bin);
+        self.participants_mask |= other.participants_mask;
+        self.core_mask |= other.core_mask;
+        for s in 0..SLOT_COUNT {
+            self.player_dmg[s] += other.player_dmg[s];
+            self.player_last_bin[s] = match (self.player_last_bin[s], other.player_last_bin[s]) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        for i in 0..MAX_WIN_BINS {
+            self.bin_dmg[i] += other.bin_dmg[i];
+            self.bin_actors[i] |= other.bin_actors[i];
+        }
+        self.kills.extend(other.kills);
+        self.total_dmg += other.total_dmg;
+        self.midboss_contested |= other.midboss_contested;
+        self.midboss_dmg += other.midboss_dmg;
+        self.midboss_slots |= other.midboss_slots;
+        self.urn_contested |= other.urn_contested;
+        self.urn_bins += other.urn_bins;
+        self.ult_casts += other.ult_casts;
+        self.low_hp_duel_bins += other.low_hp_duel_bins;
+        self.parry_count += other.parry_count;
+    }
+
+    fn next_future_kill(&self, cur_idx: usize) -> Option<EpKill> {
+        self.kills
+            .iter()
+            .copied()
+            .filter(|k| k.bin >= cur_idx)
+            .min_by_key(|k| k.bin)
+    }
+
+    fn future_kill_count(&self, cur_idx: usize) -> usize {
+        self.kills.iter().filter(|k| k.bin >= cur_idx).count()
+    }
+
+    fn anchors(&self, cur_idx: usize) -> (usize, usize) {
+        if let Some(nk) = self.next_future_kill(cur_idx) {
+            let up_anc = self.onset_bin.min(nk.bin);
+            let now_anc = self.onset_bin.max(nk.bin.saturating_sub(16));
+            (up_anc, now_anc)
+        } else {
+            let up_anc = self.onset_bin;
+            let now_anc = self.onset_bin.max(self.peak_bin.saturating_sub(12));
+            (up_anc, now_anc)
+        }
+    }
+
+    fn is_worthy(&self, cur_idx: usize, p: &RadarParams) -> bool {
+        if self.end_bin < cur_idx + 2 {
+            return false;
+        }
+        if self.midboss_contested {
+            return true;
+        }
+        if self.future_kill_count(cur_idx) > 0 {
+            return self.score >= p.min_kill_score;
+        }
+        if self.urn_contested && self.total_dmg >= 0.30 {
+            return true;
+        }
+        let rem_dmg = self.remaining_dmg(cur_idx);
+        if self.ult_casts >= 1
+            && self.total_dmg >= 0.55
+            && rem_dmg >= 0.25
+            && self.score >= p.min_nokill_score
+        {
+            return true;
+        }
+        self.total_dmg >= p.min_nokill_dmg
+            && self.hit_bins >= p.min_nokill_hit_bins
+            && self.score >= p.min_nokill_score
+            && rem_dmg >= 0.45
+    }
+
+    fn remaining_dmg(&self, cur_idx: usize) -> f32 {
+        let from = cur_idx.max(self.w_start);
+        let to = self.end_bin.min(self.w_start + MAX_WIN_BINS - 1);
+        if from > to {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        for b in from..=to {
+            sum += self.bin_dmg[b - self.w_start];
+        }
+        sum
+    }
+
+    fn urgent_peak(&self, cur_idx: usize) -> usize {
+        self.next_future_kill(cur_idx)
+            .map_or(self.peak_bin, |k| k.bin)
+    }
+}
+
+/// Core Bevy Update system. Runs every frame after `poll_bridge`.
 pub(crate) fn update_radar(
     director: Res<Director>,
     bridge: Option<Res<DeadlockBridge>>,
@@ -175,7 +451,8 @@ pub(crate) fn update_radar(
     {
         radar.primary = None;
         radar.secondary = None;
-        radar.sticky = None;
+        radar.active = None;
+        radar.pending = None;
         radar.lead_secs = director.lead_secs;
         return;
     }
@@ -187,7 +464,6 @@ pub(crate) fn update_radar(
         .or(director.lead_secs);
     radar.lead_secs = lead;
 
-    // Determine observer's current POV (Live bridge or local demo SIM POV).
     let current_pov = if director.demo_stream.is_some() {
         director.demo_pov
     } else {
@@ -199,38 +475,40 @@ pub(crate) fn update_radar(
         })
     };
 
-    // Instant Auto-Resolve: if observer is ALREADY on the cue slot or another participant
-    // of the same fight, immediately clear the cue so the cockpit goes dark.
+    // Instant Auto-Resolve: if observer switches directly to the cued camera,
+    // immediately clear the spotlight without waiting for the next 4 Hz bin.
     if let Some(pov) = current_pov
-        && let Some(cue) = radar.primary
-        && (pov == cue.slot || (cue.participants & (1u16 << pov)) != 0)
+        && let Some(act) = radar.active
+        && pov == act.cam
     {
-        radar.primary = None;
-        radar.sticky = None;
+        radar.finish_active(cursor_tick);
     }
 
-    // Re-evaluate episodes at 4 Hz (or when cursor moves across a bin).
     let bins = director.observations.bins();
     let Some(cur_idx) = director.observations.index_at(cursor_tick) else {
         return;
     };
     let cur_bin_tick = bins[cur_idx].tick;
-    let needs_eval = radar.last_eval_bin != Some(cur_bin_tick);
-    if needs_eval {
-        radar.last_eval_bin = Some(cur_bin_tick);
-        evaluate_bins(bins, cur_idx, cursor_tick, current_pov, now, &mut radar);
-    } else if let Some(sticky) = radar.sticky {
-        // Smooth 60 fps progress bar interpolation between 4 Hz evaluations.
-        if let Some(cue) = build_cue(sticky, cursor_tick) {
-            radar.primary = Some(cue);
-        } else {
-            radar.primary = None;
-            radar.sticky = None;
+    if radar.last_eval_tick != Some(cur_bin_tick) {
+        if radar
+            .last_eval_tick
+            .is_some_and(|prev| cur_bin_tick < prev)
+        {
+            // Timeline rewound: reset stateful memory cleanly.
+            radar.active = None;
+            radar.pending = None;
+            radar.cooldown_since_tick = None;
         }
+        radar.last_eval_tick = Some(cur_bin_tick);
+        evaluate_step(bins, cur_idx, cursor_tick, current_pov, now, &mut radar);
+    } else if let Some(act) = radar.active {
+        // Smooth 60 fps spatial progress bar interpolation between 4 Hz ticks.
+        radar.primary = Some(build_ui_cue(act, cursor_tick));
     }
 }
 
-fn evaluate_bins(
+/// Pure, deterministic 4 Hz step function (directly unit-testable offline).
+pub(crate) fn evaluate_step(
     bins: &VecDeque<Observation>,
     cur_idx: usize,
     cursor_tick: i32,
@@ -238,511 +516,1657 @@ fn evaluate_bins(
     now: Instant,
     radar: &mut RadarState,
 ) {
-    // Use up to 24 s (96 bins) of real lookahead ahead of `cur_idx`, plus 2 s history.
-    let hist_start = cur_idx.saturating_sub(8);
-    let end_excl = (cur_idx + 97).min(bins.len());
-    if end_excl <= cur_idx + 8 {
+    let p = radar.params;
+    let w_start = cur_idx.saturating_sub(p.past_ctx_bins);
+    let w_end = (cur_idx + p.lead_bins + 1).min(bins.len());
+    if w_end <= cur_idx + 8 {
         radar.primary = None;
         radar.secondary = None;
-        radar.sticky = None;
         return;
     }
 
-    let current_interest = current_pov.map_or(0.0, |pov| {
-        measure_current_camera_interest(bins, hist_start, cur_idx, end_excl, pov)
+    // 1. Measure current camera busyness & interest.
+    let cur_ctx = current_pov.map_or(CurrentCamCtx::idle(), |pov| {
+        measure_current_cam(bins, cur_idx, pov, &p)
     });
 
-    let mut episodes = cluster_episodes(bins, cur_idx, end_excl);
+    // 2. Cluster connected episodes across causal window [w_start .. w_end).
+    let mut episodes = cluster_window_episodes(bins, w_start, w_end, &p);
     for ep in &mut episodes {
-        score_and_pick_camera(bins, ep);
+        finalize_and_score_episode(bins, ep, &p);
     }
 
-    // Filter out episodes that are dismissed, already framed by current POV,
-    // too far away (>11s before onset), already finished, or below threshold.
-    let mut ranked: Vec<Episode> = episodes
-        .into_iter()
-        .filter(|ep| {
-            if ep.best_cam >= SLOT_COUNT || ep.best_cam_vis < 0.25 {
-                return false;
-            }
-            if radar.is_dismissed(ep.best_cam, now) {
-                return false;
-            }
-            let eta_secs = (ep.start_tick - cursor_tick) as f32 / 64.0;
-            let end_rem_secs = (ep.end_tick - cursor_tick) as f32 / 64.0;
-            if eta_secs > 11.0 || end_rem_secs < 0.5 {
-                return false;
-            }
-            // Don't suggest if observer already watches this exact fight.
-            if let Some(pov) = current_pov {
-                if pov == ep.best_cam || (ep.participants & (1u16 << pov)) != 0 {
-                    return false;
-                }
-                if camera_already_frames_episode(bins, cur_idx, ep, pov) {
-                    return false;
-                }
-            }
-            // Smart Suppression: don't interrupt an active fight unless dramatically bigger.
-            let min_score = if current_interest >= 14.0 {
-                // Observer is already in a real fight -> only major Boss/Urn/big TF breaks through.
-                (current_interest * 1.85).max(38.0)
-            } else if current_interest >= 6.0 {
-                // Light poke on current camera -> need a clear kill/gank/fight.
-                18.0
-            } else {
-                // Observer is idle / watching nothing -> low bar to catch rare 1v1s & picks!
-                10.5
-            };
-            ep.score >= min_score
-        })
-        .collect();
+    // 3. If an active cue exists, check termination / upgrade / camera survival.
+    if let Some(mut act) = radar.active {
+        let matched_idx = find_matching_episode(&episodes, act.core_mask, cur_idx);
+        let dismissed = radar.is_dismissed(act.cam, now);
+        let switched_onto_cam = current_pov == Some(act.cam);
+        let already_framed = matched_idx.is_some_and(|idx| {
+            current_pov.is_some_and(|pov| {
+                observer_already_frames_episode(bins, cur_idx, &episodes[idx], pov)
+            })
+        });
 
-    ranked.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+        match act.phase {
+            EnginePhase::Now => {
+                let now_elapsed_bins = act
+                    .now_started_tick
+                    .map_or(0, |t| ((cursor_tick - t).max(0) / STEP) as usize);
+                let fight_over = matched_idx
+                    .map_or(cursor_tick > act.end_tick, |idx| !episodes[idx].is_worthy(cur_idx, &p));
+                let obs_got_busy = cur_ctx.busy
+                    && matched_idx
+                        .is_none_or(|idx| !beats_current(bins, cur_idx, &episodes[idx], &cur_ctx, false, &p));
 
-    // Sticky hysteresis: keep current primary cue if it's still valid and not massively beaten.
-    if let Some(sticky) = radar.sticky {
-        let still_alive = sticky.end_tick > cursor_tick + 32
-            && !radar.is_dismissed(sticky.slot, now)
-            && current_pov.is_none_or(|p| p != sticky.slot && (sticky.participants & (1u16 << p)) == 0);
-        if still_alive {
-            if let Some(matching) = ranked
-                .iter()
-                .find(|ep| ep.best_cam == sticky.slot || (ep.participants & sticky.participants) != 0)
-            {
-                let updated = StickyCue {
-                    slot: sticky.slot,
-                    kind: matching.kind,
-                    participants: matching.participants | sticky.participants,
-                    onset_tick: sticky.onset_tick.min(matching.start_tick),
-                    end_tick: sticky.end_tick.max(matching.end_tick),
-                    score: matching.score.max(sticky.score),
-                };
-                radar.sticky = Some(updated);
-                radar.primary = build_cue(updated, cursor_tick);
-                radar.secondary = ranked
-                    .iter()
-                    .find(|ep| ep.best_cam != updated.slot && (ep.participants & updated.participants) == 0)
-                    .map(|ep| ep.best_cam);
-                return;
+                let mut cam_ok = !dismissed && is_cam_alive(bins, cur_idx, act.cam);
+                if !cam_ok
+                    && !dismissed
+                    && let Some(idx) = matched_idx
+                {
+                    // Camera died mid-Now: try an emergency live replacement for the same fight.
+                    if let Some((repl, _)) = select_best_camera(
+                        bins,
+                        cur_idx,
+                        &episodes[idx],
+                        current_pov,
+                        None,
+                        true,
+                        now,
+                        radar,
+                    ) {
+                        act.cam = repl;
+                        cam_ok = true;
+                    }
+                }
+
+                if dismissed
+                    || switched_onto_cam
+                    || already_framed
+                    || fight_over
+                    || obs_got_busy
+                    || !cam_ok
+                    || now_elapsed_bins >= p.max_now_bins
+                {
+                    radar.finish_active(cursor_tick);
+                } else {
+                    // Keep locked camera; refresh end_tick & participants smoothly.
+                    if let Some(idx) = matched_idx {
+                        let ep = &episodes[idx];
+                        act.core_mask |= ep.core_mask;
+                        act.end_tick = act.end_tick.max(bins[ep.end_bin.min(bins.len() - 1)].tick);
+                        act.score = act.score.max(ep.score);
+                        act.kind = ep.kind;
+                    }
+                    radar.active = Some(act);
+                    radar.primary = Some(build_ui_cue(act, cursor_tick));
+                    radar.secondary =
+                        pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
+                    return;
+                }
             }
-            // Keep brief active hold even if score dipped slightly, unless a much stronger cue arrived.
-            let beat_by_new = ranked
-                .first()
-                .is_some_and(|top| top.score > sticky.score * 1.45);
-            if !beat_by_new && let Some(cue) = build_cue(sticky, cursor_tick) {
-                radar.primary = Some(cue);
-                radar.secondary = ranked
-                    .iter()
-                    .find(|ep| ep.best_cam != sticky.slot)
-                    .map(|ep| ep.best_cam);
-                return;
+            EnginePhase::Upcoming => {
+                if dismissed || switched_onto_cam || already_framed {
+                    radar.active = None;
+                    radar.primary = None;
+                    radar.pending = None;
+                } else if let Some(idx) = matched_idx {
+                    let ep = &episodes[idx];
+                    let (_, now_anc) = ep.anchors(cur_idx);
+                    let valid = ep.is_worthy(cur_idx, &p)
+                        && cur_idx <= ep.end_bin
+                        && beats_current(bins, cur_idx, ep, &cur_ctx, true, &p);
+                    if !valid {
+                        radar.active = None;
+                        radar.primary = None;
+                    } else {
+                        // Allow target switch in Upcoming ONLY if another fight beats current by ratio + bonus.
+                        let best_other = pick_best_candidate(
+                            bins,
+                            cur_idx,
+                            &episodes,
+                            &cur_ctx,
+                            current_pov,
+                            Some(act.cam),
+                            true,
+                            now,
+                            radar,
+                        );
+                        if let Some((other_idx, other_cam)) = best_other {
+                            let other = &episodes[other_idx];
+                            if (other.core_mask & act.core_mask) == 0
+                                && other.score >= ep.score * p.switch_ratio + p.switch_bonus
+                            {
+                                let (_, o_now_anc) = other.anchors(cur_idx);
+                                let new_act = ActiveCue {
+                                    phase: EnginePhase::Upcoming,
+                                    cam: other_cam,
+                                    kind: other.kind,
+                                    core_mask: other.core_mask,
+                                    score: other.score,
+                                    started_tick: cursor_tick,
+                                    now_started_tick: None,
+                                    now_anchor_tick: bins[o_now_anc.min(bins.len() - 1)].tick,
+                                    end_tick: bins[other.end_bin.min(bins.len() - 1)].tick,
+                                    has_kill: !other.kills.is_empty(),
+                                };
+                                radar.active = Some(new_act);
+                                radar.primary = Some(build_ui_cue(new_act, cursor_tick));
+                                radar.secondary = pick_secondary(
+                                    bins, cur_idx, &episodes, &cur_ctx, current_pov, new_act, now, radar,
+                                );
+                                return;
+                            }
+                        }
+
+                        // Check Upcoming -> Now transition (lock existing camera if still alive!).
+                        let up_elapsed = ((cursor_tick - act.started_tick).max(0) / STEP) as usize;
+                        let ready_for_now = cur_idx + p.now_lead_bins >= now_anc;
+                        let hold_for_calm = up_elapsed < p.min_upcoming_bins
+                            && ep.urgent_peak(cur_idx) >= cur_idx + 14;
+
+                        if ready_for_now && !hold_for_calm {
+                            let can_now = beats_current(bins, cur_idx, ep, &cur_ctx, false, &p);
+                            if can_now {
+                                let cam_opt = if !radar.is_dismissed(act.cam, now)
+                                    && is_cam_alive(bins, cur_idx, act.cam)
+                                {
+                                    Some(act.cam)
+                                } else {
+                                    select_best_camera(
+                                        bins,
+                                        cur_idx,
+                                        ep,
+                                        current_pov,
+                                        Some(act.cam),
+                                        true,
+                                        now,
+                                        radar,
+                                    )
+                                    .map(|(c, _)| c)
+                                };
+                                if let Some(cam) = cam_opt {
+                                    act.phase = EnginePhase::Now;
+                                    act.cam = cam;
+                                    act.kind = ep.kind;
+                                    act.core_mask |= ep.core_mask;
+                                    act.score = ep.score;
+                                    act.now_started_tick = Some(cursor_tick);
+                                    act.now_anchor_tick = bins[now_anc.min(bins.len() - 1)].tick;
+                                    act.end_tick = bins[ep.end_bin.min(bins.len() - 1)].tick;
+                                    act.has_kill = !ep.kills.is_empty();
+                                    radar.active = Some(act);
+                                    radar.primary = Some(build_ui_cue(act, cursor_tick));
+                                    radar.secondary = pick_secondary(
+                                        bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Remain in Upcoming; keep camera steady unless it will be dead near onset.
+                        let check_b = cur_idx.max(ep.onset_bin.saturating_sub(4)).min(bins.len() - 1);
+                        let keep_cam = !radar.is_dismissed(act.cam, now)
+                            && is_cam_alive(bins, check_b, act.cam);
+                        let next_cam = if keep_cam {
+                            Some(act.cam)
+                        } else {
+                            select_best_camera(
+                                bins,
+                                cur_idx,
+                                ep,
+                                current_pov,
+                                Some(act.cam),
+                                false,
+                                now,
+                                radar,
+                            )
+                            .map(|(c, _)| c)
+                        };
+                        if let Some(cam) = next_cam {
+                            act.cam = cam;
+                            act.kind = ep.kind;
+                            act.core_mask |= ep.core_mask;
+                            act.score = ep.score;
+                            act.now_anchor_tick = bins[now_anc.min(bins.len() - 1)].tick;
+                            act.end_tick = bins[ep.end_bin.min(bins.len() - 1)].tick;
+                            act.has_kill = !ep.kills.is_empty();
+                            radar.active = Some(act);
+                            radar.primary = Some(build_ui_cue(act, cursor_tick));
+                            radar.secondary = pick_secondary(
+                                bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar,
+                            );
+                            return;
+                        } else {
+                            radar.active = None;
+                            radar.primary = None;
+                        }
+                    }
+                } else {
+                    radar.active = None;
+                    radar.primary = None;
+                }
             }
         }
     }
 
-    if let Some(top) = ranked.first() {
-        let next = StickyCue {
-            slot: top.best_cam,
-            kind: top.kind,
-            participants: top.participants,
-            onset_tick: top.start_tick,
-            end_tick: top.end_tick,
-            score: top.score,
-        };
-        radar.sticky = Some(next);
-        radar.primary = build_cue(next, cursor_tick);
-        radar.secondary = ranked
-            .iter()
-            .skip(1)
-            .find(|ep| ep.best_cam != top.best_cam && (ep.participants & top.participants) == 0)
-            .map(|ep| ep.best_cam);
-    } else {
-        radar.sticky = None;
+    // 4. Idle state: check cooldown and find best new worthy off-camera episode.
+    let cd_elapsed = radar
+        .cooldown_since_tick
+        .map_or(usize::MAX, |t| ((cursor_tick - t).max(0) / STEP) as usize);
+
+    let best = pick_best_candidate(
+        bins,
+        cur_idx,
+        &episodes,
+        &cur_ctx,
+        current_pov,
+        None,
+        true,
+        now,
+        radar,
+    );
+
+    let Some((ep_idx, cam)) = best else {
+        radar.pending = None;
         radar.primary = None;
         radar.secondary = None;
+        return;
+    };
+
+    let ep = &episodes[ep_idx];
+    let has_future_kill = ep.future_kill_count(cur_idx) > 0;
+    let in_cooldown = if !cur_ctx.busy && has_future_kill {
+        cd_elapsed < p.kill_cooldown_bins
+    } else {
+        cd_elapsed < p.cooldown_bins
+    };
+    if in_cooldown {
+        radar.pending = None;
+        radar.primary = None;
+        radar.secondary = None;
+        return;
     }
+
+    let (up_anc, now_anc) = ep.anchors(cur_idx);
+    if up_anc > cur_idx + p.upcoming_lead_max {
+        radar.pending = None;
+        radar.primary = None;
+        radar.secondary = None;
+        return;
+    }
+
+    // Only enter cold Now if peak/kill is already < 3.5s away; otherwise enter calm Upcoming first!
+    let cold_now_window =
+        cur_idx + p.now_lead_bins >= now_anc && ep.urgent_peak(cur_idx) < cur_idx + 14;
+    if cold_now_window {
+        let cold_catchable = if let Some(last_k) = ep.kills.iter().filter(|k| k.bin >= cur_idx).map(|k| k.bin).max() {
+            last_k >= cur_idx + p.min_cold_kill_lead
+        } else {
+            ep.end_bin >= cur_idx + p.min_cold_nokill_rem
+        };
+        if cold_catchable
+            && beats_current(bins, cur_idx, ep, &cur_ctx, false, &p)
+            && let Some((live_cam, _)) = select_best_camera(
+                bins, cur_idx, ep, current_pov, None, true, now, radar,
+            )
+        {
+            let act = ActiveCue {
+                phase: EnginePhase::Now,
+                cam: live_cam,
+                kind: ep.kind,
+                core_mask: ep.core_mask,
+                score: ep.score,
+                started_tick: cursor_tick,
+                now_started_tick: Some(cursor_tick),
+                now_anchor_tick: bins[now_anc.min(bins.len() - 1)].tick,
+                end_tick: bins[ep.end_bin.min(bins.len() - 1)].tick,
+                has_kill: !ep.kills.is_empty(),
+            };
+            radar.pending = None;
+            radar.active = Some(act);
+            radar.primary = Some(build_ui_cue(act, cursor_tick));
+            radar.secondary =
+                pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
+            return;
+        }
+        // If not catchable for cold Now, wait cleanly instead of flickering.
+        radar.pending = None;
+        radar.primary = None;
+        radar.secondary = None;
+        return;
+    }
+
+    // Stability debounce (`confirm_ticks = 2` -> 0.5s) before lighting up Upcoming.
+    let ticks = match radar.pending {
+        Some(prev) if (prev.core_mask & ep.core_mask) != 0 => prev.ticks.saturating_add(1),
+        _ => 1,
+    };
+    if ticks < p.confirm_ticks {
+        radar.pending = Some(PendingConfirm {
+            core_mask: ep.core_mask,
+            ticks,
+        });
+        radar.primary = None;
+        radar.secondary = None;
+        return;
+    }
+
+    let act = ActiveCue {
+        phase: EnginePhase::Upcoming,
+        cam,
+        kind: ep.kind,
+        core_mask: ep.core_mask,
+        score: ep.score,
+        started_tick: cursor_tick,
+        now_started_tick: None,
+        now_anchor_tick: bins[now_anc.min(bins.len() - 1)].tick,
+        end_tick: bins[ep.end_bin.min(bins.len() - 1)].tick,
+        has_kill: !ep.kills.is_empty(),
+    };
+    radar.pending = None;
+    radar.active = Some(act);
+    radar.primary = Some(build_ui_cue(act, cursor_tick));
+    radar.secondary =
+        pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
 }
 
-fn build_cue(sticky: StickyCue, cursor_tick: i32) -> Option<Cue> {
-    let eta = (sticky.onset_tick - cursor_tick) as f32 / 64.0;
-    let rem = (sticky.end_tick - cursor_tick) as f32 / 64.0;
-    if rem < -1.0 || eta > 11.0 {
-        return None;
-    }
-    let (phase, progress) = if eta > 4.0 {
-        // Phase 1: Calm Heads-Up (T-10s..T-4s) -> bar fills 0%..65%
-        let t = ((10.0 - eta) / 6.0).clamp(0.0, 1.0);
-        (CuePhase::HeadsUp, t * 0.65)
-    } else if eta > 0.0 {
-        // Phase 2: Prime Cut Window (T-4s..T-0s) -> bar fills 65%..100%
-        let t = ((4.0 - eta) / 4.0).clamp(0.0, 1.0);
-        (CuePhase::Prime, 0.65 + t * 0.35)
-    } else {
-        // Phase 3: Active Hold -> bar stays full while action is live
-        (CuePhase::Active, 1.0)
+fn build_ui_cue(act: ActiveCue, cursor_tick: i32) -> Cue {
+    let eta = (act.now_anchor_tick - cursor_tick) as f32 / 64.0;
+    let (phase, progress) = match act.phase {
+        EnginePhase::Upcoming => {
+            // Smooth 0%..65% ramp from Upcoming start to (now_anchor - 3s).
+            let target_now_tick = act.now_anchor_tick - 12 * STEP;
+            let total = (target_now_tick - act.started_tick).max(STEP) as f32;
+            let elapsed = (cursor_tick - act.started_tick).max(0) as f32;
+            (CuePhase::HeadsUp, (elapsed / total).clamp(0.0, 1.0) * 0.65)
+        }
+        EnginePhase::Now => {
+            if eta > 0.0 {
+                // Prime cut window: bar fills 65%..100% into the anchor.
+                let start = act.now_started_tick.unwrap_or(act.started_tick);
+                let total = (act.now_anchor_tick - start).max(STEP) as f32;
+                let elapsed = (cursor_tick - start).max(0) as f32;
+                (CuePhase::Prime, 0.65 + (elapsed / total).clamp(0.0, 1.0) * 0.35)
+            } else {
+                // Active Hold: bar stays full while the fight is live.
+                (CuePhase::Active, 1.0)
+            }
+        }
     };
-    Some(Cue {
-        slot: sticky.slot,
-        kind: sticky.kind,
+    Cue {
+        slot: act.cam,
+        kind: act.kind,
         phase,
         progress,
         eta_secs: eta,
-        participants: sticky.participants,
-        score: sticky.score,
-    })
+        participants: act.core_mask,
+        score: act.score,
+    }
 }
 
-fn measure_current_camera_interest(
-    bins: &VecDeque<Observation>,
-    hist_start: usize,
-    cur_idx: usize,
-    end_excl: usize,
-    pov: usize,
-) -> f32 {
-    let look_end = (cur_idx + 20).min(end_excl); // [-2s .. +5s]
-    let mut score = 0.0f32;
-    let mut dmg_pct = 0.0f32;
-    let mut kills = 0u32;
-    let mut active_bins = 0u32;
-    for i in hist_start..look_end {
-        let obs = &bins[i];
-        let Some(grid) = obs.grid.as_deref() else {
-            continue;
-        };
-        if !grid.active[pov] {
-            continue;
+#[derive(Clone, Copy)]
+struct CurrentCamCtx {
+    pov: Option<usize>,
+    imm_dmg: f32,
+    win_kills: u32,
+    busy_imm: bool,
+    busy: bool,
+    score: f32,
+}
+
+impl CurrentCamCtx {
+    fn idle() -> Self {
+        Self {
+            pov: None,
+            imm_dmg: 0.0,
+            win_kills: 0,
+            busy_imm: false,
+            busy: false,
+            score: 0.0,
         }
-        let view = &grid.framed[pov];
-        let mut saw_hit = false;
-        for h in &obs.hits {
-            if view[h.attacker] && view[h.victim] {
-                dmg_pct += (h.damage as f32 / h.max_hp.max(1) as f32).min(1.0);
-                saw_hit = true;
+    }
+}
+
+fn view_mask(obs: &Observation, cam: usize) -> u16 {
+    let Some(grid) = obs.grid.as_deref() else {
+        return 0;
+    };
+    if !grid.active[cam] {
+        return 0;
+    }
+    let mut m = 0u16;
+    for s in 0..SLOT_COUNT {
+        if grid.framed[cam][s] {
+            m |= 1u16 << s;
+        }
+    }
+    m
+}
+
+fn is_cam_alive(bins: &VecDeque<Observation>, idx: usize, cam: usize) -> bool {
+    bins.get(idx)
+        .and_then(|o| o.grid.as_deref())
+        .is_some_and(|g| g.active[cam])
+}
+
+/// Returns the last alive bin index for `victim` on a kill recorded at `kill_bin`.
+fn kill_vis_bin(bins: &VecDeque<Observation>, kill_bin: usize, victim: usize) -> usize {
+    if let Some(grid) = bins[kill_bin].grid.as_deref()
+        && grid.active[victim]
+    {
+        return kill_bin;
+    }
+    kill_bin.saturating_sub(1)
+}
+
+fn cam_range_combat(
+    bins: &VecDeque<Observation>,
+    lo: usize,
+    hi_incl: usize,
+    cam: usize,
+) -> (f32, u32) {
+    let mut dmg = 0.0f32;
+    let mut kills = 0u32;
+    let hi = hi_incl.min(bins.len().saturating_sub(1));
+    if lo > hi {
+        return (0.0, 0);
+    }
+    for b in lo..=hi {
+        let obs = &bins[b];
+        let vm = view_mask(obs, cam);
+        if vm != 0 {
+            for h in &obs.hits {
+                let pair = (1u16 << h.attacker) | (1u16 << h.victim);
+                if (vm & pair) != 0 {
+                    dmg += h.damage as f32 / h.max_hp.max(1) as f32;
+                }
             }
         }
         for k in &obs.kills {
-            if view[k.killer] && view[k.victim] {
+            let vb = kill_vis_bin(bins, b, k.victim);
+            if (view_mask(&bins[vb], cam) & (1u16 << k.victim)) != 0 {
                 kills += 1;
-                saw_hit = true;
             }
         }
-        if saw_hit {
-            active_bins += 1;
-        }
-        if grid.objective[pov] {
-            score += 0.6;
-        }
-        if obs.midboss_contested && (obs.midboss_slots & (1u16 << pov)) != 0 {
-            score += 2.5;
-        }
     }
-    score + kills as f32 * 14.0 + dmg_pct * 9.0 + active_bins as f32 * 0.8
+    (dmg, kills)
 }
 
-fn camera_already_frames_episode(
+fn measure_current_cam(
+    bins: &VecDeque<Observation>,
+    cur_idx: usize,
+    pov: usize,
+    p: &RadarParams,
+) -> CurrentCamCtx {
+    let (imm_dmg, imm_kills) = cam_range_combat(
+        bins,
+        cur_idx.saturating_sub(8),
+        cur_idx + 8,
+        pov,
+    );
+    let (win_dmg, win_kills) = cam_range_combat(
+        bins,
+        cur_idx.saturating_sub(8),
+        cur_idx + 16,
+        pov,
+    );
+    let busy_imm = imm_kills > 0 || imm_dmg >= p.cur_busy_recent_dmg;
+    let busy = busy_imm || win_kills > 0 || win_dmg >= p.cur_busy_win_dmg;
+    let score = win_kills as f32 * 45.0 + 32.0 * (1.0 + win_dmg).ln();
+    CurrentCamCtx {
+        pov: Some(pov),
+        imm_dmg,
+        win_kills,
+        busy_imm,
+        busy,
+        score,
+    }
+}
+
+/// Checks whether `pov` already frames `ep` WITHOUT falling into the diagonal
+/// self-visibility trap (`framed[pov][pov] == true`).
+fn observer_already_frames_episode(
     bins: &VecDeque<Observation>,
     cur_idx: usize,
     ep: &Episode,
     pov: usize,
 ) -> bool {
-    let from = ep.start_idx.max(cur_idx);
-    let to = (ep.end_idx + 1).min(bins.len());
-    if from >= to {
-        return false;
+    if ep.midboss_contested && (ep.midboss_slots & (1u16 << pov)) != 0 {
+        return true;
     }
-    let mut total = 0u32;
-    let mut framed = 0u32;
-    for i in from..to {
-        let Some(grid) = bins[i].grid.as_deref() else {
-            continue;
-        };
-        total += 1;
-        let view = &grid.framed[pov];
-        let mut seen_t0 = false;
-        let mut seen_t1 = false;
-        for s in 0..SLOT_COUNT {
-            if (ep.participants & (1u16 << s)) != 0 && view[s] {
-                if s < 6 {
-                    seen_t0 = true;
-                } else {
-                    seen_t1 = true;
-                }
+    let fut_kills: Vec<EpKill> = ep
+        .kills
+        .iter()
+        .copied()
+        .filter(|k| k.bin >= cur_idx)
+        .collect();
+    if !fut_kills.is_empty() {
+        let next_k = fut_kills.iter().min_by_key(|k| k.bin).unwrap();
+        if (view_mask(&bins[next_k.vis_bin], pov) & (1u16 << next_k.victim)) != 0 {
+            return true;
+        }
+        let seen = fut_kills
+            .iter()
+            .filter(|k| (view_mask(&bins[k.vis_bin], pov) & (1u16 << k.victim)) != 0)
+            .count();
+        return seen * 2 >= fut_kills.len();
+    }
+
+    let mut total_dmg = 0.0f32;
+    let mut seen_dmg = 0.0f32;
+    let from = cur_idx.max(ep.w_start);
+    let to = ep.end_bin.min(ep.w_start + MAX_WIN_BINS - 1).min(bins.len() - 1);
+    for b in from..=to {
+        let off = b - ep.w_start;
+        let d = ep.bin_dmg[off];
+        let actors = ep.bin_actors[off];
+        if d > 0.0 && actors != 0 {
+            total_dmg += d;
+            if (view_mask(&bins[b], pov) & actors) != 0 {
+                seen_dmg += d;
             }
         }
-        if seen_t0 && seen_t1 {
-            framed += 1;
-        }
     }
-    total > 0 && framed * 3 >= total
+    total_dmg > 0.0 && seen_dmg >= 0.40 * total_dmg
 }
 
-fn cluster_episodes(bins: &VecDeque<Observation>, cur_idx: usize, end_excl: usize) -> Vec<Episode> {
-    let mut active: Vec<Episode> = Vec::new();
-    let mut done: Vec<Episode> = Vec::new();
-    let scan_from = cur_idx.saturating_sub(4);
-
-    for i in scan_from..end_excl {
-        let obs = &bins[i];
-        // Close episodes inactive for > 3.5 s (14 bins).
-        let mut j = 0;
-        while j < active.len() {
-            if i.saturating_sub(active[j].end_idx) > 14 {
-                done.push(active.swap_remove(j));
-            } else {
-                j += 1;
-            }
+fn beats_current(
+    bins: &VecDeque<Observation>,
+    cur_idx: usize,
+    ep: &Episode,
+    cur_ctx: &CurrentCamCtx,
+    for_upcoming: bool,
+    p: &RadarParams,
+) -> bool {
+    if !cur_ctx.busy {
+        return true;
+    }
+    if for_upcoming
+        && !cur_ctx.busy_imm
+        && let Some(pov) = cur_ctx.pov
+    {
+        let (_, now_anc) = ep.anchors(cur_idx);
+        let (anc_dmg, anc_kills) = cam_range_combat(
+            bins,
+            now_anc.saturating_sub(12),
+            now_anc + 4,
+            pov,
+        );
+        if anc_kills == 0 && anc_dmg < p.cur_busy_recent_dmg {
+            return true;
         }
+    }
 
-        // Gather combat pairs in this bin.
-        let mut pairs: Vec<(usize, usize, f32, bool)> = Vec::new();
+    // Major Escalation: allow interrupting light poke (<35% HP, 0 kills) ONLY for
+    // multi-kills, big teamfight kills, or contested MidBoss.
+    let fut_kills = ep.future_kill_count(cur_idx);
+    let is_major = ep.midboss_contested
+        || fut_kills >= 2
+        || (ep.class == EpisodeClass::Teamfight && fut_kills >= 1 && ep.total_dmg >= 2.2);
+    cur_ctx.win_kills == 0
+        && cur_ctx.imm_dmg < p.escalation_max_cur_dmg
+        && is_major
+        && ep.score >= p.escalation_min_score.max(cur_ctx.score + p.escalation_margin)
+}
+
+fn cluster_window_episodes(
+    bins: &VecDeque<Observation>,
+    w_start: usize,
+    w_end: usize,
+    p: &RadarParams,
+) -> Vec<Episode> {
+    let mut episodes: Vec<Episode> = Vec::new();
+    let w_lim = w_end.min(w_start + MAX_WIN_BINS);
+
+    for b in w_start..w_lim {
+        let obs = &bins[b];
+        let off = b - w_start;
+
+        // Gather hits (uncapped HP%) and kills in chronological order.
         for h in &obs.hits {
-            let pct = (h.damage as f32 / h.max_hp.max(1) as f32).min(1.0);
-            pairs.push((h.attacker, h.victim, pct, false));
-        }
-        for k in &obs.kills {
-            pairs.push((k.killer, k.victim, 0.0, true));
+            if h.attacker >= SLOT_COUNT || h.victim >= SLOT_COUNT || h.attacker == h.victim {
+                continue;
+            }
+            let pct = h.damage as f32 / h.max_hp.max(1) as f32;
+            let idx = link_or_create_episode(&mut episodes, w_start, b, Some(h.attacker), h.victim, p.episode_gap_bins);
+            let ep = &mut episodes[idx];
+            let pair = (1u16 << h.attacker) | (1u16 << h.victim);
+            ep.last_bin = ep.last_bin.max(b);
+            ep.participants_mask |= pair;
+            ep.player_dmg[h.attacker] += pct;
+            ep.player_dmg[h.victim] += pct;
+            ep.player_last_bin[h.attacker] = Some(b);
+            ep.player_last_bin[h.victim] = Some(b);
+            ep.bin_dmg[off] += pct;
+            ep.bin_actors[off] |= pair;
+            ep.total_dmg += pct;
         }
 
-        for (u, v, dpct, is_kill) in pairs {
-            let mask = (1u16 << u) | (1u16 << v);
-            let mut first_match: Option<usize> = None;
-            let mut k_idx = 0;
-            while k_idx < active.len() {
-                if (active[k_idx].participants & mask) != 0 {
-                    if let Some(root) = first_match {
-                        let merged = active.swap_remove(k_idx);
-                        let target = &mut active[root];
-                        target.start_idx = target.start_idx.min(merged.start_idx);
-                        target.start_tick = target.start_tick.min(merged.start_tick);
-                        target.end_idx = target.end_idx.max(merged.end_idx);
-                        target.end_tick = target.end_tick.max(merged.end_tick);
-                        target.participants |= merged.participants;
-                        target.kills += merged.kills;
-                        target.dmg_pct += merged.dmg_pct;
-                        target.ults += merged.ults;
-                        target.parries += merged.parries;
-                        target.low_hp_bins += merged.low_hp_bins;
-                        target.hit_bins += merged.hit_bins;
-                        continue;
-                    } else {
-                        first_match = Some(k_idx);
+        for k in &obs.kills {
+            if k.victim >= SLOT_COUNT {
+                continue;
+            }
+            let killer = (k.killer < SLOT_COUNT && k.killer != k.victim).then_some(k.killer);
+            let idx = link_or_create_episode(&mut episodes, w_start, b, killer, k.victim, p.episode_gap_bins);
+            let ep = &mut episodes[idx];
+            let mut mask = 1u16 << k.victim;
+            if let Some(kl) = killer {
+                mask |= 1u16 << kl;
+                ep.player_last_bin[kl] = Some(b);
+            }
+            ep.last_bin = ep.last_bin.max(b);
+            ep.participants_mask |= mask;
+            ep.core_mask |= mask;
+            ep.player_last_bin[k.victim] = Some(b);
+            ep.bin_actors[off] |= mask;
+            ep.kills.push(EpKill {
+                bin: b,
+                vis_bin: kill_vis_bin(bins, b, k.victim),
+                killer,
+                victim: k.victim,
+            });
+        }
+
+        // Attach live Source2 objective signals (MidBoss / Urn).
+        if (obs.midboss_contested || obs.midboss_damage > 150) && obs.midboss_slots != 0 {
+            if let Some(ep) = episodes
+                .iter_mut()
+                .find(|e| b.saturating_sub(e.last_bin) <= p.episode_gap_bins && (e.participants_mask & obs.midboss_slots) != 0)
+            {
+                ep.midboss_contested |= obs.midboss_contested;
+                ep.midboss_dmg += obs.midboss_damage;
+                ep.midboss_slots |= obs.midboss_slots;
+                ep.participants_mask |= obs.midboss_slots;
+                ep.last_bin = ep.last_bin.max(b);
+                ep.bin_actors[off] |= obs.midboss_slots;
+            } else if obs.midboss_contested {
+                let mut ep = Episode::new(w_start, b);
+                ep.midboss_contested = true;
+                ep.midboss_dmg = obs.midboss_damage;
+                ep.midboss_slots = obs.midboss_slots;
+                ep.participants_mask = obs.midboss_slots;
+                ep.core_mask = obs.midboss_slots;
+                ep.bin_actors[off] = obs.midboss_slots;
+                for s in 0..SLOT_COUNT {
+                    if (obs.midboss_slots & (1u16 << s)) != 0 {
+                        ep.player_last_bin[s] = Some(b);
                     }
                 }
-                k_idx += 1;
-            }
-            if let Some(root) = first_match {
-                let ep = &mut active[root];
-                if ep.end_idx != i {
-                    ep.hit_bins += 1;
-                }
-                ep.end_idx = i;
-                ep.end_tick = obs.tick;
-                ep.participants |= mask;
-                ep.dmg_pct += dpct;
-                if is_kill {
-                    ep.kills += 1;
-                }
-            } else {
-                active.push(Episode {
-                    start_idx: i,
-                    end_idx: i,
-                    start_tick: obs.tick,
-                    end_tick: obs.tick,
-                    participants: mask,
-                    kills: u32::from(is_kill),
-                    dmg_pct: dpct,
-                    ults: 0,
-                    parries: 0,
-                    low_hp_bins: 0,
-                    midboss_dmg: 0,
-                    midboss_contested: false,
-                    urn_bins: 0,
-                    hit_bins: 1,
-                    kind: CueKind::Fight,
-                    score: 0.0,
-                    best_cam: SLOT_COUNT,
-                    best_cam_vis: 0.0,
-                });
+                episodes.push(ep);
             }
         }
-
-        // Attach ults, parries, low HP, MidBoss, and Urn context to active episodes (or spawn boss/urn).
-        for ep in &mut active {
-            if ep.end_idx == i {
-                ep.ults += (obs.ult_mask & ep.participants).count_ones();
-                ep.parries += (obs.parry_mask & ep.participants).count_ones();
-                if (obs.low_hp_mask & ep.participants) != 0 {
-                    ep.low_hp_bins += 1;
-                }
-            }
-        }
-        if (obs.midboss_damage > 150 || obs.midboss_contested) && obs.midboss_slots != 0 {
-            if let Some(ep) = active
+        if obs.urn_slots != 0
+            && let Some(ep) = episodes
                 .iter_mut()
-                .find(|e| (e.participants & obs.midboss_slots) != 0)
-            {
-                ep.midboss_dmg += obs.midboss_damage;
-                ep.midboss_contested |= obs.midboss_contested;
-                ep.participants |= obs.midboss_slots;
-                ep.end_idx = i;
-                ep.end_tick = obs.tick;
-            } else {
-                active.push(Episode {
-                    start_idx: i,
-                    end_idx: i,
-                    start_tick: obs.tick,
-                    end_tick: obs.tick,
-                    participants: obs.midboss_slots,
-                    kills: 0,
-                    dmg_pct: 0.0,
-                    ults: 0,
-                    parries: 0,
-                    low_hp_bins: 0,
-                    midboss_dmg: obs.midboss_damage,
-                    midboss_contested: obs.midboss_contested,
-                    urn_bins: 0,
-                    hit_bins: 0,
-                    kind: CueKind::Boss,
-                    score: 0.0,
-                    best_cam: SLOT_COUNT,
-                    best_cam_vis: 0.0,
-                });
-            }
-        }
-        if obs.urn_slots != 0 {
-            if let Some(ep) = active
-                .iter_mut()
-                .find(|e| (e.participants & obs.urn_slots) != 0)
-            {
-                ep.urn_bins += 1;
-                ep.participants |= obs.urn_slots;
-                ep.end_idx = i;
-                ep.end_tick = obs.tick;
-            }
+                .find(|e| b.saturating_sub(e.last_bin) <= p.episode_gap_bins && (e.participants_mask & obs.urn_slots) != 0)
+        {
+            ep.urn_bins += 1;
+            ep.urn_contested = true;
+            ep.participants_mask |= obs.urn_slots;
+            ep.last_bin = ep.last_bin.max(b);
         }
     }
-    done.extend(active);
-    done
+
+    episodes
 }
 
-fn score_and_pick_camera(bins: &VecDeque<Observation>, ep: &mut Episode) {
-    let n_players = ep.participants.count_ones();
-    let mut team0 = 0u32;
-    let mut team1 = 0u32;
-    for s in 0..SLOT_COUNT {
-        if (ep.participants & (1u16 << s)) != 0 {
-            if s < 6 {
-                team0 += 1;
+fn link_or_create_episode(
+    episodes: &mut Vec<Episode>,
+    w_start: usize,
+    b: usize,
+    a: Option<usize>,
+    v: usize,
+    gap: usize,
+) -> usize {
+    let mut root: Option<usize> = None;
+    let mut i = 0;
+    while i < episodes.len() {
+        let links_a = a.is_some_and(|slot| {
+            episodes[i].player_last_bin[slot].is_some_and(|lb| b.saturating_sub(lb) <= gap)
+        });
+        let links_v = episodes[i].player_last_bin[v].is_some_and(|lb| b.saturating_sub(lb) <= gap);
+        if links_a || links_v {
+            if let Some(r) = root {
+                let merged = episodes.swap_remove(i);
+                episodes[r].merge_from(merged);
+                continue;
             } else {
-                team1 += 1;
+                root = Some(i);
+            }
+        }
+        i += 1;
+    }
+    if let Some(r) = root {
+        r
+    } else {
+        episodes.push(Episode::new(w_start, b));
+        episodes.len() - 1
+    }
+}
+
+fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p: &RadarParams) {
+    // 1. Core participants (>=8% HP involvement or kill or contested MidBoss).
+    for s in 0..SLOT_COUNT {
+        if ep.player_dmg[s] >= 0.08 {
+            ep.core_mask |= 1u16 << s;
+        }
+    }
+    if ep.midboss_contested {
+        ep.core_mask |= ep.midboss_slots;
+    }
+    if ep.core_mask == 0 {
+        ep.core_mask = ep.participants_mask;
+    }
+
+    let w_start = ep.w_start;
+    let w_end = (w_start + MAX_WIN_BINS).min(bins.len());
+
+    // 2. Scan rolling 2.0s (8-bin) windows for onset, peak, end, and hit_bins.
+    let mut hit_bins = 0u32;
+    let mut onset_bin: Option<usize> = None;
+    let mut best_2s_dmg = -1.0f32;
+    let mut peak_dmg_bin = ep.first_bin;
+    let mut last_meaningful = ep.first_bin;
+
+    let first_kill_bin = ep.kills.iter().map(|k| k.bin).min();
+    let last_kill_bin = ep.kills.iter().map(|k| k.bin).max();
+
+    for b in ep.first_bin..=ep.last_bin.min(w_end - 1) {
+        let off = b - w_start;
+        let d = ep.bin_dmg[off];
+        if d > 0.0 || ep.bin_actors[off] != 0 {
+            hit_bins += 1;
+        }
+        if d >= 0.05 {
+            last_meaningful = b;
+        }
+        let win_hi = (off + 8).min(MAX_WIN_BINS).min(w_end - w_start);
+        let mut s2 = 0.0f32;
+        for k in off..win_hi {
+            s2 += ep.bin_dmg[k];
+        }
+        if onset_bin.is_none() && s2 >= 0.18 {
+            onset_bin = Some(b);
+        }
+        if s2 > best_2s_dmg {
+            best_2s_dmg = s2;
+            peak_dmg_bin = b;
+        }
+    }
+    if let Some(lk) = last_kill_bin {
+        last_meaningful = last_meaningful.max(lk);
+    }
+    if ep.midboss_contested {
+        last_meaningful = last_meaningful.max(ep.last_bin);
+    }
+
+    ep.hit_bins = hit_bins;
+    ep.onset_bin = onset_bin.or(first_kill_bin).unwrap_or(ep.first_bin);
+    ep.peak_bin = first_kill_bin.unwrap_or(peak_dmg_bin);
+    ep.end_bin = (last_meaningful + p.afterglow_bins).min(bins.len().saturating_sub(1));
+
+    // 3. Attach live Frame hooks across [onset - 8 ..= end].
+    let hook_lo = ep.onset_bin.saturating_sub(8);
+    let hook_hi = ep.end_bin.min(bins.len().saturating_sub(1));
+    let mut ults = 0u32;
+    let mut low_hp_bins = 0u32;
+    let mut parries = 0u32;
+    for b in hook_lo..=hook_hi {
+        let obs = &bins[b];
+        ults += (obs.ult_mask & ep.participants_mask).count_ones();
+        if (obs.low_hp_mask & ep.core_mask) != 0 {
+            low_hp_bins += 1;
+        }
+        parries += (obs.parry_mask & ep.participants_mask).count_ones();
+    }
+    ep.ult_casts = ults;
+    ep.low_hp_duel_bins = low_hp_bins;
+    ep.parry_count = parries;
+
+    // 4. Classify episode size & concise 1-word micro-tag.
+    let core_cnt = ep.core_mask.count_ones();
+    let mut t0 = 0u32;
+    let mut t1 = 0u32;
+    for s in 0..SLOT_COUNT {
+        if (ep.core_mask & (1u16 << s)) != 0 {
+            if s < 6 {
+                t0 += 1;
+            } else {
+                t1 += 1;
             }
         }
     }
 
-    // Classify concise 1-word broadcast micro-tag.
-    ep.kind = if ep.midboss_contested || ep.midboss_dmg >= 1200 {
+    ep.class = if ep.midboss_contested || ep.urn_contested {
+        EpisodeClass::Objective
+    } else if core_cnt <= 2 {
+        EpisodeClass::Solo1v1
+    } else if core_cnt <= 4 {
+        EpisodeClass::Skirmish
+    } else {
+        EpisodeClass::Teamfight
+    };
+
+    ep.kind = if ep.midboss_contested || ep.midboss_dmg >= 1500 {
         CueKind::Boss
-    } else if ep.urn_bins >= 4 && (ep.dmg_pct >= 0.4 || ep.kills > 0) {
+    } else if ep.urn_contested {
         CueKind::Urn
-    } else if n_players == 2 {
+    } else if core_cnt <= 2 {
         CueKind::Solo1v1
-    } else if n_players <= 4 && (team0 != team1 || ep.kills > 0) {
+    } else if core_cnt <= 4 && (t0 != t1 || !ep.kills.is_empty()) {
         CueKind::Gank
-    } else if ep.ults >= 2 && ep.kills == 0 && n_players <= 4 {
+    } else if ep.ult_casts >= 1 && ep.kills.is_empty() && core_cnt <= 4 {
         CueKind::Ult
     } else {
         CueKind::Fight
     };
 
-    // Transparent, interpretable Interest Score (will be tuned with DLNS benchmarker params).
-    let mut score = 0.0f32;
-    score += ep.kills as f32 * 16.0;
-    if ep.kills >= 2 {
-        score += (ep.kills - 1) as f32 * 8.0; // multi-kill bonus
-    }
-    score += ep.dmg_pct.min(4.0) * 7.5;
-    score += (ep.ults.min(4) as f32) * 3.5;
-    score += (ep.parries.min(3) as f32) * 2.5;
-    score += (ep.low_hp_bins.min(8) as f32) * 0.6;
-    if ep.midboss_contested {
-        score += 22.0;
-    } else if ep.midboss_dmg >= 1500 {
-        score += 12.0;
-    }
-    if ep.urn_bins >= 4 {
-        score += 8.0;
-    }
-    if n_players >= 5 {
-        score += 7.0;
-    } else if n_players == 2 && (ep.kills > 0 || ep.dmg_pct >= 0.85) {
-        score += 6.0; // rare-but-golden solo 1v1 boost!
+    // 5. Calibrated InterestScore + live Frame hooks.
+    let n_kills = ep.kills.len() as u32;
+    let kill_score = if n_kills > 0 {
+        45.0 + 25.0 * (n_kills - 1) as f32
+    } else {
+        0.0
+    };
+    let dmg_score = 32.0 * (1.0 + ep.total_dmg).ln();
+    let size_score = match ep.class {
+        EpisodeClass::Solo1v1 => 4.0,
+        EpisodeClass::Skirmish => 8.0,
+        EpisodeClass::Teamfight => 14.0 + 2.0 * core_cnt.saturating_sub(5) as f32,
+        EpisodeClass::Objective => 12.0,
+    };
+    let dur_score = (1.2 * ep.hit_bins as f32).min(10.0);
+    let hook_score = (if ep.midboss_contested { 55.0 } else { 0.0 })
+        + (if ep.urn_contested { 28.0 } else { 0.0 })
+        + 12.0 * (ep.ult_casts.min(3) as f32)
+        + 8.0 * ((ep.low_hp_duel_bins as f32 / 4.0).min(1.5))
+        + 6.0 * (ep.parry_count.min(2) as f32);
+
+    ep.score = kill_score + dmg_score + size_score + dur_score + hook_score;
+}
+
+fn find_matching_episode(episodes: &[Episode], core_mask: u16, cur_idx: usize) -> Option<usize> {
+    episodes
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| (e.core_mask & core_mask) != 0 && cur_idx <= e.end_bin + 2)
+        .max_by(|(_, a), (_, b)| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_camera(
+    bins: &VecDeque<Observation>,
+    cur_idx: usize,
+    ep: &Episode,
+    current_pov: Option<usize>,
+    sticky_cam: Option<usize>,
+    for_now: bool,
+    now: Instant,
+    radar: &RadarState,
+) -> Option<(usize, f32)> {
+    let fut_kills: Vec<EpKill> = ep
+        .kills
+        .iter()
+        .copied()
+        .filter(|k| k.bin >= cur_idx)
+        .collect();
+    let next_kill_bin = fut_kills.iter().map(|k| k.bin).min();
+
+    let scan_lo = cur_idx.max(ep.onset_bin.saturating_sub(4)).max(ep.w_start);
+    let scan_hi = ep
+        .end_bin
+        .min(ep.w_start + MAX_WIN_BINS - 1)
+        .min(bins.len().saturating_sub(1));
+
+    let mut total_fut_dmg = 0.0f32;
+    if scan_lo <= scan_hi {
+        for b in scan_lo..=scan_hi {
+            total_fut_dmg += ep.bin_dmg[b - ep.w_start];
+        }
     }
 
-    // Pick best camera via 3D BVH frustum visibility across [start_idx ..= end_idx].
-    let from = ep.start_idx;
-    let to = (ep.end_idx + 1).min(bins.len());
-    let span = (to.saturating_sub(from)).max(1) as f32;
-    let mut best_cam = SLOT_COUNT;
-    let mut best_val = 0.0f32;
-    let mut best_vis = 0.0f32;
+    let surv_end = (cur_idx + 6).min(ep.end_bin).min(bins.len().saturating_sub(1));
+
+    let mut best: Option<(usize, f32)> = None;
 
     for cam in 0..SLOT_COUNT {
-        let mut active_bins = 0u32;
-        let mut both_bins = 0u32;
-        let mut kill_vis = 0u32;
-        for i in from..to {
-            let obs = &bins[i];
-            let Some(grid) = obs.grid.as_deref() else {
-                continue;
-            };
-            if !grid.active[cam] {
+        if current_pov == Some(cam) || radar.is_dismissed(cam, now) {
+            continue;
+        }
+        if for_now && !is_cam_alive(bins, cur_idx, cam) {
+            continue;
+        }
+        // Reject dead-end cameras that die within 1.5s (unless fight ends earlier).
+        if for_now {
+            let mut survives = true;
+            for b in cur_idx..=surv_end {
+                if !is_cam_alive(bins, b, cam) {
+                    survives = false;
+                    break;
+                }
+            }
+            if !survives {
                 continue;
             }
-            active_bins += 1;
-            let view = &grid.framed[cam];
-            let mut seen0 = false;
-            let mut seen1 = false;
-            for s in 0..SLOT_COUNT {
-                if (ep.participants & (1u16 << s)) != 0 && view[s] {
-                    if s < 6 {
-                        seen0 = true;
+        }
+
+        let mut cam_score = 0.0f32;
+        let mut framed_kills = 0u32;
+        let mut framed_next_kill = false;
+
+        // 1. Kill framing & killer POV bonus & proportional post-kill survival penalty.
+        for k in &fut_kills {
+            let vm = view_mask(&bins[k.vis_bin], cam);
+            let sees_v = (vm & (1u16 << k.victim)) != 0;
+            let sees_k = k.killer.is_some_and(|kl| (vm & (1u16 << kl)) != 0);
+            if sees_v {
+                framed_kills += 1;
+                let is_next = Some(k.bin) == next_kill_bin;
+                if is_next {
+                    framed_next_kill = true;
+                    cam_score += 36.0;
+                } else {
+                    cam_score += 22.0;
+                }
+                if sees_k {
+                    cam_score += 10.0;
+                }
+                if k.killer == Some(cam) {
+                    cam_score += 8.0;
+                }
+                // Proportional penalty if camera dies within 2.0s (8 bins) after kill.
+                let mut surv_post = 0u32;
+                let check_hi = (k.bin + 12).min(bins.len().saturating_sub(1));
+                for b in (k.bin + 1)..=check_hi {
+                    if is_cam_alive(bins, b, cam) {
+                        surv_post += 1;
                     } else {
-                        seen1 = true;
+                        break;
+                    }
+                }
+                if cam == k.victim {
+                    surv_post = 0;
+                }
+                if surv_post < 8 {
+                    cam_score -= 24.0 * (1.0 - surv_post as f32 / 8.0);
+                }
+            } else if sees_k {
+                cam_score += 6.0;
+            }
+        }
+
+        // 2. Continuous fight coverage across active combat bins.
+        let mut framed_dmg = 0.0f32;
+        if scan_lo <= scan_hi {
+            for b in scan_lo..=scan_hi {
+                let off = b - ep.w_start;
+                let actors = ep.bin_actors[off];
+                if actors == 0 {
+                    continue;
+                }
+                if !is_cam_alive(bins, b, cam) {
+                    cam_score -= 1.5;
+                    continue;
+                }
+                let vm = view_mask(&bins[b], cam);
+                if (vm & actors) != 0 {
+                    let d = ep.bin_dmg[off];
+                    framed_dmg += d;
+                    let core_seen = vm & ep.core_mask;
+                    let cnt = core_seen.count_ones().max(1) as f32;
+                    let both_teams = (core_seen & 0x003F) != 0 && (core_seen & 0x0FC0) != 0;
+                    let team_mul = if both_teams { 1.35 } else { 1.0 };
+                    cam_score += (1.0 + 3.5 * d) * (1.0 + 0.30 * (cnt - 1.0)) * team_mul;
+                }
+            }
+        }
+
+        // 3. Minimum visibility floor so we never recommend a blind camera.
+        let vis_ok = if !fut_kills.is_empty() {
+            if framed_kills == 0 {
+                false
+            } else {
+                if !framed_next_kill {
+                    cam_score -= 15.0;
+                }
+                true
+            }
+        } else if total_fut_dmg > 0.0 {
+            framed_dmg >= 0.30 && framed_dmg >= 0.35 * total_fut_dmg
+        } else {
+            ep.midboss_contested && (ep.midboss_slots & (1u16 << cam)) != 0
+        };
+        if !vis_ok {
+            continue;
+        }
+
+        // 4. Stickiness bonus during Upcoming.
+        if !for_now && sticky_cam == Some(cam) {
+            cam_score += 18.0;
+        }
+
+        if best.is_none_or(|(_, bscore)| cam_score > bscore) {
+            best = Some((cam, cam_score));
+        }
+    }
+
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_best_candidate(
+    bins: &VecDeque<Observation>,
+    cur_idx: usize,
+    episodes: &[Episode],
+    cur_ctx: &CurrentCamCtx,
+    current_pov: Option<usize>,
+    sticky_cam: Option<usize>,
+    for_upcoming: bool,
+    now: Instant,
+    radar: &RadarState,
+) -> Option<(usize, usize)> {
+    let p = &radar.params;
+    let mut best: Option<(usize, usize, f32)> = None;
+
+    for (idx, ep) in episodes.iter().enumerate() {
+        if cur_idx > ep.end_bin || !ep.is_worthy(cur_idx, p) {
+            continue;
+        }
+        if let Some(pov) = current_pov
+            && observer_already_frames_episode(bins, cur_idx, ep, pov)
+        {
+            continue;
+        }
+        if !beats_current(bins, cur_idx, ep, cur_ctx, for_upcoming, p) {
+            continue;
+        }
+        let (up_anc, _) = ep.anchors(cur_idx);
+        if up_anc > cur_idx + p.upcoming_lead_max {
+            continue;
+        }
+        let Some((cam, _)) = select_best_camera(
+            bins,
+            cur_idx,
+            ep,
+            current_pov,
+            sticky_cam,
+            !for_upcoming,
+            now,
+            radar,
+        ) else {
+            continue;
+        };
+        if best.is_none_or(|(_, _, s)| ep.score > s) {
+            best = Some((idx, cam, ep.score));
+        }
+    }
+
+    best.map(|(idx, cam, _)| (idx, cam))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_secondary(
+    bins: &VecDeque<Observation>,
+    cur_idx: usize,
+    episodes: &[Episode],
+    cur_ctx: &CurrentCamCtx,
+    current_pov: Option<usize>,
+    primary: ActiveCue,
+    now: Instant,
+    radar: &RadarState,
+) -> Option<usize> {
+    let p = &radar.params;
+    let mut best: Option<(usize, f32)> = None;
+    for ep in episodes {
+        if cur_idx > ep.end_bin || !ep.is_worthy(cur_idx, p) || (ep.core_mask & primary.core_mask) != 0 {
+            continue;
+        }
+        if let Some(pov) = current_pov
+            && observer_already_frames_episode(bins, cur_idx, ep, pov)
+        {
+            continue;
+        }
+        if !beats_current(bins, cur_idx, ep, cur_ctx, true, p) {
+            continue;
+        }
+        let (up_anc, _) = ep.anchors(cur_idx);
+        if up_anc > cur_idx + p.upcoming_lead_max {
+            continue;
+        }
+        if let Some((cam, _)) =
+            select_best_camera(bins, cur_idx, ep, current_pov, None, false, now, radar)
+            && cam != primary.cam
+            && best.is_none_or(|(_, s)| ep.score > s)
+        {
+            best = Some((cam, ep.score));
+        }
+    }
+    best.map(|(cam, _)| cam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dlns::{Hit, Kill, Sample};
+
+    fn make_obs(tick: i32, active: [bool; SLOT_COUNT], visible_groups: &[&[usize]]) -> Observation {
+        let mut framed = [[false; SLOT_COUNT]; SLOT_COUNT];
+        for i in 0..SLOT_COUNT {
+            if active[i] {
+                framed[i][i] = true;
+            }
+        }
+        for grp in visible_groups {
+            for &a in *grp {
+                for &b in *grp {
+                    if active[a] && active[b] {
+                        framed[a][b] = true;
                     }
                 }
             }
-            if seen0 && seen1 {
-                both_bins += 1;
-            }
-            for k in &obs.kills {
-                if view[k.killer] && view[k.victim] {
-                    kill_vis += 1;
-                }
-            }
         }
-        // Camera must stay alive for at least 60% of the fight.
-        if (active_bins as f32) < span * 0.6 {
-            continue;
-        }
-        let vis_ratio = both_bins as f32 / span;
-        let owner_bonus = if (ep.participants & (1u16 << cam)) != 0 {
-            0.12
-        } else {
-            0.0
-        };
-        let val = vis_ratio * 10.0 + kill_vis as f32 * 4.0 + owner_bonus;
-        if val > best_val {
-            best_val = val;
-            best_cam = cam;
-            best_vis = vis_ratio;
+        Observation {
+            tick,
+            clock: Some(tick as f64 / 64.0),
+            arrived: Some(Instant::now()),
+            grid: Some(Box::new(Sample {
+                tick,
+                active,
+                framed,
+                objective: [false; SLOT_COUNT],
+            })),
+            hits: Vec::new(),
+            kills: Vec::new(),
+            ult_mask: 0,
+            low_hp_mask: 0,
+            parry_mask: 0,
+            midboss_damage: 0,
+            midboss_contested: false,
+            midboss_slots: 0,
+            urn_slots: 0,
+            hp_pct: [100; SLOT_COUNT],
         }
     }
 
-    ep.best_cam = best_cam;
-    ep.best_cam_vis = best_vis;
-    ep.score = score * (0.4 + 0.6 * best_vis.min(1.0));
+    fn build_empty_stream(len: usize, groups: &[&[usize]]) -> VecDeque<Observation> {
+        let mut bins = VecDeque::with_capacity(len);
+        for i in 0..len {
+            bins.push_back(make_obs(1001 + i as i32 * STEP, [true; SLOT_COUNT], groups));
+        }
+        bins
+    }
+
+    #[test]
+    fn idle_observer_catches_solo_1v1_with_advance_warning_and_picks_killer_not_victim() {
+        // Observer watches slot 0 (idle lane). Slots 2 & 8 have a 1v1 duel starting at bin 40,
+        // with slot 2 killing slot 8 at bin 48 (slot 8 is dead on bin 48, alive through bin 47).
+        let mut bins = build_empty_stream(120, &[&[0], &[2, 8]]);
+        for b in 40..=47 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 180,
+                max_hp: 1000,
+            });
+        }
+        // Victim (slot 8) dies on bin 48 -> active[8] becomes false at bin 48!
+        let kt = bins[48].tick;
+        bins[48].kills.push(Kill {
+            tick: kt,
+            killer: 2,
+            victim: 8,
+        });
+        for b in 48..120 {
+            let g = bins[b].grid.as_mut().unwrap();
+            g.active[8] = false;
+            for c in 0..SLOT_COUNT {
+                g.framed[c][8] = false;
+                g.framed[8][c] = false;
+            }
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut saw_headsup = false;
+        let mut saw_prime_or_active = false;
+        let mut chosen_slot = None;
+
+        for cur in 16..=46 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(cue) = radar.primary {
+                chosen_slot = Some(cue.slot);
+                assert_eq!(cue.kind, CueKind::Solo1v1);
+                if cue.phase == CuePhase::HeadsUp {
+                    saw_headsup = true;
+                } else {
+                    saw_prime_or_active = true;
+                }
+            }
+        }
+
+        assert!(saw_headsup, "expected calm HeadsUp warning ahead of 1v1");
+        assert!(saw_prime_or_active, "expected Prime/Active transition");
+        assert_eq!(
+            chosen_slot,
+            Some(2),
+            "must select surviving killer (slot 2), not dying victim (slot 8)"
+        );
+    }
+
+    #[test]
+    fn active_fight_on_observer_camera_suppresses_ordinary_offcamera_skirmish() {
+        // Observer watches slot 0 fighting slot 6 (active kill fight!).
+        // Meanwhile slots 2 & 8 have a single-kill 1v1 off-camera.
+        let mut bins = build_empty_stream(120, &[&[0, 6], &[2, 8]]);
+        for b in 20..=36 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 0,
+                victim: 6,
+                damage: 150,
+                max_hp: 1000,
+            });
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 150,
+                max_hp: 1000,
+            });
+        }
+        let kt = bins[34].tick;
+        bins[34].kills.push(Kill {
+            tick: kt,
+            killer: 0,
+            victim: 6,
+        });
+        bins[34].kills.push(Kill {
+            tick: kt,
+            killer: 2,
+            victim: 8,
+        });
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        for cur in 18..=34 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            assert!(
+                radar.primary.is_none(),
+                "must NOT interrupt observer during their own kill fight (at bin {cur})"
+            );
+        }
+    }
+
+    #[test]
+    fn diagonal_self_visibility_does_not_silence_offcamera_teamfight() {
+        // Slot 0 took ONE poke hit from slot 7 at bin 20 and ran away (idle by bin 30).
+        // Meanwhile slots 1,2,3 vs 7,8,9 erupt into a huge teamfight at bins 32..48 that slot 0 CANNOT see!
+        let mut bins = build_empty_stream(120, &[&[0], &[1, 2, 3, 7, 8, 9]]);
+        // At bin 20, slot 0 and slot 7 briefly traded one small poke.
+        bins[20].grid.as_mut().unwrap().framed[0][7] = true;
+        bins[20].grid.as_mut().unwrap().framed[7][0] = true;
+        let t20 = bins[20].tick;
+        bins[20].hits.push(Hit {
+            tick: t20,
+            attacker: 7,
+            victim: 0,
+            damage: 100,
+            max_hp: 1000,
+        });
+        // Teamfight on slots 1,2,3 vs 7,8,9 (out of slot 0's FOV).
+        for b in 32..=46 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 1,
+                victim: 7,
+                damage: 200,
+                max_hp: 1000,
+            });
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 200,
+                max_hp: 1000,
+            });
+        }
+        let kt = bins[44].tick;
+        bins[44].kills.push(Kill {
+            tick: kt,
+            killer: 1,
+            victim: 7,
+        });
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut fired = false;
+        for cur in 24..=42 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if radar.primary.is_some() {
+                fired = true;
+            }
+        }
+        assert!(
+            fired,
+            "observer seeing only themselves (diagonal bit) must NOT suppress unseen teamfight"
+        );
+    }
+
+    #[test]
+    fn contested_midboss_triggers_boss_cue_and_auto_resolves_on_switch() {
+        let mut bins = build_empty_stream(120, &[&[0], &[3, 4, 9, 10]]);
+        for b in 35..=50 {
+            bins[b].midboss_contested = true;
+            bins[b].midboss_damage = 400;
+            bins[b].midboss_slots = (1u16 << 3) | (1u16 << 4) | (1u16 << 9) | (1u16 << 10);
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut cue_slot = None;
+        for cur in 20..=36 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                assert_eq!(c.kind, CueKind::Boss);
+                cue_slot = Some(c.slot);
+                break;
+            }
+        }
+        let target = cue_slot.expect("contested MidBoss must trigger BOSS cue");
+
+        // Observer switches to another participant in the pit -> instant auto-resolve!
+        let next_t = bins[37].tick;
+        evaluate_step(&bins, 37, next_t, Some(target), now, &mut radar);
+        assert!(
+            radar.primary.is_none(),
+            "switching to cued slot must immediately resolve the spotlight"
+        );
+    }
+
+    #[test]
+    fn manual_dismiss_suppresses_slot_for_cooldown() {
+        let mut bins = build_empty_stream(120, &[&[0], &[2, 8]]);
+        for b in 36..=44 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 220,
+                max_hp: 1000,
+            });
+        }
+        let kt = bins[44].tick;
+        bins[44].kills.push(Kill {
+            tick: kt,
+            killer: 2,
+            victim: 8,
+        });
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut fired_slot = None;
+        for cur in 20..=35 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                fired_slot = Some(c.slot);
+                break;
+            }
+        }
+        let slot = fired_slot.expect("cue should fire");
+        radar.dismiss_slot(slot, now);
+        assert!(radar.primary.is_none());
+        let t = bins[36].tick;
+        evaluate_step(&bins, 36, t, Some(0), now, &mut radar);
+        assert!(
+            radar.primary.is_none_or(|c| c.slot != slot),
+            "dismissed slot must stay quiet during 15s dismiss cooldown"
+        );
+    }
+
+    #[test]
+    #[ignore = "Offline 18-match DLNS benchmark against local G:\\temp fixtures"]
+    fn verify_rust_radar_on_18_dlns_matches() {
+        let dir = std::path::Path::new(r"G:\temp\deadlock-multiviewer\2026-12-18-prealert");
+        let mut fixtures: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .expect("fixture dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "fixture"))
+            .collect();
+        fixtures.sort();
+        assert_eq!(fixtures.len(), 18, "expected 18 DLNS fixtures");
+
+        let mut total_now_cues = 0usize;
+        let mut total_interrupts = 0usize;
+        let mut total_idle_missed = 0usize;
+        let mut total_idle_caught = 0usize;
+        let mut total_all_missed = 0usize;
+        let mut total_all_caught = 0usize;
+        let mut total_precise = 0usize;
+        let mut warn_bins: Vec<usize> = Vec::new();
+        let now = Instant::now();
+
+        for fp in &fixtures {
+            let pp = fp.with_extension("paired");
+            let fx: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(fp).unwrap()).unwrap();
+            let frames = fx["frames"].as_array().unwrap();
+            let n = frames.len();
+            let mut bins: VecDeque<Observation> = VecDeque::with_capacity(n);
+            for (i, row) in frames.iter().enumerate() {
+                let arr = row.as_array().unwrap();
+                let act_mask = arr[0].as_u64().unwrap() as u16;
+                let views = arr[1].as_array().unwrap();
+                let obj_mask = arr[2].as_u64().unwrap() as u16;
+                let mut active = [false; SLOT_COUNT];
+                let mut framed = [[false; SLOT_COUNT]; SLOT_COUNT];
+                let mut objective = [false; SLOT_COUNT];
+                for c in 0..SLOT_COUNT {
+                    active[c] = (act_mask & (1 << c)) != 0;
+                    objective[c] = (obj_mask & (1 << c)) != 0;
+                    let vm = views[c].as_u64().unwrap() as u16;
+                    for s in 0..SLOT_COUNT {
+                        framed[c][s] = (vm & (1 << s)) != 0;
+                    }
+                }
+                bins.push_back(Observation {
+                    tick: 1 + (i as i32) * STEP,
+                    clock: Some(i as f64 * 0.25),
+                    arrived: Some(now),
+                    grid: Some(Box::new(Sample {
+                        tick: 1 + (i as i32) * STEP,
+                        active,
+                        framed,
+                        objective,
+                    })),
+                    hits: Vec::new(),
+                    kills: Vec::new(),
+                    ult_mask: 0,
+                    low_hp_mask: 0,
+                    parry_mask: 0,
+                    midboss_damage: 0,
+                    midboss_contested: false,
+                    midboss_slots: 0,
+                    urn_slots: 0,
+                    hp_pct: [100; SLOT_COUNT],
+                });
+            }
+            for h in fx["hits"].as_array().unwrap() {
+                let arr = h.as_array().unwrap();
+                let t = arr[0].as_i64().unwrap() as i32;
+                let a = arr[1].as_i64().unwrap();
+                let v = arr[2].as_i64().unwrap();
+                let dmg = arr[3].as_i64().unwrap() as i32;
+                let mhp = arr[4].as_i64().unwrap() as i32;
+                if dmg > 0 && mhp > 0 && (0..12).contains(&a) && (0..12).contains(&v) && a != v {
+                    let b = ((t - 1).max(0) / STEP) as usize;
+                    if b < n {
+                        bins[b].hits.push(Hit {
+                            tick: t,
+                            attacker: a as usize,
+                            victim: v as usize,
+                            damage: dmg,
+                            max_hp: mhp,
+                        });
+                    }
+                }
+            }
+            let mut raw_kills = Vec::new();
+            for k in fx["kills"].as_array().unwrap() {
+                let arr = k.as_array().unwrap();
+                let t = arr[0].as_i64().unwrap() as i32;
+                let kl = arr[1].as_i64().unwrap();
+                let v = arr[2].as_i64().unwrap();
+                if (0..12).contains(&v) {
+                    let b = ((t - 2).max(0) / STEP) as usize;
+                    if b < n {
+                        let killer = if (0..12).contains(&kl) {
+                            kl as usize
+                        } else {
+                            SLOT_COUNT
+                        };
+                        bins[b].kills.push(Kill {
+                            tick: t,
+                            killer,
+                            victim: v as usize,
+                        });
+                        raw_kills.push((b, v as usize));
+                    }
+                }
+            }
+
+            let paired_text = std::fs::read_to_string(&pp).unwrap();
+            let mut program: Vec<usize> = vec![0; n];
+            for line in paired_text.lines().skip(1) {
+                let cols: Vec<&str> = line.split(',').collect();
+                if cols.len() >= 2 {
+                    let tick: i32 = cols[0].parse().unwrap_or(0);
+                    let prog: usize = cols[1].parse().unwrap_or(0);
+                    let b = ((tick - 1).max(0) / STEP) as usize;
+                    if b < n {
+                        program[b] = prog;
+                    }
+                }
+            }
+
+            let mut radar = RadarState::default();
+            radar.params.lead_bins = 80; // exact 20s parity check
+            let mut prev_phase: Option<CuePhase> = None;
+            let mut up_start: Option<usize> = None;
+            let mut cue_on_bin: Vec<Option<(usize, CuePhase)>> = vec![None; n];
+
+            for b in 0..n {
+                let paused = frames[b].as_array().unwrap()[3].as_bool().unwrap_or(false);
+                if paused || program[b] == 0 {
+                    radar.finish_active(bins[b].tick);
+                    prev_phase = None;
+                    up_start = None;
+                    continue;
+                }
+                let pov = program[b] - 1;
+                let tick = bins[b].tick;
+                evaluate_step(&bins, b, tick, Some(pov), now, &mut radar);
+                if let Some(c) = radar.primary {
+                    cue_on_bin[b] = Some((c.slot, c.phase));
+                    let is_now = matches!(c.phase, CuePhase::Prime | CuePhase::Active);
+                    let was_now = matches!(prev_phase, Some(CuePhase::Prime | CuePhase::Active));
+                    if c.phase == CuePhase::HeadsUp && up_start.is_none() {
+                        up_start = Some(b);
+                    }
+                    if is_now && !was_now {
+                        total_now_cues += 1;
+                        let wb = up_start.map_or(0, |s| b.saturating_sub(s));
+                        warn_bins.push(wb);
+                        // Check interrupt: observer already in fight (>=22% dmg or kill in +-2s)
+                        let (d_cur, k_cur) =
+                            cam_range_combat(&bins, b.saturating_sub(8), b + 8, pov);
+                        if k_cur > 0 || d_cur >= 0.22 {
+                            total_interrupts += 1;
+                        }
+                        // Check precision: kill or >=50% dmg on recommended cam in [b..b+36]
+                        let (d_rec, k_rec) = cam_range_combat(&bins, b, b + 36, c.slot);
+                        if k_rec > 0 || d_rec >= 0.50 {
+                            total_precise += 1;
+                        }
+                    }
+                    prev_phase = Some(c.phase);
+                } else {
+                    prev_phase = None;
+                    up_start = None;
+                }
+            }
+
+            // Evaluate missed filmable kills & idle missed kills
+            for &(kb, victim) in &raw_kills {
+                let paused = frames[kb].as_array().unwrap()[3].as_bool().unwrap_or(false);
+                if paused || program[kb] == 0 {
+                    continue;
+                }
+                let pov = program[kb] - 1;
+                let seen_by_prog = (kb.saturating_sub(2)..=kb)
+                    .any(|i| (view_mask(&bins[i], pov) & (1u16 << victim)) != 0);
+                if seen_by_prog {
+                    continue;
+                }
+                let filmable = (0..SLOT_COUNT)
+                    .any(|c| c != pov && (view_mask(&bins[kb], c) & (1u16 << victim)) != 0);
+                if !filmable {
+                    continue;
+                }
+                total_all_missed += 1;
+                let caught = (kb.saturating_sub(40)..=kb).any(|i| {
+                    cue_on_bin[i].is_some_and(|(cam, _)| {
+                        (view_mask(&bins[kb], cam) & (1u16 << victim)) != 0
+                    })
+                });
+                if caught {
+                    total_all_caught += 1;
+                }
+                let (d_idle, k_idle) =
+                    cam_range_combat(&bins, kb.saturating_sub(12), kb + 4, pov);
+                if k_idle == 0 && d_idle < 0.20 {
+                    total_idle_missed += 1;
+                    if caught {
+                        total_idle_caught += 1;
+                    }
+                }
+            }
+        }
+
+        warn_bins.sort_unstable();
+        let med_warn = warn_bins.get(warn_bins.len() / 2).copied().unwrap_or(0) as f32 * 0.25;
+        let cues_per_match = total_now_cues as f32 / 18.0;
+        let interrupt_pct = total_interrupts as f32 * 100.0 / total_now_cues.max(1) as f32;
+        let precision_pct = total_precise as f32 * 100.0 / total_now_cues.max(1) as f32;
+        let idle_recall = total_idle_caught as f32 * 100.0 / total_idle_missed.max(1) as f32;
+        let all_recall = total_all_caught as f32 * 100.0 / total_all_missed.max(1) as f32;
+
+        println!(
+            "RUST 18-MATCH RADAR: cues/match={cues_per_match:.2} ({total_now_cues}), \
+             interrupt={interrupt_pct:.1}% ({total_interrupts}), \
+             precision={precision_pct:.1}% ({total_precise}), \
+             med_warn={med_warn:.2}s, \
+             idle_missed_kills={total_idle_caught}/{total_idle_missed} ({idle_recall:.1}%), \
+             all_missed_kills={total_all_caught}/{total_all_missed} ({all_recall:.1}%)"
+        );
+        assert!(cues_per_match <= 20.0, "cues/match too high: {cues_per_match}");
+        assert!(interrupt_pct <= 12.0, "interrupt rate too high: {interrupt_pct}%");
+        assert!(precision_pct >= 95.0, "precision too low: {precision_pct}%");
+        assert!(idle_recall >= 75.0, "idle missed kill recall too low: {idle_recall}%");
+    }
 }

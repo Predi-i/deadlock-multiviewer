@@ -15,11 +15,10 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const MAX_BINS: usize = (LIVE_HISTORY_SECS * 4.0) as usize + 8;
-const STALE: Duration = Duration::from_secs(8);
 const BURST_CAP: usize = 1024;
 
 /// Lives on the existing decode worker. Aggregates 16-tick (0.25 s) windows
@@ -34,6 +33,7 @@ pub(crate) struct Tap {
     pending_hits: Vec<Hit>,
     pending_kills: Vec<Kill>,
     pending_ults: u16,
+    prev_ult_active: u16,
     pending_parries: u16,
 }
 
@@ -41,6 +41,7 @@ pub(crate) struct Tap {
 #[derive(Clone, Debug)]
 pub(crate) struct Observation {
     pub tick: i32,
+    #[allow(dead_code)]
     pub clock: Option<f64>,
     pub arrived: Option<Instant>,
     pub grid: Option<Box<Sample>>,
@@ -53,6 +54,7 @@ pub(crate) struct Observation {
     pub midboss_contested: bool,
     pub midboss_slots: u16,
     pub urn_slots: u16,
+    #[allow(dead_code)]
     pub hp_pct: [u8; SLOT_COUNT],
 }
 
@@ -68,6 +70,7 @@ impl Tap {
             pending_hits: Vec::new(),
             pending_kills: Vec::new(),
             pending_ults: 0,
+            prev_ult_active: 0,
             pending_parries: 0,
         }
     }
@@ -97,11 +100,12 @@ impl Tap {
             self.pending_hits.clear();
             self.pending_kills.clear();
             self.pending_ults = 0;
+            self.prev_ult_active = 0;
             self.pending_parries = 0;
         }
         self.previous = Some(tick);
 
-        // Track ultimates and parries on every 64 Hz tick so short casts are never missed.
+        // Track ultimates (rising edge or Ultimate effect) and parries on every 64 Hz tick.
         for eff in &frame.effects {
             if eff.kind == EffectKind::Ultimate
                 && let Some(slot) = eff.slot.and_then(|s| s.checked_sub(1)).map(usize::from)
@@ -110,6 +114,7 @@ impl Tap {
                 self.pending_ults |= 1u16 << slot;
             }
         }
+        let mut cur_ult_active = 0u16;
         for p in &frame.players {
             if let Some(slot) = p.slot.checked_sub(1).map(usize::from)
                 && slot < SLOT_COUNT
@@ -117,13 +122,18 @@ impl Tap {
                 && !p.hidden
             {
                 if p.flags.ult_active {
-                    self.pending_ults |= 1u16 << slot;
+                    let bit = 1u16 << slot;
+                    cur_ult_active |= bit;
+                    if (self.prev_ult_active & bit) == 0 {
+                        self.pending_ults |= bit;
+                    }
                 }
                 if p.animation.parried_by.is_some() {
                     self.pending_parries |= 1u16 << slot;
                 }
             }
         }
+        self.prev_ult_active = cur_ult_active;
 
         // Resolve combat packets against current roster.
         if self.actors.is_empty() {
@@ -160,7 +170,7 @@ impl Tap {
                 if p.alive() && p.max_hp > 0 {
                     let pct = ((p.hp.max(0) as i64 * 100) / p.max_hp as i64).clamp(0, 100) as u8;
                     hp_pct[slot] = pct;
-                    if pct < 30 {
+                    if pct < 25 && p.flags.in_combat {
                         low_hp_mask |= 1u16 << slot;
                     }
                 }
@@ -210,14 +220,6 @@ impl Monitor {
         self.bins.push_back(bin);
     }
 
-    pub(crate) fn is_fresh(&self, now: Instant) -> bool {
-        self.bins.back().is_some_and(|head| {
-            head.arrived
-                .and_then(|at| now.checked_duration_since(at))
-                .is_some_and(|age| age < STALE)
-        })
-    }
-
     pub(crate) fn bins(&self) -> &VecDeque<Observation> {
         &self.bins
     }
@@ -236,5 +238,55 @@ impl Monitor {
         let head = self.bins.back()?;
         let diff = head.tick - cursor_tick;
         (diff >= 0).then_some(diff as f32 / 64.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blank_obs(tick: i32) -> Observation {
+        Observation {
+            tick,
+            clock: Some(tick as f64 / 64.0),
+            arrived: Some(Instant::now()),
+            grid: None,
+            hits: Vec::new(),
+            kills: Vec::new(),
+            ult_mask: 0,
+            low_hp_mask: 0,
+            parry_mask: 0,
+            midboss_damage: 0,
+            midboss_contested: false,
+            midboss_slots: 0,
+            urn_slots: 0,
+            hp_pct: [100; SLOT_COUNT],
+        }
+    }
+
+    #[test]
+    fn monitor_retains_full_25s_plus_lookahead_without_old_79_bin_cliff() {
+        let mut mon = Monitor::default();
+        // Push 140 bins = 35 seconds at 4 Hz (STEP = 16 ticks).
+        for i in 0..140 {
+            mon.push(blank_obs(1001 + i * STEP));
+        }
+        assert_eq!(mon.bins().len(), 140);
+        // Cursor at t = 10s (bin 40) -> 24.75s of lookahead remaining.
+        let cursor = 1001 + 40 * STEP;
+        assert_eq!(mon.index_at(cursor), Some(40));
+        let lead = mon.lead_secs(cursor).expect("lead");
+        assert!((lead - 24.75).abs() < 1e-3, "expected 24.75s lead, got {lead}");
+    }
+
+    #[test]
+    fn monitor_resets_cleanly_on_non_monotonic_tick() {
+        let mut mon = Monitor::default();
+        mon.push(blank_obs(5001));
+        mon.push(blank_obs(5017));
+        assert_eq!(mon.bins().len(), 2);
+        mon.push(blank_obs(1001));
+        assert_eq!(mon.bins().len(), 1);
+        assert_eq!(mon.bins()[0].tick, 1001);
     }
 }

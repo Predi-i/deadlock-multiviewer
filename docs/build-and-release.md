@@ -70,28 +70,26 @@ Use an active match to check that the twelve cameras load, the roster fills in a
 
 ## Executable options
 
-Launch with no flags to search for a live match. A benchmark without a live match or an explicit replay uses the packaged diagnostic recording. Options can also be supplied to the release binary under `native/target` with `--assets` pointing to the project asset tree.
+Launch with no flags to auto-follow Deadlock's Watch log (`-condebug`) or enter a Match ID / SourceTV URL directly in the top bar. Options can also be supplied to the release binary under `native/target` with `--assets` pointing to the project asset tree.
 
 | Option | Behavior |
 | --- | --- |
 | `--match <id>` | Resolve the match from the Watch log or Steam, then open its SourceTV broadcast |
 | `--broadcast-url <url>` | Open an existing Valve SourceTV broadcast address directly |
-| `--resolve-broadcast <id>` | Print the Valve SourceTV address from a matching Watch log entry or from Steam without opening a window |
-| `--follow-watch` | Follow the SourceTV connection recorded by Deadlock's Watch menu. Launch Deadlock with `-condebug` to enable the console log. |
-| `--trace-live <id>` | Print live frame timing and significant HP changes without opening a window |
+| `--follow-watch` | Require and follow the SourceTV connection logged by Deadlock's Watch menu (`-condebug`) |
+| `--phone` | Enable the built-in LAN Phone Companion HTTP mirror at startup (off by default; can also be toggled in the top bar) |
 | `--assets <dir>` | Resolve preview resources under the supplied directory |
-| `--replay-file <path>` | Read a pose file or a directory containing it |
-| `--visual-audit` | Visual audit mode with a supplied replay file |
-| `--preview-atlas` | Use the standard atlas grid. The app selects it automatically when the packaged preview assets are present. |
-| `--original-grid` | Diagnostic comparison only. Render the detailed PBR map in every tile. |
-| `--full-rate` / `--balanced` / `--economy` | Set the initial camera update rate |
+| `--replay-file <path>` | Stream a local `.dem` replay with simulated +20s lookahead for offline testing, or load a normalized pose capture |
+| `--cadence <full\|balanced\|low>` | Set the initial camera update cadence (`full` = 12/frame, `balanced` = 6/frame, `low` = 4/frame) |
+| `--fps-cap <0\|10–1000>` | Override the default 60 FPS cap (`0` = uncapped) |
 | `--focus <1–12>` | Render a single camera with detailed geometry and HDR tone mapping for diagnostic captures |
-| `--preview-distance <28–68>` | Override the default map preview distance of 45 scene units |
+| `--preview-distance <40–220>` | Override the default map preview distance of 95 scene units |
 | `--uncapped` | Request the non-vsync present mode for a throughput benchmark |
 | `--benchmark <report.json>` | Run an automated sample and write its result |
 | `--seconds <5–180>` | Set benchmark duration |
 | `--screenshot <image.png>` | Request a screenshot after the readiness gate |
 | `--screenshot-tick <tick>` | Capture the first ready benchmark frame at or after a rehearsal tick |
+| `--profile-full-replay` | Profile a full local `.dem` replay alongside `--benchmark` |
 
 ## Historical browser prototype
 
