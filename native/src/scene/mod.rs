@@ -36,7 +36,9 @@ pub(crate) struct TeamGlow {
 }
 
 pub(crate) fn register(app: &mut App) {
-    app.add_systems(Startup, setup)
+    app.init_resource::<crate::ziplines::Tracks>()
+        .init_resource::<map::MidtownReady>()
+        .add_systems(Startup, setup)
         .add_systems(Update, map::poll_async_map.before(crate::director::read_feed))
         .add_systems(
             PostUpdate,

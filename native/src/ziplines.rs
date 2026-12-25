@@ -7,7 +7,7 @@ use bevy::{
 pub(super) struct Zipline;
 
 #[derive(Resource, Default)]
-pub(super) struct Tracks {
+pub(crate) struct Tracks {
     spans: Vec<(Vec3, Vec3)>,
 }
 
