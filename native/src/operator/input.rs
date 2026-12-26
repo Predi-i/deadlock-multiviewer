@@ -237,12 +237,23 @@ pub(super) fn input(
         }
     }
 
-    // 2. Right-click on any hovered tile -> instant Dismiss (when settings closed)
+    // 2. Right-click handling (when settings closed):
+    //    - RMB on `Set up hotkeys` notice -> never show again (persisted)
+    //    - RMB on any hovered camera tile -> instant Dismiss (15s)
     if !settings.open && mouse.just_pressed(MouseButton::Right) {
-        for (TileFrame(slot), interaction) in &btns.tiles {
-            if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
-                radar.dismiss_slot(*slot, now);
-                break;
+        if btns
+            .hotkeys_notice_btn
+            .iter()
+            .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed))
+        {
+            settings.config.hotkeys_notice_dismissed = true;
+            settings.save();
+        } else {
+            for (TileFrame(slot), interaction) in &btns.tiles {
+                if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
+                    radar.dismiss_slot(*slot, now);
+                    break;
+                }
             }
         }
     }

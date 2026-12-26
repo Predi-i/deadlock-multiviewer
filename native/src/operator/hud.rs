@@ -105,7 +105,8 @@ pub(super) fn refresh(
     }
 
     if let Ok((interaction, mut node, mut bg, mut border)) = header.hotkeys_notice.single_mut() {
-        let want = if !settings.config.has_any_hotkey() {
+        let want = if !settings.config.has_any_hotkey() && !settings.config.hotkeys_notice_dismissed
+        {
             Display::Flex
         } else {
             Display::None
