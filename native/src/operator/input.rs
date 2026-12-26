@@ -90,6 +90,7 @@ impl FpsInput {
 pub(super) struct ButtonQueries<'w, 's> {
     tiles: Query<'w, 's, (&'static TileFrame, &'static Interaction)>,
     match_field: Query<'w, 's, (Entity, &'static Interaction), With<MatchField>>,
+    hotkeys_notice_btn: Query<'w, 's, &'static Interaction, With<HotkeysNoticeButton>>,
     settings_open_btn: Query<'w, 's, &'static Interaction, With<SettingsOpenButton>>,
     settings_backdrop: Query<'w, 's, &'static Interaction, With<SettingsBackdrop>>,
     settings_panel: Query<'w, 's, &'static Interaction, With<SettingsPanel>>,
@@ -251,7 +252,11 @@ pub(super) fn input(
         let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
         let mut handled_ui = false;
 
-        if btns.settings_open_btn.iter().any(|i| *i == Interaction::Pressed) {
+        if btns.hotkeys_notice_btn.iter().any(|i| *i == Interaction::Pressed) {
+            settings.open = true;
+            settings.tab = settings::SettingsTab::Hotkeys;
+            settings.rebinding = None;
+        } else if btns.settings_open_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.open = !settings.open;
             settings.rebinding = None;
         } else if settings.open {

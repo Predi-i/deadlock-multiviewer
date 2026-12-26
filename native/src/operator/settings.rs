@@ -41,26 +41,17 @@ pub(super) enum SoundPreset {
     Ping,
     #[serde(alias = "bridge_buff")]
     Chime,
-    #[serde(alias = "soft_beep")]
-    Tick,
     Custom,
 }
 
 impl SoundPreset {
-    pub(super) const ALL: [Self; 5] = [
-        Self::Off,
-        Self::Ping,
-        Self::Chime,
-        Self::Tick,
-        Self::Custom,
-    ];
+    pub(super) const ALL: [Self; 4] = [Self::Off, Self::Ping, Self::Chime, Self::Custom];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Ping => "Ping",
             Self::Chime => "Chime",
-            Self::Tick => "Tick",
             Self::Custom => "Custom",
         }
     }
@@ -70,7 +61,6 @@ impl SoundPreset {
             Self::Off => return None,
             Self::Ping => assets.join("sounds").join("ping.wav"),
             Self::Chime => assets.join("sounds").join("chime.wav"),
-            Self::Tick => assets.join("sounds").join("tick.wav"),
             Self::Custom => PathBuf::from(custom?.trim()),
         };
         candidate.is_file().then_some(candidate)
@@ -142,10 +132,10 @@ impl Default for PersistedConfig {
             sound_volume: 75,
             custom_sound_path: None,
             global_hotkeys: true,
-            jump_cue_vk: 0x20,    // Space
-            back_camera_vk: 0,    // Unbound by default (optional)
-            dismiss_cue_vk: 0x1B, // Esc
-            toggle_mute_vk: 0,    // Unbound
+            jump_cue_vk: 0,
+            back_camera_vk: 0,
+            dismiss_cue_vk: 0,
+            toggle_mute_vk: 0,
             show_fps: false,
             cadence: "full".to_owned(),
             fps_cap: Some(crate::perf::DEFAULT_FPS_CAP),
@@ -157,6 +147,12 @@ impl Default for PersistedConfig {
 }
 
 impl PersistedConfig {
+    pub(super) fn has_any_hotkey(&self) -> bool {
+        self.jump_cue_vk != 0
+            || self.back_camera_vk != 0
+            || self.dismiss_cue_vk != 0
+            || self.toggle_mute_vk != 0
+    }
     pub(super) fn vk_for(&self, action: HotkeyAction) -> u16 {
         match action {
             HotkeyAction::JumpCue => self.jump_cue_vk,

@@ -16,18 +16,29 @@ use crate::{
     platform,
     scene::map::MidtownReady,
 };
-use bevy::{ecs::system::SystemParam, input_focus::InputFocus};
+use bevy::{
+    ecs::system::SystemParam,
+    input_focus::InputFocus,
+    window::{CursorIcon, PrimaryWindow, SystemCursorIcon},
+};
 
 #[derive(SystemParam)]
 pub(super) struct HeaderQueries<'w, 's> {
-    match_field: Query<'w, 's, (Entity, &'static mut BorderColor), With<MatchField>>,
+    match_field: Query<'w, 's, (Entity, &'static Interaction, &'static mut BorderColor), With<MatchField>>,
     settings_btn: Query<
         'w,
         's,
-        (&'static mut BackgroundColor, &'static mut BorderColor),
-        (With<SettingsOpenButton>, Without<MatchField>),
+        (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
+        (With<SettingsOpenButton>, Without<MatchField>, Without<HotkeysNoticeButton>),
     >,
-    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<HudLabel>)>,
+    hotkeys_notice: Query<
+        'w,
+        's,
+        (&'static Interaction, &'static mut Node, &'static mut BackgroundColor, &'static mut BorderColor),
+        (With<HotkeysNoticeButton>, Without<MatchField>, Without<SettingsOpenButton>, Without<DemoControlChip>, Without<HudLabel>),
+    >,
+    tab_interactions: Query<'w, 's, (&'static SettingsTabButton, &'static Interaction)>,
+    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<HudLabel>, Without<HotkeysNoticeButton>)>,
     labels: Query<
         'w,
         's,
@@ -63,19 +74,61 @@ pub(super) fn refresh(
         .match_field
         .single_mut()
         .ok()
-        .is_some_and(|(entity, mut border)| {
+        .is_some_and(|(entity, interaction, mut border)| {
             let focused = focus.0 == Some(entity);
-            border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { EDGE }));
+            let col = if focused {
+                ON_AIR_BLUE
+            } else if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
+                INPUT_EDGE
+            } else {
+                EDGE
+            };
+            border.set_if_neq(BorderColor::all(col));
             focused
         });
 
-    if let Ok((mut bg, mut border)) = header.settings_btn.single_mut() {
-        bg.set_if_neq(BackgroundColor(if settings.open {
-            SEGMENT_ACTIVE
+    if let Ok((interaction, mut bg, mut border)) = header.settings_btn.single_mut() {
+        let (bg_col, bdr_col) = if settings.open {
+            match *interaction {
+                Interaction::Hovered => (SEGMENT_ACTIVE_HOVER, INPUT_EDGE),
+                _ => (SEGMENT_ACTIVE, INPUT_EDGE),
+            }
         } else {
-            PANEL_BG
-        }));
-        border.set_if_neq(BorderColor::all(if settings.open { INPUT_EDGE } else { EDGE }));
+            match *interaction {
+                Interaction::Pressed => (BUTTON_PRESSED, INPUT_EDGE),
+                Interaction::Hovered => (BUTTON_HOVER, INPUT_EDGE),
+                Interaction::None => (PANEL_BG, EDGE),
+            }
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
+    }
+
+    if let Ok((interaction, mut node, mut bg, mut border)) = header.hotkeys_notice.single_mut() {
+        let want = if !settings.config.has_any_hotkey() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != want {
+            node.display = want;
+        }
+        let (bg_col, bdr_col) = match *interaction {
+            Interaction::Pressed => (
+                Color::srgba_u8(245, 158, 11, 52),
+                Color::srgba_u8(245, 158, 11, 170),
+            ),
+            Interaction::Hovered => (
+                Color::srgba_u8(245, 158, 11, 36),
+                Color::srgba_u8(245, 158, 11, 145),
+            ),
+            Interaction::None => (
+                Color::srgba_u8(245, 158, 11, 18),
+                Color::srgba_u8(245, 158, 11, 90),
+            ),
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
     }
 
     let demo_disp = if is_demo { Display::Flex } else { Display::None };
@@ -229,7 +282,19 @@ pub(super) fn refresh(
             }
             HudLabel::TabLabel(tab) => {
                 let active = tab == settings.tab;
-                col.set_if_neq(TextColor(if active { TEXT } else { MUTED }));
+                let hovered = header
+                    .tab_interactions
+                    .iter()
+                    .any(|(SettingsTabButton(t), i)| {
+                        *t == tab && matches!(*i, Interaction::Hovered | Interaction::Pressed)
+                    });
+                col.set_if_neq(TextColor(if active {
+                    TEXT
+                } else if hovered {
+                    TEXT_HOVER
+                } else {
+                    MUTED
+                }));
             }
             HudLabel::FightBehaviorDesc => {
                 if txt.0 != fight_desc {
@@ -316,14 +381,23 @@ type SettingsAlertsParam<'w, 's> = ParamSet<
     'w,
     's,
     (
-        Query<'static, 'static, (&'static SettingsTabButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static SettingsTabButton, &'static Interaction, &'static mut BackgroundColor)>,
         Query<'static, 'static, (&'static SettingsTabRail, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static AlertsEnableButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static FightBehaviorButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static SoundPresetButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static VolumePresetButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static GlobalHotkeysButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static HotkeyBindButton, &'static mut BorderColor)>,
+        Query<'static, 'static, (&'static AlertsEnableButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static FightBehaviorButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static SoundPresetButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static VolumePresetButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static GlobalHotkeysButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<
+            'static,
+            'static,
+            (
+                &'static HotkeyBindButton,
+                &'static Interaction,
+                &'static mut BackgroundColor,
+                &'static mut BorderColor,
+            ),
+        >,
     ),
 >;
 
@@ -331,23 +405,64 @@ type SettingsGraphicsParam<'w, 's> = ParamSet<
     'w,
     's,
     (
-        Query<'static, 'static, (&'static CadencePreset, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static FpsPresetButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static TileResButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static BloomOverrideButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static DrawDistButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (Entity, &'static mut BorderColor), With<FpsField>>,
-        Query<'static, 'static, (&'static PhoneToggleButton, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static ShowFpsButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static CadencePreset, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static FpsPresetButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static TileResButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static BloomOverrideButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static DrawDistButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (Entity, &'static Interaction, &'static mut BorderColor), With<FpsField>>,
+        Query<'static, 'static, (&'static PhoneToggleButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static ShowFpsButton, &'static Interaction, &'static mut BackgroundColor)>,
     ),
 >;
 
-fn style_segment(active: bool, bg: &mut Mut<BackgroundColor>) {
-    bg.set_if_neq(BackgroundColor(if active {
-        SEGMENT_ACTIVE
+type ChromeButtonsParam<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        Query<'static, 'static, (&'static Interaction, &'static mut BackgroundColor), With<SettingsCloseButton>>,
+        Query<
+            'static,
+            'static,
+            (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
+            Or<(With<SoundTestButton>, With<CustomSoundPickButton>, With<OpenDemoButton>)>,
+        >,
+        Query<'static, 'static, (&'static Interaction, &'static mut BackgroundColor), With<HotkeyClearButton>>,
+        Query<
+            'static,
+            'static,
+            (&'static Interaction, &'static mut BackgroundColor),
+            Or<(With<DemoPauseButton>, With<DemoSpeedButton>, With<DemoStopButton>)>,
+        >,
+        Query<'static, 'static, &'static Interaction, Or<(With<MatchField>, With<FpsField>)>>,
+        Query<
+            'static,
+            'static,
+            &'static Interaction,
+            (
+                Without<SettingsBackdrop>,
+                Without<SettingsPanel>,
+                Without<MatchField>,
+                Without<FpsField>,
+            ),
+        >,
+    ),
+>;
+
+fn style_segment(active: bool, interaction: Interaction, bg: &mut Mut<BackgroundColor>) {
+    let col = if active {
+        match interaction {
+            Interaction::Hovered | Interaction::Pressed => SEGMENT_ACTIVE_HOVER,
+            Interaction::None => SEGMENT_ACTIVE,
+        }
     } else {
-        Color::NONE
-    }));
+        match interaction {
+            Interaction::Pressed => SEGMENT_PRESSED,
+            Interaction::Hovered => SEGMENT_HOVER,
+            Interaction::None => Color::NONE,
+        }
+    };
+    bg.set_if_neq(BackgroundColor(col));
 }
 
 pub(super) fn refresh_settings_modal(
@@ -396,12 +511,17 @@ pub(super) fn refresh_settings_modal(
         node.display = phone_url_disp;
     }
 
-    for (SettingsTabButton(tab), mut bg) in &mut p1.p0() {
-        bg.set_if_neq(BackgroundColor(if *tab == settings.tab {
+    for (SettingsTabButton(tab), interaction, mut bg) in &mut p1.p0() {
+        let col = if *tab == settings.tab {
             NAV_ACTIVE_BG
         } else {
-            Color::NONE
-        }));
+            match *interaction {
+                Interaction::Pressed => SEGMENT_PRESSED,
+                Interaction::Hovered => NAV_HOVER_BG,
+                Interaction::None => Color::NONE,
+            }
+        };
+        bg.set_if_neq(BackgroundColor(col));
     }
     for (SettingsTabRail(tab), mut bg) in &mut p1.p1() {
         bg.set_if_neq(BackgroundColor(if *tab == settings.tab {
@@ -412,29 +532,35 @@ pub(super) fn refresh_settings_modal(
     }
 
     let alerts_on = !radar.muted;
-    for (AlertsEnableButton(val), mut bg) in &mut p1.p2() {
-        style_segment(*val == alerts_on, &mut bg);
+    for (AlertsEnableButton(val), interaction, mut bg) in &mut p1.p2() {
+        style_segment(*val == alerts_on, *interaction, &mut bg);
     }
     let calm = radar.mode == RadarMode::Calm;
-    for (FightBehaviorButton(is_calm), mut bg) in &mut p1.p3() {
-        style_segment(*is_calm == calm, &mut bg);
+    for (FightBehaviorButton(is_calm), interaction, mut bg) in &mut p1.p3() {
+        style_segment(*is_calm == calm, *interaction, &mut bg);
     }
-    for (SoundPresetButton(preset), mut bg) in &mut p1.p4() {
-        style_segment(*preset == settings.config.sound_preset, &mut bg);
+    for (SoundPresetButton(preset), interaction, mut bg) in &mut p1.p4() {
+        style_segment(*preset == settings.config.sound_preset, *interaction, &mut bg);
     }
-    for (VolumePresetButton(vol), mut bg) in &mut p1.p5() {
-        style_segment(*vol == settings.config.sound_volume, &mut bg);
+    for (VolumePresetButton(vol), interaction, mut bg) in &mut p1.p5() {
+        style_segment(*vol == settings.config.sound_volume, *interaction, &mut bg);
     }
-    for (GlobalHotkeysButton(val), mut bg) in &mut p1.p6() {
-        style_segment(*val == settings.config.global_hotkeys, &mut bg);
+    for (GlobalHotkeysButton(val), interaction, mut bg) in &mut p1.p6() {
+        style_segment(*val == settings.config.global_hotkeys, *interaction, &mut bg);
     }
-    for (HotkeyBindButton(action), mut border) in &mut p1.p7() {
-        let col = if settings.rebinding == Some(*action) {
-            CUE_PRIME
+    for (HotkeyBindButton(action), interaction, mut bg, mut border) in &mut p1.p7() {
+        let rebinding = settings.rebinding == Some(*action);
+        let (bg_col, bdr_col) = if rebinding {
+            (SEGMENT_HOVER, CUE_PRIME)
         } else {
-            EDGE
+            match *interaction {
+                Interaction::Pressed => (BUTTON_BG, INPUT_EDGE),
+                Interaction::Hovered => (SEGMENT_HOVER, INPUT_EDGE),
+                Interaction::None => (SEGMENT_WELL, EDGE),
+            }
         };
-        border.set_if_neq(BorderColor::all(col));
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
     }
 }
 
@@ -448,35 +574,108 @@ pub(super) fn refresh_settings_graphics(
     if !settings.open {
         return;
     }
-    for (CadencePreset(preset), mut bg) in &mut p2.p0() {
-        style_segment(*preset == perf.cadence, &mut bg);
+    for (CadencePreset(preset), interaction, mut bg) in &mut p2.p0() {
+        style_segment(*preset == perf.cadence, *interaction, &mut bg);
     }
-    for (FpsPresetButton(cap), mut bg) in &mut p2.p1() {
-        style_segment(*cap == perf.fps_cap, &mut bg);
+    for (FpsPresetButton(cap), interaction, mut bg) in &mut p2.p1() {
+        style_segment(*cap == perf.fps_cap, *interaction, &mut bg);
     }
-    for (TileResButton(w), mut bg) in &mut p2.p2() {
-        style_segment(*w == perf.tile_max_width_override, &mut bg);
+    for (TileResButton(w), interaction, mut bg) in &mut p2.p2() {
+        style_segment(*w == perf.tile_max_width_override, *interaction, &mut bg);
     }
-    for (BloomOverrideButton(v), mut bg) in &mut p2.p3() {
-        style_segment(*v == perf.bloom_override, &mut bg);
+    for (BloomOverrideButton(v), interaction, mut bg) in &mut p2.p3() {
+        style_segment(*v == perf.bloom_override, *interaction, &mut bg);
     }
-    for (DrawDistButton(d), mut bg) in &mut p2.p4() {
+    for (DrawDistButton(d), interaction, mut bg) in &mut p2.p4() {
         let eq = match (*d, perf.draw_distance_override) {
             (None, None) => true,
             (Some(a), Some(b)) => (a - b).abs() < 0.5,
             _ => false,
         };
-        style_segment(eq, &mut bg);
+        style_segment(eq, *interaction, &mut bg);
     }
-    if let Ok((entity, mut border)) = p2.p5().single_mut() {
+    if let Ok((entity, interaction, mut border)) = p2.p5().single_mut() {
         let focused = focus.0 == Some(entity);
-        border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { EDGE }));
+        let col = if focused {
+            ON_AIR_BLUE
+        } else if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
+            INPUT_EDGE
+        } else {
+            EDGE
+        };
+        border.set_if_neq(BorderColor::all(col));
     }
-    for (PhoneToggleButton(val), mut bg) in &mut p2.p6() {
-        style_segment(*val == phone.enabled, &mut bg);
+    for (PhoneToggleButton(val), interaction, mut bg) in &mut p2.p6() {
+        style_segment(*val == phone.enabled, *interaction, &mut bg);
     }
-    for (ShowFpsButton(val), mut bg) in &mut p2.p7() {
-        style_segment(*val == settings.config.show_fps, &mut bg);
+    for (ShowFpsButton(val), interaction, mut bg) in &mut p2.p7() {
+        style_segment(*val == settings.config.show_fps, *interaction, &mut bg);
+    }
+}
+
+/// Applies subtle desktop hover/pressed states to action buttons and updates the native OS cursor.
+pub(super) fn refresh_interactive_chrome(
+    mut commands: Commands,
+    windows: Query<Entity, With<PrimaryWindow>>,
+    mut last_cursor: Local<Option<SystemCursorIcon>>,
+    mut p: ChromeButtonsParam,
+) {
+    for (interaction, mut bg) in &mut p.p0() {
+        let col = match *interaction {
+            Interaction::Pressed => BUTTON_PRESSED,
+            Interaction::Hovered => BUTTON_HOVER,
+            Interaction::None => Color::NONE,
+        };
+        bg.set_if_neq(BackgroundColor(col));
+    }
+    for (interaction, mut bg, mut border) in &mut p.p1() {
+        let (bg_col, bdr_col) = match *interaction {
+            Interaction::Pressed => (BUTTON_PRESSED, INPUT_EDGE),
+            Interaction::Hovered => (BUTTON_HOVER, INPUT_EDGE),
+            Interaction::None => (BUTTON_BG, EDGE),
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
+    }
+    for (interaction, mut bg) in &mut p.p2() {
+        let col = match *interaction {
+            Interaction::Pressed => BUTTON_HOVER,
+            Interaction::Hovered => NAV_ACTIVE_BG,
+            Interaction::None => Color::NONE,
+        };
+        bg.set_if_neq(BackgroundColor(col));
+    }
+    for (interaction, mut bg) in &mut p.p3() {
+        let col = match *interaction {
+            Interaction::Pressed => SEGMENT_ACTIVE,
+            Interaction::Hovered => BUTTON_HOVER,
+            Interaction::None => Color::NONE,
+        };
+        bg.set_if_neq(BackgroundColor(col));
+    }
+
+    let text_hover = p
+        .p4()
+        .iter()
+        .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed));
+    let pointer_hover = !text_hover
+        && p.p5()
+            .iter()
+            .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed));
+    let desired_cursor = if text_hover {
+        SystemCursorIcon::Text
+    } else if pointer_hover {
+        SystemCursorIcon::Pointer
+    } else {
+        SystemCursorIcon::Default
+    };
+    if *last_cursor != Some(desired_cursor)
+        && let Ok(win_entity) = windows.single()
+    {
+        *last_cursor = Some(desired_cursor);
+        commands
+            .entity(win_entity)
+            .insert(CursorIcon::System(desired_cursor));
     }
 }
 
@@ -492,7 +691,7 @@ pub(super) struct TileQueries<'w, 's> {
     frames: Query<
         'w,
         's,
-        (&'static TileFrame, &'static mut BorderColor, &'static mut Node),
+        (&'static TileFrame, &'static Interaction, &'static mut BorderColor, &'static mut Node),
         (
             (
                 Without<TileScrim>,
@@ -888,7 +1087,7 @@ pub(super) fn refresh_tiles(
         }
     };
 
-    for (TileFrame(slot), mut border, mut node) in &mut q.frames {
+    for (TileFrame(slot), interaction, mut border, mut node) in &mut q.frames {
         let local_idx = *slot % 6;
         let desired_disp = if local_idx < max_per_team {
             Display::Flex
@@ -900,6 +1099,9 @@ pub(super) fn refresh_tiles(
         }
         let is_live = live_slot == Some(*slot);
         let is_sec = secondary == Some(*slot);
+        let is_hovered = !settings.open
+            && director.timeline.shown[*slot].is_some()
+            && matches!(*interaction, Interaction::Hovered | Interaction::Pressed);
         let color = if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             let base = if cue.phase == CuePhase::HeadsUp {
                 CUE_AMBER
@@ -915,6 +1117,8 @@ pub(super) fn refresh_tiles(
             ON_AIR_BLUE
         } else if is_sec {
             CUE_SECONDARY
+        } else if is_hovered {
+            INPUT_EDGE
         } else {
             EDGE
         };

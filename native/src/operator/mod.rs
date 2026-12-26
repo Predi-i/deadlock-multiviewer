@@ -26,15 +26,22 @@ pub(crate) const BACKGROUND: Color = Color::srgb_u8(18, 19, 22);
 const SIDEBAR_BG: Color = Color::srgb_u8(20, 22, 26);
 const PANEL_BG: Color = Color::srgb_u8(26, 28, 33);
 const SEGMENT_WELL: Color = Color::srgb_u8(17, 19, 23);
+const SEGMENT_HOVER: Color = Color::srgb_u8(30, 34, 42);
+const SEGMENT_PRESSED: Color = Color::srgb_u8(44, 49, 60);
 const SEGMENT_ACTIVE: Color = Color::srgb_u8(52, 57, 69);
+const SEGMENT_ACTIVE_HOVER: Color = Color::srgb_u8(62, 68, 82);
 const BUTTON_BG: Color = Color::srgb_u8(36, 39, 47);
+const BUTTON_HOVER: Color = Color::srgb_u8(48, 53, 64);
+const BUTTON_PRESSED: Color = Color::srgb_u8(60, 66, 79);
 const FEED: Color = Color::srgb_u8(14, 15, 18);
 const DIVIDER: Color = Color::srgb_u8(38, 42, 51);
 const EDGE: Color = Color::srgb_u8(48, 52, 62);
-const INPUT_EDGE: Color = Color::srgb_u8(74, 79, 92);
+const INPUT_EDGE: Color = Color::srgb_u8(78, 84, 98);
+const NAV_HOVER_BG: Color = Color::srgb_u8(28, 31, 38);
 const NAV_ACTIVE_BG: Color = Color::srgb_u8(35, 39, 48);
 const NAV_ACCENT: Color = Color::srgb_u8(232, 235, 242);
 const TEXT: Color = Color::srgb_u8(238, 240, 244);
+const TEXT_HOVER: Color = Color::srgb_u8(204, 209, 220);
 const MUTED: Color = Color::srgb_u8(136, 142, 156);
 const SUBTLE: Color = Color::srgb_u8(108, 114, 128);
 const ON_AIR_BLUE: Color = Color::srgb_u8(56, 189, 248);
@@ -84,6 +91,7 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
                 hud::refresh,
                 hud::refresh_settings_modal,
                 hud::refresh_settings_graphics,
+                hud::refresh_interactive_chrome,
                 hud::refresh_tiles,
                 phone::sync_phone,
             )
@@ -99,6 +107,8 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
 // Header controls
 #[derive(Component)]
 struct MatchField;
+#[derive(Component)]
+struct HotkeysNoticeButton;
 #[derive(Component)]
 struct SettingsOpenButton;
 #[derive(Component)]
@@ -244,6 +254,8 @@ mod tests {
         s2b.initialize(&mut world);
         let mut s2c = bevy::ecs::system::IntoSystem::into_system(hud::refresh_settings_graphics);
         s2c.initialize(&mut world);
+        let mut s2d = bevy::ecs::system::IntoSystem::into_system(hud::refresh_interactive_chrome);
+        s2d.initialize(&mut world);
         let mut s3 = bevy::ecs::system::IntoSystem::into_system(layout::fit_grids);
         s3.initialize(&mut world);
         let mut s4 = bevy::ecs::system::IntoSystem::into_system(layout::fit_targets);

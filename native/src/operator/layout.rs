@@ -147,6 +147,41 @@ pub(crate) fn setup(
                                 });
                         }
 
+                        // Subtle clickable notice when no hotkeys have been configured yet
+                        right
+                            .spawn((
+                                HotkeysNoticeButton,
+                                Interaction::None,
+                                Node {
+                                    display: Display::None,
+                                    height: px(28),
+                                    padding: UiRect::horizontal(px(10)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(6),
+                                    ..default()
+                                },
+                                BorderColor::all(Color::srgba_u8(245, 158, 11, 95)),
+                                BackgroundColor(Color::srgba_u8(245, 158, 11, 20)),
+                            ))
+                            .with_children(|btn| {
+                                btn.spawn((
+                                    FocusPolicy::Pass,
+                                    Node {
+                                        width: px(6),
+                                        height: px(6),
+                                        border_radius: BorderRadius::all(px(3)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(STATUS_WARN),
+                                ));
+                                btn.spawn((
+                                    FocusPolicy::Pass,
+                                    text("Set up hotkeys", &regular, 12.5, STATUS_WARN),
+                                ));
+                            });
+
                         // Compact Match ID input
                         let mut field = accesskit::Node::new(accesskit::Role::TextInput);
                         field.set_label("Match ID");
@@ -664,7 +699,7 @@ fn spawn_settings_modal(
                                                 btn.spawn((
                                                     FocusPolicy::Pass,
                                                     HudLabel::HotkeyValue(action),
-                                                    text("Space", semibold, 12.5, TEXT),
+                                                    text("Unbound", semibold, 12.5, SUBTLE),
                                                 ));
                                             });
                                             ctrl.spawn((
