@@ -5,14 +5,14 @@ pub(crate) mod eval;
 
 use self::{
     archive::{Ag2Archive, Ag2Graph, Ag2Skeleton},
-    decoder::decode_v3_recipe,
-    eval::{Ag2Pose, evaluate_tasks, interpolate_poses},
+    decoder::{PoseTask, decode_v3_recipe},
+    eval::{Ag2Pose, evaluate_tasks, evaluate_tasks_cached, interpolate_poses, prefetch_task_clips},
 };
 use crate::{
-    SLOT_COUNT,
+    SLOT_COUNT, TICKS_PER_SECOND,
     match_state::{ParticleStamp, Player, Timeline, pose_recipe::PoseRecipe},
 };
-use bevy::prelude::*;
+use bevy::{prelude::*, tasks::ComputeTaskPool};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -187,6 +187,242 @@ impl Ag2Runtime {
 
     pub(crate) fn available(&self) -> bool {
         self.archive.is_some()
+    }
+
+    /// Evaluates all dirty & due hero slots in parallel on `ComputeTaskPool` after prefetching
+    /// any newly seen graphs/clips on the calling thread.
+    pub(crate) fn update_all_slots(
+        &mut self,
+        timeline: &Timeline,
+        dirty_mask: u16,
+        anim_min_step: f64,
+        last_clocks: &mut [f64; SLOT_COUNT],
+        slot_ready: &mut [bool; SLOT_COUNT],
+    ) -> [bool; SLOT_COUNT] {
+        let mut active = [false; SLOT_COUNT];
+        let Some(archive) = self.archive.as_mut() else {
+            return active;
+        };
+        let clock_sec = timeline.clock / TICKS_PER_SECOND;
+        let blend = timeline.blend();
+        let next_frame = timeline.next_frame();
+
+        struct EvalJob {
+            tick: i32,
+            graph_id: u64,
+            graph: Arc<Ag2Graph>,
+            tasks: Vec<PoseTask>,
+        }
+        struct SlotWork {
+            prev_job: Option<EvalJob>,
+            next_job: Option<EvalJob>,
+            clear_next: bool,
+            run_blend: bool,
+        }
+
+        let mut work: [Option<SlotWork>; SLOT_COUNT] = std::array::from_fn(|_| None);
+        let mut parallel_count = 0usize;
+
+        for slot in 0..SLOT_COUNT {
+            let slot_dirty = (dirty_mask & (1u16 << slot)) != 0;
+            let due = anim_min_step <= 0.0 || (clock_sec - last_clocks[slot]).abs() >= anim_min_step;
+            let state = &mut self.slots[slot];
+            if slot_ready[slot] && (!slot_dirty || !due) && state.has_blended && state.blended_skeleton.is_some() {
+                active[slot] = true;
+                continue;
+            }
+            let Some((shown_tick, shown_recipe, same_tick)) = state.sync_shown(slot, timeline) else {
+                slot_ready[slot] = false;
+                continue;
+            };
+            if same_tick && state.has_blended && (timeline.clock - state.last_blend_clock).abs() < 0.25 {
+                active[slot] = true;
+                slot_ready[slot] = true;
+                last_clocks[slot] = clock_sec;
+                continue;
+            }
+
+            let mut prev_job = None;
+            let mut has_prev = true;
+            if state
+                .prev_sample
+                .as_ref()
+                .is_none_or(|s| s.tick != shown_tick || s.graph_id != shown_recipe.graph_id)
+            {
+                if state
+                    .next_sample
+                    .as_ref()
+                    .is_some_and(|s| s.tick == shown_tick && s.graph_id == shown_recipe.graph_id)
+                {
+                    state.prev_sample = state.next_sample.take();
+                } else if let Some(graph) = archive.graph(
+                    shown_recipe.graph_id,
+                    shown_recipe.external_graphs.as_deref(),
+                    shown_recipe.external_clips.as_deref(),
+                ) && let Ok(tasks) =
+                    decode_v3_recipe(&graph, &shown_recipe.topology, &shown_recipe.dynamic)
+                {
+                    prefetch_task_clips(&tasks, &graph, archive);
+                    prev_job = Some(EvalJob {
+                        tick: shown_tick,
+                        graph_id: shown_recipe.graph_id,
+                        graph,
+                        tasks,
+                    });
+                } else {
+                    state.prev_sample = None;
+                    state.has_blended = false;
+                    has_prev = false;
+                }
+            }
+            if !has_prev {
+                slot_ready[slot] = false;
+                continue;
+            }
+
+            let mut next_job = None;
+            let mut clear_next = false;
+            let next_info = next_frame.and_then(|frame| {
+                let next_p = frame
+                    .players
+                    .iter()
+                    .find(|p| p.alive() && !p.hidden && state.belongs_to(p))?;
+                let recipe = next_p.pose_recipe.as_ref()?;
+                (recipe.algorithm == 2
+                    && recipe.version == 3
+                    && recipe.graph_id == shown_recipe.graph_id
+                    && recipe.graph_iteration == shown_recipe.graph_iteration
+                    && recipe.serialization_iteration == shown_recipe.serialization_iteration)
+                    .then_some((frame.tick, recipe))
+            });
+            if let Some((next_tick, next_recipe)) = next_info {
+                if state
+                    .next_sample
+                    .as_ref()
+                    .is_none_or(|s| s.tick != next_tick || s.graph_id != next_recipe.graph_id)
+                {
+                    if let Some(graph) = archive.graph(
+                        next_recipe.graph_id,
+                        next_recipe.external_graphs.as_deref(),
+                        next_recipe.external_clips.as_deref(),
+                    ) && let Ok(tasks) =
+                        decode_v3_recipe(&graph, &next_recipe.topology, &next_recipe.dynamic)
+                    {
+                        prefetch_task_clips(&tasks, &graph, archive);
+                        next_job = Some(EvalJob {
+                            tick: next_tick,
+                            graph_id: next_recipe.graph_id,
+                            graph,
+                            tasks,
+                        });
+                    } else {
+                        clear_next = true;
+                    }
+                }
+            } else {
+                clear_next = true;
+            }
+
+            if prev_job.is_some() || next_job.is_some() {
+                parallel_count += 1;
+            }
+            work[slot] = Some(SlotWork {
+                prev_job,
+                next_job,
+                clear_next,
+                run_blend: true,
+            });
+        }
+
+        let archive_ref: &Ag2Archive = self.archive.as_ref().unwrap();
+        let clock = timeline.clock;
+        let run_slot = |state: &mut SlotState, sw: SlotWork| -> bool {
+            if let Some(job) = sw.prev_job {
+                state.prev_sample = evaluate_tasks_cached(
+                    &job.tasks,
+                    &job.graph,
+                    archive_ref,
+                    &mut state.cached_poses,
+                )
+                .map(|pose| EvaluatedSample {
+                    tick: job.tick,
+                    graph_id: job.graph_id,
+                    skeleton: Arc::clone(&job.graph.skeleton),
+                    pose,
+                });
+            }
+            if state.prev_sample.is_none() {
+                state.has_blended = false;
+                return false;
+            }
+            if let Some(job) = sw.next_job {
+                state.next_sample = evaluate_tasks_cached(
+                    &job.tasks,
+                    &job.graph,
+                    archive_ref,
+                    &mut state.cached_poses,
+                )
+                .map(|pose| EvaluatedSample {
+                    tick: job.tick,
+                    graph_id: job.graph_id,
+                    skeleton: Arc::clone(&job.graph.skeleton),
+                    pose,
+                });
+            } else if sw.clear_next {
+                state.next_sample = None;
+            }
+            if sw.run_blend {
+                let prev = state.prev_sample.as_ref().unwrap();
+                if let Some(next) = state.next_sample.as_ref()
+                    && next.skeleton.path == prev.skeleton.path
+                {
+                    interpolate_poses(&prev.pose, &next.pose, blend, &mut state.blended);
+                } else {
+                    state.blended.additive = prev.pose.additive;
+                    state.blended.transforms.clear();
+                    state.blended.transforms.extend_from_slice(&prev.pose.transforms);
+                }
+                state.blended_skeleton = Some(Arc::clone(&prev.skeleton));
+                state.has_blended = true;
+                state.last_blend_clock = clock;
+            }
+            true
+        };
+
+        if parallel_count >= 2 {
+            let results: Vec<(usize, bool)> = ComputeTaskPool::get().scope(|scope| {
+                for (slot, (state, sw_opt)) in
+                    self.slots.iter_mut().zip(work.into_iter()).enumerate()
+                {
+                    let Some(sw) = sw_opt else {
+                        continue;
+                    };
+                    scope.spawn(async move { (slot, run_slot(state, sw)) });
+                }
+            });
+            for (slot, updated) in results {
+                active[slot] = updated;
+                slot_ready[slot] = updated;
+                if updated {
+                    last_clocks[slot] = clock_sec;
+                }
+            }
+        } else {
+            for (slot, (state, sw_opt)) in
+                self.slots.iter_mut().zip(work.into_iter()).enumerate()
+            {
+                let Some(sw) = sw_opt else {
+                    continue;
+                };
+                let updated = run_slot(state, sw);
+                active[slot] = updated;
+                slot_ready[slot] = updated;
+                if updated {
+                    last_clocks[slot] = clock_sec;
+                }
+            }
+        }
+        active
     }
 
     /// Evaluates (or retrieves cached) Source-space AG2 pose for `slot` at the current timeline clock,

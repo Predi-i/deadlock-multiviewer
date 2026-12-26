@@ -1,11 +1,16 @@
 pub(crate) mod phase;
 pub(crate) use phase::Phase;
 
-use crate::{SLOT_COUNT, platform::HighResSleeper};
+use crate::{SLOT_COUNT, director::Director, platform::HighResSleeper};
 use bevy::{
     camera::visibility::VisibilitySystems,
+    input::{
+        keyboard::KeyboardInput,
+        mouse::{MouseButtonInput, MouseMotion},
+    },
     prelude::*,
     transform::TransformSystems,
+    window::{CursorMoved, WindowFocused, WindowResized},
 };
 use std::{
     sync::OnceLock,
@@ -230,6 +235,7 @@ struct FramePacer {
     sleeper: HighResSleeper,
     last_frame: Instant,
     next_deadline: Instant,
+    last_interaction: Instant,
     frame_start: Instant,
     post_start: Instant,
     anim_end: Instant,
@@ -252,6 +258,7 @@ impl Default for FramePacer {
             sleeper: HighResSleeper::new(),
             last_frame: now,
             next_deadline: now,
+            last_interaction: now,
             frame_start: now,
             post_start: now,
             anim_end: now,
@@ -319,8 +326,31 @@ fn mark_vis_end(mut pacer: ResMut<FramePacer>) {
     }
 }
 
-fn pace_frame(mut settings: ResMut<PerformanceSettings>, mut pacer: ResMut<FramePacer>) {
+const IDLE_FPS_CAP: u32 = 10;
+const IDLE_GRACE_SECS: f64 = 1.0;
+
+#[allow(clippy::too_many_arguments)]
+fn pace_frame(
+    mut settings: ResMut<PerformanceSettings>,
+    mut pacer: ResMut<FramePacer>,
+    director: Option<Res<Director>>,
+    mut keys: MessageReader<KeyboardInput>,
+    mut mouse_btn: MessageReader<MouseButtonInput>,
+    mut mouse_motion: MessageReader<MouseMotion>,
+    mut cursor: MessageReader<CursorMoved>,
+    mut resized: MessageReader<WindowResized>,
+    mut focused: MessageReader<WindowFocused>,
+) {
     let now = Instant::now();
+    let had_input = keys.read().next().is_some()
+        || mouse_btn.read().next().is_some()
+        || mouse_motion.read().next().is_some()
+        || cursor.read().next().is_some()
+        || resized.read().next().is_some()
+        || focused.read().next().is_some();
+    if had_input {
+        pacer.last_interaction = now;
+    }
     let profile = dm_profile_enabled();
     let (update_us, anim_us, xform_us, vis_us, late_us) = if profile {
         (
@@ -345,7 +375,22 @@ fn pace_frame(mut settings: ResMut<PerformanceSettings>, mut pacer: ResMut<Frame
     } else {
         (0, 0, 0, 0, 0)
     };
-    if let Some(cap) = settings.fps_cap.filter(|&c| c > 0) {
+    let empty_idle = director.as_deref().is_some_and(|d| {
+        d.timeline.last_tick.is_none()
+            && d.active_match.is_none()
+            && d.demo_stream.is_none()
+            && d.timeline.rehearsal_frames().is_empty()
+    }) && now.saturating_duration_since(pacer.last_interaction).as_secs_f64() >= IDLE_GRACE_SECS;
+
+    let effective_cap = settings.fps_cap.filter(|&c| c > 0).map(|cap| {
+        if empty_idle {
+            cap.min(IDLE_FPS_CAP)
+        } else {
+            cap
+        }
+    });
+
+    if let Some(cap) = effective_cap {
         let interval = Duration::from_secs_f64(1.0 / f64::from(cap));
         let target = pacer.next_deadline + interval;
         let deadline = if target > now {

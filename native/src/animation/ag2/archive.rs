@@ -290,6 +290,18 @@ impl Ag2Archive {
         loaded
     }
 
+    pub(crate) fn ensure_clip(&mut self, canonical_path: &str) {
+        if !self.clips.contains_key(canonical_path) {
+            let loaded = self.load_clip(canonical_path).ok().map(Arc::new);
+            self.clips.insert(canonical_path.to_owned(), loaded);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clip_cached(&self, canonical_path: &str) -> Option<&Ag2Clip> {
+        self.clips.get(canonical_path)?.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn hero_graph_ids(&self) -> Vec<(u64, String)> {
         let mut out: Vec<(u64, String)> = self

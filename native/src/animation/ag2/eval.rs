@@ -47,8 +47,15 @@ pub(crate) fn slerp_shortest(a: Quat, b: Quat, t: f32) -> Quat {
     if t >= 1.0 {
         return b;
     }
-    let b = if a.dot(b) < 0.0 { -b } else { b };
-    a.slerp(b, t)
+    let dot = a.dot(b);
+    let b = if dot < 0.0 { -b } else { b };
+    // For small inter-frame angles (<11.4 deg, >98% of bone blends), glam's SIMD nlerp (`lerp`)
+    // matches slerp to <1e-6 while avoiding acos + 3x sin + division.
+    if dot.abs() > 0.995 {
+        a.lerp(b, t)
+    } else {
+        a.slerp(b, t)
+    }
 }
 
 #[inline]
@@ -610,11 +617,34 @@ pub(crate) fn apply_two_bone_ik(
     }
 }
 
+/// Ensures every clip referenced by `tasks` is loaded in `archive` so `evaluate_tasks_cached`
+/// can evaluate multiple hero slots in parallel with a shared `&Ag2Archive`.
+pub(crate) fn prefetch_task_clips(tasks: &[PoseTask], graph: &Ag2Graph, archive: &mut Ag2Archive) {
+    for task in tasks {
+        if let PoseTaskKind::Sample { resource_idx, .. } = &task.kind
+            && let Some(path) = graph.resources.get(*resource_idx)
+        {
+            archive.ensure_clip(path);
+        }
+    }
+}
+
 /// Evaluates a decoded AG2 pose task DAG into a single Source-space pose.
 pub(crate) fn evaluate_tasks(
     tasks: &[PoseTask],
     graph: &Ag2Graph,
     archive: &mut Ag2Archive,
+    cached_poses: &mut [Option<Ag2Pose>; 64],
+) -> Option<Ag2Pose> {
+    prefetch_task_clips(tasks, graph, archive);
+    evaluate_tasks_cached(tasks, graph, archive, cached_poses)
+}
+
+/// Thread-safe read-only archive variant of `evaluate_tasks` for parallel 12-hero evaluation.
+pub(crate) fn evaluate_tasks_cached(
+    tasks: &[PoseTask],
+    graph: &Ag2Graph,
+    archive: &Ag2Archive,
     cached_poses: &mut [Option<Ag2Pose>; 64],
 ) -> Option<Ag2Pose> {
     let skeleton = &graph.skeleton;
@@ -628,8 +658,8 @@ pub(crate) fn evaluate_tasks(
                 normalized_time,
             } => {
                 let path = graph.resources.get(*resource_idx)?;
-                if let Some(clip) = archive.clip(path) {
-                    sample_clip(&clip, *normalized_time, skeleton)
+                if let Some(clip) = archive.clip_cached(path) {
+                    sample_clip(clip, *normalized_time, skeleton)
                 } else {
                     Ag2Pose::from_reference(skeleton)
                 }

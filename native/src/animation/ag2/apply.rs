@@ -53,6 +53,11 @@ pub(crate) struct Ag2DirectSkin {
     pub(crate) root: Entity,
     pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
     pub(crate) joint_nodes: Vec<Option<usize>>,
+    /// Cached root-space skinning matrices (`node_globals[node] * ibp[j]`), refreshed only when
+    /// `Ag2RigBinding::pose_version` changes so high-FPS extraction does a single `memcpy`.
+    pub(crate) cached_skin_mats: Vec<Mat4>,
+    pub(crate) cached_version: u64,
+    pub(crate) has_missing_joint: bool,
 }
 
 /// Attached to descendant rigid `Mesh3d` entities of an AG2 hero (e.g. bone-attached weapons).
@@ -79,6 +84,7 @@ pub(crate) struct Ag2RigBinding {
     muzzle_node: Option<usize>,
     pub(crate) pruned: bool,
     pub(crate) direct_active: bool,
+    pub(crate) pose_version: u64,
     last_applied_clock: Option<f64>,
     last_direct_mode: bool,
     /// Scratch buffers reused each frame to avoid per-frame allocations.
@@ -658,14 +664,18 @@ impl Ag2RigBinding {
         // Attach direct node/skin references to all descendant meshes.
         for &(mesh_entity, node_idx, ref skin_info) in &mesh_entities {
             if let Some((ibp, joints)) = skin_info {
-                let joint_nodes = joints
+                let joint_nodes: Vec<Option<usize>> = joints
                     .iter()
                     .map(|j| entity_to_node.get(j).copied())
                     .collect();
+                let has_missing_joint = joint_nodes.iter().any(Option::is_none);
                 commands.entity(mesh_entity).insert(Ag2DirectSkin {
                     root,
                     inverse_bindposes: ibp.clone(),
                     joint_nodes,
+                    cached_skin_mats: Vec::new(),
+                    cached_version: 0,
+                    has_missing_joint,
                 });
             } else {
                 commands
@@ -760,6 +770,7 @@ impl Ag2RigBinding {
             muzzle_node,
             pruned,
             direct_active: pruned,
+            pose_version: 1,
             last_applied_clock: None,
             last_direct_mode: pruned,
             model_space_scratch: Vec::with_capacity(bone_count),
@@ -882,6 +893,7 @@ impl Ag2RigBinding {
         self.direct_active = true;
         self.last_direct_mode = true;
         self.last_applied_clock = Some(clock);
+        self.pose_version = self.pose_version.wrapping_add(1).max(1);
     }
 
     /// Full Focus-mode path: writes the evaluated AG2 pose into every GLB joint `Transform`
@@ -978,6 +990,7 @@ fn recorded_grid_ag2_window() -> anyhow::Result<()> {
             muzzle_node: None,
             pruned: true,
             direct_active: true,
+            pose_version: 1,
             last_applied_clock: None,
             last_direct_mode: true,
             model_space_scratch: vec![],

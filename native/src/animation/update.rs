@@ -129,9 +129,7 @@ pub(super) fn animate(
         node_transforms,
         skinned_meshes,
     } = hierarchy;
-    let mut ag2_active = [false; SLOT_COUNT];
-    if ag2.available() {
-        let clock_sec = director.timeline.clock / TICKS_PER_SECOND;
+    let ag2_active = if ag2.available() {
         let (dirty_mask, anim_min_step) = if director.focus {
             (crate::perf::ALL_SLOTS_MASK, 0.0)
         } else {
@@ -140,21 +138,16 @@ pub(super) fn animate(
             })
         };
         let (last_clocks, slot_ready) = &mut *ag2_slot_state;
-        for (slot, active) in ag2_active.iter_mut().enumerate() {
-            let slot_dirty = (dirty_mask & (1u16 << slot)) != 0;
-            let due = anim_min_step <= 0.0 || (clock_sec - last_clocks[slot]).abs() >= anim_min_step;
-            if slot_ready[slot] && (!slot_dirty || !due) && ag2.slot_pose(slot).is_some() {
-                *active = true;
-                continue;
-            }
-            let updated = ag2.update_slot(slot, &director.timeline);
-            *active = updated;
-            slot_ready[slot] = updated;
-            if updated {
-                last_clocks[slot] = clock_sec;
-            }
-        }
-    }
+        ag2.update_all_slots(
+            &director.timeline,
+            dirty_mask,
+            anim_min_step,
+            last_clocks,
+            slot_ready,
+        )
+    } else {
+        [false; SLOT_COUNT]
+    };
 
     let mut targets = Vec::with_capacity(5);
     for (
@@ -623,7 +616,9 @@ pub(super) fn apply_ag2_poses(
     director: Res<Director>,
     perf: Option<Res<crate::perf::PerformanceSettings>>,
     ag2: Res<Ag2Runtime>,
+    inv_bindposes: Option<Res<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>>,
     mut rigs: Query<(&Motion, &Visibility, &mut Ag2RigBinding)>,
+    mut direct_skins: Query<&mut super::ag2::apply::Ag2DirectSkin>,
     mut transforms: Query<&mut Transform>,
 ) {
     let clock = director.timeline.clock;
@@ -659,6 +654,38 @@ pub(super) fn apply_ag2_poses(
             } else {
                 binding.apply_ecs(pose, skeleton, clock, &mut transforms);
             }
+        }
+    }
+    // Refresh cached root-space skinning palettes ONLY for rigs whose pose actually changed
+    // (<=64Hz), so `extract_grid_atlas` can memcpy palettes directly at 200-400+ FPS.
+    if use_direct && let Some(inv_bindposes) = inv_bindposes.as_deref() {
+        for mut skin in &mut direct_skins {
+            if skin.has_missing_joint {
+                continue;
+            }
+            let Ok((_, _, binding)) = rigs.get(skin.root) else {
+                continue;
+            };
+            if !binding.direct_active || skin.cached_version == binding.pose_version {
+                continue;
+            }
+            let Some(ibp) = inv_bindposes.get(&skin.inverse_bindposes) else {
+                continue;
+            };
+            let skin = &mut *skin;
+            let n = skin.joint_nodes.len();
+            skin.cached_skin_mats.clear();
+            skin.cached_skin_mats.reserve(n);
+            let nodes = &binding.node_globals;
+            for (j, &node_opt) in skin.joint_nodes.iter().enumerate() {
+                let ng = node_opt
+                    .and_then(|idx| nodes.get(idx))
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let inv = ibp.get(j).copied().unwrap_or(Mat4::IDENTITY);
+                skin.cached_skin_mats.push(ng * inv);
+            }
+            skin.cached_version = binding.pose_version;
         }
     }
 }

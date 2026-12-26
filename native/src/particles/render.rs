@@ -515,6 +515,9 @@ pub(crate) struct NativeParticleEngine {
     model_mats: HashMap<ModelMatKey, Handle<StandardMaterial>>,
     model_pool: Vec<Entity>,
     loading_replay: bool,
+    scratch_sprites: Vec<(BatchKey, SpriteDraw)>,
+    scratch_ribbons: Vec<(BatchKey, RibbonDraw)>,
+    scratch_models: Vec<PendingModelDraw>,
 }
 
 impl Default for NativeParticleEngine {
@@ -543,6 +546,9 @@ impl Default for NativeParticleEngine {
             model_mats: HashMap::new(),
             model_pool: Vec::new(),
             loading_replay: false,
+            scratch_sprites: Vec::new(),
+            scratch_ribbons: Vec::new(),
+            scratch_models: Vec::new(),
         }
     }
 }
@@ -1359,7 +1365,8 @@ fn update_native_particles(
         engine.sim.reset_discontinuity();
     }
     let dt = engine.sim.begin_frame(clock_sec);
-    let mut pending_models: Vec<PendingModelDraw> = Vec::new();
+    let mut pending_models = std::mem::take(&mut engine.scratch_models);
+    pending_models.clear();
     let mut missing_systems: Vec<u64> = Vec::new();
 
     {
@@ -1741,8 +1748,10 @@ fn update_native_particles(
 
     let white_tex = engine.white_texture(&mut images);
     let edge_fade_id = engine.edge_fade_texture_id(&mut images);
-    let mut sprite_draws: Vec<(BatchKey, SpriteDraw)> = Vec::new();
-    let mut ribbon_draws: Vec<(BatchKey, RibbonDraw)> = Vec::new();
+    let mut sprite_draws = std::mem::take(&mut engine.scratch_sprites);
+    sprite_draws.clear();
+    let mut ribbon_draws = std::mem::take(&mut engine.scratch_ribbons);
+    ribbon_draws.clear();
     let mut cable_draws = Vec::new();
 
     // Keep diagnostic ownership out of the hot draw structs and material keys.
@@ -2503,7 +2512,7 @@ fn update_native_particles(
         }
     };
 
-    for (ordinal, (key, draw)) in sprite_draws.into_iter().enumerate() {
+    for (ordinal, (key, draw)) in sprite_draws.drain(..).enumerate() {
         let cell = particle_cell(draw.center);
         ensure_slot(key, cell, &mut engine, &mut commands, &mut meshes, &mut materials);
         if let Some(slot) = engine.batches.get_mut(&(key, cell)) {
@@ -2524,8 +2533,9 @@ fn update_native_particles(
             }
         }
     }
+    engine.scratch_sprites = sprite_draws;
 
-    for (ordinal, (key, draw)) in ribbon_draws.into_iter().enumerate() {
+    for (ordinal, (key, draw)) in ribbon_draws.drain(..).enumerate() {
         let cell = particle_cell(draw.p0);
         ensure_slot(key, cell, &mut engine, &mut commands, &mut meshes, &mut materials);
         if let Some(slot) = engine.batches.get_mut(&(key, cell)) {
@@ -2545,6 +2555,7 @@ fn update_native_particles(
             }
         }
     }
+    engine.scratch_ribbons = ribbon_draws;
 
     for (key, tube, source) in cable_draws {
         let cell = tube.cell();
@@ -2602,7 +2613,7 @@ fn update_native_particles(
     // Render 3D model particles with per-path mesh cache & separate material cache (zero VPK re-opens!)
     let mut model_budget = MAX_NEW_MODELS_PER_FRAME;
     let mut used_models = 0usize;
-    for (ordinal, draw) in pending_models.into_iter().enumerate() {
+    for (ordinal, draw) in pending_models.drain(..).enumerate() {
         let owner = audit.as_ref().and_then(|a| a.models.queued_owner(ordinal));
         if used_models >= MAX_MODEL_ENTITIES {
             break;
@@ -2815,6 +2826,8 @@ fn update_native_particles(
             used_models += 1;
         }
     }
+    pending_models.clear();
+    engine.scratch_models = pending_models;
     for &entity in engine.model_pool.iter().skip(used_models) {
         if let Ok((_, mut vis, _, _)) = model_query.get_mut(entity) {
             vis.set_if_neq(Visibility::Hidden);

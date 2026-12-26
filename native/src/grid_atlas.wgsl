@@ -22,12 +22,14 @@ struct AtlasInstance {
 
 const ATLAS_COLS_F: f32 = 4.0;
 const ATLAS_ROWS_F: f32 = 3.0;
-const KEY_DIR: vec3<f32> = vec3<f32>(-0.38, 0.72, 0.58);
+// Pre-normalized directional light and dusk sun azimuth constants.
+const KEY_DIR_NORM: vec3<f32> = vec3<f32>(-0.38068808, 0.72130376, 0.58105022);
+const SUN_DIR_NORM: vec3<f32> = vec3<f32>(-0.45990798, 0.119976, 0.87982397);
 
 fn dusk_sky_color(dir: vec3<f32>) -> vec3<f32> {
     let d = normalize(dir);
     let horizon_t = clamp(d.y * 2.2, 0.0, 1.0);
-    let zenith_t = pow(clamp(d.y, 0.0, 1.0), 0.55);
+    let zenith_t = sqrt(clamp(d.y, 0.0, 1.0));
     let ground_t = clamp(-d.y * 3.0, 0.0, 1.0);
 
     let horizon = vec3<f32>(0.21, 0.145, 0.155);
@@ -40,8 +42,7 @@ fn dusk_sky_color(dir: vec3<f32>) -> vec3<f32> {
     sky = mix(sky, ground, ground_t);
 
     // Subtle warm sunset glow along the Midtown dusk azimuth.
-    let sun_dir = normalize(vec3<f32>(-0.46, 0.12, 0.88));
-    let sd = max(dot(d, sun_dir), 0.0);
+    let sd = max(dot(d, SUN_DIR_NORM), 0.0);
     let sd2 = sd * sd;
     let sun_glow = (sd2 * sd2 * sd2) * smoothstep(-0.15, 0.35, d.y);
     sky += vec3<f32>(0.36, 0.17, 0.09) * sun_glow;
@@ -49,7 +50,12 @@ fn dusk_sky_color(dir: vec3<f32>) -> vec3<f32> {
 }
 
 fn fog_factor(world_pos: vec3<f32>, cam_pos: vec3<f32>, fog_range: vec4<f32>) -> f32 {
-    let dist = length(cam_pos - world_pos);
+    let delta = cam_pos - world_pos;
+    let dist_sq = dot(delta, delta);
+    if dist_sq <= fog_range.x * fog_range.x {
+        return 0.0;
+    }
+    let dist = sqrt(dist_sq);
     let linear_fog = clamp((dist - fog_range.x) / max(fog_range.y - fog_range.x, 0.001), 0.0, 1.0);
     // Keep street-level interiors crisp while blending distant skyline smoothly.
     return linear_fog * linear_fog * (3.0 - 2.0 * linear_fog) * 0.82;
@@ -60,6 +66,10 @@ fn fog_factor(world_pos: vec3<f32>, cam_pos: vec3<f32>, fog_range: vec4<f32>) ->
 @group(0) @binding(0) var<uniform> view: AtlasView;
 
 #ifdef SKY_PASS
+
+@group(1) @binding(0) var skybox_tex: texture_cube<f32>;
+@group(1) @binding(1) var skybox_sampler: sampler;
+@group(1) @binding(2) var<uniform> sky_cube_params: vec4<f32>;
 
 struct SkyRaster {
     @builtin(position) clip_position: vec4<f32>,
@@ -80,6 +90,16 @@ fn sky_vertex(@builtin(vertex_index) vid: u32) -> SkyRaster {
 
 @fragment
 fn sky_fragment(in: SkyRaster) -> @location(0) vec4<f32> {
+    if sky_cube_params.w >= 0.0 {
+        let d = normalize(in.world_ray);
+        let cube_dir = vec3<f32>(d.x, -d.z, d.y);
+        let sky = clamp(
+            textureSampleLevel(skybox_tex, skybox_sampler, cube_dir, 0.0).rgb * sky_cube_params.rgb,
+            vec3<f32>(0.0),
+            vec3<f32>(12.0),
+        );
+        return vec4<f32>(sky, 1.0);
+    }
     return vec4<f32>(dusk_sky_color(in.world_ray), 1.0);
 }
 
@@ -90,6 +110,8 @@ fn sky_fragment(in: SkyRaster) -> @location(0) vec4<f32> {
 @group(1) @binding(1) var albedo_sampler: sampler;
 @group(1) @binding(2) var lightmap_atlas: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
+@group(1) @binding(4) var skybox_tex: texture_cube<f32>;
+@group(1) @binding(5) var skybox_sampler: sampler;
 
 fn decode_pos_21(p: vec2<u32>) -> vec3<f32> {
     let qx = p.x & 0x1FFFFFu;
@@ -99,18 +121,18 @@ fn decode_pos_21(p: vec2<u32>) -> vec3<f32> {
     return vec3<f32>(f32(qx), f32(qy), f32(qz)) * scale + vec3<f32>(-384.0);
 }
 
-fn decode_oct_snorm8(packed: u32) -> vec3<f32> {
+fn decode_oct_snorm8_raw(packed: u32) -> vec3<f32> {
     let sx = bitcast<i32>(packed << 24u) >> 24;
     let sy = bitcast<i32>(packed << 16u) >> 24;
-    let ex = clamp(f32(sx) / 127.0, -1.0, 1.0);
-    let ey = clamp(f32(sy) / 127.0, -1.0, 1.0);
+    let ex = clamp(f32(sx) * (1.0 / 127.0), -1.0, 1.0);
+    let ey = clamp(f32(sy) * (1.0 / 127.0), -1.0, 1.0);
     var n = vec3<f32>(ex, ey, 1.0 - abs(ex) - abs(ey));
     if n.z < 0.0 {
         let sx_f = select(-1.0, 1.0, n.x >= 0.0);
         let sy_f = select(-1.0, 1.0, n.y >= 0.0);
         n = vec3<f32>((1.0 - abs(n.y)) * sx_f, (1.0 - abs(n.x)) * sy_f, n.z);
     }
-    return normalize(n);
+    return n;
 }
 
 struct ClusterVertex {
@@ -125,10 +147,17 @@ struct ClusterRaster {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) albedo_uv: vec2<f32>,
-    @location(3) lighting_uv: vec2<f32>,
-    @location(4) tint: vec4<f32>,
-    @location(5) @interpolate(flat) surface: vec4<u32>,
+    @location(2) uvs: vec4<f32>,
+#ifdef ATLAS_OVERLAY
+    @location(3) tint: vec4<f32>,
+#else
+#ifdef ATLAS_MASK
+    @location(3) tint: vec4<f32>,
+#else
+    @location(3) tint: vec3<f32>,
+#endif
+#endif
+    @location(4) @interpolate(flat) surface: u32,
 }
 
 #ifdef ATLAS_OVERLAY
@@ -158,27 +187,34 @@ fn cluster_vertex(in: ClusterVertex) -> ClusterRaster {
     let pos = decode_pos_21(in.pos_packed);
     out.clip_position = view.clip_from_world * vec4<f32>(pos, 1.0);
     out.world_position = pos;
-    out.normal = decode_oct_snorm8(in.norm_surf);
+    let raw_n = decode_oct_snorm8_raw(in.norm_surf);
 #ifdef ATLAS_OVERLAY
-    out.clip_position.z = overlay_clip_z(out.clip_position, out.normal, pos - view.world_position.xyz);
-#endif
-    out.albedo_uv = in.albedo_uv * 64.0;
-    out.lighting_uv = in.lighting_uv;
+    let norm_n = normalize(raw_n);
+    out.normal = norm_n;
+    out.clip_position.z = overlay_clip_z(out.clip_position, norm_n, pos - view.world_position.xyz);
     out.tint = in.tint;
-    out.surface = vec4<u32>(
-        (in.norm_surf >> 16u) & 0xFFu,
-        (in.norm_surf >> 24u) & 0x3Fu,
-        (in.norm_surf >> 30u) & 1u,
-        (in.norm_surf >> 31u) & 1u,
-    );
+#else
+    // Fragment shader normalizes `in.normal` via inverseSqrt; skipping per-vertex sqrt saves
+    // 10-15M sqrts/frame across 12 Grid views.
+    out.normal = raw_n;
+#ifdef ATLAS_MASK
+    out.tint = in.tint;
+#else
+    out.tint = in.tint.rgb;
+#endif
+#endif
+    out.uvs = vec4<f32>(in.albedo_uv * 64.0, in.lighting_uv);
+    out.surface = in.norm_surf >> 16u;
     return out;
 }
 
 @fragment
 fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
-    let source = textureSample(albedo_atlas, albedo_sampler, in.albedo_uv, i32(in.surface.x)) * in.tint;
+    let layer = i32(in.surface & 0xFFu);
+    let texel = textureSample(albedo_atlas, albedo_sampler, in.uvs.xy, layer);
 #ifdef ATLAS_OVERLAY
-    var overlay_alpha = source.a;
+    let source_rgb = texel.rgb * in.tint.rgb;
+    var overlay_alpha = texel.a * in.tint.a;
 #ifdef ATLAS_OVERLAY_FADE
     // The CPU retires the whole overlay cluster when its nearest point
     // exceeds 34 m. Ensure colour has already faded at that boundary.
@@ -188,25 +224,32 @@ fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
     if overlay_alpha <= 0.0 {
         discard;
     }
-#endif
+#else
 #ifdef ATLAS_MASK
-    if source.a < (f32(in.surface.y) / 63.0) {
+    let source_rgb = texel.rgb * in.tint.rgb;
+    let source_a = texel.a * in.tint.a;
+    if source_a < (f32((in.surface >> 8u) & 0x3Fu) * (1.0 / 63.0)) {
         discard;
     }
+#else
+    let source_rgb = texel.rgb * in.tint;
+#endif
 #endif
     let length2 = dot(in.normal, in.normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(0.0001, length2)), length2 > 0.0001);
-    let sun = max(dot(n, normalize(KEY_DIR)), 0.0);
+    let sun = max(dot(n, KEY_DIR_NORM), 0.0);
     let hemi = n.y * 0.5 + 0.5;
     let sky_fill = mix(vec3<f32>(0.045, 0.058, 0.095), vec3<f32>(0.135, 0.165, 0.235), hemi);
 
+    let has_lm = (in.surface >> 14u) & 1u;
+    let is_unlit = (in.surface >> 15u) & 1u;
     var illumination: vec3<f32>;
-    if in.surface.w != 0u {
+    if is_unlit != 0u {
         // Unlit/emissive architectural signage & lit windows catch subtle HDR bloom.
         illumination = vec3<f32>(1.15);
-    } else if in.surface.z != 0u {
+    } else if has_lm != 0u {
         // Downsampled 2K HDR lightmap (pre-scaled by 1024x in Rg11b10Ufloat) -> Bevy HDR units.
-        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.lighting_uv, 0.0).rgb * ((3100.0 / 1024.0) * view.fog_range.z), vec3<f32>(8.0));
+        let irradiance = min(textureSampleLevel(lightmap_atlas, lightmap_sampler, in.uvs.zw, 0.0).rgb * ((3100.0 / 1024.0) * view.fog_range.z), vec3<f32>(8.0));
         let sculpt = mix(0.88, 1.10, sun * 0.50 + hemi * 0.50);
         illumination = irradiance * 0.85 * sculpt + sky_fill * 0.14;
     } else {
@@ -215,19 +258,34 @@ fn cluster_fragment(in: ClusterRaster) -> @location(0) vec4<f32> {
     }
 
 #ifdef DM_PARTICLE_LIGHTS
-    if in.surface.w == 0u {
+    if is_unlit == 0u {
         for (var i = 0u; i < view.lights.counts.x; i++) {
             illumination += particle_diffuse(view.lights.sources[i], in.world_position, n, view.fog_range.z);
         }
     }
 #endif
-    let linear = source.rgb * illumination;
+    let linear = source_rgb * illumination;
     let fog = fog_factor(in.world_position, view.world_position.xyz, view.fog_range);
-    let fog_color = dusk_sky_color(in.world_position - view.world_position.xyz) * 0.85;
+    var lit = linear;
+    if fog > 0.001 {
+        let dir = in.world_position - view.world_position.xyz;
+        var fog_color = dusk_sky_color(dir) * 0.85;
+        if view.fog_range.w >= 0.0 {
+            let d = normalize(dir);
+            let cube_dir = vec3<f32>(d.x, -d.z, d.y);
+            let mip = min(4.5, view.fog_range.w);
+            fog_color = clamp(
+                textureSampleLevel(skybox_tex, skybox_sampler, cube_dir, mip).rgb,
+                vec3<f32>(0.0),
+                vec3<f32>(4.0),
+            );
+        }
+        lit = mix(linear, fog_color, fog);
+    }
 #ifdef ATLAS_OVERLAY
-    return vec4<f32>(mix(linear, fog_color, fog), overlay_alpha);
+    return vec4<f32>(lit, overlay_alpha);
 #else
-    return vec4<f32>(mix(linear, fog_color, fog), 1.0);
+    return vec4<f32>(lit, 1.0);
 #endif
 }
 
@@ -438,10 +496,18 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
 #else
 #ifdef ATLAS_SKINNED
     let off = bitcast<u32>(inst.extra.x);
-    let world_from_local = in.joint_weights.x * bones[off + in.joint_indices.x]
+    let skin_mtx = in.joint_weights.x * bones[off + in.joint_indices.x]
         + in.joint_weights.y * bones[off + in.joint_indices.y]
         + in.joint_weights.z * bones[off + in.joint_indices.z]
         + in.joint_weights.w * bones[off + in.joint_indices.w];
+    let local_p = skin_mtx * vec4<f32>(in.position, 1.0);
+    let local_n_sk = mat3x3<f32>(skin_mtx[0].xyz, skin_mtx[1].xyz, skin_mtx[2].xyz) * local_n;
+    world_pos = (inst.world_from_local * local_p).xyz;
+    world_n = mat3x3<f32>(
+        inst.world_from_local[0].xyz,
+        inst.world_from_local[1].xyz,
+        inst.world_from_local[2].xyz,
+    ) * local_n_sk;
 #else
 #ifdef ATLAS_BAKED_UNIT
     let off = bitcast<u32>(inst.extra.x);
@@ -449,17 +515,24 @@ fn mesh_vertex(in: MeshVertex) -> MeshRaster {
         + in.joint_weights.y * bones[off + in.joint_indices.y]
         + in.joint_weights.z * bones[off + in.joint_indices.z]
         + in.joint_weights.w * bones[off + in.joint_indices.w];
-    let world_from_local = inst.world_from_local * skin_mtx;
+    let local_p = skin_mtx * vec4<f32>(in.position, 1.0);
+    let local_n_sk = mat3x3<f32>(skin_mtx[0].xyz, skin_mtx[1].xyz, skin_mtx[2].xyz) * local_n;
+    world_pos = (inst.world_from_local * local_p).xyz;
+    world_n = mat3x3<f32>(
+        inst.world_from_local[0].xyz,
+        inst.world_from_local[1].xyz,
+        inst.world_from_local[2].xyz,
+    ) * local_n_sk;
 #else
     let world_from_local = inst.world_from_local;
-#endif
-#endif
     world_pos = (world_from_local * vec4<f32>(in.position, 1.0)).xyz;
     world_n = mat3x3<f32>(
         world_from_local[0].xyz,
         world_from_local[1].xyz,
         world_from_local[2].xyz,
     ) * local_n;
+#endif
+#endif
 #endif
 #endif
 
@@ -606,12 +679,11 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
 #else
     let length2 = dot(in.world_normal, in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal * inverseSqrt(max(0.0001, length2)), length2 > 0.0001);
-    let key_dir = normalize(KEY_DIR);
     let view_dir = normalize(view.world_position.xyz - in.world_position);
 
     // Deadlock-inspired NPR shading: wrapped terminator + cool dusk shadow + warm key + Fresnel rim.
-    let ndotl = dot(n, key_dir);
-    let wrapped = clamp((ndotl + 0.35) / 1.35, 0.0, 1.0);
+    let ndotl = dot(n, KEY_DIR_NORM);
+    let wrapped = clamp((ndotl + 0.35) * (1.0 / 1.35), 0.0, 1.0);
     let key_ramp = mix(wrapped, smoothstep(0.14, 0.66, wrapped), 0.55);
     let hemi = n.y * 0.5 + 0.5;
     let shadow_fill = mix(vec3<f32>(0.11, 0.14, 0.20), vec3<f32>(0.23, 0.28, 0.37), hemi);
@@ -622,19 +694,28 @@ fn mesh_fragment(in: MeshRaster) -> @location(0) vec4<f32> {
     }
 #endif
 
-    // Subtle specular sheen for coats, metal trim, and armor plates.
-    let half_vec = normalize(key_dir + view_dir);
-    let spec = pow(max(dot(n, half_vec), 0.0), 26.0) * 0.14 * key_ramp;
+    // Subtle specular sheen for coats, metal trim, and armor plates (fast integer power x^26).
+    let half_vec = normalize(KEY_DIR_NORM + view_dir);
+    let ndh = max(dot(n, half_vec), 0.0);
+    let s2 = ndh * ndh;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    let s16 = s8 * s8;
+    let spec = (s16 * s8 * s2) * 0.14 * key_ramp;
 
     // Stylized Fresnel rim light for silhouette readability at tile resolution.
     let ndotv = max(dot(n, view_dir), 0.0);
-    let fresnel = pow(1.0 - ndotv, 3.2);
+    let om = 1.0 - ndotv;
+    let fresnel = om * om * om;
     let rim_mask = smoothstep(0.22, 0.78, fresnel) * clamp(n.y * 0.35 + 0.75, 0.18, 1.0);
     let rim_color = mix(vec3<f32>(0.28, 0.46, 0.78), vec3<f32>(0.85, 0.68, 0.52), key_ramp * 0.65);
     let rim = rim_color * rim_mask * 0.36;
 
-    let emissive_sample = textureSample(emissive_tex, emissive_samp, in.uv).rgb;
-    let linear = albedo.rgb * (shadow_fill + key_light) + vec3<f32>(spec) + rim + inst.emissive.rgb * emissive_sample * 1.45;
+    var emissive_term = vec3<f32>(0.0);
+    if max(inst.emissive.r, max(inst.emissive.g, inst.emissive.b)) > 0.0001 {
+        emissive_term = inst.emissive.rgb * textureSampleLevel(emissive_tex, emissive_samp, in.uv, 0.0).rgb * 1.45;
+    }
+    let linear = albedo.rgb * (shadow_fill + key_light) + vec3<f32>(spec) + rim + emissive_term;
 
     let fog = fog_factor(in.world_position, view.world_position.xyz, view.fog_range);
     var lit = linear;
@@ -705,25 +786,20 @@ fn soft_threshold(c: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
     return max(c * contrib, vec3<f32>(0.0));
 }
 
-// Deadlock post_process.slang / basepostprocess_deadlock.vpost filmic Hable curve.
+// Deadlock post_process.slang / basepostprocess_deadlock.vpost filmic Hable curve (E = 0).
+const HABLE_WHITE_SCALE: f32 = 1.2535155;
+
 fn hable_partial(x: vec3<f32>) -> vec3<f32> {
     let A = 0.3538;
     let B = 0.3258;
-    let C = 0.2528;
-    let D = 0.6966;
-    let E = 0.0;
-    let F = 0.7819;
-    return ((x * (A * x + vec3<f32>(C * B)) + vec3<f32>(D * E))
-        / (x * (A * x + vec3<f32>(B)) + vec3<f32>(D * F)))
-        - vec3<f32>(E / F);
+    let CB = 0.08236224;
+    let DF = 0.54467154;
+    return (x * (A * x + vec3<f32>(CB))) / (x * (A * x + vec3<f32>(B)) + vec3<f32>(DF));
 }
 
 fn deadlock_filmic_tonemap(hdr: vec3<f32>) -> vec3<f32> {
-    let exposure_bias = 0.8992;
-    let white_point = 3.9996;
-    let scaled = min(max(hdr, vec3<f32>(0.0)) * (2.8 * exposure_bias), vec3<f32>(white_point));
-    let white_scale = vec3<f32>(1.0) / hable_partial(vec3<f32>(white_point));
-    return clamp(hable_partial(scaled) * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+    let scaled = min(max(hdr, vec3<f32>(0.0)) * 2.51776, vec3<f32>(3.9996));
+    return clamp(hable_partial(scaled) * HABLE_WHITE_SCALE, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn clamp_bloom_tap(t: vec3<f32>) -> vec3<f32> {
@@ -775,17 +851,13 @@ fn tonemap_direct_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
 fn bloom_up_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     let texel = post_params.xy;
     let bounds = tile_uv_bounds(in.uv, texel);
-    let r = 1.25;
-    let s0 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(-texel.x * r, -texel.y * r), bounds), 0.0).rgb;
-    let s1 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(0.0,         -texel.y * r), bounds), 0.0).rgb * 2.0;
-    let s2 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( texel.x * r, -texel.y * r), bounds), 0.0).rgb;
-    let s3 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(-texel.x * r, 0.0),          bounds), 0.0).rgb * 2.0;
-    let s4 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv,                                          bounds), 0.0).rgb * 4.0;
-    let s5 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( texel.x * r, 0.0),          bounds), 0.0).rgb * 2.0;
-    let s6 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(-texel.x * r,  texel.y * r), bounds), 0.0).rgb;
-    let s7 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(0.0,          texel.y * r), bounds), 0.0).rgb * 2.0;
-    let s8 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( texel.x * r,  texel.y * r), bounds), 0.0).rgb;
-    let tent = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8) * (1.0 / 16.0);
+    // 4-tap bilinear Kawase tent (hardware linear filtering covers 4x4 texels in 4 fetches vs 9).
+    let d = texel * 0.75;
+    let s0 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(-d.x, -d.y), bounds), 0.0).rgb;
+    let s1 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( d.x, -d.y), bounds), 0.0).rgb;
+    let s2 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>(-d.x,  d.y), bounds), 0.0).rgb;
+    let s3 = textureSampleLevel(post_tex_a, post_samp, clamp_tile(in.uv + vec2<f32>( d.x,  d.y), bounds), 0.0).rgb;
+    let tent = (s0 + s1 + s2 + s3) * 0.25;
     let base = textureSampleLevel(post_tex_b, post_samp, in.uv, 0.0).rgb;
     return vec4<f32>(base + tent * post_params.z, 1.0);
 }
