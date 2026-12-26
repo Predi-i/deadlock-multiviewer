@@ -33,6 +33,7 @@ const GLOBAL_HP: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_iHealth"]);
 const GLOBAL_MAX_HP: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_iHealthMax"]);
 const ULT_TRAINED: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_bUltimateTrained"]);
 const ULT_CD_END: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_flUltimateCooldownEnd"]);
+const RESPAWN_TIME: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_flRespawnTime"]);
 pub(in crate::ingest) const HP: u64 = fkey_from_path(&["m_iHealth"]);
 pub(in crate::ingest) const MAX_HP: u64 = fkey_from_path(&["m_iMaxHealth"]);
 pub(in crate::ingest) const CAMERA_ANGLES: u64 = fkey_from_path(&["m_angClientCamera"]);
@@ -563,6 +564,14 @@ pub(in crate::ingest) fn player_state(
         && controller
             .get_value::<f32>(&ULT_CD_END)
             .is_some_and(|end| end.is_finite() && now.is_some_and(|t| end <= t));
+    let respawn_secs = if alive {
+        None
+    } else {
+        controller
+            .get_value::<f32>(&RESPAWN_TIME)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .and_then(|end| now.map(|t| (end - t).max(0.0)))
+    };
 
     let hidden = effects_nodraw(pawn);
     let scale = scene_scale(pawn).unwrap_or(1.0);
@@ -585,6 +594,7 @@ pub(in crate::ingest) fn player_state(
         body_yaw,
         hp,
         max_hp,
+        respawn_secs,
         hidden,
         scale,
         model_override: None,
@@ -647,4 +657,93 @@ fn deadlines_use_the_current_net_tick_only_and_freeze_during_pause() {
     assert_eq!(now(Some(3697), 1. / 64., None), None);
     assert_eq!(now(None, 1. / 64., None), None);
     assert_eq!(now(Some(3698), f32::NAN, None), None);
+}
+
+#[test]
+fn real_demo_decodes_positive_respawn_countdown_on_hero_deaths() {
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
+    let demo = Path::new(r"D:\GitHub2\temp\deadlock-multiviewer\2026-12-14-dlns68\151564134.dem");
+    if !demo.is_file() {
+        eprintln!("SKIP respawn demo test: missing {}", demo.display());
+        return;
+    }
+
+    #[derive(Default)]
+    struct Stats {
+        dead_total: usize,
+        dead_with_positive_timer: usize,
+        alive_with_timer: usize,
+        max_respawn: f32,
+        samples: Vec<(i32, u8, u32, Option<f32>)>,
+        countdown_observed: bool,
+        last_by_slot: [Option<(i32, f32)>; 12],
+    }
+
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    let collector = Arc::clone(&stats);
+
+    super::demo_window::scan_demo(demo, 50_000, move |frame| {
+        let mut s = collector.lock().unwrap();
+        for p in &frame.players {
+            let slot_idx = usize::from(p.slot.saturating_sub(1));
+            if p.alive() {
+                if p.respawn_secs.is_some() {
+                    s.alive_with_timer += 1;
+                }
+                if slot_idx < 12 {
+                    s.last_by_slot[slot_idx] = None;
+                }
+                continue;
+            }
+            s.dead_total += 1;
+            if let Some(secs) = p.respawn_secs {
+                assert!(
+                    secs.is_finite() && secs >= 0.0 && secs <= 180.0,
+                    "out-of-range respawn_secs={secs} at t{} slot {}",
+                    frame.tick,
+                    p.slot
+                );
+                if secs > 0.0 {
+                    s.dead_with_positive_timer += 1;
+                    s.max_respawn = s.max_respawn.max(secs);
+                    if s.samples.len() < 12 {
+                        s.samples.push((frame.tick, p.slot, p.hero, Some(secs)));
+                    }
+                    if slot_idx < 12 {
+                        if let Some((prev_tick, prev_secs)) = s.last_by_slot[slot_idx] {
+                            if frame.tick > prev_tick && secs < prev_secs {
+                                s.countdown_observed = true;
+                            }
+                        }
+                        s.last_by_slot[slot_idx] = Some((frame.tick, secs));
+                    }
+                }
+            }
+        }
+        // Stop early once we have plenty of confirmed countdown samples.
+        !(s.dead_with_positive_timer >= 60 && s.countdown_observed)
+    })
+    .expect("scan 151564134.dem for respawn timers");
+
+    let s = stats.lock().unwrap();
+    eprintln!(
+        "respawn_secs on 151564134.dem: dead_total={}, positive={}, \
+         max={:.2}s, countdown={}, samples={:?}",
+        s.dead_total, s.dead_with_positive_timer, s.max_respawn, s.countdown_observed, s.samples
+    );
+    assert_eq!(s.alive_with_timer, 0, "alive players must have respawn_secs=None");
+    assert!(s.dead_total > 0, "expected dead player samples in 151564134.dem");
+    assert!(
+        s.dead_with_positive_timer > 0,
+        "expected respawn_secs > 0 for dead players in 151564134.dem (dead_total={})",
+        s.dead_total
+    );
+    assert!(
+        s.countdown_observed,
+        "expected respawn_secs to count down across ticks for a dead player"
+    );
 }

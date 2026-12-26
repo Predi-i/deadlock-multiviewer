@@ -166,3 +166,58 @@ fn valid_death_shoulders_keep_the_authored_choice_before_trying_slide() {
     let live = death_camera(Vec3::ZERO, 0., &ordinary).expect("ordinary clipped shot");
     assert!(live.translation.abs_diff_eq(front, 1e-5));
 }
+
+#[test]
+fn dead_player_jumps_immediately_to_team_respawn_camera_without_corpse_delay() {
+    for focus in [false, true] {
+        let mut app = open_field(focus);
+        let mut director = app.world_mut().resource_mut::<Director>();
+        let mut player = director.timeline.shown[0].clone().unwrap();
+        player.position = [400., -300., 100.];
+        let mut opponent = player.clone();
+        opponent.slot = 7;
+        opponent.team = 3;
+        opponent.pawn_index += 1;
+        opponent.controller_index += 1;
+        let mut players = vec![player, opponent];
+        for p in &mut players {
+            director.timeline.shown[usize::from(p.slot) - 1] = Some(p.clone());
+            p.flags.alive = false;
+            p.hp = 0;
+        }
+        director.timeline.latch(&Frame {
+            tick: 100,
+            players,
+            effects: vec![],
+            objectives: vec![],
+            projectiles: vec![],
+            world_props: vec![],
+            links: vec![],
+            native_particles: vec![],
+            world_effects: vec![],
+            pickups: vec![],
+            urns: vec![],
+            urn_return: None,
+            rifts: vec![],
+            match_time_secs: None,
+        });
+        director.timeline.clock = 100.;
+        for (slot, team) in [(0, 2), (6, 3)] {
+            app.world_mut().resource_mut::<Director>().selected = slot;
+            app.update();
+            let world = app.world_mut();
+            // Even on the exact death tick when timeline.corpse(slot) is still Some,
+            // both Grid and Focus immediately frame the team's respawn camera.
+            assert!(world.resource::<Director>().timeline.corpse(slot).is_some());
+            let expected = respawn_camera(team, world.resource::<CameraClip>());
+            let mut cameras =
+                world.query::<(&Preview, &Camera, &Transform, &AtlasSlotActive)>();
+            let (_, camera, pose, atlas) = cameras
+                .iter(world)
+                .find(|(p, ..)| p.slot == (!focus).then_some(slot))
+                .unwrap();
+            assert_eq!((camera.is_active, atlas.0), (focus, !focus));
+            assert_eq!(*pose, expected);
+        }
+    }
+}

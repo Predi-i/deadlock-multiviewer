@@ -5,11 +5,8 @@ use crate::{
     SLOT_COUNT,
     director::Director,
     grid_material::{GridActorMaterial, fog_range_for},
-    match_state::{
-        PlayerFlags,
-        pose::{Pose, pose},
-    },
-    spatial::{SCALE, aim, world},
+    match_state::{PlayerFlags, pose::pose},
+    spatial::{SCALE, aim},
 };
 use bevy::{
     camera::{
@@ -194,10 +191,9 @@ pub(crate) fn update_actors(
             continue;
         };
         let alive = p.alive();
-        let hide_mesh = alive && (p.hidden || matching_override);
-        let corpse = director.timeline.corpse(actor.slot);
-        actor.death_age = corpse.map(|(_, age)| age);
-        visibility.set_if_neq(if alive || corpse.is_some() {
+        let hide_mesh = !alive || p.hidden || matching_override;
+        actor.death_age = None;
+        visibility.set_if_neq(if alive {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -323,20 +319,7 @@ pub(crate) fn update_actors(
                 Visibility::Inherited
             });
         }
-        let actor_pose = if let Some((dead, _)) = corpse {
-            Some(Pose {
-                position: world(dead.position),
-                pitch: 0.,
-                yaw: dead.yaw,
-                eye_angles: dead.eye_angles,
-                body_yaw: dead.body_yaw,
-                velocity: Vec3::ZERO,
-                flags: dead.flags,
-            })
-        } else {
-            pose(&director.timeline, actor.slot)
-        };
-        if let Some(mut pose) = actor_pose {
+        if alive && let Some(mut pose) = pose(&director.timeline, actor.slot) {
             pose.flags.ziplining &= pose.flags.alive && tracks.near_cable(pose.position);
             let [eye_pitch, eye_yaw] = pose.eye_angles;
             let body_yaw = pose.body_yaw;

@@ -102,6 +102,7 @@ struct CameraRig {
 #[derive(Clone, Copy, PartialEq)]
 enum DeadView {
     // A fully enclosed body falls back to the selected team's base.
+    #[cfg_attr(not(test), allow(dead_code))]
     Body { position: Vec3, yaw: f32, team: u8 },
     Base(u8),
 }
@@ -300,6 +301,7 @@ fn respawn_camera(team: u8, clip: &crate::camera_clip::CameraClip) -> Transform 
     Transform::from_translation(location).looking_at(target + forward, Vec3::Y)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn death_camera(
     position: Vec3,
     yaw: f32,
@@ -444,14 +446,7 @@ pub(crate) fn update_cameras(
         };
         if !own_player.alive() {
             rig.following = None;
-            let view = director.timeline.corpse(slot).map_or(
-                DeadView::Base(own_player.team),
-                |(dead, _)| DeadView::Body {
-                    position: world(dead.position),
-                    yaw: dead.yaw,
-                    team: own_player.team,
-                },
-            );
+            let view = DeadView::Base(own_player.team);
             let camera_pose = match rig.dead_camera {
                 Some((previous, pose)) if previous == view => Some(pose),
                 _ => dead_view_camera(view, &clip),

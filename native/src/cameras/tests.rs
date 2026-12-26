@@ -314,6 +314,7 @@ fn open_field(focus: bool) -> App {
         body_yaw: 0.,
         hp: 100,
         max_hp: 100,
+        respawn_secs: None,
         hidden: false,
         scale: 1.,
         pawn_handle: None,

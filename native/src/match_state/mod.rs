@@ -76,6 +76,8 @@ pub struct Player {
     pub body_yaw: f32,
     pub hp: i32,
     pub max_hp: i32,
+    /// Remaining seconds until respawn when `!self.alive()`, if reported by Source 2.
+    pub respawn_secs: Option<f32>,
     pub hidden: bool,
     pub scale: f32,
     pub(crate) model_override: Option<u64>,

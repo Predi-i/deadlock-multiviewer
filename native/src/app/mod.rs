@@ -243,6 +243,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     let mut app = App::new();
     if let Some(full)=full_match { full.register(&mut app); }
     app.init_resource::<radar::RadarState>();
+    app.init_resource::<crate::hero_icons::HeroIcons>();
     if demo_window.is_some() {
         app.insert_resource(BoundedDemo { cue_audit });
     }

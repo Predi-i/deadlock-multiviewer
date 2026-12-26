@@ -1085,6 +1085,7 @@ mod tests {
             body_yaw: 0.0,
             hp: 1000,
             max_hp: 1000,
+            respawn_secs: None,
             hidden: false,
             scale: 1.0,
             pawn_handle: None,

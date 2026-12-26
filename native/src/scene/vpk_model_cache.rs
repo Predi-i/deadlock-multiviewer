@@ -599,6 +599,7 @@ mod hero_override_tests {
             body_yaw: 0.,
             hp: 100,
             max_hp: 100,
+            respawn_secs: None,
             hidden: false,
             scale: 1.,
             pawn_handle: None,
@@ -1225,7 +1226,7 @@ mod hero_override_tests {
         assert_eq!(step(&mut app, 3, vec![hidden.clone()]), [0, 0]);
         assert_eq!(health_parts(&mut app), 0);
         let dead = Player { hp: 0, ..hidden };
-        assert_eq!(step(&mut app, 4, vec![dead.clone()]), [1, 0]);
+        assert_eq!(step(&mut app, 4, vec![dead.clone()]), [0, 0]);
         assert_eq!(health_parts(&mut app), 0);
         assert_eq!(step(&mut app, 1000, vec![dead]), [0, 0]);
         assert_eq!(health_parts(&mut app), 0);
