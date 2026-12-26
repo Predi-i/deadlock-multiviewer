@@ -347,10 +347,10 @@ body{background:#080a0f;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFo
 .grid{flex:1;display:grid;grid-template-columns:repeat(2,1fr);grid-template-rows:repeat(6,1fr);gap:6px;min-height:0}
 @media(orientation:landscape){.grid{grid-template-columns:repeat(6,1fr);grid-template-rows:repeat(2,1fr)}}
 .tile{position:relative;background:#11151d;border:2px solid #1a202c;border-radius:6px;padding:8px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;transition:border-color .18s,opacity .22s}
-.tile.dim1{opacity:.82}.tile.dim2{opacity:.56}.tile.dead{opacity:.35}
-.tile.live{border-color:#7dd3fc;opacity:1}
-.tile.cue1{border-color:#ffb020;opacity:1}
-.tile.cue2{border-color:#ffd166;box-shadow:0 0 14px rgba(255,176,32,.35);opacity:1}
+.tile.dim1{opacity:.66}.tile.dim2{opacity:.40}.tile.dead{opacity:.32}
+.tile.live{border-color:#38bdf8;border-width:3px;opacity:1}
+.tile.cue1{border-color:#ffa000;border-width:3px;opacity:1}
+.tile.cue2{border-color:#ffda1a;border-width:4px;box-shadow:0 0 20px rgba(255,218,26,.55);opacity:1}
 .tile.sec{border-color:rgba(255,176,32,.45)}
 .row{display:flex;justify-content:space-between;align-items:center}
 .num{font-weight:700;font-size:15px;padding:1px 6px;border-radius:4px;background:rgba(11,14,20,.8)}

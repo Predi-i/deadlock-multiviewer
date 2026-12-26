@@ -3,7 +3,10 @@ use super::{Hit, Kill, STEP};
 use crate::{
     SLOT_COUNT,
     ingest::{CombatKind, CombatPacket, PawnId},
-    match_state::{Frame, Objective, ObjectiveKind, Player, pickups::UrnPhase},
+    match_state::{
+        BossPhase, Frame, Objective, ObjectiveKind, Player,
+        pickups::{PickupVisualKind, UrnPhase},
+    },
     spatial::world,
 };
 use std::collections::HashMap;
@@ -109,13 +112,35 @@ impl ObjectiveObservation {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct ObjectiveSample {
     pub objective_mask: [bool; SLOT_COUNT],
+    pub midboss_hp_pct: u8,
     pub midboss_damage: i32,
-    pub midboss_contested: bool,
-    pub midboss_slots: u16,
+    pub midboss_pit_slots: u16,
+    pub midboss_pit_both_teams: bool,
+    pub rejuv_active: bool,
+    pub rejuv_slots: u16,
+    pub patron_under_attack: bool,
+    pub patron_slots: u16,
     pub urn_slots: u16,
+}
+
+impl Default for ObjectiveSample {
+    fn default() -> Self {
+        Self {
+            objective_mask: [false; SLOT_COUNT],
+            midboss_hp_pct: u8::MAX,
+            midboss_damage: 0,
+            midboss_pit_slots: 0,
+            midboss_pit_both_teams: false,
+            rejuv_active: false,
+            rejuv_slots: 0,
+            patron_under_attack: false,
+            patron_slots: 0,
+            urn_slots: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -140,8 +165,14 @@ impl ObjectiveHistory {
                 if delta > 0 {
                     out.midboss_damage = out.midboss_damage.saturating_add(delta);
                 }
+                if objective.max_hp > 0 {
+                    let pct = ((objective.hp.max(0) as i64 * 100) / objective.max_hp as i64)
+                        .clamp(0, 100) as u8;
+                    out.midboss_hp_pct = out.midboss_hp_pct.min(pct);
+                }
+                // Only inspect the MidBoss pit when the boss is actually taking damage or noticeably hurt (<92% HP).
                 let boss_engaged = delta > 0
-                    || (objective.max_hp > 0 && objective.hp < objective.max_hp * 98 / 100);
+                    || (objective.max_hp > 0 && objective.hp <= objective.max_hp * 92 / 100);
                 if boss_engaged {
                     let mut team2 = false;
                     let mut team3 = false;
@@ -160,7 +191,7 @@ impl ObjectiveHistory {
                                 if delta > 0 {
                                     out.objective_mask[slot] = true;
                                 }
-                                out.midboss_slots |= 1u16 << slot;
+                                out.midboss_pit_slots |= 1u16 << slot;
                                 if player.team == 2 {
                                     team2 = true;
                                 } else if player.team == 3 {
@@ -169,11 +200,29 @@ impl ObjectiveHistory {
                             }
                         }
                     }
-                    let boss_low =
-                        objective.max_hp > 0 && objective.hp <= objective.max_hp * 55 / 100;
-                    if (team2 && team3) || (boss_low && delta > 0 && out.midboss_slots != 0) {
-                        out.midboss_contested = true;
+                    if team2 && team3 {
+                        out.midboss_pit_both_teams = true;
                     }
+                }
+            } else if objective.kind == ObjectiveKind::Patron && delta > 0 {
+                let hp_pct = ((objective.hp.max(0) as i64 * 100) / objective.max_hp.max(1) as i64)
+                    .clamp(0, 100);
+                let weakened_threat = objective.phase == BossPhase::Second && hp_pct <= 70;
+                for player in &frame.players {
+                    if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
+                        && slot < SLOT_COUNT
+                        && player.alive()
+                        && !player.hidden
+                        && world(player.position).distance(point) <= 24.0
+                    {
+                        out.objective_mask[slot] = true;
+                        if weakened_threat {
+                            out.patron_slots |= 1u16 << slot;
+                        }
+                    }
+                }
+                if weakened_threat && out.patron_slots != 0 {
+                    out.patron_under_attack = true;
                 }
             } else if delta > 0 {
                 for player in &frame.players {
@@ -189,6 +238,34 @@ impl ObjectiveHistory {
             }
         }
         self.0.retain(|_, o| o.tick == frame.tick);
+
+        // Rejuvenator crystal drop/contest after MidBoss kill — top-priority tournament highlight!
+        for pickup in &frame.pickups {
+            if matches!(pickup.kind, PickupVisualKind::Rejuvenator { .. }) {
+                let wp = world(pickup.position);
+                let mut nearby = 0u16;
+                for player in &frame.players {
+                    if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
+                        && slot < SLOT_COUNT
+                        && player.alive()
+                        && !player.hidden
+                    {
+                        let p = world(player.position);
+                        let dx = p.x - wp.x;
+                        let dz = p.z - wp.z;
+                        let dy = (p.y - wp.y).abs();
+                        if dy <= 10.0 && (dx * dx + dz * dz) <= 22.0 * 22.0 {
+                            out.objective_mask[slot] = true;
+                            nearby |= 1u16 << slot;
+                        }
+                    }
+                }
+                if nearby != 0 {
+                    out.rejuv_active = true;
+                    out.rejuv_slots |= nearby;
+                }
+            }
+        }
 
         for urn in &frame.urns {
             let (handle, active_phase) = match urn.phase {

@@ -532,7 +532,7 @@ fn camera_tile(
                 ..default()
             },
         ));
-        // Selective dimming scrim (0% in IDLE, 16% HeadsUp, 34% Prime/Active, 52% dead)
+        // Selective dimming scrim (0% in IDLE, 34% HeadsUp, 58% Prime/Active, 56% dead)
         frame.spawn((
             FocusPolicy::Pass,
             TileScrim(slot),
@@ -546,6 +546,41 @@ fn camera_tile(
             },
             BackgroundColor(Color::srgba_u8(8, 10, 14, 0)),
         ));
+        // Zero-jitter absolute inner border ring (3px LIVE cyan, 4px HeadsUp amber, 6px Prime gold + bloom flash)
+        frame.spawn((
+            FocusPolicy::Pass,
+            TileCueRing(slot),
+            Visibility::Hidden,
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                right: px(0),
+                top: px(0),
+                bottom: px(0),
+                border: UiRect::all(px(6)),
+                border_radius: BorderRadius::all(px(3)),
+                ..default()
+            },
+            BorderColor::all(CUE_PRIME),
+            BackgroundColor(Color::NONE),
+        ));
+        // Secondary inner luminous halo shown during Prime/Active for instant peripheral detection
+        frame.spawn((
+            FocusPolicy::Pass,
+            TileCueInnerGlow(slot),
+            Visibility::Hidden,
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(6),
+                right: px(6),
+                top: px(6),
+                bottom: px(6),
+                border: UiRect::all(px(3)),
+                border_radius: BorderRadius::all(px(2)),
+                ..default()
+            },
+            BorderColor::all(CUE_GLOW_INNER),
+        ));
         // Top-left LIVE badge (current Deadlock spectator POV)
         frame
             .spawn((
@@ -554,18 +589,18 @@ fn camera_tile(
                 Visibility::Hidden,
                 Node {
                     position_type: PositionType::Absolute,
-                    left: px(7),
-                    top: px(6),
-                    padding: UiRect::axes(px(6), px(2)),
-                    border_radius: BorderRadius::all(px(2)),
+                    left: px(10),
+                    top: px(10),
+                    padding: UiRect::axes(px(8), px(3)),
+                    border_radius: BorderRadius::all(px(3)),
                     ..default()
                 },
                 BackgroundColor(ON_AIR_BLUE),
             ))
             .with_children(|tag| {
-                tag.spawn((FocusPolicy::Pass, text("LIVE", font, 12., FEED)));
+                tag.spawn((FocusPolicy::Pass, text("LIVE", font, 13., FEED)));
             });
-        // Top-right 1-word micro-tag (ONLY on Primary CUE: BOSS, URN, 1v1, GANK, ULT, FIGHT)
+        // Top-right high-contrast broadcast cue pill (BOSS · SPACE, 1v1 · SPACE, GANK, KILL, TEAM, URN)
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -573,32 +608,36 @@ fn camera_tile(
                 Visibility::Hidden,
                 Node {
                     position_type: PositionType::Absolute,
-                    right: px(7),
-                    top: px(6),
-                    padding: UiRect::axes(px(7), px(2)),
-                    border_radius: BorderRadius::all(px(3)),
+                    right: px(10),
+                    top: px(10),
+                    padding: UiRect::axes(px(10), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
                     ..default()
                 },
-                BackgroundColor(CUE_AMBER),
+                BorderColor::all(Color::srgba_u8(12, 13, 16, 220)),
+                BackgroundColor(CUE_PRIME),
             ))
             .with_children(|badge| {
-                badge.spawn((FocusPolicy::Pass, TileCueText(slot), text("", font, 12., FEED)));
+                badge.spawn((FocusPolicy::Pass, TileCueText(slot), text("", font, 15., FEED)));
             });
-        // Top-right quiet amber dot for simultaneous secondary fight
+        // Top-right amber beacon for simultaneous secondary fight
         frame.spawn((
             FocusPolicy::Pass,
             TileSecondaryDot(slot),
             Visibility::Hidden,
             Node {
                 position_type: PositionType::Absolute,
-                right: px(8),
-                top: px(8),
-                width: px(8),
-                height: px(8),
-                border_radius: BorderRadius::all(px(4)),
+                right: px(10),
+                top: px(10),
+                width: px(12),
+                height: px(12),
+                border: UiRect::all(px(2)),
+                border_radius: BorderRadius::all(px(6)),
                 ..default()
             },
-            BackgroundColor(Color::srgba_u8(245, 158, 11, 200)),
+            BorderColor::all(Color::srgba_u8(16, 17, 19, 230)),
+            BackgroundColor(CUE_AMBER),
         ));
         // Original bottom-left Hero Name caption (hidden when tile is empty!)
         frame
@@ -607,14 +646,14 @@ fn camera_tile(
                 HeroCaption(slot),
                 Node {
                     position_type: PositionType::Absolute,
-                    left: px(7),
-                    bottom: px(11),
+                    left: px(10),
+                    bottom: px(15),
                     padding: UiRect::axes(px(7), px(3)),
                     border_radius: BorderRadius::all(px(2)),
                     ..default()
                 },
                 Visibility::Hidden,
-                BackgroundColor(FEED.with_alpha(0.58)),
+                BackgroundColor(FEED.with_alpha(0.62)),
             ))
             .with_children(|caption| {
                 caption.spawn((
@@ -627,21 +666,37 @@ fn camera_tile(
                     },
                 ));
             });
-        // Calm bottom spatial progress bar (0%->65% HeadsUp, 65%->100% Prime, 100% Active)
-        frame.spawn((
-            FocusPolicy::Pass,
-            TileTimerBar(slot),
-            Visibility::Hidden,
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                bottom: px(0),
-                width: percent(0),
-                height: px(4),
-                ..default()
-            },
-            BackgroundColor(CUE_AMBER),
-        ));
+        // High-visibility bottom spatial progress bar (0%->65% HeadsUp, 65%->100% Prime, 100% Active)
+        frame
+            .spawn((
+                FocusPolicy::Pass,
+                TileTimerTrack(slot),
+                Visibility::Hidden,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    right: px(0),
+                    bottom: px(0),
+                    height: px(9),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba_u8(10, 11, 14, 210)),
+            ))
+            .with_children(|track| {
+                track.spawn((
+                    FocusPolicy::Pass,
+                    TileTimerBar(slot),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(1),
+                        bottom: px(0),
+                        width: percent(0),
+                        ..default()
+                    },
+                    BackgroundColor(CUE_PRIME),
+                ));
+            });
     });
 }
 

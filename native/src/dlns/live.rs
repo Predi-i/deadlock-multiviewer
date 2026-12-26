@@ -50,9 +50,16 @@ pub(crate) struct Observation {
     pub ult_mask: u16,
     pub low_hp_mask: u16,
     pub parry_mask: u16,
+    pub positions: [[f32; 3]; SLOT_COUNT],
+    pub pos_valid: u16,
+    pub midboss_hp_pct: u8,
     pub midboss_damage: i32,
-    pub midboss_contested: bool,
-    pub midboss_slots: u16,
+    pub midboss_pit_slots: u16,
+    pub midboss_pit_both_teams: bool,
+    pub rejuv_active: bool,
+    pub rejuv_slots: u16,
+    pub patron_under_attack: bool,
+    pub patron_slots: u16,
     pub urn_slots: u16,
     #[allow(dead_code)]
     pub hp_pct: [u8; SLOT_COUNT],
@@ -163,10 +170,17 @@ impl Tap {
 
         let mut low_hp_mask = 0u16;
         let mut hp_pct = [0u8; SLOT_COUNT];
+        let mut positions = [[0.0f32; 3]; SLOT_COUNT];
+        let mut pos_valid = 0u16;
         for p in &frame.players {
             if let Some(slot) = p.slot.checked_sub(1).map(usize::from)
                 && slot < SLOT_COUNT
             {
+                if p.alive() && !p.hidden {
+                    let wp = crate::spatial::world(p.position);
+                    positions[slot] = [wp.x, wp.y, wp.z];
+                    pos_valid |= 1u16 << slot;
+                }
                 if p.alive() && p.max_hp > 0 {
                     let pct = ((p.hp.max(0) as i64 * 100) / p.max_hp as i64).clamp(0, 100) as u8;
                     hp_pct[slot] = pct;
@@ -187,9 +201,16 @@ impl Tap {
             ult_mask: std::mem::take(&mut self.pending_ults),
             low_hp_mask,
             parry_mask: std::mem::take(&mut self.pending_parries),
+            positions,
+            pos_valid,
+            midboss_hp_pct: obj.midboss_hp_pct,
             midboss_damage: obj.midboss_damage,
-            midboss_contested: obj.midboss_contested,
-            midboss_slots: obj.midboss_slots,
+            midboss_pit_slots: obj.midboss_pit_slots,
+            midboss_pit_both_teams: obj.midboss_pit_both_teams,
+            rejuv_active: obj.rejuv_active,
+            rejuv_slots: obj.rejuv_slots,
+            patron_under_attack: obj.patron_under_attack,
+            patron_slots: obj.patron_slots,
             urn_slots: obj.urn_slots,
             hp_pct,
         })
@@ -256,9 +277,16 @@ mod tests {
             ult_mask: 0,
             low_hp_mask: 0,
             parry_mask: 0,
+            positions: [[0.0; 3]; SLOT_COUNT],
+            pos_valid: 0,
+            midboss_hp_pct: u8::MAX,
             midboss_damage: 0,
-            midboss_contested: false,
-            midboss_slots: 0,
+            midboss_pit_slots: 0,
+            midboss_pit_both_teams: false,
+            rejuv_active: false,
+            rejuv_slots: 0,
+            patron_under_attack: false,
+            patron_slots: 0,
             urn_slots: 0,
             hp_pct: [100; SLOT_COUNT],
         }

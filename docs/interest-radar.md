@@ -12,7 +12,7 @@ Deadlock Multiviewer receives Valve SourceTV broadcast fragments **19–25 secon
    - Captures:
      - **3D BVH Frustum Visibility (`geometry.rs`)**: 5-ray hero visibility matrix against the Midtown static BVH (`framed[cam][slot]`, `active[slot]`).
      - **PvP Combat Events**: Uncapped HP-fraction damage hits (`damage / max_hp`) and sealed kills.
-     - **Live Source 2 Signals**: Ultimate cast rising edges (`ult_active` / `EffectKind::Ultimate`), in-combat low-HP duels (`<25% HP` + `in_combat`), parries (`parried_by`), Mid Boss pit engagement/contest (`|Δy| ≤ 6.5m`, `r ≤ 18m` + HP drop), and contested Soul Urn fights.
+     - **Live Source 2 Signals**: Ultimate cast rising edges (`ult_active` / `EffectKind::Ultimate`), in-combat low-HP duels (`<25% HP` + `in_combat`), parries (`parried_by`), **Rejuvenator crystal drop/contest** (`PickupVisualKind::Rejuvenator`), true Mid Boss pit contest & burn (`|Δy| ≤ 6.5m`, `r ≤ 18m`, ignoring stray high-HP pokes), **Weakened Patron** attacks, contested Soul Urn fights, and 3D hero positions for geometric roam-gank verification (`≥ 42m` approach 5–14s pre-onset).
 
 2. **Causal Episode Clustering (`native/src/dlns/radar.rs`)**
    - Scans `[now - 3.0s .. now + 22.0s]` at 4 Hz.
@@ -45,10 +45,10 @@ Evaluated causally on 18 Deadlock Night Shift broadcasts (6 development + 12 bli
 
 | Metric | Legacy Policy | **Interest Radar (Balanced)** | **Interest Radar (Calm 0%)** |
 | --- | ---: | ---: | ---: |
-| Cues / match | 37.89 | **15.78 – 15.94** | **15.28** |
-| Active-fight interruptions | 53.4% | **8.7% – 8.8%** | **0.0%** |
-| Precision (`kill` or `≥50% HP`) | 89.7% | **98.9% – 99.0%** | **98.9%** |
-| Empty / weak cue rate | 10.3% | **1.0%** | **1.1%** |
+| Cues / match | 37.89 | **14.00 – 15.78** | **15.28** |
+| Active-fight interruptions | 53.4% | **8.8% – 9.9%** | **0.0%** |
+| Precision (`kill` or `≥50% HP`) | 89.7% | **99.2%** | **98.9%** |
+| Empty / weak cue rate | 10.3% | **0.8%** | **1.1%** |
 | Median advance warning | 0.25 s | **3.00 s** | **3.00 s** |
 | Idle missed kills caught | 52.3% (56/107) | **83.2% (89/107)** | **82.2% (88/107)** |
 | — Solo 1v1 idle kills caught | 50.0% (4/8) | **100.0% (8/8)** | **100.0% (8/8)** |
@@ -60,10 +60,11 @@ Lead sensitivity across `16s`, `20s`, and `24s` stays on a flat plateau (`16.1 /
 
 ---
 
-## 3. Dark Cockpit Spotlight UI
+## 3. High-Salience Dark Cockpit Spotlight UI
 
-- **Two semantic colors only:** Ice-Cyan `#7DD3FC` (`LIVE`) and Luminous Amber-Gold `#FFB020 → #FFD166` (`CUE`).
-- **Selective dimming scrim:** Non-featured tiles smoothly dim (`16%` in `HeadsUp`, `34%` in `Prime`/`Active`, `58%` for dead heroes) so the eye locks onto the bright un-dimmed `CUE` and `LIVE` tiles with zero blinking or visual clutter.
-- **Zero layout jitter:** Fixed `2px` tile frame borders prevent 3D viewport resizes when cues activate or clear.
+- **Two semantic colors only:** Ice-Cyan `#38BDF8` (`LIVE`) and Broadcast Spotlight Gold `#FFA000 → #FFDA1A` (`CUE`).
+- **Peripheral-vision Spotlight:** Non-featured tiles smoothly dim (`34%` in `HeadsUp`, `58%` in `Prime`/`Active`, `56%` for dead heroes) while the active `CUE` tile burns at 100% brightness inside a dual inner luminous frame (`6px + 3px` gold ring, one-shot white-gold arrival flash, `15px` high-contrast badge with `· SPACE` hotkey prompt, and an `8px` spatial progress bar).
+- **Honest micro-tags:** `BOSS` (Rejuvenator / real Mid Boss burn or contest), `PATRON`, `URN`, `1v1`, `GANK` (only proven outnumbered `≥ 42m` roam or `3v1`/`4v1` collapse), `TEAM` (5+), `KILL`, `ULT`, `FIGHT`.
+- **Zero layout jitter:** Absolute inner border overlays never shift or resize 3D camera viewports when cues activate or clear.
 - **Single-click switching + hotkeys:** Left-click tile, `Space` to jump to active cue, Right-click or `Esc` to dismiss (`15s`), `F1–F12` / `1–6` for direct slot selection.
 - **Built-in Phone Companion:** Native Rust HTTP server (`Phone` button or `--phone`) serving a responsive Dark Cockpit mirror with tap-to-jump, `DISMISS`, `CUES ON/OFF`, and subtle mobile haptic pulse on `Prime`.

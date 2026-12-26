@@ -30,10 +30,13 @@ const MAX_WIN_BINS: usize = 128;
 #[serde(rename_all = "UPPERCASE")]
 pub(crate) enum CueKind {
     Boss,
+    Patron,
     Urn,
     #[serde(rename = "1v1")]
     Solo1v1,
     Gank,
+    Team,
+    Kill,
     Ult,
     Fight,
 }
@@ -42,11 +45,28 @@ impl CueKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Boss => "BOSS",
+            Self::Patron => "PATRON",
             Self::Urn => "URN",
             Self::Solo1v1 => "1v1",
             Self::Gank => "GANK",
+            Self::Team => "TEAM",
+            Self::Kill => "KILL",
             Self::Ult => "ULT",
             Self::Fight => "FIGHT",
+        }
+    }
+
+    pub(crate) fn prime_label(self) -> &'static str {
+        match self {
+            Self::Boss => "BOSS · SPACE",
+            Self::Patron => "PATRON · SPACE",
+            Self::Urn => "URN · SPACE",
+            Self::Solo1v1 => "1v1 · SPACE",
+            Self::Gank => "GANK · SPACE",
+            Self::Team => "TEAM · SPACE",
+            Self::Kill => "KILL · SPACE",
+            Self::Ult => "ULT · SPACE",
+            Self::Fight => "FIGHT · SPACE",
         }
     }
 }
@@ -325,9 +345,14 @@ struct Episode {
     total_dmg: f32,
     hit_bins: u32,
     // Live Source2 Frame hooks
-    midboss_contested: bool,
+    midboss_pit_both_teams: bool,
+    midboss_min_hp_pct: u8,
     midboss_dmg: i32,
     midboss_slots: u16,
+    rejuv_active: bool,
+    rejuv_slots: u16,
+    patron_under_attack: bool,
+    patron_slots: u16,
     urn_contested: bool,
     urn_bins: u32,
     ult_casts: u32,
@@ -357,9 +382,14 @@ impl Episode {
             kills: Vec::new(),
             total_dmg: 0.0,
             hit_bins: 0,
-            midboss_contested: false,
+            midboss_pit_both_teams: false,
+            midboss_min_hp_pct: u8::MAX,
             midboss_dmg: 0,
             midboss_slots: 0,
+            rejuv_active: false,
+            rejuv_slots: 0,
+            patron_under_attack: false,
+            patron_slots: 0,
             urn_contested: false,
             urn_bins: 0,
             ult_casts: 0,
@@ -389,14 +419,49 @@ impl Episode {
         }
         self.kills.extend(other.kills);
         self.total_dmg += other.total_dmg;
-        self.midboss_contested |= other.midboss_contested;
+        self.midboss_pit_both_teams |= other.midboss_pit_both_teams;
+        self.midboss_min_hp_pct = self.midboss_min_hp_pct.min(other.midboss_min_hp_pct);
         self.midboss_dmg += other.midboss_dmg;
         self.midboss_slots |= other.midboss_slots;
+        self.rejuv_active |= other.rejuv_active;
+        self.rejuv_slots |= other.rejuv_slots;
+        self.patron_under_attack |= other.patron_under_attack;
+        self.patron_slots |= other.patron_slots;
         self.urn_contested |= other.urn_contested;
         self.urn_bins += other.urn_bins;
         self.ult_casts += other.ult_casts;
         self.low_hp_duel_bins += other.low_hp_duel_bins;
         self.parry_count += other.parry_count;
+    }
+
+    /// True ONLY for a real MidBoss highlight:
+    /// 1) Rejuvenator crystal dropping / active in pit,
+    /// 2) Both teams actively contesting the pit (PvP or serious boss damage),
+    /// 3) Dedicated boss burn/finish (>=4500 dmg AND <=55% HP with >=2 players, or <=35% solo).
+    /// Stray pokes at 95%+ HP NEVER trigger BOSS.
+    fn is_boss_worthy(&self) -> bool {
+        if self.rejuv_active && self.rejuv_slots != 0 {
+            return true;
+        }
+        let real_contest = self.midboss_pit_both_teams
+            && (self.total_dmg >= 0.45
+                || !self.kills.is_empty()
+                || (self.midboss_dmg >= 2500 && self.midboss_min_hp_pct <= 82));
+        if real_contest {
+            return true;
+        }
+        let pit_cnt = self.midboss_slots.count_ones();
+        self.midboss_dmg >= 4500
+            && ((self.midboss_min_hp_pct <= 55 && pit_cnt >= 2)
+                || (self.midboss_min_hp_pct <= 35 && pit_cnt >= 1))
+    }
+
+    fn boss_camera_slots(&self) -> u16 {
+        self.rejuv_slots | self.midboss_slots
+    }
+
+    fn is_patron_worthy(&self) -> bool {
+        self.patron_under_attack && self.patron_slots != 0
     }
 
     fn next_future_kill(&self, cur_idx: usize) -> Option<EpKill> {
@@ -423,28 +488,39 @@ impl Episode {
         }
     }
 
-    fn is_worthy(&self, cur_idx: usize, p: &RadarParams) -> bool {
+    fn is_worthy(&self, bins: &VecDeque<Observation>, cur_idx: usize, p: &RadarParams) -> bool {
         if self.end_bin < cur_idx + 2 {
             return false;
         }
-        if self.midboss_contested {
+        if self.is_boss_worthy() || self.is_patron_worthy() {
             return true;
         }
         if self.future_kill_count(cur_idx) > 0 {
             return self.score >= p.min_kill_score;
         }
-        if self.urn_contested && self.total_dmg >= 0.30 {
+        if self.urn_contested && self.total_dmg >= 0.35 {
             return true;
         }
         let rem_dmg = self.remaining_dmg(cur_idx);
         if self.ult_casts >= 1
-            && self.total_dmg >= 0.55
-            && rem_dmg >= 0.25
+            && self.total_dmg >= 0.60
+            && rem_dmg >= 0.28
             && self.score >= p.min_nokill_score
         {
             return true;
         }
-        self.total_dmg >= p.min_nokill_dmg
+        // During early laning (< 8:00), suppress routine no-kill lane poke unless someone
+        // actually drops into a real low-HP duel or total trade is massive (>=1.65 HP).
+        let early_lane = bins
+            .get(cur_idx)
+            .and_then(|o| o.clock)
+            .is_some_and(|c| c < 480.0);
+        let dmg_floor = if early_lane && self.low_hp_duel_bins < 3 {
+            1.65
+        } else {
+            p.min_nokill_dmg
+        };
+        self.total_dmg >= dmg_floor
             && self.hit_bins >= p.min_nokill_hit_bins
             && self.score >= p.min_nokill_score
             && rem_dmg >= 0.45
@@ -583,8 +659,9 @@ pub(crate) fn evaluate_step(
                 let now_elapsed_bins = act
                     .now_started_tick
                     .map_or(0, |t| ((cursor_tick - t).max(0) / STEP) as usize);
-                let fight_over = matched_idx
-                    .map_or(cursor_tick > act.end_tick, |idx| !episodes[idx].is_worthy(cur_idx, &p));
+                let fight_over = matched_idx.map_or(cursor_tick > act.end_tick, |idx| {
+                    !episodes[idx].is_worthy(bins, cur_idx, &p)
+                });
                 let obs_got_busy = cur_ctx.busy
                     && matched_idx
                         .is_none_or(|idx| !beats_current(bins, cur_idx, &episodes[idx], &cur_ctx, false, &p));
@@ -643,7 +720,7 @@ pub(crate) fn evaluate_step(
                 } else if let Some(idx) = matched_idx {
                     let ep = &episodes[idx];
                     let (_, now_anc) = ep.anchors(cur_idx);
-                    let valid = ep.is_worthy(cur_idx, &p)
+                    let valid = ep.is_worthy(bins, cur_idx, &p)
                         && cur_idx <= ep.end_bin
                         && beats_current(bins, cur_idx, ep, &cur_ctx, true, &p);
                     if !valid {
@@ -1063,7 +1140,10 @@ fn observer_already_frames_episode(
     ep: &Episode,
     pov: usize,
 ) -> bool {
-    if ep.midboss_contested && (ep.midboss_slots & (1u16 << pov)) != 0 {
+    if ep.is_boss_worthy() && (ep.boss_camera_slots() & (1u16 << pov)) != 0 {
+        return true;
+    }
+    if ep.is_patron_worthy() && (ep.patron_slots & (1u16 << pov)) != 0 {
         return true;
     }
     let fut_kills: Vec<EpKill> = ep
@@ -1130,11 +1210,16 @@ fn beats_current(
     }
 
     // Major Escalation: allow interrupting light poke (<35% HP, 0 kills) ONLY for
-    // multi-kills, big teamfight kills, or contested MidBoss.
+    // multi-kills, big teamfight kills, contested MidBoss/Rejuvenator, or Weakened Patron.
     let fut_kills = ep.future_kill_count(cur_idx);
-    let is_major = ep.midboss_contested
+    let is_major = ep.is_boss_worthy()
+        || ep.is_patron_worthy()
         || fut_kills >= 2
         || (ep.class == EpisodeClass::Teamfight && fut_kills >= 1 && ep.total_dmg >= 2.2);
+    // Rejuvenator crystal drop is the single biggest moment of the match: interrupt any non-kill camera!
+    if ep.rejuv_active && ep.rejuv_slots != 0 && cur_ctx.win_kills == 0 {
+        return true;
+    }
     cur_ctx.win_kills == 0
         && cur_ctx.imm_dmg < p.escalation_max_cur_dmg
         && is_major
@@ -1199,28 +1284,67 @@ fn cluster_window_episodes(
             });
         }
 
-        // Attach live Source2 objective signals (MidBoss / Urn).
-        if (obs.midboss_contested || obs.midboss_damage > 150) && obs.midboss_slots != 0 {
-            if let Some(ep) = episodes
-                .iter_mut()
-                .find(|e| b.saturating_sub(e.last_bin) <= p.episode_gap_bins && (e.participants_mask & obs.midboss_slots) != 0)
-            {
-                ep.midboss_contested |= obs.midboss_contested;
+        // Attach live Source2 objective signals (Rejuvenator / MidBoss / Weakened Patron / Urn).
+        let boss_slots = obs.rejuv_slots | obs.midboss_pit_slots;
+        let has_boss_signal =
+            obs.rejuv_active || obs.midboss_pit_both_teams || obs.midboss_damage > 200;
+        if has_boss_signal && boss_slots != 0 {
+            if let Some(ep) = episodes.iter_mut().find(|e| {
+                b.saturating_sub(e.last_bin) <= p.episode_gap_bins
+                    && ((e.participants_mask | e.midboss_slots | e.rejuv_slots) & boss_slots) != 0
+            }) {
+                ep.midboss_pit_both_teams |= obs.midboss_pit_both_teams;
+                ep.midboss_min_hp_pct = ep.midboss_min_hp_pct.min(obs.midboss_hp_pct);
                 ep.midboss_dmg += obs.midboss_damage;
-                ep.midboss_slots |= obs.midboss_slots;
-                ep.participants_mask |= obs.midboss_slots;
+                ep.midboss_slots |= obs.midboss_pit_slots;
+                ep.rejuv_active |= obs.rejuv_active;
+                ep.rejuv_slots |= obs.rejuv_slots;
+                ep.participants_mask |= boss_slots;
                 ep.last_bin = ep.last_bin.max(b);
-                ep.bin_actors[off] |= obs.midboss_slots;
-            } else if obs.midboss_contested {
-                let mut ep = Episode::new(w_start, b);
-                ep.midboss_contested = true;
-                ep.midboss_dmg = obs.midboss_damage;
-                ep.midboss_slots = obs.midboss_slots;
-                ep.participants_mask = obs.midboss_slots;
-                ep.core_mask = obs.midboss_slots;
-                ep.bin_actors[off] = obs.midboss_slots;
+                ep.bin_actors[off] |= boss_slots;
                 for s in 0..SLOT_COUNT {
-                    if (obs.midboss_slots & (1u16 << s)) != 0 {
+                    if (boss_slots & (1u16 << s)) != 0 {
+                        ep.player_last_bin[s] = Some(b);
+                    }
+                }
+            } else {
+                let mut ep = Episode::new(w_start, b);
+                ep.midboss_pit_both_teams = obs.midboss_pit_both_teams;
+                ep.midboss_min_hp_pct = obs.midboss_hp_pct;
+                ep.midboss_dmg = obs.midboss_damage;
+                ep.midboss_slots = obs.midboss_pit_slots;
+                ep.rejuv_active = obs.rejuv_active;
+                ep.rejuv_slots = obs.rejuv_slots;
+                ep.participants_mask = boss_slots;
+                ep.core_mask = boss_slots;
+                ep.bin_actors[off] = boss_slots;
+                for s in 0..SLOT_COUNT {
+                    if (boss_slots & (1u16 << s)) != 0 {
+                        ep.player_last_bin[s] = Some(b);
+                    }
+                }
+                episodes.push(ep);
+            }
+        }
+        if obs.patron_under_attack && obs.patron_slots != 0 {
+            if let Some(ep) = episodes.iter_mut().find(|e| {
+                b.saturating_sub(e.last_bin) <= p.episode_gap_bins
+                    && ((e.participants_mask | e.patron_slots) & obs.patron_slots) != 0
+            }) {
+                ep.patron_under_attack = true;
+                ep.patron_slots |= obs.patron_slots;
+                ep.participants_mask |= obs.patron_slots;
+                ep.last_bin = ep.last_bin.max(b);
+                ep.bin_actors[off] |= obs.patron_slots;
+            } else {
+                let mut ep = Episode::new(w_start, b);
+                ep.patron_under_attack = true;
+                ep.patron_slots = obs.patron_slots;
+                ep.participants_mask = obs.patron_slots;
+                ep.core_mask = obs.patron_slots;
+                ep.bin_actors[off] = obs.patron_slots;
+                for s in 0..SLOT_COUNT {
+                    if (obs.patron_slots & (1u16 << s)) != 0 {
                         ep.player_last_bin[s] = Some(b);
                     }
                 }
@@ -1283,8 +1407,11 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
             ep.core_mask |= 1u16 << s;
         }
     }
-    if ep.midboss_contested {
-        ep.core_mask |= ep.midboss_slots;
+    if ep.is_boss_worthy() {
+        ep.core_mask |= ep.boss_camera_slots();
+    }
+    if ep.is_patron_worthy() {
+        ep.core_mask |= ep.patron_slots;
     }
     if ep.core_mask == 0 {
         ep.core_mask = ep.participants_mask;
@@ -1328,7 +1455,7 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
     if let Some(lk) = last_kill_bin {
         last_meaningful = last_meaningful.max(lk);
     }
-    if ep.midboss_contested {
+    if ep.is_boss_worthy() || ep.is_patron_worthy() {
         last_meaningful = last_meaningful.max(ep.last_bin);
     }
 
@@ -1369,7 +1496,10 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
         }
     }
 
-    ep.class = if ep.midboss_contested || ep.urn_contested {
+    let boss_worthy = ep.is_boss_worthy();
+    let patron_worthy = ep.is_patron_worthy();
+
+    ep.class = if boss_worthy || patron_worthy || ep.urn_contested {
         EpisodeClass::Objective
     } else if core_cnt <= 2 {
         EpisodeClass::Solo1v1
@@ -1379,15 +1509,61 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
         EpisodeClass::Teamfight
     };
 
-    ep.kind = if ep.midboss_contested || ep.midboss_dmg >= 1500 {
+    // True GANK requires:
+    // 1) Uneven teams (t0 != t1, both > 0, total 3..=5),
+    // 2) The outnumbered side takes real heat (kill or >=60% HP dmg), AND
+    // 3) Either a 3v1/4v1 collapse OR geometric proof that an attacker roamed >=42m
+    //    into the fight 5..14s before onset (never mislabels a normal 2v2 lane kill!).
+    let is_real_gank = if (3..=5).contains(&core_cnt) && t0 != t1 && t0 > 0 && t1 > 0 {
+        let (atk_is_t0, min_cnt, maj_cnt) = if t0 > t1 {
+            (true, t1, t0)
+        } else {
+            (false, t0, t1)
+        };
+        let victim_mask = if atk_is_t0 {
+            ep.core_mask & 0x0FC0
+        } else {
+            ep.core_mask & 0x003F
+        };
+        let atk_mask = if atk_is_t0 {
+            ep.core_mask & 0x003F
+        } else {
+            ep.core_mask & 0x0FC0
+        };
+        let victim_killed = ep
+            .kills
+            .iter()
+            .any(|k| (victim_mask & (1u16 << k.victim)) != 0);
+        let victim_dmg: f32 = (0..SLOT_COUNT)
+            .filter(|&s| (victim_mask & (1u16 << s)) != 0)
+            .map(|s| ep.player_dmg[s])
+            .sum();
+        if !victim_killed && victim_dmg < 0.60 {
+            false
+        } else if min_cnt == 1 && maj_cnt >= 3 {
+            true
+        } else {
+            has_roaming_attacker(bins, ep.onset_bin, victim_mask, atk_mask)
+        }
+    } else {
+        false
+    };
+
+    ep.kind = if boss_worthy {
         CueKind::Boss
+    } else if patron_worthy {
+        CueKind::Patron
     } else if ep.urn_contested {
         CueKind::Urn
     } else if core_cnt <= 2 {
         CueKind::Solo1v1
-    } else if core_cnt <= 4 && (t0 != t1 || !ep.kills.is_empty()) {
+    } else if is_real_gank {
         CueKind::Gank
-    } else if ep.ult_casts >= 1 && ep.kills.is_empty() && core_cnt <= 4 {
+    } else if core_cnt >= 5 {
+        CueKind::Team
+    } else if !ep.kills.is_empty() {
+        CueKind::Kill
+    } else if ep.ult_casts >= 1 {
         CueKind::Ult
     } else {
         CueKind::Fight
@@ -1408,13 +1584,80 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
         EpisodeClass::Objective => 12.0,
     };
     let dur_score = (1.2 * ep.hit_bins as f32).min(10.0);
-    let hook_score = (if ep.midboss_contested { 55.0 } else { 0.0 })
+    let boss_bonus = if ep.rejuv_active && ep.rejuv_slots != 0 {
+        95.0
+    } else if boss_worthy {
+        60.0
+    } else {
+        0.0
+    };
+    let hook_score = boss_bonus
+        + (if patron_worthy { 48.0 } else { 0.0 })
         + (if ep.urn_contested { 28.0 } else { 0.0 })
         + 12.0 * (ep.ult_casts.min(3) as f32)
         + 8.0 * ((ep.low_hp_duel_bins as f32 / 4.0).min(1.5))
         + 6.0 * (ep.parry_count.min(2) as f32);
 
     ep.score = kill_score + dmg_score + size_score + dur_score + hook_score;
+}
+
+/// Returns true if any attacker in `atk_mask` was >= 42m (XZ) away from the victim's
+/// fight position 5..14 seconds before `onset_bin` (proving a genuine roam/gank).
+fn has_roaming_attacker(
+    bins: &VecDeque<Observation>,
+    onset_bin: usize,
+    victim_mask: u16,
+    atk_mask: u16,
+) -> bool {
+    if onset_bin < 20 || bins.is_empty() {
+        return false;
+    }
+    // Find victim centroid near onset_bin.
+    let mut vx = 0.0f32;
+    let mut vz = 0.0f32;
+    let mut vcnt = 0u32;
+    let probe_lo = onset_bin.saturating_sub(4);
+    let probe_hi = (onset_bin + 4).min(bins.len() - 1);
+    for b in probe_lo..=probe_hi {
+        let obs = &bins[b];
+        if (obs.pos_valid & victim_mask) != 0 {
+            for s in 0..SLOT_COUNT {
+                if ((obs.pos_valid & victim_mask) & (1u16 << s)) != 0 {
+                    vx += obs.positions[s][0];
+                    vz += obs.positions[s][2];
+                    vcnt += 1;
+                }
+            }
+            if vcnt > 0 {
+                break;
+            }
+        }
+    }
+    if vcnt == 0 {
+        return false;
+    }
+    vx /= vcnt as f32;
+    vz /= vcnt as f32;
+
+    let roam_lo = onset_bin.saturating_sub(56); // 14s before onset
+    let roam_hi = onset_bin.saturating_sub(20); // 5s before onset
+    for b in (roam_lo..=roam_hi).step_by(4) {
+        let obs = &bins[b];
+        let valid_atk = obs.pos_valid & atk_mask;
+        if valid_atk == 0 {
+            continue;
+        }
+        for s in 0..SLOT_COUNT {
+            if (valid_atk & (1u16 << s)) != 0 {
+                let dx = obs.positions[s][0] - vx;
+                let dz = obs.positions[s][2] - vz;
+                if dx * dx + dz * dz >= 42.0 * 42.0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn find_matching_episode(episodes: &[Episode], core_mask: u16, cur_idx: usize) -> Option<usize> {
@@ -1470,7 +1713,7 @@ fn select_best_camera(
         if current_pov == Some(cam) || radar.is_dismissed(cam, now) {
             continue;
         }
-        if for_now && !is_cam_alive(bins, cur_idx, cam) {
+        if !is_cam_alive(bins, cur_idx, cam) {
             continue;
         }
         // Reject dead-end cameras that die within 1.5s (unless fight ends earlier).
@@ -1532,8 +1775,11 @@ fn select_best_camera(
             }
         }
 
-        // 2. Continuous fight coverage across active combat bins.
+        // 2. Continuous fight coverage across active combat bins + early framing bonus
+        //    so clicking the cue shows live action immediately instead of an empty corridor.
         let mut framed_dmg = 0.0f32;
+        let mut early_framed_bins = 0u32;
+        let early_hi = (cur_idx + 12).min(scan_hi);
         if scan_lo <= scan_hi {
             for b in scan_lo..=scan_hi {
                 let off = b - ep.w_start;
@@ -1554,8 +1800,14 @@ fn select_best_camera(
                     let both_teams = (core_seen & 0x003F) != 0 && (core_seen & 0x0FC0) != 0;
                     let team_mul = if both_teams { 1.35 } else { 1.0 };
                     cam_score += (1.0 + 3.5 * d) * (1.0 + 0.30 * (cnt - 1.0)) * team_mul;
+                    if b <= early_hi {
+                        early_framed_bins += 1;
+                    }
                 }
             }
+        }
+        if early_framed_bins > 0 {
+            cam_score += (early_framed_bins.min(6) as f32) * 2.0;
         }
 
         // 3. Minimum visibility floor so we never recommend a blind camera.
@@ -1570,8 +1822,12 @@ fn select_best_camera(
             }
         } else if total_fut_dmg > 0.0 {
             framed_dmg >= 0.30 && framed_dmg >= 0.35 * total_fut_dmg
+        } else if ep.is_boss_worthy() {
+            (ep.boss_camera_slots() & (1u16 << cam)) != 0
+        } else if ep.is_patron_worthy() {
+            (ep.patron_slots & (1u16 << cam)) != 0
         } else {
-            ep.midboss_contested && (ep.midboss_slots & (1u16 << cam)) != 0
+            false
         };
         if !vis_ok {
             continue;
@@ -1606,7 +1862,7 @@ fn pick_best_candidate(
     let mut best: Option<(usize, usize, f32)> = None;
 
     for (idx, ep) in episodes.iter().enumerate() {
-        if cur_idx > ep.end_bin || !ep.is_worthy(cur_idx, p) {
+        if cur_idx > ep.end_bin || !ep.is_worthy(bins, cur_idx, p) {
             continue;
         }
         if let Some(pov) = current_pov
@@ -1655,7 +1911,10 @@ fn pick_secondary(
     let p = &radar.params;
     let mut best: Option<(usize, f32)> = None;
     for ep in episodes {
-        if cur_idx > ep.end_bin || !ep.is_worthy(cur_idx, p) || (ep.core_mask & primary.core_mask) != 0 {
+        if cur_idx > ep.end_bin
+            || !ep.is_worthy(bins, cur_idx, p)
+            || (ep.core_mask & primary.core_mask) != 0
+        {
             continue;
         }
         if let Some(pov) = current_pov
@@ -1717,9 +1976,16 @@ mod tests {
             ult_mask: 0,
             low_hp_mask: 0,
             parry_mask: 0,
+            positions: [[0.0; 3]; SLOT_COUNT],
+            pos_valid: 0,
+            midboss_hp_pct: u8::MAX,
             midboss_damage: 0,
-            midboss_contested: false,
-            midboss_slots: 0,
+            midboss_pit_slots: 0,
+            midboss_pit_both_teams: false,
+            rejuv_active: false,
+            rejuv_slots: 0,
+            patron_under_attack: false,
+            patron_slots: 0,
             urn_slots: 0,
             hp_pct: [100; SLOT_COUNT],
         }
@@ -1900,9 +2166,10 @@ mod tests {
     fn contested_midboss_triggers_boss_cue_and_auto_resolves_on_switch() {
         let mut bins = build_empty_stream(120, &[&[0], &[3, 4, 9, 10]]);
         for b in 35..=50 {
-            bins[b].midboss_contested = true;
+            bins[b].midboss_pit_both_teams = true;
+            bins[b].midboss_hp_pct = 70;
             bins[b].midboss_damage = 400;
-            bins[b].midboss_slots = (1u16 << 3) | (1u16 << 4) | (1u16 << 9) | (1u16 << 10);
+            bins[b].midboss_pit_slots = (1u16 << 3) | (1u16 << 4) | (1u16 << 9) | (1u16 << 10);
         }
 
         let mut radar = RadarState::default();
@@ -1926,6 +2193,109 @@ mod tests {
             radar.primary.is_none(),
             "switching to cued slot must immediately resolve the spotlight"
         );
+    }
+
+    #[test]
+    fn stray_midboss_poke_does_not_trigger_boss_but_rejuvenator_drop_does() {
+        // Case 1: Stray poke at 96% HP with no PvP must NEVER trigger BOSS!
+        let mut poke_bins = build_empty_stream(120, &[&[0], &[3, 9]]);
+        for b in 35..=40 {
+            poke_bins[b].midboss_pit_both_teams = true;
+            poke_bins[b].midboss_hp_pct = 96;
+            poke_bins[b].midboss_damage = 250;
+            poke_bins[b].midboss_pit_slots = (1u16 << 3) | (1u16 << 9);
+        }
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        for cur in 18..=40 {
+            let t = poke_bins[cur].tick;
+            evaluate_step(&poke_bins, cur, t, Some(0), now, &mut radar);
+            assert!(
+                radar.primary.is_none(),
+                "stray MidBoss poke at 96% HP must NOT trigger BOSS (fired at bin {cur})"
+            );
+        }
+
+        // Case 2: Rejuvenator crystal drop MUST trigger BOSS even without PvP hits yet!
+        let mut rejuv_bins = build_empty_stream(120, &[&[0], &[3, 4, 9]]);
+        for b in 40..=55 {
+            rejuv_bins[b].rejuv_active = true;
+            rejuv_bins[b].rejuv_slots = (1u16 << 3) | (1u16 << 4) | (1u16 << 9);
+        }
+        let mut rejuv_fired = None;
+        for cur in 20..=42 {
+            let t = rejuv_bins[cur].tick;
+            evaluate_step(&rejuv_bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                rejuv_fired = Some(c.kind);
+                break;
+            }
+        }
+        assert_eq!(rejuv_fired, Some(CueKind::Boss), "Rejuvenator drop must trigger BOSS");
+    }
+
+    #[test]
+    fn lane_2v2_kill_is_labeled_kill_not_gank_while_roaming_2v1_is_gank() {
+        let now = Instant::now();
+
+        // Case 1: Normal 2v2 lane fight (slots 1,2 vs 7,8) with a kill -> must be KILL, NEVER GANK!
+        let mut lane_bins = build_empty_stream(140, &[&[0], &[1, 2, 7, 8]]);
+        for b in 0..140 {
+            lane_bins[b].pos_valid = (1 << 1) | (1 << 2) | (1 << 7) | (1 << 8);
+            lane_bins[b].positions[1] = [10.0, 0.0, 10.0];
+            lane_bins[b].positions[2] = [14.0, 0.0, 10.0];
+            lane_bins[b].positions[7] = [10.0, 0.0, 22.0];
+            lane_bins[b].positions[8] = [14.0, 0.0, 22.0];
+        }
+        for b in 60..=72 {
+            let t = lane_bins[b].tick;
+            lane_bins[b].hits.push(Hit { tick: t, attacker: 1, victim: 7, damage: 150, max_hp: 1000 });
+            lane_bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 7, damage: 60, max_hp: 1000 });
+            lane_bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 8, damage: 120, max_hp: 1000 });
+            lane_bins[b].hits.push(Hit { tick: t, attacker: 8, victim: 2, damage: 100, max_hp: 1000 });
+        }
+        let kt = lane_bins[72].tick;
+        lane_bins[72].kills.push(Kill { tick: kt, killer: 1, victim: 7 });
+        let mut radar = RadarState::default();
+        let mut lane_kind = None;
+        for cur in 40..=70 {
+            let t = lane_bins[cur].tick;
+            evaluate_step(&lane_bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                lane_kind = Some(c.kind);
+                break;
+            }
+        }
+        assert_eq!(lane_kind, Some(CueKind::Kill), "2v2 lane kill must be KILL, not GANK");
+
+        // Case 2: Genuine 2v1 roam gank (slot 2 roams from 65m away to collapse on slot 7 with slot 1) -> GANK!
+        let mut gank_bins = build_empty_stream(140, &[&[0], &[1, 2, 7]]);
+        for b in 0..140 {
+            gank_bins[b].pos_valid = (1 << 1) | (1 << 2) | (1 << 7);
+            gank_bins[b].positions[1] = [10.0, 0.0, 10.0];
+            gank_bins[b].positions[7] = [10.0, 0.0, 20.0];
+            // Slot 2 was 70m away at b <= 35, then roamed in by b = 60.
+            let x2 = if b <= 35 { 80.0 } else { 15.0 };
+            gank_bins[b].positions[2] = [x2, 0.0, 18.0];
+        }
+        for b in 60..=70 {
+            let t = gank_bins[b].tick;
+            gank_bins[b].hits.push(Hit { tick: t, attacker: 1, victim: 7, damage: 120, max_hp: 1000 });
+            gank_bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 7, damage: 140, max_hp: 1000 });
+        }
+        let kt = gank_bins[70].tick;
+        gank_bins[70].kills.push(Kill { tick: kt, killer: 2, victim: 7 });
+        let mut radar2 = RadarState::default();
+        let mut gank_kind = None;
+        for cur in 40..=68 {
+            let t = gank_bins[cur].tick;
+            evaluate_step(&gank_bins, cur, t, Some(0), now, &mut radar2);
+            if let Some(c) = radar2.primary {
+                gank_kind = Some(c.kind);
+                break;
+            }
+        }
+        assert_eq!(gank_kind, Some(CueKind::Gank), "genuine roaming 2v1 must be GANK");
     }
 
     #[test]
@@ -2030,9 +2400,16 @@ mod tests {
                     ult_mask: 0,
                     low_hp_mask: 0,
                     parry_mask: 0,
+                    positions: [[0.0; 3]; SLOT_COUNT],
+                    pos_valid: 0,
+                    midboss_hp_pct: u8::MAX,
                     midboss_damage: 0,
-                    midboss_contested: false,
-                    midboss_slots: 0,
+                    midboss_pit_slots: 0,
+                    midboss_pit_both_teams: false,
+                    rejuv_active: false,
+                    rejuv_slots: 0,
+                    patron_under_attack: false,
+                    patron_slots: 0,
                     urn_slots: 0,
                     hp_pct: [100; SLOT_COUNT],
                 });
@@ -2228,7 +2605,9 @@ mod tests {
         let mut low_hp_bins = 0usize;
         let mut parry_bins = 0usize;
         let mut midboss_dmg_bins = 0usize;
-        let mut midboss_cont_bins = 0usize;
+        let mut midboss_both_bins = 0usize;
+        let mut rejuv_bins = 0usize;
+        let mut patron_bins = 0usize;
         let mut urn_bins = 0usize;
 
         while let Ok(msg) = rx.recv() {
@@ -2250,8 +2629,14 @@ mod tests {
                 if obs.midboss_damage > 0 {
                     midboss_dmg_bins += 1;
                 }
-                if obs.midboss_contested {
-                    midboss_cont_bins += 1;
+                if obs.midboss_pit_both_teams {
+                    midboss_both_bins += 1;
+                }
+                if obs.rejuv_active {
+                    rejuv_bins += 1;
+                }
+                if obs.patron_under_attack {
+                    patron_bins += 1;
                 }
                 if obs.urn_slots != 0 {
                     urn_bins += 1;
@@ -2280,10 +2665,20 @@ mod tests {
                 total_now += 1;
                 *kind_counts.entry(c.kind.label()).or_insert(0) += 1;
                 let (d_rec, k_rec) = cam_range_combat(&bins, b, b + 36, c.slot);
-                let boss_ok = c.kind == CueKind::Boss;
-                if k_rec > 0 || d_rec >= 0.45 || boss_ok {
+                let obj_ok = matches!(c.kind, CueKind::Boss | CueKind::Patron);
+                if k_rec > 0 || d_rec >= 0.45 || obj_ok {
                     precise_now += 1;
                 }
+                let t_sec = bins[b].clock.unwrap_or(0.0).max(0.0) as u32;
+                println!(
+                    "  cue #{total_now:02} @ {:02}:{:02} slot={} kind={:<6} score={:5.1} rec_kills={k_rec} rec_dmg={d_rec:.2} actors={}",
+                    t_sec / 60,
+                    t_sec % 60,
+                    c.slot + 1,
+                    c.kind.label(),
+                    c.score,
+                    c.participants.count_ones()
+                );
             }
             prev_now = is_now;
         }
@@ -2291,7 +2686,7 @@ mod tests {
         println!(
             "REAL DEM E2E (151564134.dem): bins={} (grid={grid_ok}), hits={total_hits}, kills={total_kills} | \
              hooks: ult_bins={ult_bins}, low_hp_bins={low_hp_bins}, parry_bins={parry_bins}, \
-             midboss_dmg={midboss_dmg_bins}, midboss_cont={midboss_cont_bins}, urn_bins={urn_bins} | \
+             midboss_dmg={midboss_dmg_bins}, midboss_both={midboss_both_bins}, rejuv={rejuv_bins}, patron={patron_bins}, urn={urn_bins} | \
              cues={total_now} (precise={precise_now}), kinds={kind_counts:?}",
             bins.len()
         );

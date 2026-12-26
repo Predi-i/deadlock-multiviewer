@@ -81,17 +81,17 @@ pub(super) fn refresh(
         });
 
     for (CadencePreset(preset), mut bg) in &mut header.cadence_btns {
-        bg.0 = if *preset == perf.cadence {
+        bg.set_if_neq(BackgroundColor(if *preset == perf.cadence {
             ACTIVE_CHIP
         } else {
             Color::NONE
-        };
+        }));
     }
     if let Ok(mut bg) = header.radar_btn.single_mut() {
-        bg.0 = if radar.muted { Color::NONE } else { ACTIVE_CHIP };
+        bg.set_if_neq(BackgroundColor(if radar.muted { Color::NONE } else { ACTIVE_CHIP }));
     }
     if let Ok(mut bg) = header.phone_btn.single_mut() {
-        bg.0 = if phone.enabled { ACTIVE_CHIP } else { Color::NONE };
+        bg.set_if_neq(BackgroundColor(if phone.enabled { ACTIVE_CHIP } else { Color::NONE }));
     }
 
     let demo_disp = if is_demo { Display::Flex } else { Display::None };
@@ -194,11 +194,13 @@ pub(super) fn refresh(
                 if txt.0 != match_status {
                     txt.0 = match_status.clone();
                 }
-                col.0 = if !map.ready() || map.failed() || search.error.is_some() {
-                    STATUS_WARN
-                } else {
-                    MUTED
-                };
+                col.set_if_neq(TextColor(
+                    if !map.ready() || map.failed() || search.error.is_some() {
+                        STATUS_WARN
+                    } else {
+                        MUTED
+                    },
+                ));
             }
             HudLabel::FpsValue => {
                 if txt.0 != fps_shown {
@@ -219,14 +221,14 @@ pub(super) fn refresh(
                 if txt.0 != radar_str {
                     txt.0 = radar_str.into();
                 }
-                col.0 = radar_col;
+                col.set_if_neq(TextColor(radar_col));
             }
             HudLabel::Phone => {
                 let s = if phone.enabled { "Phone ON" } else { "Phone" };
                 if txt.0 != s {
                     txt.0 = s.into();
                 }
-                col.0 = if phone.enabled { ON_AIR_BLUE } else { MUTED };
+                col.set_if_neq(TextColor(if phone.enabled { ON_AIR_BLUE } else { MUTED }));
             }
             HudLabel::DemoPause => {
                 let s = if director.demo_paused { "Resume" } else { "Pause" };
@@ -239,13 +241,13 @@ pub(super) fn refresh(
                 if txt.0 != s {
                     txt.0 = s.into();
                 }
-                col.0 = if director.demo_speed > 1.5 { ON_AIR_BLUE } else { MUTED };
+                col.set_if_neq(TextColor(if director.demo_speed > 1.5 { ON_AIR_BLUE } else { MUTED }));
             }
             HudLabel::ToolsStatus => {
                 if txt.0 != tools_status {
                     txt.0 = tools_status.clone();
                 }
-                col.0 = tools_col;
+                col.set_if_neq(TextColor(tools_col));
             }
         }
     }
@@ -275,6 +277,9 @@ pub(super) struct TileQueries<'w, 's> {
         (&'static TileFrame, &'static mut BorderColor),
         (
             Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
             Without<TileTimerBar>,
             Without<TileOnAir>,
             Without<TileCueBadge>,
@@ -288,6 +293,63 @@ pub(super) struct TileQueries<'w, 's> {
         (&'static TileScrim, &'static mut BackgroundColor),
         (
             Without<TileFrame>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
+            Without<TileSecondaryDot>,
+            Without<HeroCaption>,
+        ),
+    >,
+    rings: Query<
+        'w,
+        's,
+        (
+            &'static TileCueRing,
+            &'static mut Visibility,
+            &'static mut Node,
+            &'static mut BorderColor,
+            &'static mut BackgroundColor,
+        ),
+        (
+            Without<TileFrame>,
+            Without<TileScrim>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
+            Without<TileSecondaryDot>,
+            Without<HeroCaption>,
+        ),
+    >,
+    inner_glows: Query<
+        'w,
+        's,
+        (&'static TileCueInnerGlow, &'static mut Visibility, &'static mut BorderColor),
+        (
+            Without<TileFrame>,
+            Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileTimerTrack>,
+            Without<TileTimerBar>,
+            Without<TileOnAir>,
+            Without<TileCueBadge>,
+            Without<TileSecondaryDot>,
+            Without<HeroCaption>,
+        ),
+    >,
+    tracks: Query<
+        'w,
+        's,
+        (&'static TileTimerTrack, &'static mut Visibility),
+        (
+            Without<TileFrame>,
+            Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
             Without<TileTimerBar>,
             Without<TileOnAir>,
             Without<TileCueBadge>,
@@ -298,10 +360,13 @@ pub(super) struct TileQueries<'w, 's> {
     bars: Query<
         'w,
         's,
-        (&'static TileTimerBar, &'static mut Visibility, &'static mut Node, &'static mut BackgroundColor),
+        (&'static TileTimerBar, &'static mut Node, &'static mut BackgroundColor),
         (
             Without<TileFrame>,
             Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
             Without<TileOnAir>,
             Without<TileCueBadge>,
             Without<TileSecondaryDot>,
@@ -315,6 +380,9 @@ pub(super) struct TileQueries<'w, 's> {
         (
             Without<TileFrame>,
             Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
             Without<TileTimerBar>,
             Without<TileCueBadge>,
             Without<TileSecondaryDot>,
@@ -328,6 +396,9 @@ pub(super) struct TileQueries<'w, 's> {
         (
             Without<TileFrame>,
             Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
             Without<TileTimerBar>,
             Without<TileOnAir>,
             Without<TileSecondaryDot>,
@@ -342,6 +413,9 @@ pub(super) struct TileQueries<'w, 's> {
         (
             Without<TileFrame>,
             Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
             Without<TileTimerBar>,
             Without<TileOnAir>,
             Without<TileCueBadge>,
@@ -355,6 +429,9 @@ pub(super) struct TileQueries<'w, 's> {
         (
             Without<TileFrame>,
             Without<TileScrim>,
+            Without<TileCueRing>,
+            Without<TileCueInnerGlow>,
+            Without<TileTimerTrack>,
             Without<TileTimerBar>,
             Without<TileOnAir>,
             Without<TileCueBadge>,
@@ -388,36 +465,39 @@ pub(super) fn refresh_tiles(
     let primary = radar.primary;
     let secondary = radar.secondary;
 
-    // One-shot 260ms bloom strictly when entering HeadsUp or Prime (zero blinking!)
+    // One-shot peripheral arrival bloom (360ms on Prime, 240ms on HeadsUp; zero blinking!)
     let cue_key = primary.map(|c| (c.slot, c.phase));
     if cue_key != anim.last_cue_key {
-        if let Some((_, phase)) = cue_key
-            && matches!(phase, CuePhase::HeadsUp | CuePhase::Prime)
-        {
-            anim.bloom_timer = 0.26;
+        if let Some((_, phase)) = cue_key {
+            match phase {
+                CuePhase::Prime => anim.bloom_timer = 0.36,
+                CuePhase::HeadsUp => anim.bloom_timer = 0.24,
+                CuePhase::Active => {}
+            }
         }
         anim.last_cue_key = cue_key;
     }
     if anim.bloom_timer > 0.0 {
         anim.bloom_timer = (anim.bloom_timer - dt).max(0.0);
     }
-    let bloom_t = (anim.bloom_timer / 0.26).clamp(0.0, 1.0);
-    let bloom_ease = bloom_t * bloom_t * bloom_t;
+    let bloom_t = (anim.bloom_timer / 0.36).clamp(0.0, 1.0);
+    let bloom_ease = bloom_t * bloom_t;
 
+    // True Broadcast Spotlight dimming so peripheral vision locks onto the active cue in <0.1s.
     let bg_dim = match primary.map(|c| c.phase) {
         None => 0.0,
-        Some(CuePhase::HeadsUp) => 0.16,
-        Some(CuePhase::Prime | CuePhase::Active) => 0.34,
+        Some(CuePhase::HeadsUp) => 0.34,
+        Some(CuePhase::Prime | CuePhase::Active) => 0.58,
     };
 
-    let alpha_step = 1.0 - (-dt / 0.12).exp();
+    let alpha_step = 1.0 - (-dt / 0.11).exp();
     for slot in 0..SLOT_COUNT {
         let player = director.timeline.shown[slot].as_ref();
         let is_live = live_slot == Some(slot);
         let is_cue = primary.is_some_and(|c| c.slot == slot);
         let target = if let Some(p) = player {
             if !p.alive() {
-                0.52
+                0.56
             } else if is_cue || is_live {
                 0.0
             } else {
@@ -426,23 +506,30 @@ pub(super) fn refresh_tiles(
         } else {
             0.0
         };
-        anim.scrim_alpha[slot] += (target - anim.scrim_alpha[slot]) * alpha_step;
+        let next = anim.scrim_alpha[slot] + (target - anim.scrim_alpha[slot]) * alpha_step;
+        anim.scrim_alpha[slot] = if (next - target).abs() < 0.004 { target } else { next };
     }
 
     for (TileScrim(slot), mut bg) in &mut q.scrims {
-        bg.0 = Color::srgba(0.03, 0.04, 0.05, anim.scrim_alpha[*slot]);
+        bg.set_if_neq(BackgroundColor(Color::srgba(
+            0.025,
+            0.03,
+            0.04,
+            anim.scrim_alpha[*slot],
+        )));
     }
 
     for (TileFrame(slot), mut border) in &mut q.frames {
         let is_live = live_slot == Some(*slot);
         let is_sec = secondary == Some(*slot);
         let color = if let Some(cue) = primary.filter(|c| c.slot == *slot) {
-            let base = match cue.phase {
-                CuePhase::HeadsUp => CUE_AMBER,
-                CuePhase::Prime | CuePhase::Active => CUE_PRIME,
+            let base = if cue.phase == CuePhase::HeadsUp {
+                CUE_AMBER
+            } else {
+                CUE_PRIME
             };
             if bloom_ease > 0.01 {
-                base.mix(&CUE_BLOOM, bloom_ease * 0.65)
+                base.mix(&CUE_BLOOM, bloom_ease * 0.85)
             } else {
                 base
             }
@@ -456,17 +543,83 @@ pub(super) fn refresh_tiles(
         border.set_if_neq(BorderColor::all(color));
     }
 
-    for (TileTimerBar(slot), mut vis, mut node, mut bg) in &mut q.bars {
+    for (TileCueRing(slot), mut vis, mut node, mut border, mut bg) in &mut q.rings {
+        let is_live = live_slot == Some(*slot);
         if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             vis.set_if_neq(Visibility::Inherited);
-            node.width = percent((cue.progress.clamp(0.0, 1.0) * 100.0).max(2.0));
-            bg.0 = if cue.phase == CuePhase::HeadsUp {
+            let (thick, base, flash_alpha) = if cue.phase == CuePhase::HeadsUp {
+                (4.0, CUE_AMBER, bloom_ease * 0.12)
+            } else {
+                (6.0, CUE_PRIME, bloom_ease * 0.24)
+            };
+            let desired_border = UiRect::all(px(thick));
+            if node.border != desired_border {
+                node.border = desired_border;
+            }
+            let ring_col = if bloom_ease > 0.01 {
+                base.mix(&CUE_BLOOM, bloom_ease * 0.90)
+            } else {
+                base
+            };
+            border.set_if_neq(BorderColor::all(ring_col));
+            let tint = if flash_alpha > 0.005 {
+                Color::srgba(1.0, 0.92, 0.55, flash_alpha)
+            } else {
+                Color::NONE
+            };
+            bg.set_if_neq(BackgroundColor(tint));
+        } else if is_live && director.timeline.shown[*slot].is_some() {
+            vis.set_if_neq(Visibility::Inherited);
+            let desired_border = UiRect::all(px(3.0));
+            if node.border != desired_border {
+                node.border = desired_border;
+            }
+            border.set_if_neq(BorderColor::all(ON_AIR_BLUE));
+            bg.set_if_neq(BackgroundColor(Color::NONE));
+        } else {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+
+    for (TileCueInnerGlow(slot), mut vis, mut border) in &mut q.inner_glows {
+        if let Some(cue) = primary.filter(|c| c.slot == *slot && c.phase != CuePhase::HeadsUp) {
+            vis.set_if_neq(Visibility::Inherited);
+            let col = if bloom_ease > 0.01 {
+                CUE_GLOW_INNER.mix(&CUE_BLOOM, bloom_ease * 0.65)
+            } else if cue.phase == CuePhase::Prime {
+                CUE_GLOW_INNER
+            } else {
+                CUE_GLOW_INNER.with_alpha(0.45)
+            };
+            border.set_if_neq(BorderColor::all(col));
+        } else {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+
+    for (TileTimerTrack(slot), mut vis) in &mut q.tracks {
+        let show = primary.is_some_and(|c| c.slot == *slot);
+        vis.set_if_neq(if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+
+    for (TileTimerBar(slot), mut node, mut bg) in &mut q.bars {
+        if let Some(cue) = primary.filter(|c| c.slot == *slot) {
+            let w = percent((cue.progress.clamp(0.0, 1.0) * 100.0).max(2.0));
+            if node.width != w {
+                node.width = w;
+            }
+            let col = if cue.phase == CuePhase::HeadsUp {
                 CUE_AMBER
+            } else if bloom_ease > 0.01 {
+                CUE_PRIME.mix(&CUE_BLOOM, bloom_ease * 0.70)
             } else {
                 CUE_PRIME
             };
-        } else {
-            vis.set_if_neq(Visibility::Hidden);
+            bg.set_if_neq(BackgroundColor(col));
         }
     }
 
@@ -482,18 +635,25 @@ pub(super) fn refresh_tiles(
     for (TileCueBadge(slot), mut vis, mut bg) in &mut q.cue_badges {
         if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             vis.set_if_neq(Visibility::Inherited);
-            bg.0 = if cue.phase == CuePhase::HeadsUp {
+            let col = if cue.phase == CuePhase::HeadsUp {
                 CUE_AMBER
+            } else if bloom_ease > 0.01 {
+                CUE_PRIME.mix(&CUE_BLOOM, bloom_ease * 0.65)
             } else {
                 CUE_PRIME
             };
+            bg.set_if_neq(BackgroundColor(col));
         } else {
             vis.set_if_neq(Visibility::Hidden);
         }
     }
     for (TileCueText(slot), mut txt) in &mut q.cue_texts {
         if let Some(cue) = primary.filter(|c| c.slot == *slot) {
-            let label = cue.kind.label();
+            let label = if cue.phase == CuePhase::HeadsUp {
+                cue.kind.label()
+            } else {
+                cue.kind.prime_label()
+            };
             if txt.0 != label {
                 txt.0 = label.into();
             }

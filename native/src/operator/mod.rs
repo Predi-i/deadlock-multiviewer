@@ -29,11 +29,12 @@ const MUTED: Color = Color::srgb_u8(172, 174, 182);
 const INPUT_EDGE: Color = Color::srgb_u8(117, 120, 130);
 const ON_AIR_BLUE: Color = Color::srgb_u8(56, 189, 248);
 
-// Calm 2-color cue semantics (Cyan LIVE + Luminous Amber-Gold CUE)
-const CUE_AMBER: Color = Color::srgb_u8(245, 158, 11);
-const CUE_PRIME: Color = Color::srgb_u8(255, 209, 102);
-const CUE_BLOOM: Color = Color::srgb_u8(255, 243, 196);
-const CUE_SECONDARY: Color = Color::srgba_u8(245, 158, 11, 120);
+// High-salience 2-color cue semantics (Cyan LIVE + Broadcast Spotlight Gold CUE)
+const CUE_AMBER: Color = Color::srgb_u8(255, 160, 0);
+const CUE_PRIME: Color = Color::srgb_u8(255, 218, 26);
+const CUE_BLOOM: Color = Color::srgb_u8(255, 255, 255);
+const CUE_GLOW_INNER: Color = Color::srgba_u8(255, 176, 0, 145);
+const CUE_SECONDARY: Color = Color::srgba_u8(255, 176, 32, 210);
 const STATUS_WARN: Color = Color::srgb_u8(245, 158, 11);
 
 #[derive(Resource, Default)]
@@ -119,6 +120,12 @@ struct PreviewImage(usize);
 struct TileFrame(usize);
 #[derive(Component, Clone, Copy)]
 struct TileScrim(usize);
+#[derive(Component, Clone, Copy)]
+struct TileCueRing(usize);
+#[derive(Component, Clone, Copy)]
+struct TileCueInnerGlow(usize);
+#[derive(Component, Clone, Copy)]
+struct TileTimerTrack(usize);
 #[derive(Component, Clone, Copy)]
 struct TileTimerBar(usize);
 #[derive(Component, Clone, Copy)]
