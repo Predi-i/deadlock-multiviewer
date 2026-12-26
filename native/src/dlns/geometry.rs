@@ -119,7 +119,7 @@ fn evaluate(
     rule: Criterion,
     profile: impl Fn(&Player, &CameraClip) -> Option<(Vec3, Vec3)>,
 ) -> Option<Sample> {
-    if !clip.has_geometry() || frame.players.len() != SLOT_COUNT {
+    if !clip.has_geometry() || frame.players.is_empty() || frame.players.len() > SLOT_COUNT {
         return None;
     }
     let mut pawns = [0; SLOT_COUNT];

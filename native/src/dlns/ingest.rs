@@ -123,6 +123,9 @@ pub(super) struct ObjectiveSample {
     pub rejuv_slots: u16,
     pub patron_under_attack: bool,
     pub patron_slots: u16,
+    pub patron_contested_slots: u16,
+    pub walker_contested_slots: u16,
+    pub walker_falling: bool,
     pub urn_slots: u16,
 }
 
@@ -138,6 +141,9 @@ impl Default for ObjectiveSample {
             rejuv_slots: 0,
             patron_under_attack: false,
             patron_slots: 0,
+            patron_contested_slots: 0,
+            walker_contested_slots: 0,
+            walker_falling: false,
             urn_slots: 0,
         }
     }
@@ -208,6 +214,9 @@ impl ObjectiveHistory {
                 let hp_pct = ((objective.hp.max(0) as i64 * 100) / objective.max_hp.max(1) as i64)
                     .clamp(0, 100);
                 let weakened_threat = objective.phase == BossPhase::Second && hp_pct <= 70;
+                let mut nearby = 0u16;
+                let mut team2 = false;
+                let mut team3 = false;
                 for player in &frame.players {
                     if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
                         && slot < SLOT_COUNT
@@ -216,6 +225,12 @@ impl ObjectiveHistory {
                         && world(player.position).distance(point) <= 24.0
                     {
                         out.objective_mask[slot] = true;
+                        nearby |= 1u16 << slot;
+                        if player.team == 2 {
+                            team2 = true;
+                        } else if player.team == 3 {
+                            team3 = true;
+                        }
                         if weakened_threat {
                             out.patron_slots |= 1u16 << slot;
                         }
@@ -223,6 +238,47 @@ impl ObjectiveHistory {
                 }
                 if weakened_threat && out.patron_slots != 0 {
                     out.patron_under_attack = true;
+                } else if !weakened_threat && hp_pct <= 60 && team2 && team3 {
+                    // Phase-1 Patron or Shrine actively contested by both teams.
+                    out.patron_contested_slots |= nearby;
+                }
+            } else if objective.kind == ObjectiveKind::Walker && delta > 0 {
+                let hp_pct = ((objective.hp.max(0) as i64 * 100) / objective.max_hp.max(1) as i64)
+                    .clamp(0, 100);
+                let mut nearby = 0u16;
+                let mut team2 = false;
+                let mut team3 = false;
+                for player in &frame.players {
+                    if let Some(slot) = player.slot.checked_sub(1).map(usize::from)
+                        && slot < SLOT_COUNT
+                        && player.alive()
+                        && !player.hidden
+                    {
+                        let wp = world(player.position);
+                        if wp.distance(point) <= 20.0 {
+                            out.objective_mask[slot] = true;
+                        }
+                        if hp_pct <= 55 {
+                            let dx = wp.x - point.x;
+                            let dz = wp.z - point.z;
+                            let dy = (wp.y - point.y).abs();
+                            if dy <= 10.0 && (dx * dx + dz * dz) <= 22.0 * 22.0 {
+                                nearby |= 1u16 << slot;
+                                if player.team == 2 {
+                                    team2 = true;
+                                } else if player.team == 3 {
+                                    team3 = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Only flag contested Walker fights (both teams present, never solo splitpush).
+                if hp_pct <= 55 && team2 && team3 {
+                    out.walker_contested_slots |= nearby;
+                    if hp_pct <= 25 {
+                        out.walker_falling = true;
+                    }
                 }
             } else if delta > 0 {
                 for player in &frame.players {

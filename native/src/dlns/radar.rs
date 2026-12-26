@@ -186,6 +186,8 @@ struct ActiveCue {
     now_started_tick: Option<i32>,
     now_anchor_tick: i32,
     end_tick: i32,
+    /// Monotonic progress watermark so the spotlight bar never jumps backwards.
+    max_progress: f32,
     /// Last seen kill count / objective flag for continuity.
     has_kill: bool,
 }
@@ -343,6 +345,8 @@ struct Episode {
     bin_actors: [u16; MAX_WIN_BINS],
     kills: Vec<EpKill>,
     total_dmg: f32,
+    /// Max rolling 1.5 s (6-bin) HP% damage burst in this episode.
+    peak_burst_dmg: f32,
     hit_bins: u32,
     // Live Source2 Frame hooks
     midboss_pit_both_teams: bool,
@@ -353,10 +357,21 @@ struct Episode {
     rejuv_slots: u16,
     patron_under_attack: bool,
     patron_slots: u16,
+    patron_contested_bins: u32,
+    patron_contested_slots: u16,
+    walker_contested_bins: u32,
+    walker_falling: bool,
     urn_contested: bool,
     urn_bins: u32,
+    ult_players_mask: u16,
     ult_casts: u32,
     low_hp_duel_bins: u32,
+    low_hp_turnaround: bool,
+    turnaround_killer_mask: u16,
+    max_killer_streak: u32,
+    streak_killer_mask: u16,
+    /// Confirmed hero-vs-hero parry events: `(bin, defender_slot, victim_slot_opt)`.
+    parry_events: Vec<(usize, usize, Option<usize>)>,
     parry_count: u32,
     // Derived classification & score
     class: EpisodeClass,
@@ -381,6 +396,7 @@ impl Episode {
             bin_actors: [0; MAX_WIN_BINS],
             kills: Vec::new(),
             total_dmg: 0.0,
+            peak_burst_dmg: 0.0,
             hit_bins: 0,
             midboss_pit_both_teams: false,
             midboss_min_hp_pct: u8::MAX,
@@ -390,10 +406,20 @@ impl Episode {
             rejuv_slots: 0,
             patron_under_attack: false,
             patron_slots: 0,
+            patron_contested_bins: 0,
+            patron_contested_slots: 0,
+            walker_contested_bins: 0,
+            walker_falling: false,
             urn_contested: false,
             urn_bins: 0,
+            ult_players_mask: 0,
             ult_casts: 0,
             low_hp_duel_bins: 0,
+            low_hp_turnaround: false,
+            turnaround_killer_mask: 0,
+            max_killer_streak: 0,
+            streak_killer_mask: 0,
+            parry_events: Vec::new(),
             parry_count: 0,
             class: EpisodeClass::Solo1v1,
             kind: CueKind::Fight,
@@ -419,6 +445,7 @@ impl Episode {
         }
         self.kills.extend(other.kills);
         self.total_dmg += other.total_dmg;
+        self.peak_burst_dmg = self.peak_burst_dmg.max(other.peak_burst_dmg);
         self.midboss_pit_both_teams |= other.midboss_pit_both_teams;
         self.midboss_min_hp_pct = self.midboss_min_hp_pct.min(other.midboss_min_hp_pct);
         self.midboss_dmg += other.midboss_dmg;
@@ -427,10 +454,18 @@ impl Episode {
         self.rejuv_slots |= other.rejuv_slots;
         self.patron_under_attack |= other.patron_under_attack;
         self.patron_slots |= other.patron_slots;
+        self.patron_contested_bins += other.patron_contested_bins;
+        self.patron_contested_slots |= other.patron_contested_slots;
+        self.walker_contested_bins += other.walker_contested_bins;
+        self.walker_falling |= other.walker_falling;
         self.urn_contested |= other.urn_contested;
         self.urn_bins += other.urn_bins;
-        self.ult_casts += other.ult_casts;
+        self.ult_players_mask |= other.ult_players_mask;
+        self.ult_casts = self.ult_players_mask.count_ones();
         self.low_hp_duel_bins += other.low_hp_duel_bins;
+        self.low_hp_turnaround |= other.low_hp_turnaround;
+        self.turnaround_killer_mask |= other.turnaround_killer_mask;
+        self.parry_events.extend(other.parry_events);
         self.parry_count += other.parry_count;
     }
 
@@ -502,9 +537,41 @@ impl Episode {
             return true;
         }
         let rem_dmg = self.remaining_dmg(cur_idx);
-        if self.ult_casts >= 1
+        // Confirmed hero-vs-hero parry punish (even if the stunned victim barely escapes alive!).
+        if self.parry_count >= 1
+            && (self.total_dmg >= 0.55 || self.low_hp_duel_bins >= 2)
+            && rem_dmg >= 0.25
+            && self.score >= p.min_nokill_score
+        {
+            return true;
+        }
+        // Contested Walker or Phase-1 Patron/Shrine fight (both teams present + real PvP).
+        if (self.walker_contested_bins >= 2 || self.patron_contested_bins >= 2)
             && self.total_dmg >= 0.60
-            && rem_dmg >= 0.28
+            && rem_dmg >= 0.35
+            && self.score >= p.min_nokill_score
+        {
+            return true;
+        }
+        // Ultimates: 2+ distinct heroes ulting = real ult exchange;
+        // 1 hero ulting requires serious damage, burst, or low-HP pressure (never triggers on stray/farm ult).
+        let ult_worthy = if self.ult_casts >= 2 {
+            self.total_dmg >= 0.60 && rem_dmg >= 0.35
+        } else if self.ult_casts == 1 {
+            (self.total_dmg >= 0.90 || self.low_hp_duel_bins >= 3 || self.peak_burst_dmg >= 0.65)
+                && rem_dmg >= 0.45
+        } else {
+            false
+        };
+        if ult_worthy && self.score >= p.min_nokill_score {
+            return true;
+        }
+        // Clutch low-HP 1v1 survival duel (someone dropped <25% HP for >=1s and barely lived).
+        if self.class == EpisodeClass::Solo1v1
+            && self.low_hp_duel_bins >= 4
+            && self.total_dmg >= 0.85
+            && rem_dmg >= 0.45
+            && self.hit_bins >= 4
             && self.score >= p.min_nokill_score
         {
             return true;
@@ -515,6 +582,19 @@ impl Episode {
             .get(cur_idx)
             .and_then(|o| o.clock)
             .is_some_and(|c| c < 480.0);
+        // Sharp 1.5s burst ambush (e.g. >=85% HP deleted in 1.5s) even with fewer hit bins.
+        let burst_floor = if early_lane && self.low_hp_duel_bins < 3 {
+            1.05
+        } else {
+            0.85
+        };
+        if self.peak_burst_dmg >= burst_floor
+            && self.hit_bins >= 3
+            && rem_dmg >= 0.55
+            && self.score >= p.min_nokill_score
+        {
+            return true;
+        }
         let dmg_floor = if early_lane && self.low_hp_duel_bins < 3 {
             1.65
         } else {
@@ -608,9 +688,11 @@ pub(crate) fn update_radar(
         }
         radar.last_eval_tick = Some(cur_bin_tick);
         evaluate_step(bins, cur_idx, cursor_tick, current_pov, now, &mut radar);
-    } else if let Some(act) = radar.active {
+    } else if let Some(mut act) = radar.active {
         // Smooth 60 fps spatial progress bar interpolation between 4 Hz ticks.
-        radar.primary = Some(build_ui_cue(act, cursor_tick));
+        let cue = build_ui_cue(&mut act, cursor_tick);
+        radar.active = Some(act);
+        radar.primary = Some(cue);
     }
 }
 
@@ -624,6 +706,7 @@ pub(crate) fn evaluate_step(
     radar: &mut RadarState,
 ) {
     let p = radar.params;
+    let calm_mode = radar.mode == RadarMode::Calm;
     let w_start = cur_idx.saturating_sub(p.past_ctx_bins);
     let w_end = (cur_idx + p.lead_bins + 1).min(bins.len());
     if w_end <= cur_idx + 8 {
@@ -663,15 +746,28 @@ pub(crate) fn evaluate_step(
                     !episodes[idx].is_worthy(bins, cur_idx, &p)
                 });
                 let obs_got_busy = cur_ctx.busy
-                    && matched_idx
-                        .is_none_or(|idx| !beats_current(bins, cur_idx, &episodes[idx], &cur_ctx, false, &p));
+                    && matched_idx.is_none_or(|idx| {
+                        !beats_current(bins, cur_idx, &episodes[idx], &cur_ctx, false, calm_mode, &p)
+                    });
 
-                let mut cam_ok = !dismissed && is_cam_alive(bins, cur_idx, act.cam);
+                // Keep locked camera while alive; proactively swap if it dies within 0.5s while a future kill is still ahead.
+                let imminent_death_before_kill = matched_idx.is_some_and(|idx| {
+                    let ep = &episodes[idx];
+                    ep.next_future_kill(cur_idx)
+                        .is_some_and(|k| k.bin >= cur_idx + 6)
+                        && !is_cam_alive(
+                            bins,
+                            (cur_idx + 2).min(bins.len().saturating_sub(1)),
+                            act.cam,
+                        )
+                });
+                let mut cam_ok =
+                    !dismissed && is_cam_alive(bins, cur_idx, act.cam) && !imminent_death_before_kill;
                 if !cam_ok
                     && !dismissed
                     && let Some(idx) = matched_idx
                 {
-                    // Camera died mid-Now: try an emergency live replacement for the same fight.
+                    // Camera died (or dies right before chain-kill): emergency live replacement for the same fight.
                     if let Some((repl, _)) = select_best_camera(
                         bins,
                         cur_idx,
@@ -684,8 +780,20 @@ pub(crate) fn evaluate_step(
                     ) {
                         act.cam = repl;
                         cam_ok = true;
+                    } else if is_cam_alive(bins, cur_idx, act.cam) {
+                        cam_ok = true;
                     }
                 }
+
+                // Allow extended Active hold (up to 20s) during long multi-kill teamfights / Rejuvenator contests.
+                let effective_max_now = if matched_idx.is_some_and(|idx| {
+                    let ep = &episodes[idx];
+                    ep.future_kill_count(cur_idx) > 0 || (ep.rejuv_active && ep.rejuv_slots != 0)
+                }) {
+                    p.max_now_bins + 16
+                } else {
+                    p.max_now_bins
+                };
 
                 if dismissed
                     || switched_onto_cam
@@ -693,7 +801,7 @@ pub(crate) fn evaluate_step(
                     || fight_over
                     || obs_got_busy
                     || !cam_ok
-                    || now_elapsed_bins >= p.max_now_bins
+                    || now_elapsed_bins >= effective_max_now
                 {
                     radar.finish_active(cursor_tick);
                 } else {
@@ -705,8 +813,9 @@ pub(crate) fn evaluate_step(
                         act.score = act.score.max(ep.score);
                         act.kind = ep.kind;
                     }
+                    let cue = build_ui_cue(&mut act, cursor_tick);
                     radar.active = Some(act);
-                    radar.primary = Some(build_ui_cue(act, cursor_tick));
+                    radar.primary = Some(cue);
                     radar.secondary =
                         pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
                     return;
@@ -722,7 +831,7 @@ pub(crate) fn evaluate_step(
                     let (_, now_anc) = ep.anchors(cur_idx);
                     let valid = ep.is_worthy(bins, cur_idx, &p)
                         && cur_idx <= ep.end_bin
-                        && beats_current(bins, cur_idx, ep, &cur_ctx, true, &p);
+                        && beats_current(bins, cur_idx, ep, &cur_ctx, true, calm_mode, &p);
                     if !valid {
                         radar.active = None;
                         radar.primary = None;
@@ -745,7 +854,7 @@ pub(crate) fn evaluate_step(
                                 && other.score >= ep.score * p.switch_ratio + p.switch_bonus
                             {
                                 let (_, o_now_anc) = other.anchors(cur_idx);
-                                let new_act = ActiveCue {
+                                let mut new_act = ActiveCue {
                                     phase: EnginePhase::Upcoming,
                                     cam: other_cam,
                                     kind: other.kind,
@@ -755,10 +864,12 @@ pub(crate) fn evaluate_step(
                                     now_started_tick: None,
                                     now_anchor_tick: bins[o_now_anc.min(bins.len() - 1)].tick,
                                     end_tick: bins[other.end_bin.min(bins.len() - 1)].tick,
+                                    max_progress: 0.0,
                                     has_kill: !other.kills.is_empty(),
                                 };
+                                let cue = build_ui_cue(&mut new_act, cursor_tick);
                                 radar.active = Some(new_act);
-                                radar.primary = Some(build_ui_cue(new_act, cursor_tick));
+                                radar.primary = Some(cue);
                                 radar.secondary = pick_secondary(
                                     bins, cur_idx, &episodes, &cur_ctx, current_pov, new_act, now, radar,
                                 );
@@ -766,17 +877,18 @@ pub(crate) fn evaluate_step(
                             }
                         }
 
-                        // Check Upcoming -> Now transition (lock existing camera if still alive!).
+                        // Check Upcoming -> Now transition (lock existing camera ONLY if it survives 1.5s into Now!).
                         let up_elapsed = ((cursor_tick - act.started_tick).max(0) / STEP) as usize;
                         let ready_for_now = cur_idx + p.now_lead_bins >= now_anc;
                         let hold_for_calm = up_elapsed < p.min_upcoming_bins
                             && ep.urgent_peak(cur_idx) >= cur_idx + 14;
 
                         if ready_for_now && !hold_for_calm {
-                            let can_now = beats_current(bins, cur_idx, ep, &cur_ctx, false, &p);
+                            let can_now =
+                                beats_current(bins, cur_idx, ep, &cur_ctx, false, calm_mode, &p);
                             if can_now {
                                 let cam_opt = if !radar.is_dismissed(act.cam, now)
-                                    && is_cam_alive(bins, cur_idx, act.cam)
+                                    && cam_survives_now(bins, cur_idx, ep.end_bin, act.cam)
                                 {
                                     Some(act.cam)
                                 } else {
@@ -801,9 +913,11 @@ pub(crate) fn evaluate_step(
                                     act.now_started_tick = Some(cursor_tick);
                                     act.now_anchor_tick = bins[now_anc.min(bins.len() - 1)].tick;
                                     act.end_tick = bins[ep.end_bin.min(bins.len() - 1)].tick;
+                                    act.max_progress = act.max_progress.max(0.65);
                                     act.has_kill = !ep.kills.is_empty();
+                                    let cue = build_ui_cue(&mut act, cursor_tick);
                                     radar.active = Some(act);
-                                    radar.primary = Some(build_ui_cue(act, cursor_tick));
+                                    radar.primary = Some(cue);
                                     radar.secondary = pick_secondary(
                                         bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar,
                                     );
@@ -812,9 +926,10 @@ pub(crate) fn evaluate_step(
                             }
                         }
 
-                        // Remain in Upcoming; keep camera steady unless it will be dead near onset.
+                        // Remain in Upcoming; keep camera steady unless dead now or near onset.
                         let check_b = cur_idx.max(ep.onset_bin.saturating_sub(4)).min(bins.len() - 1);
                         let keep_cam = !radar.is_dismissed(act.cam, now)
+                            && is_cam_alive(bins, cur_idx, act.cam)
                             && is_cam_alive(bins, check_b, act.cam);
                         let next_cam = if keep_cam {
                             Some(act.cam)
@@ -839,8 +954,9 @@ pub(crate) fn evaluate_step(
                             act.now_anchor_tick = bins[now_anc.min(bins.len() - 1)].tick;
                             act.end_tick = bins[ep.end_bin.min(bins.len() - 1)].tick;
                             act.has_kill = !ep.kills.is_empty();
+                            let cue = build_ui_cue(&mut act, cursor_tick);
                             radar.active = Some(act);
-                            radar.primary = Some(build_ui_cue(act, cursor_tick));
+                            radar.primary = Some(cue);
                             radar.secondary = pick_secondary(
                                 bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar,
                             );
@@ -914,12 +1030,12 @@ pub(crate) fn evaluate_step(
             ep.end_bin >= cur_idx + p.min_cold_nokill_rem
         };
         if cold_catchable
-            && beats_current(bins, cur_idx, ep, &cur_ctx, false, &p)
+            && beats_current(bins, cur_idx, ep, &cur_ctx, false, calm_mode, &p)
             && let Some((live_cam, _)) = select_best_camera(
                 bins, cur_idx, ep, current_pov, None, true, now, radar,
             )
         {
-            let act = ActiveCue {
+            let mut act = ActiveCue {
                 phase: EnginePhase::Now,
                 cam: live_cam,
                 kind: ep.kind,
@@ -929,11 +1045,13 @@ pub(crate) fn evaluate_step(
                 now_started_tick: Some(cursor_tick),
                 now_anchor_tick: bins[now_anc.min(bins.len() - 1)].tick,
                 end_tick: bins[ep.end_bin.min(bins.len() - 1)].tick,
+                max_progress: 0.65,
                 has_kill: !ep.kills.is_empty(),
             };
+            let cue = build_ui_cue(&mut act, cursor_tick);
             radar.pending = None;
             radar.active = Some(act);
-            radar.primary = Some(build_ui_cue(act, cursor_tick));
+            radar.primary = Some(cue);
             radar.secondary =
                 pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
             return;
@@ -960,7 +1078,7 @@ pub(crate) fn evaluate_step(
         return;
     }
 
-    let act = ActiveCue {
+    let mut act = ActiveCue {
         phase: EnginePhase::Upcoming,
         cam,
         kind: ep.kind,
@@ -970,18 +1088,20 @@ pub(crate) fn evaluate_step(
         now_started_tick: None,
         now_anchor_tick: bins[now_anc.min(bins.len() - 1)].tick,
         end_tick: bins[ep.end_bin.min(bins.len() - 1)].tick,
+        max_progress: 0.0,
         has_kill: !ep.kills.is_empty(),
     };
+    let cue = build_ui_cue(&mut act, cursor_tick);
     radar.pending = None;
     radar.active = Some(act);
-    radar.primary = Some(build_ui_cue(act, cursor_tick));
+    radar.primary = Some(cue);
     radar.secondary =
         pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
 }
 
-fn build_ui_cue(act: ActiveCue, cursor_tick: i32) -> Cue {
+fn build_ui_cue(act: &mut ActiveCue, cursor_tick: i32) -> Cue {
     let eta = (act.now_anchor_tick - cursor_tick) as f32 / 64.0;
-    let (phase, progress) = match act.phase {
+    let (phase, raw_progress) = match act.phase {
         EnginePhase::Upcoming => {
             // Smooth 0%..65% ramp from Upcoming start to (now_anchor - 3s).
             let target_now_tick = act.now_anchor_tick - 12 * STEP;
@@ -1002,6 +1122,9 @@ fn build_ui_cue(act: ActiveCue, cursor_tick: i32) -> Cue {
             }
         }
     };
+    let cap = if phase == CuePhase::HeadsUp { 0.65 } else { 1.0 };
+    let progress = raw_progress.max(act.max_progress).min(cap);
+    act.max_progress = progress;
     Cue {
         slot: act.cam,
         kind: act.kind,
@@ -1056,6 +1179,17 @@ fn is_cam_alive(bins: &VecDeque<Observation>, idx: usize, cam: usize) -> bool {
     bins.get(idx)
         .and_then(|o| o.grid.as_deref())
         .is_some_and(|g| g.active[cam])
+}
+
+/// True if `cam` stays alive for at least 1.5s into `Now` (or until `end_bin` if shorter).
+fn cam_survives_now(bins: &VecDeque<Observation>, cur_idx: usize, end_bin: usize, cam: usize) -> bool {
+    let surv_end = (cur_idx + 6).min(end_bin).min(bins.len().saturating_sub(1));
+    for b in cur_idx..=surv_end {
+        if !is_cam_alive(bins, b, cam) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns the last alive bin index for `victim` on a kill recorded at `kill_bin`.
@@ -1188,6 +1322,7 @@ fn beats_current(
     ep: &Episode,
     cur_ctx: &CurrentCamCtx,
     for_upcoming: bool,
+    calm_mode: bool,
     p: &RadarParams,
 ) -> bool {
     if !cur_ctx.busy {
@@ -1209,19 +1344,30 @@ fn beats_current(
         }
     }
 
-    // Major Escalation: allow interrupting light poke (<35% HP, 0 kills) ONLY for
-    // multi-kills, big teamfight kills, contested MidBoss/Rejuvenator, or Weakened Patron.
+    let max_cur_dmg = if calm_mode {
+        p.escalation_max_cur_dmg.min(0.22)
+    } else {
+        p.escalation_max_cur_dmg
+    };
+
+    // Major Escalation: allow interrupting light poke (<35% HP in Balanced, <22% in Calm, 0 kills)
+    // ONLY for multi-kills, big teamfight kills, contested MidBoss/Rejuvenator, or Weakened Patron.
     let fut_kills = ep.future_kill_count(cur_idx);
     let is_major = ep.is_boss_worthy()
         || ep.is_patron_worthy()
         || fut_kills >= 2
         || (ep.class == EpisodeClass::Teamfight && fut_kills >= 1 && ep.total_dmg >= 2.2);
-    // Rejuvenator crystal drop is the single biggest moment of the match: interrupt any non-kill camera!
-    if ep.rejuv_active && ep.rejuv_slots != 0 && cur_ctx.win_kills == 0 {
+    // Rejuvenator crystal drop is the single biggest moment of the match:
+    // in Balanced interrupts any non-kill camera; in Calm still respects strict 0% active-fight rule.
+    if ep.rejuv_active
+        && ep.rejuv_slots != 0
+        && cur_ctx.win_kills == 0
+        && (!calm_mode || cur_ctx.imm_dmg < max_cur_dmg)
+    {
         return true;
     }
     cur_ctx.win_kills == 0
-        && cur_ctx.imm_dmg < p.escalation_max_cur_dmg
+        && cur_ctx.imm_dmg < max_cur_dmg
         && is_major
         && ep.score >= p.escalation_min_score.max(cur_ctx.score + p.escalation_margin)
 }
@@ -1284,7 +1430,36 @@ fn cluster_window_episodes(
             });
         }
 
-        // Attach live Source2 objective signals (Rejuvenator / MidBoss / Weakened Patron / Urn).
+        // Confirmed hero-vs-hero parry events (link both defender & stunned melee attacker
+        // so parry-first punishes anchor onset ahead of the parry and keep both players in core).
+        for &pe in &obs.parries {
+            if pe.defender >= SLOT_COUNT {
+                continue;
+            }
+            let vic = pe.victim.filter(|&v| v < SLOT_COUNT && v != pe.defender);
+            let idx = link_or_create_episode(
+                &mut episodes,
+                w_start,
+                b,
+                vic,
+                pe.defender,
+                p.episode_gap_bins,
+            );
+            let ep = &mut episodes[idx];
+            let mut mask = 1u16 << pe.defender;
+            if let Some(v) = vic {
+                mask |= 1u16 << v;
+                ep.player_last_bin[v] = Some(b);
+            }
+            ep.last_bin = ep.last_bin.max(b);
+            ep.participants_mask |= mask;
+            ep.core_mask |= mask;
+            ep.player_last_bin[pe.defender] = Some(b);
+            ep.bin_actors[off] |= mask;
+            ep.parry_events.push((b, pe.defender, vic));
+        }
+
+        // Attach live Source2 objective signals (Rejuvenator / MidBoss / Weakened Patron / Contested Walker & Patron / Urn).
         let boss_slots = obs.rejuv_slots | obs.midboss_pit_slots;
         let has_boss_signal =
             obs.rejuv_active || obs.midboss_pit_both_teams || obs.midboss_damage > 200;
@@ -1361,6 +1536,27 @@ fn cluster_window_episodes(
             ep.participants_mask |= obs.urn_slots;
             ep.last_bin = ep.last_bin.max(b);
         }
+        // Contested Walker or Phase-1 Patron/Shrine: attach ONLY to active PvP episodes (never empty splitpush).
+        if obs.walker_contested_slots != 0
+            && let Some(ep) = episodes.iter_mut().find(|e| {
+                b.saturating_sub(e.last_bin) <= p.episode_gap_bins
+                    && (e.participants_mask & obs.walker_contested_slots) != 0
+            })
+        {
+            ep.walker_contested_bins += 1;
+            ep.walker_falling |= obs.walker_falling;
+            ep.last_bin = ep.last_bin.max(b);
+        }
+        if obs.patron_contested_slots != 0
+            && let Some(ep) = episodes.iter_mut().find(|e| {
+                b.saturating_sub(e.last_bin) <= p.episode_gap_bins
+                    && (e.participants_mask & obs.patron_contested_slots) != 0
+            })
+        {
+            ep.patron_contested_bins += 1;
+            ep.patron_contested_slots |= obs.patron_contested_slots;
+            ep.last_bin = ep.last_bin.max(b);
+        }
     }
 
     episodes
@@ -1420,10 +1616,11 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
     let w_start = ep.w_start;
     let w_end = (w_start + MAX_WIN_BINS).min(bins.len());
 
-    // 2. Scan rolling 2.0s (8-bin) windows for onset, peak, end, and hit_bins.
+    // 2. Scan rolling 2.0s (8-bin) & 1.5s (6-bin burst) windows for onset, peak, end, and hit_bins.
     let mut hit_bins = 0u32;
     let mut onset_bin: Option<usize> = None;
     let mut best_2s_dmg = -1.0f32;
+    let mut best_burst_1_5s = 0.0f32;
     let mut peak_dmg_bin = ep.first_bin;
     let mut last_meaningful = ep.first_bin;
 
@@ -1440,9 +1637,15 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
             last_meaningful = b;
         }
         let win_hi = (off + 8).min(MAX_WIN_BINS).min(w_end - w_start);
+        let burst_hi = (off + 6).min(MAX_WIN_BINS).min(w_end - w_start);
         let mut s2 = 0.0f32;
+        let mut s6 = 0.0f32;
         for k in off..win_hi {
-            s2 += ep.bin_dmg[k];
+            let v = ep.bin_dmg[k];
+            s2 += v;
+            if k < burst_hi {
+                s6 += v;
+            }
         }
         if onset_bin.is_none() && s2 >= 0.18 {
             onset_bin = Some(b);
@@ -1450,6 +1653,9 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
         if s2 > best_2s_dmg {
             best_2s_dmg = s2;
             peak_dmg_bin = b;
+        }
+        if s6 > best_burst_1_5s {
+            best_burst_1_5s = s6;
         }
     }
     if let Some(lk) = last_kill_bin {
@@ -1460,27 +1666,83 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
     }
 
     ep.hit_bins = hit_bins;
-    ep.onset_bin = onset_bin.or(first_kill_bin).unwrap_or(ep.first_bin);
+    ep.peak_burst_dmg = best_burst_1_5s;
+    let mut resolved_onset = onset_bin.or(first_kill_bin).unwrap_or(ep.first_bin);
+    // Anchor onset to an initiating parry (within 3s before damage onset) so observer sees the parry live!
+    if let Some(first_parry_bin) = ep.parry_events.iter().map(|&(b, _, _)| b).min()
+        && first_parry_bin < resolved_onset
+        && resolved_onset.saturating_sub(first_parry_bin) <= 12
+    {
+        resolved_onset = first_parry_bin;
+    }
+    ep.onset_bin = resolved_onset;
     ep.peak_bin = first_kill_bin.unwrap_or(peak_dmg_bin);
     ep.end_bin = (last_meaningful + p.afterglow_bins).min(bins.len().saturating_sub(1));
 
     // 3. Attach live Frame hooks across [onset - 8 ..= end].
     let hook_lo = ep.onset_bin.saturating_sub(8);
     let hook_hi = ep.end_bin.min(bins.len().saturating_sub(1));
-    let mut ults = 0u32;
+    let mut ult_players = 0u16;
     let mut low_hp_bins = 0u32;
-    let mut parries = 0u32;
+    let mut fallback_parry_mask = 0u16;
+    let ult_scope = if ep.core_mask != 0 {
+        ep.core_mask
+    } else {
+        ep.participants_mask
+    };
     for b in hook_lo..=hook_hi {
         let obs = &bins[b];
-        ults += (obs.ult_mask & ep.participants_mask).count_ones();
+        // Count DISTINCT ulting core participants so one hero's channeled/multi-tick ult never double-counts.
+        ult_players |= obs.ult_mask & ult_scope;
         if (obs.low_hp_mask & ep.core_mask) != 0 {
             low_hp_bins += 1;
         }
-        parries += (obs.parry_mask & ep.participants_mask).count_ones();
+        fallback_parry_mask |= obs.parry_mask & ep.participants_mask;
     }
-    ep.ult_casts = ults;
+    ep.ult_players_mask = ult_players;
+    ep.ult_casts = ult_players.count_ones();
     ep.low_hp_duel_bins = low_hp_bins;
-    ep.parry_count = parries;
+    ep.parry_count = if !ep.parry_events.is_empty() {
+        ep.parry_events.len() as u32
+    } else {
+        fallback_parry_mask.count_ones()
+    };
+
+    // Detect low-HP turnaround kills (killer dropped <25% HP during the fight and still secured the kill & lived)
+    // and single-player multikill streaks (Double/Triple kill pop-off).
+    let mut killer_counts = [0u32; SLOT_COUNT];
+    let mut turnaround_mask = 0u16;
+    for k in &ep.kills {
+        if let Some(kl) = k.killer {
+            killer_counts[kl] += 1;
+            let bit = 1u16 << kl;
+            let kl_lo = ep.onset_bin.saturating_sub(4);
+            let kl_hi = k.bin.min(bins.len().saturating_sub(1));
+            let was_low = (kl_lo..=kl_hi).any(|b| {
+                let obs = &bins[b];
+                (obs.low_hp_mask & bit) != 0
+                    || (is_cam_alive(bins, b, kl) && obs.hp_pct[kl] > 0 && obs.hp_pct[kl] < 25)
+            });
+            let survives_kill = is_cam_alive(bins, (k.bin + 1).min(bins.len().saturating_sub(1)), kl);
+            if was_low && survives_kill {
+                turnaround_mask |= bit;
+            }
+        }
+    }
+    ep.low_hp_turnaround = turnaround_mask != 0;
+    ep.turnaround_killer_mask = turnaround_mask;
+    let mut max_streak = 0u32;
+    let mut streak_mask = 0u16;
+    for (s, &cnt) in killer_counts.iter().enumerate() {
+        if cnt > max_streak {
+            max_streak = cnt;
+        }
+        if cnt >= 2 {
+            streak_mask |= 1u16 << s;
+        }
+    }
+    ep.max_killer_streak = max_streak;
+    ep.streak_killer_mask = streak_mask;
 
     // 4. Classify episode size & concise 1-word micro-tag.
     let core_cnt = ep.core_mask.count_ones();
@@ -1549,9 +1811,14 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
         false
     };
 
+    let patron_contested_label = ep.patron_contested_bins >= 3 && ep.total_dmg >= 0.65;
+    let ult_label_worthy = ep.ult_casts >= 2
+        || (ep.ult_casts == 1
+            && (ep.total_dmg >= 0.90 || ep.low_hp_duel_bins >= 3 || ep.peak_burst_dmg >= 0.65));
+
     ep.kind = if boss_worthy {
         CueKind::Boss
-    } else if patron_worthy {
+    } else if patron_worthy || patron_contested_label {
         CueKind::Patron
     } else if ep.urn_contested {
         CueKind::Urn
@@ -1563,7 +1830,7 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
         CueKind::Team
     } else if !ep.kills.is_empty() {
         CueKind::Kill
-    } else if ep.ult_casts >= 1 {
+    } else if ult_label_worthy {
         CueKind::Ult
     } else {
         CueKind::Fight
@@ -1576,7 +1843,18 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
     } else {
         0.0
     };
+    let streak_bonus = if ep.max_killer_streak >= 2 {
+        10.0 * (ep.max_killer_streak - 1).min(3) as f32
+    } else {
+        0.0
+    };
     let dmg_score = 32.0 * (1.0 + ep.total_dmg).ln();
+    // Sharp 1.5s burst bonus: rewards sudden ambushes & wombo-combos over 12s of slow lane poke.
+    let burst_score = if ep.peak_burst_dmg > 0.45 {
+        (22.0 * (ep.peak_burst_dmg - 0.45)).min(20.0)
+    } else {
+        0.0
+    };
     let size_score = match ep.class {
         EpisodeClass::Solo1v1 => 4.0,
         EpisodeClass::Skirmish => 8.0,
@@ -1591,14 +1869,27 @@ fn finalize_and_score_episode(bins: &VecDeque<Observation>, ep: &mut Episode, p:
     } else {
         0.0
     };
+    let walker_bonus = if ep.walker_contested_bins >= 2 {
+        if ep.walker_falling { 20.0 } else { 14.0 }
+    } else {
+        0.0
+    };
+    let patron_contest_bonus = if !patron_worthy && ep.patron_contested_bins >= 2 {
+        22.0
+    } else {
+        0.0
+    };
     let hook_score = boss_bonus
         + (if patron_worthy { 48.0 } else { 0.0 })
+        + patron_contest_bonus
+        + walker_bonus
         + (if ep.urn_contested { 28.0 } else { 0.0 })
         + 12.0 * (ep.ult_casts.min(3) as f32)
         + 8.0 * ((ep.low_hp_duel_bins as f32 / 4.0).min(1.5))
-        + 6.0 * (ep.parry_count.min(2) as f32);
+        + (if ep.low_hp_turnaround { 16.0 } else { 0.0 })
+        + 14.0 * (ep.parry_count.min(2) as f32);
 
-    ep.score = kill_score + dmg_score + size_score + dur_score + hook_score;
+    ep.score = kill_score + streak_bonus + dmg_score + burst_score + size_score + dur_score + hook_score;
 }
 
 /// Returns true if any attacker in `atk_mask` was >= 42m (XZ) away from the victim's
@@ -1705,8 +1996,6 @@ fn select_best_camera(
         }
     }
 
-    let surv_end = (cur_idx + 6).min(ep.end_bin).min(bins.len().saturating_sub(1));
-
     let mut best: Option<(usize, f32)> = None;
 
     for cam in 0..SLOT_COUNT {
@@ -1717,22 +2006,14 @@ fn select_best_camera(
             continue;
         }
         // Reject dead-end cameras that die within 1.5s (unless fight ends earlier).
-        if for_now {
-            let mut survives = true;
-            for b in cur_idx..=surv_end {
-                if !is_cam_alive(bins, b, cam) {
-                    survives = false;
-                    break;
-                }
-            }
-            if !survives {
-                continue;
-            }
+        if for_now && !cam_survives_now(bins, cur_idx, ep.end_bin, cam) {
+            continue;
         }
 
         let mut cam_score = 0.0f32;
         let mut framed_kills = 0u32;
         let mut framed_next_kill = false;
+        let mut framed_parry_pair = false;
 
         // 1. Kill framing & killer POV bonus & proportional post-kill survival penalty.
         for k in &fut_kills {
@@ -1775,11 +2056,44 @@ fn select_best_camera(
             }
         }
 
+        // 1b. Parry highlight framing: prefer cameras seeing BOTH participants + defender POV (who punishes!).
+        for &(pb, defender, victim_opt) in &ep.parry_events {
+            if pb + 8 < cur_idx {
+                continue;
+            }
+            let p_idx = pb.min(bins.len().saturating_sub(1));
+            let vm = view_mask(&bins[p_idx], cam);
+            let sees_def = (vm & (1u16 << defender)) != 0;
+            let sees_vic = victim_opt.is_some_and(|v| (vm & (1u16 << v)) != 0);
+            if sees_def && sees_vic {
+                framed_parry_pair = true;
+                cam_score += 18.0;
+            } else if sees_def || sees_vic {
+                cam_score += 6.0;
+            }
+            if cam == defender {
+                cam_score += 10.0;
+            } else if victim_opt == Some(cam) {
+                cam_score -= 6.0;
+            }
+        }
+
+        // 1c. Pop-off POV bonuses: low-HP turnaround killer & multikill streak killer.
+        if (ep.turnaround_killer_mask & (1u16 << cam)) != 0 {
+            cam_score += 10.0;
+        }
+        if (ep.streak_killer_mask & (1u16 << cam)) != 0 {
+            cam_score += 12.0;
+        }
+
         // 2. Continuous fight coverage across active combat bins + early framing bonus
-        //    so clicking the cue shows live action immediately instead of an empty corridor.
+        //    so clicking the cue shows live action immediately instead of an empty corridor
+        //    or a fleeing player's back turned to the attacker.
         let mut framed_dmg = 0.0f32;
         let mut early_framed_bins = 0u32;
+        let mut saw_ult = false;
         let early_hi = (cur_idx + 12).min(scan_hi);
+        let self_bit = 1u16 << cam;
         if scan_lo <= scan_hi {
             for b in scan_lo..=scan_hi {
                 let off = b - ep.w_start;
@@ -1795,19 +2109,31 @@ fn select_best_camera(
                 if (vm & actors) != 0 {
                     let d = ep.bin_dmg[off];
                     framed_dmg += d;
-                    let core_seen = vm & ep.core_mask;
-                    let cnt = core_seen.count_ones().max(1) as f32;
-                    let both_teams = (core_seen & 0x003F) != 0 && (core_seen & 0x0FC0) != 0;
-                    let team_mul = if both_teams { 1.35 } else { 1.0 };
-                    cam_score += (1.0 + 3.5 * d) * (1.0 + 0.30 * (cnt - 1.0)) * team_mul;
-                    if b <= early_hi {
-                        early_framed_bins += 1;
+                    let sees_other = (vm & actors & !self_bit) != 0;
+                    if sees_other {
+                        let core_seen = vm & ep.core_mask;
+                        let cnt = core_seen.count_ones().max(1) as f32;
+                        let both_teams = (core_seen & 0x003F) != 0 && (core_seen & 0x0FC0) != 0;
+                        let team_mul = if both_teams { 1.35 } else { 1.0 };
+                        cam_score += (1.0 + 3.5 * d) * (1.0 + 0.30 * (cnt - 1.0)) * team_mul;
+                        if b <= early_hi {
+                            early_framed_bins += 1;
+                        }
+                    } else {
+                        // Turned away (only diagonal self-bit matched): strongly prefer a facing camera!
+                        cam_score += 0.35 * (1.0 + 3.5 * d);
+                    }
+                    if ep.ult_players_mask != 0 && (vm & ep.ult_players_mask) != 0 {
+                        saw_ult = true;
                     }
                 }
             }
         }
         if early_framed_bins > 0 {
             cam_score += (early_framed_bins.min(6) as f32) * 2.0;
+        }
+        if saw_ult {
+            cam_score += 6.0;
         }
 
         // 3. Minimum visibility floor so we never recommend a blind camera.
@@ -1821,11 +2147,14 @@ fn select_best_camera(
                 true
             }
         } else if total_fut_dmg > 0.0 {
-            framed_dmg >= 0.30 && framed_dmg >= 0.35 * total_fut_dmg
+            (framed_dmg >= 0.30 && framed_dmg >= 0.35 * total_fut_dmg)
+                || (ep.parry_count >= 1
+                    && (framed_parry_pair
+                        || (framed_dmg >= 0.25 && framed_dmg >= 0.30 * total_fut_dmg)))
         } else if ep.is_boss_worthy() {
-            (ep.boss_camera_slots() & (1u16 << cam)) != 0
+            (ep.boss_camera_slots() & self_bit) != 0
         } else if ep.is_patron_worthy() {
-            (ep.patron_slots & (1u16 << cam)) != 0
+            (ep.patron_slots & self_bit) != 0
         } else {
             false
         };
@@ -1859,6 +2188,7 @@ fn pick_best_candidate(
     radar: &RadarState,
 ) -> Option<(usize, usize)> {
     let p = &radar.params;
+    let calm_mode = radar.mode == RadarMode::Calm;
     let mut best: Option<(usize, usize, f32)> = None;
 
     for (idx, ep) in episodes.iter().enumerate() {
@@ -1870,7 +2200,7 @@ fn pick_best_candidate(
         {
             continue;
         }
-        if !beats_current(bins, cur_idx, ep, cur_ctx, for_upcoming, p) {
+        if !beats_current(bins, cur_idx, ep, cur_ctx, for_upcoming, calm_mode, p) {
             continue;
         }
         let (up_anc, _) = ep.anchors(cur_idx);
@@ -1909,6 +2239,7 @@ fn pick_secondary(
     radar: &RadarState,
 ) -> Option<usize> {
     let p = &radar.params;
+    let calm_mode = radar.mode == RadarMode::Calm;
     let mut best: Option<(usize, f32)> = None;
     for ep in episodes {
         if cur_idx > ep.end_bin
@@ -1922,7 +2253,7 @@ fn pick_secondary(
         {
             continue;
         }
-        if !beats_current(bins, cur_idx, ep, cur_ctx, true, p) {
+        if !beats_current(bins, cur_idx, ep, cur_ctx, true, calm_mode, p) {
             continue;
         }
         let (up_anc, _) = ep.anchors(cur_idx);
@@ -1976,6 +2307,7 @@ mod tests {
             ult_mask: 0,
             low_hp_mask: 0,
             parry_mask: 0,
+            parries: Vec::new(),
             positions: [[0.0; 3]; SLOT_COUNT],
             pos_valid: 0,
             midboss_hp_pct: u8::MAX,
@@ -1986,6 +2318,9 @@ mod tests {
             rejuv_slots: 0,
             patron_under_attack: false,
             patron_slots: 0,
+            patron_contested_slots: 0,
+            walker_contested_slots: 0,
+            walker_falling: false,
             urn_slots: 0,
             hp_pct: [100; SLOT_COUNT],
         }
@@ -2341,6 +2676,479 @@ mod tests {
     }
 
     #[test]
+    fn parry_punish_triggers_nokill_1v1_and_picks_defender_not_stunned_victim() {
+        use crate::dlns::live::ParryEvent;
+
+        // Observer watches idle slot 0. At bin 40, slot 2 parries slot 8's melee and punishes
+        // for 70% HP in 3 heavy hits (no kill — slot 8 barely escapes!).
+        // Without parry this would be rejected (< 1.15 HP dmg and < 5 hit bins),
+        // WITH parry it must trigger AND pick defender (slot 2), NOT stunned victim (slot 8)!
+        let mut bins = build_empty_stream(120, &[&[0], &[2, 8]]);
+        for b in 0..120 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        bins[40].parry_mask = (1u16 << 2) | (1u16 << 8);
+        bins[40].parries.push(ParryEvent {
+            defender: 2,
+            victim: Some(8),
+            reflected: false,
+        });
+        for b in [42, 45, 48] {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 250,
+                max_hp: 1000,
+            });
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut fired_slot = None;
+        let mut saw_before_parry = false;
+        for cur in 16..=46 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                fired_slot = Some(c.slot);
+                if cur < 40 {
+                    saw_before_parry = true;
+                }
+            }
+        }
+        assert!(saw_before_parry, "parry onset must warn observer ahead of the parry");
+        assert_eq!(
+            fired_slot,
+            Some(2),
+            "must pick defender POV (slot 2), not stunned melee victim (slot 8)"
+        );
+    }
+
+    #[test]
+    fn sharp_burst_dps_triggers_and_outranks_slow_lane_poke() {
+        // Fight A (slots 2 & 8): 95% HP sudden burst in 1.0s (4 bins), no kill.
+        // Fight B (slots 3 & 9): 100% HP slow poke spread over 10 seconds (20 bins), no kill.
+        let mut bins = build_empty_stream(140, &[&[0], &[2, 8], &[3, 9]]);
+        for b in 0..140 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in 50..=53 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 240,
+                max_hp: 1000,
+            });
+        }
+        for b in (36..=74).step_by(2) {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 3,
+                victim: 9,
+                damage: 50,
+                max_hp: 1000,
+            });
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut burst_cam = None;
+        for cur in 20..=52 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                if c.slot == 2 || c.slot == 8 {
+                    burst_cam = Some(c.slot);
+                }
+            }
+        }
+        assert!(
+            burst_cam.is_some(),
+            "sharp 96% HP burst in 1.0s must trigger and beat slow 10s lane poke"
+        );
+    }
+
+    #[test]
+    fn low_hp_turnaround_kill_boosts_score_and_prefers_turnaround_killer_pov() {
+        // Slot 2 gets dropped to 14% HP by slot 8, then turns around and kills slot 8 while surviving.
+        // Slot 3 is a passive teammate watching both; turnaround killer (slot 2) must be chosen and score higher.
+        let mut bins = build_empty_stream(120, &[&[0], &[2, 3, 8]]);
+        for b in 0..120 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in 36..=40 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 8,
+                victim: 2,
+                damage: 170,
+                max_hp: 1000,
+            });
+        }
+        for b in 41..=45 {
+            bins[b].hp_pct[2] = 14;
+            bins[b].low_hp_mask |= 1u16 << 2;
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 210,
+                max_hp: 1000,
+            });
+        }
+        let kt = bins[45].tick;
+        bins[45].kills.push(Kill {
+            tick: kt,
+            killer: 2,
+            victim: 8,
+        });
+        for b in 45..120 {
+            let g = bins[b].grid.as_mut().unwrap();
+            g.active[8] = false;
+            for c in 0..SLOT_COUNT {
+                g.framed[c][8] = false;
+                g.framed[8][c] = false;
+            }
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut chosen = None;
+        let mut turnaround_score = 0.0f32;
+        for cur in 18..=44 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                chosen = Some(c.slot);
+                turnaround_score = turnaround_score.max(c.score);
+            }
+        }
+        assert_eq!(chosen, Some(2), "must pick low-HP turnaround killer POV (slot 2)");
+        assert!(
+            turnaround_score >= 95.0,
+            "low-HP turnaround kill must receive significant score boost, got {turnaround_score}"
+        );
+    }
+
+    #[test]
+    fn clutch_low_hp_1v1_survival_triggers_without_kill() {
+        // Intense 1v1 between slot 2 & slot 8: 92% total HP traded, slot 2 drops <25% HP for 1.5s,
+        // both barely survive (no kill). Must trigger Solo1v1!
+        let mut bins = build_empty_stream(120, &[&[0], &[2, 8]]);
+        for b in 0..120 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in 40..=45 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 8,
+                victim: 2,
+                damage: 110,
+                max_hp: 1000,
+            });
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 50,
+                max_hp: 1000,
+            });
+            if b >= 42 {
+                bins[b].low_hp_mask |= 1u16 << 2;
+                bins[b].hp_pct[2] = 15;
+            }
+        }
+        bins[46].low_hp_mask |= 1u16 << 2;
+        bins[46].hp_pct[2] = 12;
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut kind = None;
+        for cur in 18..=44 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                kind = Some(c.kind);
+                break;
+            }
+        }
+        assert_eq!(
+            kind,
+            Some(CueKind::Solo1v1),
+            "clutch low-HP 1v1 must trigger even without a kill"
+        );
+    }
+
+    #[test]
+    fn multikill_chain_holds_active_without_dropping_or_picking_dying_camera() {
+        // Slot 2 kills slot 8 at bin 44, then kills slot 9 at bin 54 (Double Kill!).
+        // Slot 3 watches early but dies at bin 41 (right after Prime starts).
+        // Radar must stay continuously lit between Kill 1 and Kill 2 on surviving streak killer (slot 2)!
+        let mut bins = build_empty_stream(120, &[&[0], &[2, 3, 8, 9]]);
+        for b in 36..=44 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 8, damage: 130, max_hp: 1000 });
+            if b <= 40 {
+                bins[b].hits.push(Hit { tick: t, attacker: 8, victim: 3, damage: 220, max_hp: 1000 });
+            }
+        }
+        // Slot 3 dies at bin 41, slot 8 dies at bin 44, slot 9 dies at bin 54.
+        for b in 41..120 {
+            let g = bins[b].grid.as_mut().unwrap();
+            g.active[3] = false;
+            for c in 0..SLOT_COUNT {
+                g.framed[c][3] = false;
+                g.framed[3][c] = false;
+            }
+        }
+        let kt1 = bins[44].tick;
+        bins[44].kills.push(Kill { tick: kt1, killer: 2, victim: 8 });
+        for b in 44..120 {
+            let g = bins[b].grid.as_mut().unwrap();
+            g.active[8] = false;
+            for c in 0..SLOT_COUNT {
+                g.framed[c][8] = false;
+                g.framed[8][c] = false;
+            }
+        }
+        for b in 47..=54 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 9, damage: 150, max_hp: 1000 });
+        }
+        let kt2 = bins[54].tick;
+        bins[54].kills.push(Kill { tick: kt2, killer: 2, victim: 9 });
+        for b in 54..120 {
+            let g = bins[b].grid.as_mut().unwrap();
+            g.active[9] = false;
+            for c in 0..SLOT_COUNT {
+                g.framed[c][9] = false;
+                g.framed[9][c] = false;
+            }
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut active_between_kills = true;
+        let mut saw_between = false;
+        for cur in 16..=53 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if (44..=52).contains(&cur) {
+                saw_between = true;
+                let Some(c) = radar.primary else {
+                    active_between_kills = false;
+                    continue;
+                };
+                assert_eq!(c.slot, 2, "must stay locked on surviving double-kill POV (slot 2) at bin {cur}");
+            }
+        }
+        assert!(saw_between && active_between_kills, "Active cue must hold continuously between Kill 1 and Kill 2");
+    }
+
+    #[test]
+    fn contested_walker_triggers_with_pvp_while_solo_splitpush_stays_silent() {
+        let now = Instant::now();
+
+        // Case 1: Empty Walker pressure (no PvP hits at all) must NEVER trigger!
+        let mut empty_bins = build_empty_stream(120, &[&[0], &[2, 8]]);
+        for b in 0..120 {
+            empty_bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in 40..=55 {
+            empty_bins[b].walker_contested_slots = (1u16 << 2) | (1u16 << 8);
+            empty_bins[b].walker_falling = true;
+        }
+        let mut radar1 = RadarState::default();
+        for cur in 18..=50 {
+            let t = empty_bins[cur].tick;
+            evaluate_step(&empty_bins, cur, t, Some(0), now, &mut radar1);
+            assert!(
+                radar1.primary.is_none(),
+                "Walker pressure with 0 PvP must NEVER trigger (fired at bin {cur})"
+            );
+        }
+
+        // Case 2: Contested falling Walker WITH defenders & real PvP trade (75% HP, no kill) MUST trigger!
+        let mut contest_bins = build_empty_stream(120, &[&[0], &[2, 3, 8, 9]]);
+        for b in 0..120 {
+            contest_bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in 40..=48 {
+            contest_bins[b].walker_contested_slots = (1u16 << 2) | (1u16 << 3) | (1u16 << 8) | (1u16 << 9);
+            contest_bins[b].walker_falling = true;
+            if b % 2 == 0 {
+                let t = contest_bins[b].tick;
+                contest_bins[b].hits.push(Hit {
+                    tick: t,
+                    attacker: 2,
+                    victim: 8,
+                    damage: 160,
+                    max_hp: 1000,
+                });
+            }
+        }
+        let mut radar2 = RadarState::default();
+        let mut fired = false;
+        for cur in 18..=46 {
+            let t = contest_bins[cur].tick;
+            evaluate_step(&contest_bins, cur, t, Some(0), now, &mut radar2);
+            if radar2.primary.is_some() {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "contested falling Walker fight with PvP must trigger");
+    }
+
+    #[test]
+    fn single_stray_ult_does_not_trigger_while_double_ult_or_heavy_ult_does() {
+        let now = Instant::now();
+
+        // Case 1: 1 stray ult (even repeating across 3 bins!) + light 60% poke -> must NOT trigger!
+        let mut stray_bins = build_empty_stream(120, &[&[0], &[2, 3, 8, 9]]);
+        for b in 0..120 {
+            stray_bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in 40..=42 {
+            // Same hero (slot 2) ult active across 3 bins must NOT double-count as 3 ults!
+            stray_bins[b].ult_mask = 1u16 << 2;
+        }
+        for b in [40, 42, 44, 46] {
+            let t = stray_bins[b].tick;
+            stray_bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 150,
+                max_hp: 1000,
+            });
+        }
+        let mut radar1 = RadarState::default();
+        for cur in 18..=46 {
+            let t = stray_bins[cur].tick;
+            evaluate_step(&stray_bins, cur, t, Some(0), now, &mut radar1);
+            assert!(
+                radar1.primary.is_none(),
+                "1 hero's stray ult during 60% poke must NOT trigger ULT (fired at bin {cur})"
+            );
+        }
+
+        // Case 2: 2 DISTINCT heroes popping ults in a 2v2 skirmish with 70% dmg -> MUST trigger ULT!
+        let mut double_ult_bins = build_empty_stream(120, &[&[0], &[2, 3, 8, 9]]);
+        for b in 0..120 {
+            double_ult_bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        double_ult_bins[40].ult_mask = 1u16 << 2;
+        double_ult_bins[42].ult_mask = 1u16 << 8;
+        for b in [40, 42, 44, 46] {
+            let t = double_ult_bins[b].tick;
+            double_ult_bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 8, damage: 120, max_hp: 1000 });
+            double_ult_bins[b].hits.push(Hit { tick: t, attacker: 8, victim: 3, damage: 80, max_hp: 1000 });
+        }
+        let mut radar2 = RadarState::default();
+        let mut kind = None;
+        for cur in 18..=45 {
+            let t = double_ult_bins[cur].tick;
+            evaluate_step(&double_ult_bins, cur, t, Some(0), now, &mut radar2);
+            if let Some(c) = radar2.primary {
+                kind = Some(c.kind);
+                break;
+            }
+        }
+        assert_eq!(kind, Some(CueKind::Ult), "2 distinct heroes ulting in skirmish must trigger ULT");
+    }
+
+    #[test]
+    fn turned_away_fleeing_camera_loses_to_facing_attacker_camera() {
+        // No-kill 1v1 chase: slot 2 shoots slot 8 in the back while slot 8 runs away staring at a wall!
+        // framed[2][8] == true (attacker sees victim), framed[8][2] == false (victim turned away).
+        let mut bins = build_empty_stream(120, &[&[0]]);
+        for b in 0..120 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+            let g = bins[b].grid.as_mut().unwrap();
+            g.framed[2][8] = true;
+            g.framed[8][2] = false;
+        }
+        for b in 40..=48 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 160,
+                max_hp: 1000,
+            });
+        }
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut chosen = None;
+        for cur in 18..=45 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                chosen = Some(c.slot);
+                break;
+            }
+        }
+        assert_eq!(
+            chosen,
+            Some(2),
+            "facing attacker (slot 2) must decisively beat fleeing turned-away camera (slot 8)"
+        );
+    }
+
+    #[test]
+    fn street_brawl_3v3_slots_work_cleanly() {
+        // 3v3 Street Brawl uses slots 0..=2 (Team 2) vs 6..=8 (Team 3); slots 3..=5 and 9..=11 are inactive.
+        let mut active = [false; SLOT_COUNT];
+        for s in [0, 1, 2, 6, 7, 8] {
+            active[s] = true;
+        }
+        let mut bins = VecDeque::with_capacity(120);
+        for i in 0..120 {
+            let mut obs = make_obs(1001 + i as i32 * STEP, active, &[&[0], &[1, 2, 6, 7, 8]]);
+            obs.clock = Some(300.0 + i as f64 * 0.25);
+            bins.push_back(obs);
+        }
+        for b in 40..=48 {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit { tick: t, attacker: 1, victim: 6, damage: 150, max_hp: 1000 });
+            bins[b].hits.push(Hit { tick: t, attacker: 1, victim: 7, damage: 60, max_hp: 1000 });
+            bins[b].hits.push(Hit { tick: t, attacker: 2, victim: 7, damage: 140, max_hp: 1000 });
+            bins[b].hits.push(Hit { tick: t, attacker: 8, victim: 2, damage: 120, max_hp: 1000 });
+        }
+        let kt = bins[48].tick;
+        bins[48].kills.push(Kill { tick: kt, killer: 1, victim: 6 });
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        let mut cue = None;
+        for cur in 18..=46 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            if let Some(c) = radar.primary {
+                cue = Some(c);
+                break;
+            }
+        }
+        let c = cue.expect("3v3 teamfight must fire cleanly");
+        assert_eq!(c.kind, CueKind::Team);
+        assert!(
+            matches!(c.slot, 1 | 2 | 6 | 7 | 8),
+            "must select an active 3v3 slot, got {}",
+            c.slot
+        );
+    }
+
+    #[test]
     #[ignore = "Offline 18-match DLNS benchmark against local G:\\temp fixtures"]
     fn verify_rust_radar_on_18_dlns_matches() {
         let dir = std::path::Path::new(r"G:\temp\deadlock-multiviewer\2026-12-18-prealert");
@@ -2352,230 +3160,244 @@ mod tests {
         fixtures.sort();
         assert_eq!(fixtures.len(), 18, "expected 18 DLNS fixtures");
 
-        let mut total_now_cues = 0usize;
-        let mut total_interrupts = 0usize;
-        let mut total_idle_missed = 0usize;
-        let mut total_idle_caught = 0usize;
-        let mut total_all_missed = 0usize;
-        let mut total_all_caught = 0usize;
-        let mut total_precise = 0usize;
-        let mut warn_bins: Vec<usize> = Vec::new();
-        let now = Instant::now();
+        for mode in [RadarMode::Balanced, RadarMode::Calm] {
+            let mut total_now_cues = 0usize;
+            let mut total_interrupts = 0usize;
+            let mut total_idle_missed = 0usize;
+            let mut total_idle_caught = 0usize;
+            let mut total_all_missed = 0usize;
+            let mut total_all_caught = 0usize;
+            let mut total_precise = 0usize;
+            let mut warn_bins: Vec<usize> = Vec::new();
+            let now = Instant::now();
 
-        for fp in &fixtures {
-            let pp = fp.with_extension("paired");
-            let fx: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(fp).unwrap()).unwrap();
-            let frames = fx["frames"].as_array().unwrap();
-            let n = frames.len();
-            let mut bins: VecDeque<Observation> = VecDeque::with_capacity(n);
-            for (i, row) in frames.iter().enumerate() {
-                let arr = row.as_array().unwrap();
-                let act_mask = arr[0].as_u64().unwrap() as u16;
-                let views = arr[1].as_array().unwrap();
-                let obj_mask = arr[2].as_u64().unwrap() as u16;
-                let mut active = [false; SLOT_COUNT];
-                let mut framed = [[false; SLOT_COUNT]; SLOT_COUNT];
-                let mut objective = [false; SLOT_COUNT];
-                for c in 0..SLOT_COUNT {
-                    active[c] = (act_mask & (1 << c)) != 0;
-                    objective[c] = (obj_mask & (1 << c)) != 0;
-                    let vm = views[c].as_u64().unwrap() as u16;
-                    for s in 0..SLOT_COUNT {
-                        framed[c][s] = (vm & (1 << s)) != 0;
+            for fp in &fixtures {
+                let pp = fp.with_extension("paired");
+                let fx: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(fp).unwrap()).unwrap();
+                let frames = fx["frames"].as_array().unwrap();
+                let n = frames.len();
+                let mut bins: VecDeque<Observation> = VecDeque::with_capacity(n);
+                for (i, row) in frames.iter().enumerate() {
+                    let arr = row.as_array().unwrap();
+                    let act_mask = arr[0].as_u64().unwrap() as u16;
+                    let views = arr[1].as_array().unwrap();
+                    let obj_mask = arr[2].as_u64().unwrap() as u16;
+                    let mut active = [false; SLOT_COUNT];
+                    let mut framed = [[false; SLOT_COUNT]; SLOT_COUNT];
+                    let mut objective = [false; SLOT_COUNT];
+                    for c in 0..SLOT_COUNT {
+                        active[c] = (act_mask & (1 << c)) != 0;
+                        objective[c] = (obj_mask & (1 << c)) != 0;
+                        let vm = views[c].as_u64().unwrap() as u16;
+                        for s in 0..SLOT_COUNT {
+                            framed[c][s] = (vm & (1 << s)) != 0;
+                        }
                     }
-                }
-                bins.push_back(Observation {
-                    tick: 1 + (i as i32) * STEP,
-                    clock: Some(i as f64 * 0.25),
-                    arrived: Some(now),
-                    grid: Some(Box::new(Sample {
+                    bins.push_back(Observation {
                         tick: 1 + (i as i32) * STEP,
-                        active,
-                        framed,
-                        objective,
-                    })),
-                    hits: Vec::new(),
-                    kills: Vec::new(),
-                    ult_mask: 0,
-                    low_hp_mask: 0,
-                    parry_mask: 0,
-                    positions: [[0.0; 3]; SLOT_COUNT],
-                    pos_valid: 0,
-                    midboss_hp_pct: u8::MAX,
-                    midboss_damage: 0,
-                    midboss_pit_slots: 0,
-                    midboss_pit_both_teams: false,
-                    rejuv_active: false,
-                    rejuv_slots: 0,
-                    patron_under_attack: false,
-                    patron_slots: 0,
-                    urn_slots: 0,
-                    hp_pct: [100; SLOT_COUNT],
-                });
-            }
-            for h in fx["hits"].as_array().unwrap() {
-                let arr = h.as_array().unwrap();
-                let t = arr[0].as_i64().unwrap() as i32;
-                let a = arr[1].as_i64().unwrap();
-                let v = arr[2].as_i64().unwrap();
-                let dmg = arr[3].as_i64().unwrap() as i32;
-                let mhp = arr[4].as_i64().unwrap() as i32;
-                if dmg > 0 && mhp > 0 && (0..12).contains(&a) && (0..12).contains(&v) && a != v {
-                    let b = ((t - 1).max(0) / STEP) as usize;
-                    if b < n {
-                        bins[b].hits.push(Hit {
-                            tick: t,
-                            attacker: a as usize,
-                            victim: v as usize,
-                            damage: dmg,
-                            max_hp: mhp,
-                        });
-                    }
+                        clock: Some(i as f64 * 0.25),
+                        arrived: Some(now),
+                        grid: Some(Box::new(Sample {
+                            tick: 1 + (i as i32) * STEP,
+                            active,
+                            framed,
+                            objective,
+                        })),
+                        hits: Vec::new(),
+                        kills: Vec::new(),
+                        ult_mask: 0,
+                        low_hp_mask: 0,
+                        parry_mask: 0,
+                        parries: Vec::new(),
+                        positions: [[0.0; 3]; SLOT_COUNT],
+                        pos_valid: 0,
+                        midboss_hp_pct: u8::MAX,
+                        midboss_damage: 0,
+                        midboss_pit_slots: 0,
+                        midboss_pit_both_teams: false,
+                        rejuv_active: false,
+                        rejuv_slots: 0,
+                        patron_under_attack: false,
+                        patron_slots: 0,
+                        patron_contested_slots: 0,
+                        walker_contested_slots: 0,
+                        walker_falling: false,
+                        urn_slots: 0,
+                        hp_pct: [100; SLOT_COUNT],
+                    });
                 }
-            }
-            let mut raw_kills = Vec::new();
-            for k in fx["kills"].as_array().unwrap() {
-                let arr = k.as_array().unwrap();
-                let t = arr[0].as_i64().unwrap() as i32;
-                let kl = arr[1].as_i64().unwrap();
-                let v = arr[2].as_i64().unwrap();
-                if (0..12).contains(&v) {
-                    let b = ((t - 2).max(0) / STEP) as usize;
-                    if b < n {
-                        let killer = if (0..12).contains(&kl) {
-                            kl as usize
-                        } else {
-                            SLOT_COUNT
-                        };
-                        bins[b].kills.push(Kill {
-                            tick: t,
-                            killer,
-                            victim: v as usize,
-                        });
-                        raw_kills.push((b, v as usize));
-                    }
-                }
-            }
-
-            let paired_text = std::fs::read_to_string(&pp).unwrap();
-            let mut program: Vec<usize> = vec![0; n];
-            for line in paired_text.lines().skip(1) {
-                let cols: Vec<&str> = line.split(',').collect();
-                if cols.len() >= 2 {
-                    let tick: i32 = cols[0].parse().unwrap_or(0);
-                    let prog: usize = cols[1].parse().unwrap_or(0);
-                    let b = ((tick - 1).max(0) / STEP) as usize;
-                    if b < n {
-                        program[b] = prog;
-                    }
-                }
-            }
-
-            let mut radar = RadarState::default();
-            radar.params.lead_bins = 80; // exact 20s parity check
-            let mut prev_phase: Option<CuePhase> = None;
-            let mut up_start: Option<usize> = None;
-            let mut cue_on_bin: Vec<Option<(usize, CuePhase)>> = vec![None; n];
-
-            for b in 0..n {
-                let paused = frames[b].as_array().unwrap()[3].as_bool().unwrap_or(false);
-                if paused || program[b] == 0 {
-                    radar.finish_active(bins[b].tick);
-                    prev_phase = None;
-                    up_start = None;
-                    continue;
-                }
-                let pov = program[b] - 1;
-                let tick = bins[b].tick;
-                evaluate_step(&bins, b, tick, Some(pov), now, &mut radar);
-                if let Some(c) = radar.primary {
-                    cue_on_bin[b] = Some((c.slot, c.phase));
-                    let is_now = matches!(c.phase, CuePhase::Prime | CuePhase::Active);
-                    let was_now = matches!(prev_phase, Some(CuePhase::Prime | CuePhase::Active));
-                    if c.phase == CuePhase::HeadsUp && up_start.is_none() {
-                        up_start = Some(b);
-                    }
-                    if is_now && !was_now {
-                        total_now_cues += 1;
-                        let wb = up_start.map_or(0, |s| b.saturating_sub(s));
-                        warn_bins.push(wb);
-                        // Check interrupt: observer already in fight (>=22% dmg or kill in +-2s)
-                        let (d_cur, k_cur) =
-                            cam_range_combat(&bins, b.saturating_sub(8), b + 8, pov);
-                        if k_cur > 0 || d_cur >= 0.22 {
-                            total_interrupts += 1;
-                        }
-                        // Check precision: kill or >=50% dmg on recommended cam in [b..b+36]
-                        let (d_rec, k_rec) = cam_range_combat(&bins, b, b + 36, c.slot);
-                        if k_rec > 0 || d_rec >= 0.50 {
-                            total_precise += 1;
+                for h in fx["hits"].as_array().unwrap() {
+                    let arr = h.as_array().unwrap();
+                    let t = arr[0].as_i64().unwrap() as i32;
+                    let a = arr[1].as_i64().unwrap();
+                    let v = arr[2].as_i64().unwrap();
+                    let dmg = arr[3].as_i64().unwrap() as i32;
+                    let mhp = arr[4].as_i64().unwrap() as i32;
+                    if dmg > 0 && mhp > 0 && (0..12).contains(&a) && (0..12).contains(&v) && a != v {
+                        let b = ((t - 1).max(0) / STEP) as usize;
+                        if b < n {
+                            bins[b].hits.push(Hit {
+                                tick: t,
+                                attacker: a as usize,
+                                victim: v as usize,
+                                damage: dmg,
+                                max_hp: mhp,
+                            });
                         }
                     }
-                    prev_phase = Some(c.phase);
-                } else {
-                    prev_phase = None;
-                    up_start = None;
                 }
-            }
+                let mut raw_kills = Vec::new();
+                for k in fx["kills"].as_array().unwrap() {
+                    let arr = k.as_array().unwrap();
+                    let t = arr[0].as_i64().unwrap() as i32;
+                    let kl = arr[1].as_i64().unwrap();
+                    let v = arr[2].as_i64().unwrap();
+                    if (0..12).contains(&v) {
+                        let b = ((t - 2).max(0) / STEP) as usize;
+                        if b < n {
+                            let killer = if (0..12).contains(&kl) {
+                                kl as usize
+                            } else {
+                                SLOT_COUNT
+                            };
+                            bins[b].kills.push(Kill {
+                                tick: t,
+                                killer,
+                                victim: v as usize,
+                            });
+                            raw_kills.push((b, v as usize));
+                        }
+                    }
+                }
 
-            // Evaluate missed filmable kills & idle missed kills
-            for &(kb, victim) in &raw_kills {
-                let paused = frames[kb].as_array().unwrap()[3].as_bool().unwrap_or(false);
-                if paused || program[kb] == 0 {
-                    continue;
+                let paired_text = std::fs::read_to_string(&pp).unwrap();
+                let mut program: Vec<usize> = vec![0; n];
+                for line in paired_text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split(',').collect();
+                    if cols.len() >= 2 {
+                        let tick: i32 = cols[0].parse().unwrap_or(0);
+                        let prog: usize = cols[1].parse().unwrap_or(0);
+                        let b = ((tick - 1).max(0) / STEP) as usize;
+                        if b < n {
+                            program[b] = prog;
+                        }
+                    }
                 }
-                let pov = program[kb] - 1;
-                let seen_by_prog = (kb.saturating_sub(2)..=kb)
-                    .any(|i| (view_mask(&bins[i], pov) & (1u16 << victim)) != 0);
-                if seen_by_prog {
-                    continue;
+
+                let mut radar = RadarState::default();
+                if mode == RadarMode::Calm {
+                    radar.toggle_mode();
                 }
-                let filmable = (0..SLOT_COUNT)
-                    .any(|c| c != pov && (view_mask(&bins[kb], c) & (1u16 << victim)) != 0);
-                if !filmable {
-                    continue;
+                radar.params.lead_bins = 80; // exact 20s parity check
+                let mut prev_phase: Option<CuePhase> = None;
+                let mut up_start: Option<usize> = None;
+                let mut cue_on_bin: Vec<Option<(usize, CuePhase)>> = vec![None; n];
+
+                for b in 0..n {
+                    let paused = frames[b].as_array().unwrap()[3].as_bool().unwrap_or(false);
+                    if paused || program[b] == 0 {
+                        radar.finish_active(bins[b].tick);
+                        prev_phase = None;
+                        up_start = None;
+                        continue;
+                    }
+                    let pov = program[b] - 1;
+                    let tick = bins[b].tick;
+                    evaluate_step(&bins, b, tick, Some(pov), now, &mut radar);
+                    if let Some(c) = radar.primary {
+                        cue_on_bin[b] = Some((c.slot, c.phase));
+                        let is_now = matches!(c.phase, CuePhase::Prime | CuePhase::Active);
+                        let was_now = matches!(prev_phase, Some(CuePhase::Prime | CuePhase::Active));
+                        if c.phase == CuePhase::HeadsUp && up_start.is_none() {
+                            up_start = Some(b);
+                        }
+                        if is_now && !was_now {
+                            total_now_cues += 1;
+                            let wb = up_start.map_or(0, |s| b.saturating_sub(s));
+                            warn_bins.push(wb);
+                            // Check interrupt: observer already in fight (>=22% dmg or kill in +-2s)
+                            let (d_cur, k_cur) =
+                                cam_range_combat(&bins, b.saturating_sub(8), b + 8, pov);
+                            if k_cur > 0 || d_cur >= 0.22 {
+                                total_interrupts += 1;
+                            }
+                            // Check precision: kill or >=50% dmg on recommended cam in [b..b+36]
+                            let (d_rec, k_rec) = cam_range_combat(&bins, b, b + 36, c.slot);
+                            if k_rec > 0 || d_rec >= 0.50 {
+                                total_precise += 1;
+                            }
+                        }
+                        prev_phase = Some(c.phase);
+                    } else {
+                        prev_phase = None;
+                        up_start = None;
+                    }
                 }
-                total_all_missed += 1;
-                let caught = (kb.saturating_sub(40)..=kb).any(|i| {
-                    cue_on_bin[i].is_some_and(|(cam, _)| {
-                        (view_mask(&bins[kb], cam) & (1u16 << victim)) != 0
-                    })
-                });
-                if caught {
-                    total_all_caught += 1;
-                }
-                let (d_idle, k_idle) =
-                    cam_range_combat(&bins, kb.saturating_sub(12), kb + 4, pov);
-                if k_idle == 0 && d_idle < 0.20 {
-                    total_idle_missed += 1;
+
+                // Evaluate missed filmable kills & idle missed kills
+                for &(kb, victim) in &raw_kills {
+                    let paused = frames[kb].as_array().unwrap()[3].as_bool().unwrap_or(false);
+                    if paused || program[kb] == 0 {
+                        continue;
+                    }
+                    let pov = program[kb] - 1;
+                    let seen_by_prog = (kb.saturating_sub(2)..=kb)
+                        .any(|i| (view_mask(&bins[i], pov) & (1u16 << victim)) != 0);
+                    if seen_by_prog {
+                        continue;
+                    }
+                    let filmable = (0..SLOT_COUNT)
+                        .any(|c| c != pov && (view_mask(&bins[kb], c) & (1u16 << victim)) != 0);
+                    if !filmable {
+                        continue;
+                    }
+                    total_all_missed += 1;
+                    let caught = (kb.saturating_sub(40)..=kb).any(|i| {
+                        cue_on_bin[i].is_some_and(|(cam, _)| {
+                            (view_mask(&bins[kb], cam) & (1u16 << victim)) != 0
+                        })
+                    });
                     if caught {
-                        total_idle_caught += 1;
+                        total_all_caught += 1;
+                    }
+                    let (d_idle, k_idle) =
+                        cam_range_combat(&bins, kb.saturating_sub(12), kb + 4, pov);
+                    if k_idle == 0 && d_idle < 0.20 {
+                        total_idle_missed += 1;
+                        if caught {
+                            total_idle_caught += 1;
+                        }
                     }
                 }
             }
+
+            warn_bins.sort_unstable();
+            let med_warn = warn_bins.get(warn_bins.len() / 2).copied().unwrap_or(0) as f32 * 0.25;
+            let cues_per_match = total_now_cues as f32 / 18.0;
+            let interrupt_pct = total_interrupts as f32 * 100.0 / total_now_cues.max(1) as f32;
+            let precision_pct = total_precise as f32 * 100.0 / total_now_cues.max(1) as f32;
+            let idle_recall = total_idle_caught as f32 * 100.0 / total_idle_missed.max(1) as f32;
+            let all_recall = total_all_caught as f32 * 100.0 / total_all_missed.max(1) as f32;
+
+            println!(
+                "RUST 18-MATCH RADAR [{}]: cues/match={cues_per_match:.2} ({total_now_cues}), \
+                 interrupt={interrupt_pct:.1}% ({total_interrupts}), \
+                 precision={precision_pct:.1}% ({total_precise}), \
+                 med_warn={med_warn:.2}s, \
+                 idle_missed_kills={total_idle_caught}/{total_idle_missed} ({idle_recall:.1}%), \
+                 all_missed_kills={total_all_caught}/{total_all_missed} ({all_recall:.1}%)",
+                mode.label()
+            );
+            assert!(cues_per_match <= 20.0, "cues/match too high: {cues_per_match}");
+            if mode == RadarMode::Calm {
+                assert_eq!(total_interrupts, 0, "Calm mode must have 0.0% active-fight interrupts");
+            } else {
+                assert!(interrupt_pct <= 12.0, "interrupt rate too high: {interrupt_pct}%");
+            }
+            assert!(precision_pct >= 95.0, "precision too low: {precision_pct}%");
+            assert!(idle_recall >= 75.0, "idle missed kill recall too low: {idle_recall}%");
         }
-
-        warn_bins.sort_unstable();
-        let med_warn = warn_bins.get(warn_bins.len() / 2).copied().unwrap_or(0) as f32 * 0.25;
-        let cues_per_match = total_now_cues as f32 / 18.0;
-        let interrupt_pct = total_interrupts as f32 * 100.0 / total_now_cues.max(1) as f32;
-        let precision_pct = total_precise as f32 * 100.0 / total_now_cues.max(1) as f32;
-        let idle_recall = total_idle_caught as f32 * 100.0 / total_idle_missed.max(1) as f32;
-        let all_recall = total_all_caught as f32 * 100.0 / total_all_missed.max(1) as f32;
-
-        println!(
-            "RUST 18-MATCH RADAR: cues/match={cues_per_match:.2} ({total_now_cues}), \
-             interrupt={interrupt_pct:.1}% ({total_interrupts}), \
-             precision={precision_pct:.1}% ({total_precise}), \
-             med_warn={med_warn:.2}s, \
-             idle_missed_kills={total_idle_caught}/{total_idle_missed} ({idle_recall:.1}%), \
-             all_missed_kills={total_all_caught}/{total_all_missed} ({all_recall:.1}%)"
-        );
-        assert!(cues_per_match <= 20.0, "cues/match too high: {cues_per_match}");
-        assert!(interrupt_pct <= 12.0, "interrupt rate too high: {interrupt_pct}%");
-        assert!(precision_pct >= 95.0, "precision too low: {precision_pct}%");
-        assert!(idle_recall >= 75.0, "idle missed kill recall too low: {idle_recall}%");
     }
 
     #[test]
@@ -2604,6 +3426,13 @@ mod tests {
         let mut ult_bins = 0usize;
         let mut low_hp_bins = 0usize;
         let mut parry_bins = 0usize;
+        let mut parry_events_total = 0usize;
+        let mut parry_deflected_ticks = 0usize;
+        let mut parry_reflected_ticks = 0usize;
+        let mut parry_unspec_ticks = 0usize;
+        let mut parry_parried_by_ticks = 0usize;
+        let mut walker_contested_bins = 0usize;
+        let mut patron_contested_bins = 0usize;
         let mut midboss_dmg_bins = 0usize;
         let mut midboss_both_bins = 0usize;
         let mut rejuv_bins = 0usize;
@@ -2611,37 +3440,68 @@ mod tests {
         let mut urn_bins = 0usize;
 
         while let Ok(msg) = rx.recv() {
-            if let crate::ingest::Message::Frame(_, Some(obs)) = msg {
-                if obs.grid.is_some() {
-                    grid_ok += 1;
+            if let crate::ingest::Message::Frame(frame, obs_opt) = msg {
+                for p in &frame.players {
+                    if p.animation.parried_by.is_some() {
+                        parry_parried_by_ticks += 1;
+                    }
+                    if let Some(g) = p.animation.guard
+                        && let Some((rt, res)) = g.result
+                        && rt == frame.tick
+                    {
+                        match res {
+                            crate::match_state::animation::ParryResult::Deflected => {
+                                parry_deflected_ticks += 1;
+                            }
+                            crate::match_state::animation::ParryResult::ReflectedAbility => {
+                                parry_reflected_ticks += 1;
+                            }
+                            crate::match_state::animation::ParryResult::SuccessUnspecified => {
+                                parry_unspec_ticks += 1;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                total_hits += obs.hits.len();
-                total_kills += obs.kills.len();
-                if obs.ult_mask != 0 {
-                    ult_bins += 1;
+                if let Some(obs) = obs_opt {
+                    if obs.grid.is_some() {
+                        grid_ok += 1;
+                    }
+                    total_hits += obs.hits.len();
+                    total_kills += obs.kills.len();
+                    if obs.ult_mask != 0 {
+                        ult_bins += 1;
+                    }
+                    if obs.low_hp_mask != 0 {
+                        low_hp_bins += 1;
+                    }
+                    if obs.parry_mask != 0 {
+                        parry_bins += 1;
+                    }
+                    parry_events_total += obs.parries.len();
+                    if obs.walker_contested_slots != 0 {
+                        walker_contested_bins += 1;
+                    }
+                    if obs.patron_contested_slots != 0 {
+                        patron_contested_bins += 1;
+                    }
+                    if obs.midboss_damage > 0 {
+                        midboss_dmg_bins += 1;
+                    }
+                    if obs.midboss_pit_both_teams {
+                        midboss_both_bins += 1;
+                    }
+                    if obs.rejuv_active {
+                        rejuv_bins += 1;
+                    }
+                    if obs.patron_under_attack {
+                        patron_bins += 1;
+                    }
+                    if obs.urn_slots != 0 {
+                        urn_bins += 1;
+                    }
+                    bins.push_back(obs);
                 }
-                if obs.low_hp_mask != 0 {
-                    low_hp_bins += 1;
-                }
-                if obs.parry_mask != 0 {
-                    parry_bins += 1;
-                }
-                if obs.midboss_damage > 0 {
-                    midboss_dmg_bins += 1;
-                }
-                if obs.midboss_pit_both_teams {
-                    midboss_both_bins += 1;
-                }
-                if obs.rejuv_active {
-                    rejuv_bins += 1;
-                }
-                if obs.patron_under_attack {
-                    patron_bins += 1;
-                }
-                if obs.urn_slots != 0 {
-                    urn_bins += 1;
-                }
-                bins.push_back(obs);
             }
         }
         handle.join().expect("demo worker");
@@ -2685,7 +3545,10 @@ mod tests {
 
         println!(
             "REAL DEM E2E (151564134.dem): bins={} (grid={grid_ok}), hits={total_hits}, kills={total_kills} | \
-             hooks: ult_bins={ult_bins}, low_hp_bins={low_hp_bins}, parry_bins={parry_bins}, \
+             hooks: ult_bins={ult_bins}, low_hp_bins={low_hp_bins}, parry_bins={parry_bins} (events={parry_events_total}, \
+             raw_parried_by={parry_parried_by_ticks}, raw_deflected={parry_deflected_ticks}, \
+             raw_reflected={parry_reflected_ticks}, raw_unspec={parry_unspec_ticks}), \
+             walker_contest={walker_contested_bins}, patron_contest={patron_contested_bins}, \
              midboss_dmg={midboss_dmg_bins}, midboss_both={midboss_both_bins}, rejuv={rejuv_bins}, patron={patron_bins}, urn={urn_bins} | \
              cues={total_now} (precise={precise_now}), kinds={kind_counts:?}",
             bins.len()

@@ -107,8 +107,24 @@ fn unavailable_map_or_unbound_and_malformed_rosters_are_unknown() {
     f.players[0].yaw = 0.;
     f.players[0].position[0] = f32::INFINITY;
     assert!(sample(&f, &clip).is_none());
-    f.players.remove(0);
+    f.players.clear();
     assert!(sample(&f, &clip).is_none());
+}
+
+#[test]
+fn street_brawl_3v3_roster_computes_visibility_cleanly() {
+    let clip = wall(-3., 1.);
+    let mut f = roster(42);
+    // Street Brawl 3v3: slots 1..=3 (Hidden King) and 7..=9 (Archmother).
+    f.players.retain(|p| matches!(p.slot, 1..=3 | 7..=9));
+    f.players[0].position = [500., 200., 0.];
+    f.players[3].position = [500., -200., 0.];
+    let s = evaluate(&f, &clip, STANDARD, |_, _| None).expect("3v3 sample");
+    assert!(s.active[0] && s.active[1] && s.active[2]);
+    assert!(!s.active[3] && !s.active[4] && !s.active[5]);
+    assert!(s.active[6] && s.active[7] && s.active[8]);
+    assert!(!s.active[9] && !s.active[10] && !s.active[11]);
+    assert!(s.framed[8][0] && s.framed[8][6]);
 }
 
 fn roster(tick: i32) -> Frame {
@@ -128,6 +144,7 @@ fn roster(tick: i32) -> Frame {
             body_yaw: 0.,
             hp: 100,
             max_hp: 100,
+            respawn_secs: None,
             hidden: false,
             scale: 1.,
             pawn_handle: None,

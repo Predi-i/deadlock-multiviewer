@@ -11,7 +11,7 @@ use crate::{
     SLOT_COUNT,
     camera_clip::CameraClip,
     ingest::CombatPacket,
-    match_state::{EffectKind, Frame, LIVE_HISTORY_SECS, Player},
+    match_state::{EffectKind, Frame, LIVE_HISTORY_SECS, Player, animation::ParryResult},
 };
 use std::{
     collections::VecDeque,
@@ -20,6 +20,17 @@ use std::{
 
 const MAX_BINS: usize = (LIVE_HISTORY_SECS * 4.0) as usize + 8;
 const BURST_CAP: usize = 1024;
+
+/// Confirmed hero-vs-hero parry (melee stun deflection or reflected ability).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParryEvent {
+    /// Slot (0..11) of the defender who executed the parry.
+    pub defender: usize,
+    /// Slot (0..11) of the stunned melee attacker (`None` for reflected-ability parries).
+    pub victim: Option<usize>,
+    /// True for Spellbreaker / reflected-ability parries (`ParryResult::ReflectedAbility`).
+    pub reflected: bool,
+}
 
 /// Lives on the existing decode worker. Aggregates 16-tick (0.25 s) windows
 /// into rich 4 Hz `Observation` bins without dropping the full 19–25 s lead.
@@ -35,6 +46,7 @@ pub(crate) struct Tap {
     pending_ults: u16,
     prev_ult_active: u16,
     pending_parries: u16,
+    pending_parry_events: Vec<ParryEvent>,
 }
 
 /// One sealed 4 Hz (0.25 s) snapshot of world visibility + combat/objective signals.
@@ -50,6 +62,7 @@ pub(crate) struct Observation {
     pub ult_mask: u16,
     pub low_hp_mask: u16,
     pub parry_mask: u16,
+    pub parries: Vec<ParryEvent>,
     pub positions: [[f32; 3]; SLOT_COUNT],
     pub pos_valid: u16,
     pub midboss_hp_pct: u8,
@@ -60,8 +73,10 @@ pub(crate) struct Observation {
     pub rejuv_slots: u16,
     pub patron_under_attack: bool,
     pub patron_slots: u16,
+    pub patron_contested_slots: u16,
+    pub walker_contested_slots: u16,
+    pub walker_falling: bool,
     pub urn_slots: u16,
-    #[allow(dead_code)]
     pub hp_pct: [u8; SLOT_COUNT],
 }
 
@@ -79,6 +94,7 @@ impl Tap {
             pending_ults: 0,
             prev_ult_active: 0,
             pending_parries: 0,
+            pending_parry_events: Vec::new(),
         }
     }
 
@@ -109,6 +125,7 @@ impl Tap {
             self.pending_ults = 0;
             self.prev_ult_active = 0;
             self.pending_parries = 0;
+            self.pending_parry_events.clear();
         }
         self.previous = Some(tick);
 
@@ -135,8 +152,40 @@ impl Tap {
                         self.pending_ults |= bit;
                     }
                 }
-                if p.animation.parried_by.is_some() {
+                if let Some(def_handle) = p.animation.parried_by {
+                    let def_slot = frame
+                        .players
+                        .iter()
+                        .find(|q| q.pawn_handle == Some(def_handle) && q.alive() && !q.hidden)
+                        .and_then(|q| q.slot.checked_sub(1).map(usize::from))
+                        .filter(|&s| s < SLOT_COUNT && s != slot);
+                    if let Some(defender) = def_slot {
+                        self.pending_parries |= (1u16 << defender) | (1u16 << slot);
+                        let ev = ParryEvent {
+                            defender,
+                            victim: Some(slot),
+                            reflected: false,
+                        };
+                        if !self.pending_parry_events.contains(&ev) {
+                            self.pending_parry_events.push(ev);
+                        }
+                    } else {
+                        self.pending_parries |= 1u16 << slot;
+                    }
+                }
+                if let Some(guard) = p.animation.guard
+                    && let Some((res_tick, ParryResult::ReflectedAbility)) = guard.result
+                    && res_tick == tick
+                {
                     self.pending_parries |= 1u16 << slot;
+                    let ev = ParryEvent {
+                        defender: slot,
+                        victim: None,
+                        reflected: true,
+                    };
+                    if !self.pending_parry_events.contains(&ev) {
+                        self.pending_parry_events.push(ev);
+                    }
                 }
             }
         }
@@ -201,6 +250,7 @@ impl Tap {
             ult_mask: std::mem::take(&mut self.pending_ults),
             low_hp_mask,
             parry_mask: std::mem::take(&mut self.pending_parries),
+            parries: std::mem::take(&mut self.pending_parry_events),
             positions,
             pos_valid,
             midboss_hp_pct: obj.midboss_hp_pct,
@@ -211,6 +261,9 @@ impl Tap {
             rejuv_slots: obj.rejuv_slots,
             patron_under_attack: obj.patron_under_attack,
             patron_slots: obj.patron_slots,
+            patron_contested_slots: obj.patron_contested_slots,
+            walker_contested_slots: obj.walker_contested_slots,
+            walker_falling: obj.walker_falling,
             urn_slots: obj.urn_slots,
             hp_pct,
         })
@@ -277,6 +330,7 @@ mod tests {
             ult_mask: 0,
             low_hp_mask: 0,
             parry_mask: 0,
+            parries: Vec::new(),
             positions: [[0.0; 3]; SLOT_COUNT],
             pos_valid: 0,
             midboss_hp_pct: u8::MAX,
@@ -287,6 +341,9 @@ mod tests {
             rejuv_slots: 0,
             patron_under_attack: false,
             patron_slots: 0,
+            patron_contested_slots: 0,
+            walker_contested_slots: 0,
+            walker_falling: false,
             urn_slots: 0,
             hp_pct: [100; SLOT_COUNT],
         }
