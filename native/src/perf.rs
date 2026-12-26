@@ -120,6 +120,9 @@ impl TileCadence {
 pub(crate) struct PerformanceSettings {
     pub(crate) fps_cap: Option<u32>,
     pub(crate) cadence: TileCadence,
+    pub(crate) bloom_override: Option<bool>,
+    pub(crate) tile_max_width_override: Option<u32>,
+    pub(crate) draw_distance_override: Option<f32>,
     pub(crate) live_fps: f32,
     pub(crate) tile_pixel_width: f32,
     frame_counter: u64,
@@ -132,6 +135,9 @@ impl PerformanceSettings {
         Self {
             fps_cap,
             cadence,
+            bloom_override: None,
+            tile_max_width_override: None,
+            draw_distance_override: None,
             live_fps: 0.0,
             tile_pixel_width: 0.0,
             frame_counter: 0,
@@ -140,8 +146,23 @@ impl PerformanceSettings {
         }
     }
 
+    pub(crate) fn effective_bloom(&self) -> bool {
+        self.bloom_override.unwrap_or_else(|| self.cadence.bloom_enabled())
+    }
+
+    pub(crate) fn effective_max_tile_size(&self) -> UVec2 {
+        match self.tile_max_width_override {
+            Some(w) if w <= 256 => UVec2::new(256, 160),
+            Some(w) if w <= 384 => UVec2::new(384, 240),
+            Some(w) if w <= 512 => UVec2::new(512, 320),
+            Some(_) => UVec2::new(640, 400),
+            None => self.cadence.max_tile_size(),
+        }
+    }
+
     pub(crate) fn effective_preview_distance(&self, base: f32) -> f32 {
-        self.cadence.effective_preview_distance(base)
+        self.draw_distance_override
+            .unwrap_or_else(|| self.cadence.effective_preview_distance(base))
     }
 
     /// Minimum simulation step (seconds) for Grid-mode native particle updates, coupled to both

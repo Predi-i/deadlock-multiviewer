@@ -1,8 +1,9 @@
-//! Header status refresh & calm Spotlight tile cue renderer on the original 32cef34 UI.
+//! Header status refresh, two-pane Settings dialog refresh, and Broadcast Spotlight tile HUD.
 
 use super::{
     input::{FpsInput, Search},
     phone::PhoneMirror,
+    settings::{SoundPreset, UiSettings},
     *,
 };
 use crate::{
@@ -10,37 +11,34 @@ use crate::{
     bridge::DeadlockBridge,
     director::{Director, Source},
     dlns::radar::{CuePhase, RadarMode, RadarState},
-    perf::PerformanceSettings,
+    hero_icons::HeroIcons,
+    perf::{PerformanceSettings, TileCadence},
+    platform,
     scene::map::MidtownReady,
 };
 use bevy::{ecs::system::SystemParam, input_focus::InputFocus};
 
-pub(super) const NO_SOURCE_STATUS: &str = "Open a live match in Deadlock Watch or enter a Match ID.";
-
 #[derive(SystemParam)]
 pub(super) struct HeaderQueries<'w, 's> {
-    match_field: Query<'w, 's, (Entity, &'static mut BorderColor), (With<MatchField>, Without<FpsField>)>,
-    fps_field: Query<'w, 's, (Entity, &'static mut BorderColor), (With<FpsField>, Without<MatchField>)>,
-    cadence_btns: Query<
+    match_field: Query<'w, 's, (Entity, &'static mut BorderColor), With<MatchField>>,
+    settings_btn: Query<
         'w,
         's,
-        (&'static CadencePreset, &'static mut BackgroundColor),
-        (Without<RadarModeButton>, Without<PhoneButton>),
+        (&'static mut BackgroundColor, &'static mut BorderColor),
+        (With<SettingsOpenButton>, Without<MatchField>),
     >,
-    radar_btn: Query<
+    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<HudLabel>)>,
+    labels: Query<
         'w,
         's,
-        &'static mut BackgroundColor,
-        (With<RadarModeButton>, Without<CadencePreset>, Without<PhoneButton>),
+        (
+            &'static HudLabel,
+            &'static mut Text,
+            &'static mut TextColor,
+            &'static mut Visibility,
+            &'static mut Node,
+        ),
     >,
-    phone_btn: Query<
-        'w,
-        's,
-        &'static mut BackgroundColor,
-        (With<PhoneButton>, Without<CadencePreset>, Without<RadarModeButton>),
-    >,
-    demo_chips: Query<'w, 's, &'static mut Node, With<DemoControlChip>>,
-    labels: Query<'w, 's, (&'static HudLabel, &'static mut Text, &'static mut TextColor)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,7 +54,7 @@ pub(super) fn refresh(
     fps_input: Res<FpsInput>,
     focus: Res<InputFocus>,
     mut header: HeaderQueries,
-    mut feeds: Query<(&PreviewImage, &mut Visibility)>,
+    mut feeds: Query<(&PreviewImage, &mut Visibility), Without<HudLabel>>,
 ) {
     let is_demo = director.demo_stream.is_some();
     let now = std::time::Instant::now();
@@ -67,31 +65,17 @@ pub(super) fn refresh(
         .ok()
         .is_some_and(|(entity, mut border)| {
             let focused = focus.0 == Some(entity);
-            border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { INPUT_EDGE }));
-            focused
-        });
-    let fps_focused = header
-        .fps_field
-        .single_mut()
-        .ok()
-        .is_some_and(|(entity, mut border)| {
-            let focused = focus.0 == Some(entity);
-            border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { INPUT_EDGE }));
+            border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { EDGE }));
             focused
         });
 
-    for (CadencePreset(preset), mut bg) in &mut header.cadence_btns {
-        bg.set_if_neq(BackgroundColor(if *preset == perf.cadence {
-            ACTIVE_CHIP
+    if let Ok((mut bg, mut border)) = header.settings_btn.single_mut() {
+        bg.set_if_neq(BackgroundColor(if settings.open {
+            SEGMENT_ACTIVE
         } else {
-            Color::NONE
+            PANEL_BG
         }));
-    }
-    if let Ok(mut bg) = header.radar_btn.single_mut() {
-        bg.set_if_neq(BackgroundColor(if radar.muted { Color::NONE } else { ACTIVE_CHIP }));
-    }
-    if let Ok(mut bg) = header.phone_btn.single_mut() {
-        bg.set_if_neq(BackgroundColor(if phone.enabled { ACTIVE_CHIP } else { Color::NONE }));
+        border.set_if_neq(BorderColor::all(if settings.open { INPUT_EDGE } else { EDGE }));
     }
 
     let demo_disp = if is_demo { Display::Flex } else { Display::None };
@@ -101,33 +85,31 @@ pub(super) fn refresh(
         }
     }
 
-    let match_shown = if match_focused {
+    let (match_shown, match_col) = if match_focused {
         let (a, b) = search.value.split_at(search.caret.min(search.value.len()));
-        format!("{a}|{b}")
+        (format!("{a}|{b}"), TEXT)
+    } else if search.value.is_empty() {
+        ("Match ID".to_owned(), MUTED)
     } else {
-        search.value.clone()
+        (search.value.clone(), TEXT)
     };
 
-    let match_status = if !map.ready() && !map.status.is_empty() {
-        map.status.clone()
+    let (header_status, status_col) = if !map.ready() && !map.status.is_empty() {
+        (map.status.clone(), STATUS_WARN)
     } else if map.failed() && !map.status.is_empty() {
-        map.status.clone()
+        (map.status.clone(), STATUS_WARN)
     } else if let Some(err) = search.error {
-        err.to_owned()
+        (err.to_owned(), STATUS_WARN)
     } else if let Some(msg) = bridge.as_deref().and_then(|b| b.switch_notice()) {
-        msg.to_owned()
+        (msg.to_owned(), ON_AIR_BLUE)
     } else if is_demo {
         let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
         let lead = radar
             .lead_secs
             .filter(|&l| l >= 0.5)
             .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
-        format!(
-            "{} · {:02}:{:02}{lead}",
-            if director.demo_paused { "Paused" } else { "Demo" },
-            secs / 60,
-            secs % 60
-        )
+        let state = if director.demo_paused { "PAUSED" } else { "DEMO" };
+        (format!("{state} {:02}:{:02}{lead}", secs / 60, secs % 60), ON_AIR_BLUE)
     } else if director.timeline.source == Source::Live && director.active_match.is_some() {
         let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
         let lead = radar
@@ -135,100 +117,92 @@ pub(super) fn refresh(
             .filter(|&l| l >= 0.5)
             .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
         if director.signal_ok() {
-            format!("Live · {:02}:{:02}{lead}", secs / 60, secs % 60)
+            let suffix = if radar.muted {
+                " · Alerts Off"
+            } else if bridge.as_deref().is_some_and(|b| b.connected && b.is_freecam) {
+                " · Freecam"
+            } else {
+                ""
+            };
+            (
+                format!("LIVE {:02}:{:02}{lead}{suffix}", secs / 60, secs % 60),
+                if radar.muted { STATUS_WARN } else { ON_AIR_BLUE },
+            )
         } else if !director.status.is_empty() {
-            director.status.clone()
+            (director.status.clone(), MUTED)
         } else {
-            "Connecting to SourceTV…".to_owned()
+            ("Connecting...".to_owned(), MUTED)
         }
     } else if !director.status.is_empty() {
-        director.status.clone()
+        (director.status.clone(), MUTED)
     } else {
-        NO_SOURCE_STATUS.to_owned()
+        ("IDLE".to_owned(), MUTED)
     };
 
-    let fps_shown = if fps_focused {
+    let fps_header = if settings.config.show_fps && perf.live_fps > 0.5 {
+        Some(format!("{:.0} fps", perf.live_fps))
+    } else {
+        None
+    };
+
+    let fight_desc = if radar.mode == RadarMode::Calm {
+        "Never interrupt when a fight is active on your live camera"
+    } else {
+        "Only alert over light poke for major fights or objectives"
+    };
+
+    let custom_sound_name = settings
+        .config
+        .custom_sound_path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "No file selected".to_owned());
+
+    let graphics_desc = match perf.cadence {
+        TileCadence::Full => "12 cams/frame · 640p · Bloom + FXAA · 95m draw",
+        TileCadence::Balanced => "6 cams/frame · 384p · No bloom · 72m draw",
+        TileCadence::Low => "4 cams/frame · 256p · No bloom · 56m draw",
+    };
+
+    let (phone_status, phone_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
+        ("Copied to clipboard".to_owned(), TEXT)
+    } else if let Some(url) = phone.url.as_deref() {
+        (format!("{url} (click to copy)"), ON_AIR_BLUE)
+    } else {
+        (String::new(), MUTED)
+    };
+
+    let fps_shown = if fps_input.dirty {
         let (a, b) = fps_input.value.split_at(fps_input.caret.min(fps_input.value.len()));
         format!("{a}|{b}")
     } else {
         fps_input.value.clone()
     };
-    let fps_status = if let Some(err) = fps_input.error {
-        err.to_owned()
-    } else if perf.live_fps > 0.5 {
-        format!("{:.0} fps", perf.live_fps)
-    } else {
-        "0 = uncapped".to_owned()
-    };
-    let cadence_status = format!("Tiles · {}", perf.cadence.subtitle());
 
-    let (radar_str, radar_col) = if radar.muted {
-        ("Radar: OFF", STATUS_WARN)
-    } else {
-        (
-            radar.mode.label(),
-            if radar.mode == RadarMode::Calm { ON_AIR_BLUE } else { TEXT },
-        )
-    };
-    let (tools_status, tools_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
-        ("Phone URL copied!".to_owned(), ON_AIR_BLUE)
-    } else if let Some(url) = phone.url.as_deref() {
-        (format!("Phone: {url} (click to copy)"), ON_AIR_BLUE)
-    } else {
-        match bridge.as_deref() {
-            Some(b) if b.connected && b.is_freecam => ("Bridge: Freecam".to_owned(), STATUS_WARN),
-            Some(b) if b.connected && b.is_spectator => ("Bridge: Spectator OK".to_owned(), MUTED),
-            Some(b) if b.connected => ("Bridge: Connected".to_owned(), MUTED),
-            _ => ("Space=Jump · RMB/Esc=Dismiss".to_owned(), MUTED),
-        }
-    };
-
-    for (label, mut txt, mut col) in &mut header.labels {
-        match label {
+    for (label, mut txt, mut col, mut vis, mut node) in &mut header.labels {
+        match *label {
+            HudLabel::HeaderStatus => {
+                if txt.0 != header_status {
+                    txt.0 = header_status.clone();
+                }
+                col.set_if_neq(TextColor(status_col));
+            }
+            HudLabel::HeaderFps => {
+                if let Some(ref s) = fps_header {
+                    vis.set_if_neq(Visibility::Inherited);
+                    if txt.0 != *s {
+                        txt.0 = s.clone();
+                    }
+                } else {
+                    vis.set_if_neq(Visibility::Hidden);
+                }
+            }
             HudLabel::MatchValue => {
                 if txt.0 != match_shown {
                     txt.0 = match_shown.clone();
                 }
-            }
-            HudLabel::MatchStatus => {
-                if txt.0 != match_status {
-                    txt.0 = match_status.clone();
-                }
-                col.set_if_neq(TextColor(
-                    if !map.ready() || map.failed() || search.error.is_some() {
-                        STATUS_WARN
-                    } else {
-                        MUTED
-                    },
-                ));
-            }
-            HudLabel::FpsValue => {
-                if txt.0 != fps_shown {
-                    txt.0 = fps_shown.clone();
-                }
-            }
-            HudLabel::FpsStatus => {
-                if txt.0 != fps_status {
-                    txt.0 = fps_status.clone();
-                }
-            }
-            HudLabel::CadenceStatus => {
-                if txt.0 != cadence_status {
-                    txt.0 = cadence_status.clone();
-                }
-            }
-            HudLabel::RadarMode => {
-                if txt.0 != radar_str {
-                    txt.0 = radar_str.into();
-                }
-                col.set_if_neq(TextColor(radar_col));
-            }
-            HudLabel::Phone => {
-                let s = if phone.enabled { "Phone ON" } else { "Phone" };
-                if txt.0 != s {
-                    txt.0 = s.into();
-                }
-                col.set_if_neq(TextColor(if phone.enabled { ON_AIR_BLUE } else { MUTED }));
+                col.set_if_neq(TextColor(match_col));
             }
             HudLabel::DemoPause => {
                 let s = if director.demo_paused { "Resume" } else { "Pause" };
@@ -241,13 +215,78 @@ pub(super) fn refresh(
                 if txt.0 != s {
                     txt.0 = s.into();
                 }
-                col.set_if_neq(TextColor(if director.demo_speed > 1.5 { ON_AIR_BLUE } else { MUTED }));
+                col.set_if_neq(TextColor(if director.demo_speed > 1.5 {
+                    ON_AIR_BLUE
+                } else {
+                    MUTED
+                }));
             }
-            HudLabel::ToolsStatus => {
-                if txt.0 != tools_status {
-                    txt.0 = tools_status.clone();
+            HudLabel::SettingsSectionTitle => {
+                let s = settings.tab.label();
+                if txt.0 != s {
+                    txt.0 = s.into();
                 }
-                col.set_if_neq(TextColor(tools_col));
+            }
+            HudLabel::TabLabel(tab) => {
+                let active = tab == settings.tab;
+                col.set_if_neq(TextColor(if active { TEXT } else { MUTED }));
+            }
+            HudLabel::FightBehaviorDesc => {
+                if txt.0 != fight_desc {
+                    txt.0 = fight_desc.into();
+                }
+            }
+            HudLabel::CustomSoundName => {
+                if txt.0 != custom_sound_name {
+                    txt.0 = custom_sound_name.clone();
+                }
+            }
+            HudLabel::HotkeyValue(action) => {
+                let (s, c) = if settings.rebinding == Some(action) {
+                    ("Press key...".to_owned(), CUE_PRIME)
+                } else {
+                    let vk = settings.config.vk_for(action);
+                    (
+                        platform::vk_display_name(vk),
+                        if vk == 0 { SUBTLE } else { TEXT },
+                    )
+                };
+                if txt.0 != s {
+                    txt.0 = s;
+                }
+                col.set_if_neq(TextColor(c));
+            }
+            HudLabel::FpsValue => {
+                if txt.0 != fps_shown {
+                    txt.0 = fps_shown.clone();
+                }
+            }
+            HudLabel::FpsError => {
+                if let Some(err) = fps_input.error {
+                    vis.set_if_neq(Visibility::Inherited);
+                    if node.display != Display::Flex {
+                        node.display = Display::Flex;
+                    }
+                    if txt.0 != err {
+                        txt.0 = err.into();
+                    }
+                } else {
+                    vis.set_if_neq(Visibility::Hidden);
+                    if node.display != Display::None {
+                        node.display = Display::None;
+                    }
+                }
+            }
+            HudLabel::GraphicsDesc => {
+                if txt.0 != graphics_desc {
+                    txt.0 = graphics_desc.into();
+                }
+            }
+            HudLabel::PhoneStatus => {
+                if txt.0 != phone_status {
+                    txt.0 = phone_status.clone();
+                }
+                col.set_if_neq(TextColor(phone_col));
             }
         }
     }
@@ -259,6 +298,185 @@ pub(super) fn refresh(
         } else {
             Visibility::Hidden
         });
+    }
+}
+
+type SettingsLayoutNodes<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        Query<'static, 'static, &'static mut Node, With<SettingsBackdrop>>,
+        Query<'static, 'static, (&'static SettingsTabBody, &'static mut Node)>,
+        Query<'static, 'static, &'static mut Node, With<CustomSoundRow>>,
+        Query<'static, 'static, &'static mut Node, With<PhoneUrlRow>>,
+    ),
+>;
+
+type SettingsAlertsParam<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        Query<'static, 'static, (&'static SettingsTabButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static SettingsTabRail, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static AlertsEnableButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static FightBehaviorButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static SoundPresetButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static VolumePresetButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static GlobalHotkeysButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static HotkeyBindButton, &'static mut BorderColor)>,
+    ),
+>;
+
+type SettingsGraphicsParam<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        Query<'static, 'static, (&'static CadencePreset, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static FpsPresetButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static TileResButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static BloomOverrideButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static DrawDistButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (Entity, &'static mut BorderColor), With<FpsField>>,
+        Query<'static, 'static, (&'static PhoneToggleButton, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static ShowFpsButton, &'static mut BackgroundColor)>,
+    ),
+>;
+
+fn style_segment(active: bool, bg: &mut Mut<BackgroundColor>) {
+    bg.set_if_neq(BackgroundColor(if active {
+        SEGMENT_ACTIVE
+    } else {
+        Color::NONE
+    }));
+}
+
+pub(super) fn refresh_settings_modal(
+    settings: Res<UiSettings>,
+    radar: Res<RadarState>,
+    phone: Res<PhoneMirror>,
+    mut nodes: SettingsLayoutNodes,
+    mut p1: SettingsAlertsParam,
+) {
+    let want_disp = if settings.open { Display::Flex } else { Display::None };
+    if let Ok(mut node) = nodes.p0().single_mut()
+        && node.display != want_disp
+    {
+        node.display = want_disp;
+    }
+    if !settings.open {
+        return;
+    }
+
+    for (SettingsTabBody(tab), mut node) in &mut nodes.p1() {
+        let d = if *tab == settings.tab { Display::Flex } else { Display::None };
+        if node.display != d {
+            node.display = d;
+        }
+    }
+
+    let custom_disp = if settings.config.sound_preset == SoundPreset::Custom {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if let Ok(mut node) = nodes.p2().single_mut()
+        && node.display != custom_disp
+    {
+        node.display = custom_disp;
+    }
+
+    let phone_url_disp = if phone.enabled && phone.url.is_some() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if let Ok(mut node) = nodes.p3().single_mut()
+        && node.display != phone_url_disp
+    {
+        node.display = phone_url_disp;
+    }
+
+    for (SettingsTabButton(tab), mut bg) in &mut p1.p0() {
+        bg.set_if_neq(BackgroundColor(if *tab == settings.tab {
+            NAV_ACTIVE_BG
+        } else {
+            Color::NONE
+        }));
+    }
+    for (SettingsTabRail(tab), mut bg) in &mut p1.p1() {
+        bg.set_if_neq(BackgroundColor(if *tab == settings.tab {
+            NAV_ACCENT
+        } else {
+            Color::NONE
+        }));
+    }
+
+    let alerts_on = !radar.muted;
+    for (AlertsEnableButton(val), mut bg) in &mut p1.p2() {
+        style_segment(*val == alerts_on, &mut bg);
+    }
+    let calm = radar.mode == RadarMode::Calm;
+    for (FightBehaviorButton(is_calm), mut bg) in &mut p1.p3() {
+        style_segment(*is_calm == calm, &mut bg);
+    }
+    for (SoundPresetButton(preset), mut bg) in &mut p1.p4() {
+        style_segment(*preset == settings.config.sound_preset, &mut bg);
+    }
+    for (VolumePresetButton(vol), mut bg) in &mut p1.p5() {
+        style_segment(*vol == settings.config.sound_volume, &mut bg);
+    }
+    for (GlobalHotkeysButton(val), mut bg) in &mut p1.p6() {
+        style_segment(*val == settings.config.global_hotkeys, &mut bg);
+    }
+    for (HotkeyBindButton(action), mut border) in &mut p1.p7() {
+        let col = if settings.rebinding == Some(*action) {
+            CUE_PRIME
+        } else {
+            EDGE
+        };
+        border.set_if_neq(BorderColor::all(col));
+    }
+}
+
+pub(super) fn refresh_settings_graphics(
+    settings: Res<UiSettings>,
+    perf: Res<PerformanceSettings>,
+    phone: Res<PhoneMirror>,
+    focus: Res<InputFocus>,
+    mut p2: SettingsGraphicsParam,
+) {
+    if !settings.open {
+        return;
+    }
+    for (CadencePreset(preset), mut bg) in &mut p2.p0() {
+        style_segment(*preset == perf.cadence, &mut bg);
+    }
+    for (FpsPresetButton(cap), mut bg) in &mut p2.p1() {
+        style_segment(*cap == perf.fps_cap, &mut bg);
+    }
+    for (TileResButton(w), mut bg) in &mut p2.p2() {
+        style_segment(*w == perf.tile_max_width_override, &mut bg);
+    }
+    for (BloomOverrideButton(v), mut bg) in &mut p2.p3() {
+        style_segment(*v == perf.bloom_override, &mut bg);
+    }
+    for (DrawDistButton(d), mut bg) in &mut p2.p4() {
+        let eq = match (*d, perf.draw_distance_override) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.5,
+            _ => false,
+        };
+        style_segment(eq, &mut bg);
+    }
+    if let Ok((entity, mut border)) = p2.p5().single_mut() {
+        let focused = focus.0 == Some(entity);
+        border.set_if_neq(BorderColor::all(if focused { ON_AIR_BLUE } else { EDGE }));
+    }
+    for (PhoneToggleButton(val), mut bg) in &mut p2.p6() {
+        style_segment(*val == phone.enabled, &mut bg);
+    }
+    for (ShowFpsButton(val), mut bg) in &mut p2.p7() {
+        style_segment(*val == settings.config.show_fps, &mut bg);
     }
 }
 
@@ -274,17 +492,23 @@ pub(super) struct TileQueries<'w, 's> {
     frames: Query<
         'w,
         's,
-        (&'static TileFrame, &'static mut BorderColor),
+        (&'static TileFrame, &'static mut BorderColor, &'static mut Node),
         (
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     scrims: Query<
@@ -292,15 +516,21 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static TileScrim, &'static mut BackgroundColor),
         (
-            Without<TileFrame>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     rings: Query<
@@ -314,15 +544,21 @@ pub(super) struct TileQueries<'w, 's> {
             &'static mut BackgroundColor,
         ),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     inner_glows: Query<
@@ -330,15 +566,21 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static TileCueInnerGlow, &'static mut Visibility, &'static mut BorderColor),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     tracks: Query<
@@ -346,15 +588,21 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static TileTimerTrack, &'static mut Visibility),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     bars: Query<
@@ -362,15 +610,21 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static TileTimerBar, &'static mut Node, &'static mut BackgroundColor),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     on_air: Query<
@@ -378,15 +632,21 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static TileOnAir, &'static mut Visibility),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     cue_badges: Query<
@@ -394,32 +654,49 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static TileCueBadge, &'static mut Visibility, &'static mut BackgroundColor),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileSecondaryDot>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
-    cue_texts: Query<'w, 's, (&'static TileCueText, &'static mut Text), Without<HeroName>>,
+    cue_texts: Query<
+        'w,
+        's,
+        (&'static TileCueText, &'static mut Text),
+        (Without<HeroName>, Without<TileRespawnText>),
+    >,
     sec_dots: Query<
         'w,
         's,
         (&'static TileSecondaryDot, &'static mut Visibility),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<HeroCaption>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
     captions: Query<
@@ -427,25 +704,96 @@ pub(super) struct TileQueries<'w, 's> {
         's,
         (&'static HeroCaption, &'static mut Visibility),
         (
-            Without<TileFrame>,
-            Without<TileScrim>,
-            Without<TileCueRing>,
-            Without<TileCueInnerGlow>,
-            Without<TileTimerTrack>,
-            Without<TileTimerBar>,
-            Without<TileOnAir>,
-            Without<TileCueBadge>,
-            Without<TileSecondaryDot>,
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<TileRespawnBadge>,
+                Without<HeroIconNode>,
+            ),
         ),
     >,
-    heroes: Query<'w, 's, (&'static HeroName, &'static mut Text), Without<TileCueText>>,
+    heroes: Query<
+        'w,
+        's,
+        (&'static HeroName, &'static mut Text),
+        (Without<TileCueText>, Without<TileRespawnText>),
+    >,
+    hero_icons: Query<
+        'w,
+        's,
+        (
+            &'static HeroIconNode,
+            &'static mut ImageNode,
+            &'static mut Visibility,
+            &'static mut Node,
+        ),
+        (
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<TileRespawnBadge>,
+            ),
+        ),
+    >,
+    respawn_badges: Query<
+        'w,
+        's,
+        (&'static TileRespawnBadge, &'static mut Visibility),
+        (
+            (
+                Without<TileFrame>,
+                Without<TileScrim>,
+                Without<TileCueRing>,
+                Without<TileCueInnerGlow>,
+                Without<TileTimerTrack>,
+                Without<TileTimerBar>,
+            ),
+            (
+                Without<TileOnAir>,
+                Without<TileCueBadge>,
+                Without<TileSecondaryDot>,
+                Without<HeroCaption>,
+                Without<HeroIconNode>,
+            ),
+        ),
+    >,
+    respawn_texts: Query<
+        'w,
+        's,
+        (&'static TileRespawnText, &'static mut Text),
+        (Without<TileCueText>, Without<HeroName>),
+    >,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_tiles(
     time: Res<Time>,
     director: Res<Director>,
     bridge: Option<Res<DeadlockBridge>>,
     radar: Res<RadarState>,
+    settings: Res<UiSettings>,
+    mut icons: Option<ResMut<HeroIcons>>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    mut last_icon_hero: Local<[u32; SLOT_COUNT]>,
     mut anim: Local<TileAnimState>,
     mut q: TileQueries,
 ) {
@@ -465,7 +813,6 @@ pub(super) fn refresh_tiles(
     let primary = radar.primary;
     let secondary = radar.secondary;
 
-    // One-shot peripheral arrival bloom (360ms on Prime, 240ms on HeadsUp; zero blinking!)
     let cue_key = primary.map(|c| (c.slot, c.phase));
     if cue_key != anim.last_cue_key {
         if let Some((_, phase)) = cue_key {
@@ -483,7 +830,6 @@ pub(super) fn refresh_tiles(
     let bloom_t = (anim.bloom_timer / 0.36).clamp(0.0, 1.0);
     let bloom_ease = bloom_t * bloom_t;
 
-    // True Broadcast Spotlight dimming so peripheral vision locks onto the active cue in <0.1s.
     let bg_dim = match primary.map(|c| c.phase) {
         None => 0.0,
         Some(CuePhase::HeadsUp) => 0.34,
@@ -497,7 +843,7 @@ pub(super) fn refresh_tiles(
         let is_cue = primary.is_some_and(|c| c.slot == slot);
         let target = if let Some(p) = player {
             if !p.alive() {
-                0.56
+                0.82
             } else if is_cue || is_live {
                 0.0
             } else {
@@ -507,19 +853,51 @@ pub(super) fn refresh_tiles(
             0.0
         };
         let next = anim.scrim_alpha[slot] + (target - anim.scrim_alpha[slot]) * alpha_step;
-        anim.scrim_alpha[slot] = if (next - target).abs() < 0.004 { target } else { next };
+        anim.scrim_alpha[slot] = if (next - target).abs() < 0.004 {
+            target
+        } else {
+            next
+        };
     }
 
     for (TileScrim(slot), mut bg) in &mut q.scrims {
         bg.set_if_neq(BackgroundColor(Color::srgba(
+            0.02,
             0.025,
-            0.03,
-            0.04,
+            0.035,
             anim.scrim_alpha[*slot],
         )));
     }
 
-    for (TileFrame(slot), mut border) in &mut q.frames {
+    let max_per_team = {
+        let t0 = (0..6)
+            .rev()
+            .find(|&s| director.timeline.shown[s].is_some())
+            .map_or(0, |s| s + 1);
+        let t1 = (6..12)
+            .rev()
+            .find(|&s| director.timeline.shown[s].is_some())
+            .map_or(0, |s| s - 5);
+        let m = t0.max(t1);
+        if m == 0 || m > 4 {
+            6
+        } else if m <= 3 {
+            3
+        } else {
+            4
+        }
+    };
+
+    for (TileFrame(slot), mut border, mut node) in &mut q.frames {
+        let local_idx = *slot % 6;
+        let desired_disp = if local_idx < max_per_team {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != desired_disp {
+            node.display = desired_disp;
+        }
         let is_live = live_slot == Some(*slot);
         let is_sec = secondary == Some(*slot);
         let color = if let Some(cue) = primary.filter(|c| c.slot == *slot) {
@@ -647,15 +1025,23 @@ pub(super) fn refresh_tiles(
             vis.set_if_neq(Visibility::Hidden);
         }
     }
+
+    let jump_vk = settings.config.jump_cue_vk;
     for (TileCueText(slot), mut txt) in &mut q.cue_texts {
         if let Some(cue) = primary.filter(|c| c.slot == *slot) {
-            let label = if cue.phase == CuePhase::HeadsUp {
-                cue.kind.label()
+            let desired = if cue.phase == CuePhase::HeadsUp || jump_vk == 0 {
+                cue.kind.label().to_owned()
+            } else if jump_vk == 0x20 {
+                cue.kind.prime_label().to_owned()
             } else {
-                cue.kind.prime_label()
+                format!(
+                    "{} · {}",
+                    cue.kind.label(),
+                    platform::vk_display_name(jump_vk).to_ascii_uppercase()
+                )
             };
-            if txt.0 != label {
-                txt.0 = label.into();
+            if txt.0 != desired {
+                txt.0 = desired;
             }
         }
     }
@@ -685,6 +1071,58 @@ pub(super) fn refresh_tiles(
             .map_or("", |p| director.hero_name(p));
         if txt.0 != name {
             txt.0 = name.to_owned();
+        }
+    }
+
+    // Hero small portrait icon from pak01_dir.vpk (`<hero>_sm_psd.vtex_c`) left of hero name.
+    if let (Some(icons), Some(images)) = (icons.as_deref_mut(), images.as_deref_mut()) {
+        for (HeroIconNode(slot), mut img_node, mut vis, mut node) in &mut q.hero_icons {
+            let hero_id = director.timeline.shown[*slot].as_ref().map_or(0, |p| p.hero);
+            if hero_id != last_icon_hero[*slot] {
+                last_icon_hero[*slot] = hero_id;
+                if let Some(handle) = icons.get(hero_id, images) {
+                    img_node.image = handle;
+                    vis.set_if_neq(Visibility::Inherited);
+                    if node.display != Display::Flex {
+                        node.display = Display::Flex;
+                    }
+                } else {
+                    vis.set_if_neq(Visibility::Hidden);
+                    if node.display != Display::None {
+                        node.display = Display::None;
+                    }
+                }
+            } else if hero_id == 0 {
+                vis.set_if_neq(Visibility::Hidden);
+                if node.display != Display::None {
+                    node.display = Display::None;
+                }
+            }
+        }
+    }
+
+    // Respawn countdown pill in the bottom-right corner when a hero is dead.
+    for (TileRespawnBadge(slot), mut vis) in &mut q.respawn_badges {
+        let dead = director.timeline.shown[*slot]
+            .as_ref()
+            .is_some_and(|p| !p.alive());
+        vis.set_if_neq(if dead {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+    for (TileRespawnText(slot), mut txt) in &mut q.respawn_texts {
+        let label = director.timeline.shown[*slot]
+            .as_ref()
+            .filter(|p| !p.alive())
+            .map_or_else(String::new, |p| match p.respawn_secs {
+                Some(s) if s >= 0.5 => format!("{}s", s.ceil() as u32),
+                Some(_) => "1s".to_owned(),
+                None => "DEAD".to_owned(),
+            });
+        if txt.0 != label {
+            txt.0 = label;
         }
     }
 }

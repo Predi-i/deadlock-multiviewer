@@ -513,9 +513,14 @@ impl MatchVisitor {
                 player.flags.ult_active = player.alive() && player.animation.ultimate_active();
                 player.pose_recipe = self.pose_recipes.read(pawn);
                 player.soul_bag = self.carried_souls.sample(handle);
-                self.pawn_slots.insert(pawn_idx, (player.slot, player.team));
-                self.pawn_handles.insert(handle, player.slot);
                 players.push(player);
+            }
+        }
+        normalize_team_slots(&mut players);
+        for player in &players {
+            self.pawn_slots.insert(player.pawn_index, (player.slot, player.team));
+            if let Some(handle) = player.pawn_handle {
+                self.pawn_handles.insert(handle, player.slot);
             }
         }
         self.parry.resolve(tick, &mut players);
@@ -732,5 +737,104 @@ impl MatchVisitor {
             bail!("Live input stopped");
         }
         Ok(())
+    }
+}
+
+/// Ensures Hidden King (`team == 2`) always maps into slots `1..=6` (left bank) and
+/// Archmother (`team == 3`) always maps into slots `7..=12` (right bank), including
+/// non-6v6 modes such as Street Brawl (3v3) where `m_unLobbyPlayerSlot` is numbered `1..=6`.
+/// Preserves exact lobby slots untouched for standard 6v6 lobbies where teams are already split.
+pub(crate) fn normalize_team_slots(players: &mut [crate::match_state::Player]) {
+    let already_split = players.iter().all(|p| match p.team {
+        2 => (1..=6).contains(&p.slot),
+        3 => (7..=12).contains(&p.slot),
+        _ => true,
+    });
+    if already_split {
+        return;
+    }
+    let mut team2: Vec<usize> = Vec::with_capacity(6);
+    let mut team3: Vec<usize> = Vec::with_capacity(6);
+    for (idx, p) in players.iter().enumerate() {
+        match p.team {
+            2 => team2.push(idx),
+            3 => team3.push(idx),
+            _ => {}
+        }
+    }
+    team2.sort_by_key(|&i| (players[i].slot, players[i].controller_index));
+    team3.sort_by_key(|&i| (players[i].slot, players[i].controller_index));
+    for (pos, &idx) in team2.iter().take(6).enumerate() {
+        players[idx].slot = (pos + 1) as u8;
+    }
+    for (pos, &idx) in team3.iter().take(6).enumerate() {
+        players[idx].slot = (pos + 7) as u8;
+    }
+}
+
+#[cfg(test)]
+mod team_slot_tests {
+    use super::normalize_team_slots;
+    use crate::match_state::{Player, PlayerFlags};
+
+    fn mk_player(slot: u8, team: u8, ctrl: i32) -> Player {
+        Player {
+            slot,
+            controller_index: ctrl,
+            pawn_index: ctrl,
+            pawn_handle: None,
+            pawn_serial: None,
+            scene_model: None,
+            hero: ctrl as u32,
+            team,
+            name: format!("P{ctrl}"),
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            pitch: 0.0,
+            yaw: 0.0,
+            eye_angles: [0.0; 2],
+            body_yaw: 0.0,
+            hp: 500,
+            max_hp: 500,
+            respawn_secs: None,
+            hidden: false,
+            scale: 1.0,
+            model_override: None,
+            flags: PlayerFlags::default(),
+            animation: Default::default(),
+            pose_recipe: None,
+            soul_bag: None,
+        }
+    }
+
+    #[test]
+    fn street_brawl_3v3_splits_teams_into_banks() {
+        // Street Brawl assigns lobby slots 1..=6 sequentially across both teams.
+        let mut players = vec![
+            mk_player(1, 2, 10),
+            mk_player(2, 2, 11),
+            mk_player(3, 2, 12),
+            mk_player(4, 3, 13),
+            mk_player(5, 3, 14),
+            mk_player(6, 3, 15),
+        ];
+        normalize_team_slots(&mut players);
+        let t2: Vec<u8> = players.iter().filter(|p| p.team == 2).map(|p| p.slot).collect();
+        let t3: Vec<u8> = players.iter().filter(|p| p.team == 3).map(|p| p.slot).collect();
+        assert_eq!(t2, vec![1, 2, 3]);
+        assert_eq!(t3, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn standard_6v6_preserves_exact_lobby_slots() {
+        let mut players = vec![
+            mk_player(2, 2, 10),
+            mk_player(5, 2, 11),
+            mk_player(8, 3, 12),
+            mk_player(12, 3, 13),
+        ];
+        normalize_team_slots(&mut players);
+        let slots: Vec<u8> = players.iter().map(|p| p.slot).collect();
+        assert_eq!(slots, vec![2, 5, 8, 12]);
     }
 }

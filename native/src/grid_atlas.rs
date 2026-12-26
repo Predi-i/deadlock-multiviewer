@@ -570,7 +570,7 @@ fn extract_grid_atlas(
         .as_ref()
         .map_or(ALL_SLOTS_MASK, |p| p.dirty_slot_mask());
     state.tile_pixel_width = perf.as_ref().map_or(0.0, |p| p.tile_pixel_width);
-    state.use_bloom = perf.as_ref().map_or(true, |p| p.cadence.bloom_enabled());
+    state.use_bloom = perf.as_ref().map_or(true, |p| p.effective_bloom());
     state.fxaa_allowed = perf.as_ref().map_or(true, |p| p.cadence.fxaa_allowed());
     let exposure = Exposure::default().exposure();
     let fog = fog_range_for(eff_dist);

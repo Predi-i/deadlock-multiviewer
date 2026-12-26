@@ -234,3 +234,186 @@ pub(crate) fn pick_rehearsal_demo() -> anyhow::Result<Option<std::path::PathBuf>
     let end = file.iter().position(|&value| value == 0).unwrap_or(file.len());
     Ok(Some(OsString::from_wide(&file[..end]).into()))
 }
+
+#[cfg(windows)]
+pub(crate) fn pick_audio_file() -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::{
+        Controls::Dialogs::{
+            CommDlgExtendedError, GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER,
+            OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        },
+        Input::KeyboardAndMouse::GetActiveWindow,
+    };
+
+    let filter: Vec<u16> = "Audio files (*.mp3;*.wav)\0*.mp3;*.wav\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Select cue alert sound (.mp3 / .wav)\0".encode_utf16().collect();
+    let mut file = vec![0u16; 32_768];
+    let mut options = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: filter.as_ptr(),
+        lpstrTitle: title.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    if unsafe {
+        options.hwndOwner = GetActiveWindow();
+        GetOpenFileNameW(&mut options)
+    } == 0
+    {
+        let code = unsafe { CommDlgExtendedError() };
+        anyhow::ensure!(code == 0, "Audio file dialog returned error {code}.");
+        return Ok(None);
+    }
+    let end = file.iter().position(|&value| value == 0).unwrap_or(file.len());
+    Ok(Some(OsString::from_wide(&file[..end]).into()))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pick_audio_file() -> anyhow::Result<Option<std::path::PathBuf>> {
+    Ok(None)
+}
+
+/// Returns true if the given Windows Virtual-Key code is currently held down globally,
+/// even when Deadlock (or any other fullscreen app) has foreground focus.
+#[cfg(windows)]
+pub(crate) fn is_global_vk_down(vk: u16) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if vk == 0 {
+        return false;
+    }
+    unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_global_vk_down(_vk: u16) -> bool {
+    false
+}
+
+/// Scans standard keyboard keys + extra mouse buttons (XButton1/XButton2/Middle)
+/// for hotkey capture while rebinding. Excludes LMB/RMB so UI clicks don't rebind.
+#[cfg(windows)]
+pub(crate) fn poll_any_bindable_vk() -> Option<u16> {
+    // Mouse Middle (0x04), XButton1 (0x05), XButton2 (0x06)
+    for vk in [0x04u16, 0x05, 0x06] {
+        if is_global_vk_down(vk) {
+            return Some(vk);
+        }
+    }
+    // Standard keyboard keys (Back..=F12, Oem keys, Numpad, Space, Tab, etc.)
+    for vk in 0x08u16..=0xDF {
+        // Skip generic Shift/Ctrl/Alt wrappers in favor of specific keys, and skip L/R Win
+        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) {
+            continue;
+        }
+        if is_global_vk_down(vk) {
+            return Some(vk);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn poll_any_bindable_vk() -> Option<u16> {
+    None
+}
+
+pub(crate) fn vk_display_name(vk: u16) -> String {
+    match vk {
+        0 => "Unbound".to_owned(),
+        0x04 => "Mouse3".to_owned(),
+        0x05 => "Mouse4".to_owned(),
+        0x06 => "Mouse5".to_owned(),
+        0x08 => "Backspace".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x0D => "Enter".to_owned(),
+        0x14 => "CapsLock".to_owned(),
+        0x1B => "Esc".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x21 => "PgUp".to_owned(),
+        0x22 => "PgDn".to_owned(),
+        0x23 => "End".to_owned(),
+        0x24 => "Home".to_owned(),
+        0x25 => "Left".to_owned(),
+        0x26 => "Up".to_owned(),
+        0x27 => "Right".to_owned(),
+        0x28 => "Down".to_owned(),
+        0x2D => "Ins".to_owned(),
+        0x2E => "Del".to_owned(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".to_owned(),
+        0x6B => "Num+".to_owned(),
+        0x6D => "Num-".to_owned(),
+        0x6E => "Num.".to_owned(),
+        0x6F => "Num/".to_owned(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0xA0 => "LShift".to_owned(),
+        0xA1 => "RShift".to_owned(),
+        0xA2 => "LCtrl".to_owned(),
+        0xA3 => "RCtrl".to_owned(),
+        0xA4 => "LAlt".to_owned(),
+        0xA5 => "RAlt".to_owned(),
+        0xBA => ";".to_owned(),
+        0xBB => "=".to_owned(),
+        0xBC => ",".to_owned(),
+        0xBD => "-".to_owned(),
+        0xBE => ".".to_owned(),
+        0xBF => "/".to_owned(),
+        0xC0 => "`".to_owned(),
+        0xDB => "[".to_owned(),
+        0xDC => "\\".to_owned(),
+        0xDD => "]".to_owned(),
+        0xDE => "'".to_owned(),
+        other => format!("Key(0x{other:02X})"),
+    }
+}
+
+/// Non-blocking playback of `.mp3` or `.wav` via Windows `winmm.dll` (`mciSendStringW`)
+/// with `volume` in `0..=100`. Zero external crates or DLLs required.
+#[cfg(windows)]
+pub(crate) fn play_sound_file(path: &std::path::Path, volume: u8) {
+    if volume == 0 || !path.is_file() {
+        return;
+    }
+    let path = path.to_path_buf();
+    let mci_vol = (u32::from(volume.min(100)) * 10).min(1000);
+    static SOUND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SOUND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(move || {
+        use std::ptr;
+        type MciSendStringW = unsafe extern "system" fn(*const u16, *mut u16, u32, usize) -> u32;
+        let Ok(lib) = (unsafe { libloading::Library::new("winmm.dll") }) else {
+            return;
+        };
+        let Ok(mci) = (unsafe { lib.get::<MciSendStringW>(b"mciSendStringW\0") }) else {
+            return;
+        };
+        let send = |cmd: &str| -> u32 {
+            let wide: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
+            unsafe { mci(wide.as_ptr(), ptr::null_mut(), 0, 0) }
+        };
+        let alias = format!("dmv_cue_{seq}");
+        let p_str = path.to_string_lossy().replace('"', "");
+        let open_cmd = format!("open \"{p_str}\" type mpegvideo alias {alias}");
+        if send(&open_cmd) != 0 {
+            // Fallback without explicit type (for some PCM WAV headers).
+            let open_fb = format!("open \"{p_str}\" alias {alias}");
+            if send(&open_fb) != 0 {
+                return;
+            }
+        }
+        let _ = send(&format!("setaudio {alias} volume to {mci_vol}"));
+        let _ = send(&format!("play {alias} wait"));
+        let _ = send(&format!("close {alias}"));
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn play_sound_file(_path: &std::path::Path, _volume: u8) {}

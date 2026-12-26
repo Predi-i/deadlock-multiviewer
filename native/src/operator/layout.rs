@@ -1,9 +1,10 @@
-//! Original 32cef34 Multiviewer UI layout:
-//! - Familiar header (`Deadlock Multiviewer`, Radar/Phone/.dem chips, Cadence, FPS, Match ID)
-//! - `Hidden King` (left) & `Archmother` (right) headings with adaptive `fit_grids` (`2x3` / `3x2`)
-//! - Clean tiles in IDLE (no empty HP slivers or clutter), calm Spotlight UX when a cue fires.
+//! Compact broadcast header, team-colored 2x6 camera banks, Spotlight tile overlays,
+//! and a clean two-pane desktop Settings dialog (left sidebar + right content pane).
 
-use super::*;
+use super::{
+    settings::{HotkeyAction, SettingsTab, SoundPreset},
+    *,
+};
 use crate::{
     cameras,
     director::Director,
@@ -50,43 +51,154 @@ pub(crate) fn setup(
                 width: percent(100),
                 height: percent(100),
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(14)),
-                row_gap: px(12),
+                padding: UiRect::axes(px(12), px(8)),
+                row_gap: px(8),
                 ..default()
             },
             BackgroundColor(BACKGROUND),
         ))
         .with_children(|root| {
-            // === Original Header Bar ===
+            // === Compact Single-Row Broadcast Header ===
             root.spawn(Node {
-                align_items: AlignItems::FlexStart,
+                height: px(32),
+                align_items: AlignItems::Center,
                 justify_content: JustifyContent::SpaceBetween,
-                column_gap: px(16),
+                column_gap: px(12),
                 flex_shrink: 0.,
                 ..default()
             })
             .with_children(|header| {
-                let mut title = accesskit::Node::new(accesskit::Role::Heading);
-                title.set_level(1);
-                title.set_label(crate::APP_NAME);
-                header.spawn((
-                    text(crate::APP_NAME, &semibold, 26., TEXT),
-                    AccessibilityNode(title),
-                ));
-
+                // Left: Title + compact live status + optional FPS readout
                 header
                     .spawn(Node {
-                        align_items: AlignItems::FlexStart,
-                        column_gap: px(10),
+                        align_items: AlignItems::Center,
+                        column_gap: px(12),
                         ..default()
                     })
-                    .with_children(|controls| {
+                    .with_children(|left| {
+                        let mut title = accesskit::Node::new(accesskit::Role::Heading);
+                        title.set_level(1);
+                        title.set_label(crate::APP_NAME);
+                        left.spawn((
+                            text(crate::APP_NAME, &semibold, 19., TEXT),
+                            AccessibilityNode(title),
+                        ));
+                        left.spawn((
+                            HudLabel::HeaderStatus,
+                            text("IDLE", &regular, 13., MUTED),
+                        ));
+                        left.spawn((
+                            HudLabel::HeaderFps,
+                            Visibility::Hidden,
+                            text("", &regular, 13., MUTED),
+                        ));
+                    });
+
+                // Right: active .dem playback chips (hidden when not in demo) + Match ID + Settings
+                header
+                    .spawn(Node {
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                        ..default()
+                    })
+                    .with_children(|right| {
                         if !director.focus {
-                            radar_tools(controls, &regular);
-                            cadence_presets(controls, &regular, perf.cadence);
+                            right
+                                .spawn((
+                                    DemoControlChip,
+                                    Node {
+                                        display: Display::None,
+                                        height: px(28),
+                                        padding: UiRect::all(px(2)),
+                                        border: UiRect::all(px(1)),
+                                        border_radius: BorderRadius::all(px(4)),
+                                        align_items: AlignItems::Center,
+                                        column_gap: px(2),
+                                        ..default()
+                                    },
+                                    BorderColor::all(EDGE),
+                                    BackgroundColor(PANEL_BG),
+                                ))
+                                .with_children(|bar| {
+                                    small_chip(
+                                        bar,
+                                        DemoPauseButton,
+                                        Some(HudLabel::DemoPause),
+                                        "Pause",
+                                        &regular,
+                                        TEXT,
+                                    );
+                                    small_chip(
+                                        bar,
+                                        DemoSpeedButton,
+                                        Some(HudLabel::DemoSpeed),
+                                        "1x",
+                                        &regular,
+                                        MUTED,
+                                    );
+                                    small_chip(
+                                        bar,
+                                        DemoStopButton,
+                                        None,
+                                        "Stop",
+                                        &regular,
+                                        STATUS_WARN,
+                                    );
+                                });
                         }
-                        fps_limiter(controls, &regular, perf.fps_cap);
-                        match_search(controls, &regular);
+
+                        // Compact Match ID input
+                        let mut field = accesskit::Node::new(accesskit::Role::TextInput);
+                        field.set_label("Match ID");
+                        right
+                            .spawn((
+                                MatchField,
+                                Interaction::None,
+                                AccessibilityNode(field),
+                                Node {
+                                    width: px(168),
+                                    height: px(28),
+                                    padding: UiRect::horizontal(px(10)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    overflow: Overflow::clip_x(),
+                                    ..default()
+                                },
+                                BorderColor::all(EDGE),
+                                BackgroundColor(FEED),
+                            ))
+                            .with_children(|box_node| {
+                                box_node.spawn((
+                                    FocusPolicy::Pass,
+                                    HudLabel::MatchValue,
+                                    text("Match ID", &regular, 13., MUTED),
+                                ));
+                            });
+
+                        // Settings button
+                        right
+                            .spawn((
+                                SettingsOpenButton,
+                                Interaction::None,
+                                Node {
+                                    height: px(28),
+                                    padding: UiRect::horizontal(px(12)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::Center,
+                                    ..default()
+                                },
+                                BorderColor::all(EDGE),
+                                BackgroundColor(PANEL_BG),
+                            ))
+                            .with_children(|btn| {
+                                btn.spawn((
+                                    FocusPolicy::Pass,
+                                    text("Settings", &semibold, 13., TEXT),
+                                ));
+                            });
                     });
             });
 
@@ -111,39 +223,60 @@ pub(crate) fn setup(
                         },
                     );
                 });
+                spawn_settings_modal(root, &regular, &semibold);
                 return;
             }
 
-            // === Original Two Team Banks: Hidden King & Archmother ===
+            // === Two Team Banks: Hidden King (#D4870C) & Archmother (#4E76C4) ===
             root.spawn((
                 GridBanks,
                 Node {
                     flex_grow: 1.,
                     min_height: px(0),
-                    column_gap: px(16),
+                    column_gap: px(14),
                     ..default()
                 },
             ))
             .with_children(|banks| {
-                for team in 0..2 {
+                let team_meta = [
+                    ("Hidden King", TEAM_HIDDEN_KING, Color::srgb_u8(245, 206, 148)),
+                    ("Archmother", TEAM_ARCHMOTHER, Color::srgb_u8(168, 198, 245)),
+                ];
+                for (team, (name, bar_col, title_col)) in team_meta.into_iter().enumerate() {
                     banks
                         .spawn(Node {
                             flex_basis: px(0),
                             flex_grow: 1.,
                             min_width: px(0),
                             flex_direction: FlexDirection::Column,
-                            row_gap: px(8),
+                            row_gap: px(6),
                             ..default()
                         })
                         .with_children(|bank| {
-                            let name = ["Hidden King", "Archmother"][team];
-                            let mut heading = accesskit::Node::new(accesskit::Role::Heading);
-                            heading.set_level(2);
-                            heading.set_label(name);
-                            bank.spawn((
-                                text(name, &semibold, 20., TEXT),
-                                AccessibilityNode(heading),
-                            ));
+                            bank.spawn(Node {
+                                align_items: AlignItems::Center,
+                                column_gap: px(8),
+                                ..default()
+                            })
+                            .with_children(|row| {
+                                row.spawn((
+                                    Node {
+                                        width: px(4),
+                                        height: px(16),
+                                        border_radius: BorderRadius::all(px(2)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(bar_col),
+                                ));
+                                let mut heading = accesskit::Node::new(accesskit::Role::Heading);
+                                heading.set_level(2);
+                                heading.set_label(name);
+                                row.spawn((
+                                    text(name, &semibold, 16., title_col),
+                                    AccessibilityNode(heading),
+                                ));
+                            });
+
                             bank.spawn((
                                 CameraGrid,
                                 Node {
@@ -187,137 +320,759 @@ pub(crate) fn setup(
                         });
                 }
             });
+
+            // === Two-Pane Desktop Settings Dialog ===
+            spawn_settings_modal(root, &regular, &semibold);
         });
 }
 
-fn radar_tools(header: &mut ChildSpawnerCommands, regular: &TextFont) {
-    header
-        .spawn(Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: px(5),
-            ..default()
-        })
-        .with_children(|group| {
-            group
-                .spawn((
-                    Node {
-                        height: px(36),
-                        padding: UiRect::all(px(3)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                        align_items: AlignItems::Center,
-                        column_gap: px(3),
-                        ..default()
-                    },
-                    BorderColor::all(INPUT_EDGE),
-                    BackgroundColor(BACKGROUND),
-                ))
-                .with_children(|bar| {
-                    tool_chip(bar, RadarModeButton, HudLabel::RadarMode, "Radar: Balanced", regular, true);
-                    tool_chip(bar, PhoneButton, HudLabel::Phone, "Phone", regular, false);
-                    #[cfg(windows)]
-                    bar.spawn((
-                        OpenDemoButton,
-                        Interaction::None,
-                        Node {
-                            height: percent(100),
-                            padding: UiRect::horizontal(px(9)),
-                            border_radius: BorderRadius::all(px(3)),
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::Center,
-                            ..default()
-                        },
-                        BackgroundColor(Color::NONE),
-                    ))
-                    .with_children(|btn| {
-                        btn.spawn((FocusPolicy::Pass, text(".dem", regular, 14., MUTED)));
-                    });
-                    demo_tool_chip(bar, DemoPauseButton, HudLabel::DemoPause, "Pause", regular);
-                    demo_tool_chip(bar, DemoSpeedButton, HudLabel::DemoSpeed, "1x", regular);
-                    bar.spawn((
-                        DemoStopButton,
-                        DemoControlChip,
-                        Interaction::None,
-                        Node {
-                            display: Display::None,
-                            height: percent(100),
-                            padding: UiRect::horizontal(px(8)),
-                            border_radius: BorderRadius::all(px(3)),
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::Center,
-                            ..default()
-                        },
-                        BackgroundColor(Color::NONE),
-                    ))
-                    .with_children(|btn| {
-                        btn.spawn((FocusPolicy::Pass, text("Stop", regular, 14., STATUS_WARN)));
-                    });
-                });
-
-            group
-                .spawn((
-                    ToolsStatusButton,
-                    Interaction::None,
-                    Node {
-                        align_items: AlignItems::Center,
-                        ..default()
-                    },
-                ))
-                .with_children(|st| {
-                    st.spawn((
-                        FocusPolicy::Pass,
-                        HudLabel::ToolsStatus,
-                        Text::new("Bridge: Offline"),
-                        regular.clone().with_font_size(14.),
-                        TextColor(MUTED),
-                    ));
-                });
-        });
-}
-
-fn tool_chip(
-    bar: &mut ChildSpawnerCommands,
-    marker: impl Component,
-    label: HudLabel,
-    initial: &str,
+fn spawn_settings_modal(
+    root: &mut ChildSpawnerCommands,
     regular: &TextFont,
-    active: bool,
+    semibold: &TextFont,
 ) {
-    bar.spawn((
-        marker,
+    root.spawn((
+        SettingsBackdrop,
         Interaction::None,
         Node {
-            height: percent(100),
-            padding: UiRect::horizontal(px(9)),
-            border_radius: BorderRadius::all(px(3)),
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            top: px(0),
+            bottom: px(0),
             align_items: AlignItems::Center,
             justify_content: JustifyContent::Center,
             ..default()
         },
-        BackgroundColor(if active { ACTIVE_CHIP } else { Color::NONE }),
+        ZIndex(100),
+        BackgroundColor(Color::srgba_u8(6, 8, 12, 190)),
     ))
-    .with_children(|btn| {
-        btn.spawn((
-            FocusPolicy::Pass,
-            label,
-            text(initial, regular, 14., if active { TEXT } else { MUTED }),
-        ));
+    .with_children(|backdrop| {
+        backdrop
+            .spawn((
+                SettingsPanel,
+                Interaction::None,
+                Node {
+                    width: px(760),
+                    max_width: percent(94),
+                    height: px(444),
+                    max_height: percent(88),
+                    flex_direction: FlexDirection::Row,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BorderColor::all(EDGE),
+                BackgroundColor(PANEL_BG),
+            ))
+            .with_children(|panel| {
+                // === LEFT SIDEBAR NAVIGATION ===
+                panel
+                    .spawn((
+                        Node {
+                            width: px(176),
+                            height: percent(100),
+                            flex_shrink: 0.,
+                            flex_direction: FlexDirection::Column,
+                            padding: UiRect::new(px(0), px(0), px(18), px(16)),
+                            border: UiRect::right(px(1)),
+                            row_gap: px(2),
+                            ..default()
+                        },
+                        BorderColor::all(DIVIDER),
+                        BackgroundColor(SIDEBAR_BG),
+                    ))
+                    .with_children(|nav| {
+                        nav.spawn(Node {
+                            padding: UiRect::new(px(18), px(12), px(0), px(10)),
+                            ..default()
+                        })
+                        .with_children(|hdr| {
+                            hdr.spawn(text("SETTINGS", semibold, 11., SUBTLE));
+                        });
+
+                        for tab in SettingsTab::ALL {
+                            nav.spawn((
+                                SettingsTabButton(tab),
+                                Interaction::None,
+                                Node {
+                                    width: percent(100),
+                                    height: px(36),
+                                    padding: UiRect::new(px(0), px(14), px(0), px(0)),
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(14),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::NONE),
+                            ))
+                            .with_children(|item| {
+                                item.spawn((
+                                    FocusPolicy::Pass,
+                                    SettingsTabRail(tab),
+                                    Node {
+                                        width: px(2),
+                                        height: px(18),
+                                        border_radius: BorderRadius::all(px(1)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ));
+                                item.spawn((
+                                    FocusPolicy::Pass,
+                                    HudLabel::TabLabel(tab),
+                                    text(tab.label(), semibold, 13.5, MUTED),
+                                ));
+                            });
+                        }
+                    });
+
+                // === RIGHT CONTENT PANE ===
+                panel
+                    .spawn(Node {
+                        flex_grow: 1.,
+                        min_width: px(0),
+                        height: percent(100),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::new(px(24), px(24), px(18), px(18)),
+                        ..default()
+                    })
+                    .with_children(|content| {
+                        // Top section header + borderless close button
+                        content
+                            .spawn((
+                                Node {
+                                    height: px(34),
+                                    padding: UiRect::bottom(px(10)),
+                                    margin: UiRect::bottom(px(4)),
+                                    border: UiRect::bottom(px(1)),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    flex_shrink: 0.,
+                                    ..default()
+                                },
+                                BorderColor::all(DIVIDER),
+                            ))
+                            .with_children(|top| {
+                                top.spawn((
+                                    HudLabel::SettingsSectionTitle,
+                                    text("Alerts", semibold, 16., TEXT),
+                                ));
+                                top.spawn((
+                                    SettingsCloseButton,
+                                    Interaction::None,
+                                    Node {
+                                        width: px(26),
+                                        height: px(26),
+                                        border_radius: BorderRadius::all(px(4)),
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((FocusPolicy::Pass, text("×", regular, 18., MUTED)));
+                                });
+                            });
+
+                        // === TAB 1: ALERTS ===
+                        content
+                            .spawn((
+                                SettingsTabBody(SettingsTab::Alerts),
+                                Node {
+                                    display: Display::Flex,
+                                    flex_direction: FlexDirection::Column,
+                                    flex_grow: 1.,
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|body| {
+                                flat_row(
+                                    body,
+                                    "Switch Alerts",
+                                    Some("Highlight off-camera fights on the camera grid"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, AlertsEnableButton(true), "On", regular);
+                                            segment(seg, AlertsEnableButton(false), "Off", regular);
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "During Live Fights",
+                                    None,
+                                    Some(HudLabel::FightBehaviorDesc),
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, FightBehaviorButton(false), "Escalate", regular);
+                                            segment(
+                                                seg,
+                                                FightBehaviorButton(true),
+                                                "Never Interrupt",
+                                                regular,
+                                            );
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Alert Sound",
+                                    Some("Audio cue played when an alert is ready"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for preset in SoundPreset::ALL {
+                                                segment(
+                                                    seg,
+                                                    SoundPresetButton(preset),
+                                                    preset.label(),
+                                                    regular,
+                                                );
+                                            }
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Sound Volume",
+                                    Some("Playback volume for alert audio"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for vol in [25u8, 50, 75, 100] {
+                                                segment(
+                                                    seg,
+                                                    VolumePresetButton(vol),
+                                                    &format!("{vol}%"),
+                                                    regular,
+                                                );
+                                            }
+                                        });
+                                        flat_button(ctrl, SoundTestButton, "Test", regular);
+                                    },
+                                );
+
+                                // Custom audio file row (only visible when Custom sound is selected)
+                                body.spawn((
+                                    CustomSoundRow,
+                                    Node {
+                                        display: Display::None,
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::SpaceBetween,
+                                        column_gap: px(16),
+                                        padding: UiRect::vertical(px(12)),
+                                        ..default()
+                                    },
+                                ))
+                                .with_children(|row| {
+                                    row.spawn(Node {
+                                        flex_direction: FlexDirection::Column,
+                                        row_gap: px(2),
+                                        ..default()
+                                    })
+                                    .with_children(|lhs| {
+                                        lhs.spawn(text("Custom File", semibold, 13.5, TEXT));
+                                        lhs.spawn((
+                                            HudLabel::CustomSoundName,
+                                            text("No file selected", regular, 12., SUBTLE),
+                                        ));
+                                    });
+                                    flat_button(
+                                        row,
+                                        CustomSoundPickButton,
+                                        "Choose .mp3 / .wav",
+                                        regular,
+                                    );
+                                });
+                            });
+
+                        // === TAB 2: HOTKEYS ===
+                        content
+                            .spawn((
+                                SettingsTabBody(SettingsTab::Hotkeys),
+                                Node {
+                                    display: Display::None,
+                                    flex_direction: FlexDirection::Column,
+                                    flex_grow: 1.,
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|body| {
+                                flat_row(
+                                    body,
+                                    "Global Hotkeys",
+                                    Some("Work even while Deadlock is focused"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, GlobalHotkeysButton(true), "On", regular);
+                                            segment(seg, GlobalHotkeysButton(false), "Off", regular);
+                                        });
+                                    },
+                                );
+
+                                let total = HotkeyAction::ALL.len();
+                                for (idx, action) in HotkeyAction::ALL.into_iter().enumerate() {
+                                    flat_row(
+                                        body,
+                                        action.label(),
+                                        Some(action.description()),
+                                        None,
+                                        regular,
+                                        semibold,
+                                        idx + 1 < total,
+                                        |ctrl| {
+                                            ctrl.spawn((
+                                                HotkeyBindButton(action),
+                                                Interaction::None,
+                                                Node {
+                                                    min_width: px(96),
+                                                    height: px(28),
+                                                    padding: UiRect::horizontal(px(10)),
+                                                    border: UiRect::all(px(1)),
+                                                    border_radius: BorderRadius::all(px(4)),
+                                                    align_items: AlignItems::Center,
+                                                    justify_content: JustifyContent::Center,
+                                                    ..default()
+                                                },
+                                                BorderColor::all(EDGE),
+                                                BackgroundColor(SEGMENT_WELL),
+                                            ))
+                                            .with_children(|btn| {
+                                                btn.spawn((
+                                                    FocusPolicy::Pass,
+                                                    HudLabel::HotkeyValue(action),
+                                                    text("Space", semibold, 12.5, TEXT),
+                                                ));
+                                            });
+                                            ctrl.spawn((
+                                                HotkeyClearButton(action),
+                                                Interaction::None,
+                                                Node {
+                                                    height: px(28),
+                                                    padding: UiRect::horizontal(px(8)),
+                                                    border_radius: BorderRadius::all(px(4)),
+                                                    align_items: AlignItems::Center,
+                                                    ..default()
+                                                },
+                                                BackgroundColor(Color::NONE),
+                                            ))
+                                            .with_children(|btn| {
+                                                btn.spawn((
+                                                    FocusPolicy::Pass,
+                                                    text("Clear", regular, 12., SUBTLE),
+                                                ));
+                                            });
+                                        },
+                                    );
+                                }
+                            });
+
+                        // === TAB 3: GRAPHICS ===
+                        content
+                            .spawn((
+                                SettingsTabBody(SettingsTab::Graphics),
+                                Node {
+                                    display: Display::None,
+                                    flex_direction: FlexDirection::Column,
+                                    flex_grow: 1.,
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|body| {
+                                flat_row(
+                                    body,
+                                    "Quality Preset",
+                                    None,
+                                    Some(HudLabel::GraphicsDesc),
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for preset in TileCadence::ALL {
+                                                segment(
+                                                    seg,
+                                                    CadencePreset(preset),
+                                                    preset.label(),
+                                                    regular,
+                                                );
+                                            }
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "FPS Limit",
+                                    Some("Default 60 FPS leaves GPU headroom for Deadlock"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for (label, cap) in [
+                                                ("30", Some(30)),
+                                                ("60", Some(60)),
+                                                ("120", Some(120)),
+                                                ("Max", None),
+                                            ] {
+                                                segment(seg, FpsPresetButton(cap), label, regular);
+                                            }
+                                        });
+                                        ctrl.spawn((
+                                            FpsField,
+                                            Interaction::None,
+                                            Node {
+                                                width: px(52),
+                                                height: px(28),
+                                                padding: UiRect::horizontal(px(8)),
+                                                border: UiRect::all(px(1)),
+                                                border_radius: BorderRadius::all(px(4)),
+                                                align_items: AlignItems::Center,
+                                                justify_content: JustifyContent::FlexEnd,
+                                                ..default()
+                                            },
+                                            BorderColor::all(EDGE),
+                                            BackgroundColor(SEGMENT_WELL),
+                                        ))
+                                        .with_children(|inp| {
+                                            inp.spawn((
+                                                FocusPolicy::Pass,
+                                                HudLabel::FpsValue,
+                                                text("60", regular, 12.5, TEXT),
+                                            ));
+                                        });
+                                    },
+                                );
+
+                                body.spawn((
+                                    HudLabel::FpsError,
+                                    Visibility::Hidden,
+                                    Node {
+                                        display: Display::None,
+                                        padding: UiRect::top(px(4)),
+                                        ..default()
+                                    },
+                                    text("", regular, 12., STATUS_WARN),
+                                ));
+
+                                flat_row(
+                                    body,
+                                    "Tile Resolution",
+                                    Some("Max render width per camera tile"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for (label, w) in [
+                                                ("Auto", None),
+                                                ("640p", Some(640)),
+                                                ("512p", Some(512)),
+                                                ("384p", Some(384)),
+                                                ("256p", Some(256)),
+                                            ] {
+                                                segment(seg, TileResButton(w), label, regular);
+                                            }
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "HDR Bloom",
+                                    Some("Glow post-processing on camera tiles"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for (label, v) in
+                                                [("Auto", None), ("On", Some(true)), ("Off", Some(false))]
+                                            {
+                                                segment(seg, BloomOverrideButton(v), label, regular);
+                                            }
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Draw Distance",
+                                    Some("World visibility cutoff per camera"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    false,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            for (label, d) in [
+                                                ("Auto", None),
+                                                ("56m", Some(56.0)),
+                                                ("72m", Some(72.0)),
+                                                ("95m", Some(95.0)),
+                                                ("120m", Some(120.0)),
+                                            ] {
+                                                segment(seg, DrawDistButton(d), label, regular);
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+
+                        // === TAB 4: DEV ===
+                        content
+                            .spawn((
+                                SettingsTabBody(SettingsTab::Dev),
+                                Node {
+                                    display: Display::None,
+                                    flex_direction: FlexDirection::Column,
+                                    flex_grow: 1.,
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|body| {
+                                #[cfg(windows)]
+                                flat_row(
+                                    body,
+                                    "Local Replay (.dem)",
+                                    Some("Stream a recorded Deadlock match offline"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        flat_button(ctrl, OpenDemoButton, "Open .dem...", regular);
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Phone Mirror (LAN)",
+                                    Some("Tap cameras from a phone on the same Wi-Fi"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, PhoneToggleButton(true), "On", regular);
+                                            segment(seg, PhoneToggleButton(false), "Off", regular);
+                                        });
+                                    },
+                                );
+
+                                body.spawn((
+                                    PhoneUrlRow,
+                                    Node {
+                                        display: Display::None,
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::SpaceBetween,
+                                        padding: UiRect::vertical(px(10)),
+                                        border: UiRect::bottom(px(1)),
+                                        ..default()
+                                    },
+                                    BorderColor::all(DIVIDER),
+                                ))
+                                .with_children(|row| {
+                                    row.spawn(text("LAN Address", semibold, 13., MUTED));
+                                    row.spawn((
+                                        PhoneUrlCopyButton,
+                                        Interaction::None,
+                                        Node {
+                                            align_items: AlignItems::Center,
+                                            ..default()
+                                        },
+                                    ))
+                                    .with_children(|u| {
+                                        u.spawn((
+                                            FocusPolicy::Pass,
+                                            HudLabel::PhoneStatus,
+                                            text("", regular, 12.5, ON_AIR_BLUE),
+                                        ));
+                                    });
+                                });
+
+                                flat_row(
+                                    body,
+                                    "Header FPS Counter",
+                                    Some("Show render framerate next to match status"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    false,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, ShowFpsButton(true), "On", regular);
+                                            segment(seg, ShowFpsButton(false), "Off", regular);
+                                        });
+                                    },
+                                );
+                            });
+                    });
+            });
     });
 }
 
-fn demo_tool_chip(
+#[allow(clippy::too_many_arguments)]
+fn flat_row(
+    parent: &mut ChildSpawnerCommands,
+    title: &str,
+    static_desc: Option<&str>,
+    dynamic_desc: Option<HudLabel>,
+    regular: &TextFont,
+    semibold: &TextFont,
+    divider: bool,
+    controls: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    let mut node = Node {
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::SpaceBetween,
+        column_gap: px(16),
+        padding: UiRect::vertical(px(12)),
+        ..default()
+    };
+    if divider {
+        node.border = UiRect::bottom(px(1));
+    }
+    parent
+        .spawn((node, BorderColor::all(DIVIDER)))
+        .with_children(|row| {
+            row.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2),
+                flex_shrink: 1.,
+                min_width: px(0),
+                ..default()
+            })
+            .with_children(|lhs| {
+                lhs.spawn(text(title, semibold, 13.5, TEXT));
+                if let Some(lbl) = dynamic_desc {
+                    lhs.spawn((lbl, text("", regular, 12., SUBTLE)));
+                } else if let Some(desc) = static_desc {
+                    lhs.spawn(text(desc, regular, 12., SUBTLE));
+                }
+            });
+            row.spawn(Node {
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                flex_shrink: 0.,
+                ..default()
+            })
+            .with_children(controls);
+        });
+}
+
+fn segmented_group(
+    parent: &mut ChildSpawnerCommands,
+    segments: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    parent
+        .spawn((
+            Node {
+                padding: UiRect::all(px(2)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+                align_items: AlignItems::Center,
+                column_gap: px(2),
+                ..default()
+            },
+            BorderColor::all(EDGE),
+            BackgroundColor(SEGMENT_WELL),
+        ))
+        .with_children(segments);
+}
+
+fn segment(
+    parent: &mut ChildSpawnerCommands,
+    marker: impl Component,
+    label: &str,
+    font: &TextFont,
+) {
+    parent
+        .spawn((
+            marker,
+            Interaction::None,
+            Node {
+                height: px(24),
+                padding: UiRect::horizontal(px(9)),
+                border_radius: BorderRadius::all(px(3)),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+        ))
+        .with_children(|btn| {
+            btn.spawn((FocusPolicy::Pass, text(label, font, 12.5, TEXT)));
+        });
+}
+
+fn flat_button(
+    parent: &mut ChildSpawnerCommands,
+    marker: impl Component,
+    label: &str,
+    font: &TextFont,
+) {
+    parent
+        .spawn((
+            marker,
+            Interaction::None,
+            Node {
+                height: px(28),
+                padding: UiRect::horizontal(px(11)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BorderColor::all(EDGE),
+            BackgroundColor(BUTTON_BG),
+        ))
+        .with_children(|btn| {
+            btn.spawn((FocusPolicy::Pass, text(label, font, 12.5, TEXT)));
+        });
+}
+
+fn small_chip(
     bar: &mut ChildSpawnerCommands,
     marker: impl Component,
-    label: HudLabel,
+    label: Option<HudLabel>,
     initial: &str,
-    regular: &TextFont,
+    font: &TextFont,
+    color: Color,
 ) {
     bar.spawn((
         marker,
-        DemoControlChip,
         Interaction::None,
         Node {
-            display: Display::None,
             height: percent(100),
             padding: UiRect::horizontal(px(8)),
             border_radius: BorderRadius::all(px(3)),
@@ -328,166 +1083,12 @@ fn demo_tool_chip(
         BackgroundColor(Color::NONE),
     ))
     .with_children(|btn| {
-        btn.spawn((FocusPolicy::Pass, label, text(initial, regular, 14., MUTED)));
+        if let Some(lbl) = label {
+            btn.spawn((FocusPolicy::Pass, lbl, text(initial, font, 13., color)));
+        } else {
+            btn.spawn((FocusPolicy::Pass, text(initial, font, 13., color)));
+        }
     });
-}
-
-fn cadence_presets(header: &mut ChildSpawnerCommands, regular: &TextFont, initial: TileCadence) {
-    header
-        .spawn(Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: px(5),
-            ..default()
-        })
-        .with_children(|group| {
-            group
-                .spawn((
-                    Node {
-                        height: px(36),
-                        padding: UiRect::all(px(3)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                        align_items: AlignItems::Center,
-                        column_gap: px(3),
-                        ..default()
-                    },
-                    BorderColor::all(INPUT_EDGE),
-                    BackgroundColor(BACKGROUND),
-                ))
-                .with_children(|bar| {
-                    for preset in TileCadence::ALL {
-                        let active = preset == initial;
-                        let mut a11y = accesskit::Node::new(accesskit::Role::Button);
-                        a11y.set_label(preset.label());
-                        bar.spawn((
-                            CadencePreset(preset),
-                            Interaction::None,
-                            AccessibilityNode(a11y),
-                            Node {
-                                height: percent(100),
-                                padding: UiRect::horizontal(px(9)),
-                                border_radius: BorderRadius::all(px(3)),
-                                align_items: AlignItems::Center,
-                                justify_content: JustifyContent::Center,
-                                ..default()
-                            },
-                            BackgroundColor(if active { ACTIVE_CHIP } else { Color::NONE }),
-                        ))
-                        .with_children(|btn| {
-                            btn.spawn((
-                                FocusPolicy::Pass,
-                                text(preset.label(), regular, 14., if active { TEXT } else { MUTED }),
-                            ));
-                        });
-                    }
-                });
-            group.spawn((
-                HudLabel::CadenceStatus,
-                Text::new(format!("Tiles · {}", initial.subtitle())),
-                regular.clone().with_font_size(14.),
-                TextColor(MUTED),
-            ));
-        });
-}
-
-fn fps_limiter(header: &mut ChildSpawnerCommands, regular: &TextFont, initial_cap: Option<u32>) {
-    let mut field = accesskit::Node::new(accesskit::Role::TextInput);
-    field.set_label("FPS limit");
-    field.set_description("Type a frame rate limit (10-1000) or 0 for uncapped, then press Enter.");
-    let initial_text = initial_cap.map_or_else(|| "0".to_owned(), |c| c.to_string());
-    header
-        .spawn(Node {
-            width: px(124),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(5),
-            ..default()
-        })
-        .with_children(|limiter| {
-            limiter
-                .spawn((
-                    FpsField,
-                    Interaction::None,
-                    AccessibilityNode(field),
-                    Node {
-                        height: px(36),
-                        padding: UiRect::horizontal(px(10)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::SpaceBetween,
-                        column_gap: px(8),
-                        ..default()
-                    },
-                    BorderColor::all(INPUT_EDGE),
-                    BackgroundColor(BACKGROUND),
-                ))
-                .with_children(|field| {
-                    field.spawn((FocusPolicy::Pass, text("FPS", regular, 15., MUTED)));
-                    field.spawn((
-                        FocusPolicy::Pass,
-                        HudLabel::FpsValue,
-                        text(&initial_text, regular, 16., TEXT),
-                    ));
-                });
-            limiter.spawn((
-                HudLabel::FpsStatus,
-                Text::new("0 = uncapped"),
-                regular.clone().with_font_size(14.),
-                TextColor(MUTED),
-            ));
-        });
-}
-
-fn match_search(header: &mut ChildSpawnerCommands, regular: &TextFont) {
-    let mut field = accesskit::Node::new(accesskit::Role::SearchInput);
-    field.set_label("Match ID");
-    field.set_description("Type a match ID or paste a Valve SourceTV link, then press Enter.");
-    header
-        .spawn(Node {
-            width: px(300),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(5),
-            ..default()
-        })
-        .with_children(|search| {
-            search
-                .spawn((
-                    MatchField,
-                    Interaction::None,
-                    AccessibilityNode(field),
-                    Node {
-                        height: px(36),
-                        padding: UiRect::horizontal(px(10)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::SpaceBetween,
-                        column_gap: px(8),
-                        overflow: Overflow::clip(),
-                        ..default()
-                    },
-                    BorderColor::all(INPUT_EDGE),
-                    BackgroundColor(BACKGROUND),
-                ))
-                .with_children(|field| {
-                    field.spawn((FocusPolicy::Pass, text("Match ID", regular, 15., MUTED)));
-                    field.spawn((
-                        FocusPolicy::Pass,
-                        HudLabel::MatchValue,
-                        text("", regular, 16., TEXT),
-                    ));
-                });
-            let mut status = accesskit::Node::new(accesskit::Role::Status);
-            status.set_live(accesskit::Live::Polite);
-            status.set_label(hud::NO_SOURCE_STATUS);
-            search.spawn((
-                HudLabel::MatchStatus,
-                AccessibilityNode(status),
-                Text::new(hud::NO_SOURCE_STATUS),
-                regular.clone().with_font_size(14.),
-                TextColor(MUTED),
-            ));
-        });
 }
 
 fn camera_tile(
@@ -501,7 +1102,6 @@ fn camera_tile(
     frame.width = percent(100);
     frame.min_width = px(0);
     frame.min_height = px(0);
-    // Fixed 2px border so 3D viewports never shift or re-trigger `fit_targets` when a cue appears.
     frame.border = UiRect::all(px(2));
     frame.border_radius = BorderRadius::all(px(4));
     frame.overflow = Overflow::clip();
@@ -532,7 +1132,7 @@ fn camera_tile(
                 ..default()
             },
         ));
-        // Selective dimming scrim (0% in IDLE, 34% HeadsUp, 58% Prime/Active, 56% dead)
+        // Selective dimming scrim (0% IDLE, 34% HeadsUp, 58% Prime/Active, 82% dead hero)
         frame.spawn((
             FocusPolicy::Pass,
             TileScrim(slot),
@@ -546,7 +1146,7 @@ fn camera_tile(
             },
             BackgroundColor(Color::srgba_u8(8, 10, 14, 0)),
         ));
-        // Zero-jitter absolute inner border ring (3px LIVE cyan, 4px HeadsUp amber, 6px Prime gold + bloom flash)
+        // Zero-jitter absolute inner border ring (3px LIVE cyan, 4px HeadsUp amber, 6px Prime gold + bloom)
         frame.spawn((
             FocusPolicy::Pass,
             TileCueRing(slot),
@@ -564,7 +1164,7 @@ fn camera_tile(
             BorderColor::all(CUE_PRIME),
             BackgroundColor(Color::NONE),
         ));
-        // Secondary inner luminous halo shown during Prime/Active for instant peripheral detection
+        // Secondary inner luminous halo shown during Prime/Active
         frame.spawn((
             FocusPolicy::Pass,
             TileCueInnerGlow(slot),
@@ -581,7 +1181,7 @@ fn camera_tile(
             },
             BorderColor::all(CUE_GLOW_INNER),
         ));
-        // Top-left LIVE badge (current Deadlock spectator POV)
+        // Top-left LIVE badge
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -600,7 +1200,7 @@ fn camera_tile(
             .with_children(|tag| {
                 tag.spawn((FocusPolicy::Pass, text("LIVE", font, 13., FEED)));
             });
-        // Top-right high-contrast broadcast cue pill (BOSS · SPACE, 1v1 · SPACE, GANK, KILL, TEAM, URN)
+        // Top-right high-contrast broadcast cue pill
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -639,7 +1239,7 @@ fn camera_tile(
             BorderColor::all(Color::srgba_u8(16, 17, 19, 230)),
             BackgroundColor(CUE_AMBER),
         ));
-        // Original bottom-left Hero Name caption (hidden when tile is empty!)
+        // Bottom-left Hero Icon + Name caption
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -647,15 +1247,30 @@ fn camera_tile(
                 Node {
                     position_type: PositionType::Absolute,
                     left: px(10),
-                    bottom: px(15),
+                    bottom: px(14),
                     padding: UiRect::axes(px(7), px(3)),
-                    border_radius: BorderRadius::all(px(2)),
+                    border_radius: BorderRadius::all(px(3)),
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
                     ..default()
                 },
                 Visibility::Hidden,
-                BackgroundColor(FEED.with_alpha(0.62)),
+                BackgroundColor(FEED.with_alpha(0.68)),
             ))
             .with_children(|caption| {
+                caption.spawn((
+                    FocusPolicy::Pass,
+                    HeroIconNode(slot),
+                    ImageNode::default(),
+                    Visibility::Hidden,
+                    Node {
+                        display: Display::None,
+                        width: px(22),
+                        height: px(22),
+                        border_radius: BorderRadius::all(px(2)),
+                        ..default()
+                    },
+                ));
                 caption.spawn((
                     FocusPolicy::Pass,
                     HeroName(slot),
@@ -666,7 +1281,32 @@ fn camera_tile(
                     },
                 ));
             });
-        // High-visibility bottom spatial progress bar (0%->65% HeadsUp, 65%->100% Prime, 100% Active)
+        // Bottom-right respawn countdown pill (shown when hero is dead)
+        frame
+            .spawn((
+                FocusPolicy::Pass,
+                TileRespawnBadge(slot),
+                Visibility::Hidden,
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(10),
+                    bottom: px(14),
+                    padding: UiRect::axes(px(8), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                    ..default()
+                },
+                BorderColor::all(EDGE),
+                BackgroundColor(Color::srgba_u8(12, 13, 16, 220)),
+            ))
+            .with_children(|badge| {
+                badge.spawn((
+                    FocusPolicy::Pass,
+                    TileRespawnText(slot),
+                    text("", font, 15., TEXT),
+                ));
+            });
+        // High-visibility bottom spatial progress bar
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -701,19 +1341,57 @@ fn camera_tile(
 }
 
 pub(super) fn fit_grids(
-    mut grids: Query<(&ComputedNode, &mut Node), (With<CameraGrid>, Changed<ComputedNode>)>,
+    director: Res<Director>,
+    mut last_per_team: Local<usize>,
+    mut grids: Query<(&ComputedNode, &mut Node), With<CameraGrid>>,
 ) {
+    let t0 = (0..6)
+        .rev()
+        .find(|&s| director.timeline.shown[s].is_some())
+        .map_or(0, |s| s + 1);
+    let t1 = (6..12)
+        .rev()
+        .find(|&s| director.timeline.shown[s].is_some())
+        .map_or(0, |s| s - 5);
+    let m = t0.max(t1);
+    let per_team = if m == 0 || m > 4 {
+        6
+    } else if m <= 3 {
+        3
+    } else {
+        4
+    };
+    let team_changed = *last_per_team != per_team;
+    *last_per_team = per_team;
+
     for (layout, mut grid) in &mut grids {
         let size = layout.size();
-        let columns = if size.x >= size.y * 1.125 && size.y > 0. {
-            3
-        } else {
-            2
+        if size.y <= 0. && !team_changed {
+            continue;
+        }
+        let (cols, rows) = match per_team {
+            3 => {
+                // Street Brawl 3v3: 1x3 stacked tall or 3x1 on ultrawide so all 6 cameras fill the screen.
+                if size.x >= size.y * 2.2 {
+                    (3, 1)
+                } else {
+                    (1, 3)
+                }
+            }
+            4 => (2, 2),
+            _ => {
+                if size.x >= size.y * 1.125 && size.y > 0. {
+                    (3, 2)
+                } else {
+                    (2, 3)
+                }
+            }
         };
-        let tracks = RepeatedGridTrack::flex(columns, 1.);
-        if grid.grid_template_columns != tracks {
-            grid.grid_template_columns = tracks;
-            grid.grid_template_rows = RepeatedGridTrack::flex(6 / columns, 1.);
+        let col_tracks = RepeatedGridTrack::flex(cols, 1.);
+        let row_tracks = RepeatedGridTrack::flex(rows, 1.);
+        if grid.grid_template_columns != col_tracks || grid.grid_template_rows != row_tracks {
+            grid.grid_template_columns = col_tracks;
+            grid.grid_template_rows = row_tracks;
         }
     }
 }
@@ -722,7 +1400,7 @@ pub(super) fn fit_grids(
 pub(super) fn fit_targets(
     director: Res<Director>,
     mut perf: ResMut<PerformanceSettings>,
-    mut last_cadence: Local<Option<crate::perf::TileCadence>>,
+    mut last_max_tile: Local<Option<UVec2>>,
     mut grid_atlas: Option<ResMut<cameras::GridAtlasTarget>>,
     mut previews: Query<(Ref<ComputedNode>, &PreviewImage, &mut ImageNode)>,
     mut cameras: Query<(&cameras::Preview, &mut bevy::camera::RenderTarget, &mut Projection)>,
@@ -731,13 +1409,13 @@ pub(super) fn fit_targets(
     if director.focus {
         return;
     }
-    let cadence_changed = *last_cadence != Some(perf.cadence);
-    *last_cadence = Some(perf.cadence);
-    let max_tile = perf.cadence.max_tile_size();
+    let max_tile = perf.effective_max_tile_size();
+    let max_changed = *last_max_tile != Some(max_tile);
+    *last_max_tile = Some(max_tile);
     let mut panel_sizes = [None; crate::SLOT_COUNT];
     let mut desired_tile_size: Option<UVec2> = None;
     for (layout, PreviewImage(slot), preview) in &previews {
-        if !layout.is_changed() && !cadence_changed {
+        if !layout.is_changed() && !max_changed {
             continue;
         }
         let size = layout.size();

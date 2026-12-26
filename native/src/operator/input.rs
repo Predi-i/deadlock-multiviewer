@@ -1,11 +1,14 @@
-//! Tournament input handling for the original 32cef34 header + fast Spotlight cues:
+//! Input handling:
 //! - Left-click any tile -> switch Deadlock camera (`spec_target`)
-//! - Right-click any tile / Esc -> instant Dismiss (15s)
-//! - Space -> Jump to Active Cue
-//! - F1-F12 / 1-6 -> direct slot jump
-//! - Radar button cycles: Balanced -> Calm 0% -> OFF -> Balanced
+//! - Right-click any tile -> instant Dismiss (15s)
+//! - Zero hardcoded keyboard shortcuts: Jump / Previous Camera / Dismiss / Toggle Alerts
+//!   are fully rebindable in `Settings -> Hotkeys` and work globally even while Deadlock is focused.
 
-use super::{phone::PhoneMirror, *};
+use super::{
+    phone::PhoneMirror,
+    settings::{SoundPreset, UiSettings},
+    *,
+};
 use crate::{
     SLOT_COUNT,
     bridge::DeadlockBridge,
@@ -13,6 +16,7 @@ use crate::{
     dlns::radar::{RadarMode, RadarState},
     ingest::Relay,
     perf::{PerformanceSettings, parse_fps_cap},
+    platform,
 };
 use bevy::{
     ecs::system::SystemParam,
@@ -22,6 +26,7 @@ use bevy::{
     },
     input_focus::InputFocus,
     prelude::*,
+    window::PrimaryWindow,
 };
 use std::time::Instant;
 
@@ -64,10 +69,12 @@ impl FpsInput {
         self.dirty = false;
     }
 
-    fn commit(&mut self, perf: &mut PerformanceSettings) -> bool {
+    fn commit(&mut self, perf: &mut PerformanceSettings, settings: &mut UiSettings) -> bool {
         match parse_fps_cap(&self.value) {
             Ok(cap) => {
                 perf.fps_cap = cap;
+                settings.config.fps_cap = cap;
+                settings.save();
                 self.sync_from_cap(cap);
                 true
             }
@@ -83,15 +90,54 @@ impl FpsInput {
 pub(super) struct ButtonQueries<'w, 's> {
     tiles: Query<'w, 's, (&'static TileFrame, &'static Interaction)>,
     match_field: Query<'w, 's, (Entity, &'static Interaction), With<MatchField>>,
-    fps_field: Query<'w, 's, (Entity, &'static Interaction), With<FpsField>>,
-    cadence_btns: Query<'w, 's, (&'static CadencePreset, &'static Interaction)>,
-    radar_btn: Query<'w, 's, &'static Interaction, With<RadarModeButton>>,
-    phone_btn: Query<'w, 's, &'static Interaction, With<PhoneButton>>,
-    demo_btn: Query<'w, 's, &'static Interaction, With<OpenDemoButton>>,
+    settings_open_btn: Query<'w, 's, &'static Interaction, With<SettingsOpenButton>>,
+    settings_backdrop: Query<'w, 's, &'static Interaction, With<SettingsBackdrop>>,
+    settings_panel: Query<'w, 's, &'static Interaction, With<SettingsPanel>>,
+    settings_close_btn: Query<'w, 's, &'static Interaction, With<SettingsCloseButton>>,
+    tab_btns: Query<'w, 's, (&'static SettingsTabButton, &'static Interaction)>,
     demo_pause_btn: Query<'w, 's, &'static Interaction, With<DemoPauseButton>>,
     demo_speed_btn: Query<'w, 's, &'static Interaction, With<DemoSpeedButton>>,
     demo_stop_btn: Query<'w, 's, &'static Interaction, With<DemoStopButton>>,
-    tools_status_btn: Query<'w, 's, &'static Interaction, With<ToolsStatusButton>>,
+}
+
+#[derive(SystemParam)]
+pub(super) struct AlertsHotkeyQueries<'w, 's> {
+    alerts_enable: Query<'w, 's, (&'static AlertsEnableButton, &'static Interaction)>,
+    fight_behavior: Query<'w, 's, (&'static FightBehaviorButton, &'static Interaction)>,
+    sound_presets: Query<'w, 's, (&'static SoundPresetButton, &'static Interaction)>,
+    volume_presets: Query<'w, 's, (&'static VolumePresetButton, &'static Interaction)>,
+    custom_sound_btn: Query<'w, 's, &'static Interaction, With<CustomSoundPickButton>>,
+    sound_test_btn: Query<'w, 's, &'static Interaction, With<SoundTestButton>>,
+    global_hk_btns: Query<'w, 's, (&'static GlobalHotkeysButton, &'static Interaction)>,
+    hk_bind_btns: Query<'w, 's, (&'static HotkeyBindButton, &'static Interaction)>,
+    hk_clear_btns: Query<'w, 's, (&'static HotkeyClearButton, &'static Interaction)>,
+}
+
+#[derive(SystemParam)]
+pub(super) struct GraphicsDevQueries<'w, 's> {
+    cadence_btns: Query<'w, 's, (&'static CadencePreset, &'static Interaction)>,
+    fps_presets: Query<'w, 's, (&'static FpsPresetButton, &'static Interaction)>,
+    fps_field: Query<'w, 's, (Entity, &'static Interaction), With<FpsField>>,
+    tile_res_btns: Query<'w, 's, (&'static TileResButton, &'static Interaction)>,
+    bloom_btns: Query<'w, 's, (&'static BloomOverrideButton, &'static Interaction)>,
+    draw_dist_btns: Query<'w, 's, (&'static DrawDistButton, &'static Interaction)>,
+    open_demo_btn: Query<'w, 's, &'static Interaction, With<OpenDemoButton>>,
+    phone_btns: Query<'w, 's, (&'static PhoneToggleButton, &'static Interaction)>,
+    phone_copy_btn: Query<'w, 's, &'static Interaction, With<PhoneUrlCopyButton>>,
+    show_fps_btns: Query<'w, 's, (&'static ShowFpsButton, &'static Interaction)>,
+}
+
+#[derive(SystemParam)]
+pub(super) struct InputStateParams<'w> {
+    focus: ResMut<'w, InputFocus>,
+    search: ResMut<'w, Search>,
+    fps_input: ResMut<'w, FpsInput>,
+    director: ResMut<'w, Director>,
+    bridge: Option<ResMut<'w, DeadlockBridge>>,
+    radar: ResMut<'w, RadarState>,
+    settings: ResMut<'w, UiSettings>,
+    phone: ResMut<'w, PhoneMirror>,
+    perf: Option<ResMut<'w, PerformanceSettings>>,
 }
 
 fn switch_to_slot(slot: usize, director: &mut Director, bridge: Option<&mut DeadlockBridge>) {
@@ -117,25 +163,81 @@ pub(super) fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
-    mut focus: ResMut<InputFocus>,
-    mut search: ResMut<Search>,
-    mut fps_input: ResMut<FpsInput>,
-    mut director: ResMut<Director>,
-    mut bridge: Option<ResMut<DeadlockBridge>>,
-    mut radar: ResMut<RadarState>,
-    mut settings: ResMut<UiSettings>,
-    mut phone: ResMut<PhoneMirror>,
-    mut perf: Option<ResMut<PerformanceSettings>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut st: InputStateParams,
     btns: ButtonQueries,
+    ah: AlertsHotkeyQueries,
+    gd: GraphicsDevQueries,
 ) {
+    let focus = &mut st.focus;
+    let search = &mut st.search;
+    let fps_input = &mut st.fps_input;
+    let director = &mut st.director;
+    let bridge = &mut st.bridge;
+    let radar = &mut st.radar;
+    let settings = &mut st.settings;
+    let phone = &mut st.phone;
+    let perf = &mut st.perf;
+
     let now = Instant::now();
+    let window_focused = windows.single().ok().is_some_and(|w| w.focused);
     let match_entry = btns.match_field.iter().next();
-    let fps_entry = btns.fps_field.iter().next();
+    let fps_entry = gd.fps_field.iter().next();
     let match_entity = match_entry.map(|(e, _)| e);
     let fps_entity = fps_entry.map(|(e, _)| e);
 
-    // Right-click on any hovered tile -> instant Dismiss (15s)
-    if mouse.just_pressed(MouseButton::Right) {
+    // Track live POV changes so `Previous Camera` returns to the prior watched camera.
+    let current_live = if director.demo_stream.is_some() {
+        director.demo_pov
+    } else {
+        bridge.as_deref().and_then(|b| {
+            if !b.connected || !b.is_spectator || b.is_freecam {
+                return None;
+            }
+            b.unique_target(director)
+        })
+    };
+    if let Some(cur) = current_live
+        && settings.last_live_slot != Some(cur)
+    {
+        if let Some(prev) = settings.last_live_slot {
+            settings.previous_slot = Some(prev);
+        }
+        settings.last_live_slot = Some(cur);
+    }
+
+    // 1. Poll user-configured global hotkeys (works even when Deadlock is focused!) & rebind capture
+    let [jump_fired, back_fired, dismiss_fired, mute_fired] =
+        settings.poll_hotkeys(window_focused, focus.0.is_some());
+    if !settings.open {
+        if jump_fired && let Some(cue) = radar.primary {
+            if let Some(cur) = current_live
+                && cur != cue.slot
+            {
+                settings.previous_slot = Some(cur);
+            }
+            switch_to_slot(cue.slot, director, bridge.as_deref_mut());
+        }
+        if back_fired && let Some(prev) = settings.previous_slot {
+            if let Some(cur) = current_live
+                && cur != prev
+            {
+                settings.previous_slot = Some(cur);
+            }
+            switch_to_slot(prev, director, bridge.as_deref_mut());
+        }
+        if dismiss_fired {
+            radar.dismiss_active(now);
+        }
+        if mute_fired {
+            radar.muted = !radar.muted;
+            settings.config.radar_muted = radar.muted;
+            settings.save();
+        }
+    }
+
+    // 2. Right-click on any hovered tile -> instant Dismiss (when settings closed)
+    if !settings.open && mouse.just_pressed(MouseButton::Right) {
         for (TileFrame(slot), interaction) in &btns.tiles {
             if matches!(*interaction, Interaction::Hovered | Interaction::Pressed) {
                 radar.dismiss_slot(*slot, now);
@@ -144,226 +246,350 @@ pub(super) fn input(
         }
     }
 
+    // 3. Left-click handling
     if mouse.just_pressed(MouseButton::Left) {
         let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
         let mut handled_ui = false;
 
-        if btns.radar_btn.iter().any(|i| *i == Interaction::Pressed) {
-            // Cycle: Balanced -> Calm 0% -> OFF -> Balanced
-            if radar.muted {
-                radar.muted = false;
-                if radar.mode != RadarMode::Balanced {
-                    radar.toggle_mode();
-                }
-            } else if radar.mode == RadarMode::Balanced {
-                radar.toggle_mode();
-            } else {
-                radar.muted = true;
-            }
-            handled_ui = true;
-        } else if btns.phone_btn.iter().any(|i| *i == Interaction::Pressed) {
-            phone.toggle();
-            handled_ui = true;
-        } else if btns.demo_pause_btn.iter().any(|i| *i == Interaction::Pressed) {
-            if director.demo_stream.is_some() {
-                director.demo_paused = !director.demo_paused;
-            }
-            handled_ui = true;
-        } else if btns.demo_speed_btn.iter().any(|i| *i == Interaction::Pressed) {
-            if director.demo_stream.is_some() {
-                director.toggle_demo_speed();
-            }
-            handled_ui = true;
-        } else if btns.demo_stop_btn.iter().any(|i| *i == Interaction::Pressed) {
-            if director.demo_stream.is_some() {
-                radar.clear();
-                director.stop_demo_stream();
-            }
-            handled_ui = true;
-        } else if btns.tools_status_btn.iter().any(|i| *i == Interaction::Pressed) {
-            if let Some(url) = phone.url.as_deref()
-                && crate::platform::set_clipboard_text(url)
+        if btns.settings_open_btn.iter().any(|i| *i == Interaction::Pressed) {
+            settings.open = !settings.open;
+            settings.rebinding = None;
+        } else if settings.open {
+            let panel_hit = btns
+                .settings_panel
+                .iter()
+                .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed));
+            if btns.settings_close_btn.iter().any(|i| *i == Interaction::Pressed)
+                || (!panel_hit && btns.settings_backdrop.iter().any(|i| *i == Interaction::Pressed))
             {
-                settings.phone_copied_until = Some(now + std::time::Duration::from_secs(2));
-            }
-            handled_ui = true;
-        } else if btns.demo_btn.iter().any(|i| *i == Interaction::Pressed) {
-            #[cfg(windows)]
-            if let Ok(Some(path)) = crate::platform::pick_rehearsal_demo() {
-                radar.clear();
-                director.open_demo_stream(path);
-            }
-            handled_ui = true;
-        } else if let Some(perf) = perf.as_deref_mut() {
-            for (CadencePreset(preset), interaction) in &btns.cadence_btns {
-                if *interaction == Interaction::Pressed {
-                    perf.set_cadence(*preset);
+                settings.open = false;
+                settings.rebinding = None;
+            } else {
+                for (SettingsTabButton(tab), i) in &btns.tab_btns {
+                    if *i == Interaction::Pressed {
+                        settings.tab = *tab;
+                        settings.rebinding = None;
+                        handled_ui = true;
+                        break;
+                    }
+                }
+
+                // Alerts & Audio controls
+                if !handled_ui {
+                    for (AlertsEnableButton(enable), i) in &ah.alerts_enable {
+                        if *i == Interaction::Pressed {
+                            radar.muted = !*enable;
+                            settings.config.radar_muted = radar.muted;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (FightBehaviorButton(is_calm), i) in &ah.fight_behavior {
+                        if *i == Interaction::Pressed {
+                            let target = if *is_calm {
+                                RadarMode::Calm
+                            } else {
+                                RadarMode::Balanced
+                            };
+                            if radar.mode != target {
+                                radar.toggle_mode();
+                            }
+                            settings.config.radar_calm = *is_calm;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (SoundPresetButton(preset), i) in &ah.sound_presets {
+                        if *i == Interaction::Pressed {
+                            settings.config.sound_preset = *preset;
+                            settings.save();
+                            if *preset != SoundPreset::Off {
+                                settings.play_cue_sound(&director.assets);
+                            }
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (VolumePresetButton(vol), i) in &ah.volume_presets {
+                        if *i == Interaction::Pressed {
+                            settings.config.sound_volume = *vol;
+                            settings.save();
+                            settings.play_cue_sound(&director.assets);
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui && ah.sound_test_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    settings.play_cue_sound(&director.assets);
                     handled_ui = true;
-                    break;
+                }
+                if !handled_ui && ah.custom_sound_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    if let Ok(Some(path)) = platform::pick_audio_file() {
+                        settings.config.custom_sound_path =
+                            Some(path.to_string_lossy().into_owned());
+                        settings.config.sound_preset = SoundPreset::Custom;
+                        settings.save();
+                        settings.play_cue_sound(&director.assets);
+                    }
+                    handled_ui = true;
+                }
+
+                // Hotkeys controls
+                if !handled_ui {
+                    for (GlobalHotkeysButton(enable), i) in &ah.global_hk_btns {
+                        if *i == Interaction::Pressed {
+                            settings.config.global_hotkeys = *enable;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (HotkeyBindButton(action), i) in &ah.hk_bind_btns {
+                        if *i == Interaction::Pressed {
+                            settings.start_rebind(*action);
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (HotkeyClearButton(action), i) in &ah.hk_clear_btns {
+                        if *i == Interaction::Pressed {
+                            settings.config.set_vk(*action, 0);
+                            settings.rebinding = None;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Graphics controls
+                if !handled_ui && let Some(perf) = perf.as_deref_mut() {
+                    for (CadencePreset(preset), i) in &gd.cadence_btns {
+                        if *i == Interaction::Pressed {
+                            perf.set_cadence(*preset);
+                            settings.config.cadence = preset.label().to_ascii_lowercase();
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                    if !handled_ui {
+                        for (FpsPresetButton(cap), i) in &gd.fps_presets {
+                            if *i == Interaction::Pressed {
+                                perf.fps_cap = *cap;
+                                fps_input.sync_from_cap(*cap);
+                                settings.config.fps_cap = *cap;
+                                settings.save();
+                                handled_ui = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled_ui {
+                        for (TileResButton(w), i) in &gd.tile_res_btns {
+                            if *i == Interaction::Pressed {
+                                perf.tile_max_width_override = *w;
+                                perf.request_full_refresh();
+                                settings.config.tile_max_width_override = *w;
+                                settings.save();
+                                handled_ui = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled_ui {
+                        for (BloomOverrideButton(v), i) in &gd.bloom_btns {
+                            if *i == Interaction::Pressed {
+                                perf.bloom_override = *v;
+                                perf.request_full_refresh();
+                                settings.config.bloom_override = *v;
+                                settings.save();
+                                handled_ui = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled_ui {
+                        for (DrawDistButton(d), i) in &gd.draw_dist_btns {
+                            if *i == Interaction::Pressed {
+                                perf.draw_distance_override = *d;
+                                perf.request_full_refresh();
+                                settings.config.draw_distance_override = *d;
+                                settings.save();
+                                handled_ui = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Dev controls
+                if !handled_ui && gd.open_demo_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    #[cfg(windows)]
+                    if let Ok(Some(path)) = platform::pick_rehearsal_demo() {
+                        radar.clear();
+                        director.open_demo_stream(path);
+                        settings.open = false;
+                    }
+                    handled_ui = true;
+                }
+                if !handled_ui {
+                    for (PhoneToggleButton(want_on), i) in &gd.phone_btns {
+                        if *i == Interaction::Pressed {
+                            if *want_on && !phone.enabled {
+                                phone.start();
+                            } else if !*want_on && phone.enabled {
+                                phone.toggle();
+                            }
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui && gd.phone_copy_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    if let Some(url) = phone.url.as_deref()
+                        && platform::set_clipboard_text(url)
+                    {
+                        settings.phone_copied_until =
+                            Some(now + std::time::Duration::from_secs(2));
+                    }
+                    handled_ui = true;
+                }
+                if !handled_ui {
+                    for (ShowFpsButton(want_on), i) in &gd.show_fps_btns {
+                        if *i == Interaction::Pressed {
+                            settings.config.show_fps = *want_on;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Focus FPS text input if clicked
+                if !handled_ui
+                    && let Some((entity, interaction)) = fps_entry
+                    && *interaction == Interaction::Pressed
+                {
+                    focus.0 = Some(entity);
+                    fps_input.caret = fps_input.value.len();
+                    fps_input.select_all = !fps_input.value.is_empty();
+                    fps_input.dirty = true;
+                } else if handled_ui {
+                    focus.0 = None;
                 }
             }
-        }
-
-        let mut clicked_tile = false;
-        if !handled_ui {
-            for (TileFrame(slot), interaction) in &btns.tiles {
-                if *interaction == Interaction::Pressed {
-                    clicked_tile = true;
-                    switch_to_slot(*slot, &mut director, bridge.as_deref_mut());
-                    break;
-                }
-            }
-        }
-
-        if handled_ui || clicked_tile {
-            focus.0 = None;
-        } else if let Some((entity, interaction)) = match_entry
-            && *interaction == Interaction::Pressed
-        {
-            focus.0 = Some(entity);
-            search.caret = search.value.len();
-            search.select_all = false;
-        } else if let Some((entity, interaction)) = fps_entry
-            && *interaction == Interaction::Pressed
-        {
-            focus.0 = Some(entity);
-            fps_input.caret = fps_input.value.len();
-            fps_input.select_all = !fps_input.value.is_empty();
         } else {
-            focus.0 = None;
+            // Modal closed: header demo controls, Match ID, or clicking any camera tile
+            if btns.demo_pause_btn.iter().any(|i| *i == Interaction::Pressed) {
+                if director.demo_stream.is_some() {
+                    director.demo_paused = !director.demo_paused;
+                }
+                handled_ui = true;
+            } else if btns.demo_speed_btn.iter().any(|i| *i == Interaction::Pressed) {
+                if director.demo_stream.is_some() {
+                    director.toggle_demo_speed();
+                }
+                handled_ui = true;
+            } else if btns.demo_stop_btn.iter().any(|i| *i == Interaction::Pressed) {
+                if director.demo_stream.is_some() {
+                    radar.clear();
+                    director.stop_demo_stream();
+                }
+                handled_ui = true;
+            }
+
+            let mut clicked_tile = false;
+            if !handled_ui {
+                for (TileFrame(slot), interaction) in &btns.tiles {
+                    if *interaction == Interaction::Pressed {
+                        clicked_tile = true;
+                        switch_to_slot(*slot, director, bridge.as_deref_mut());
+                        break;
+                    }
+                }
+            }
+
+            if handled_ui || clicked_tile {
+                focus.0 = None;
+            } else if let Some((entity, interaction)) = match_entry
+                && *interaction == Interaction::Pressed
+            {
+                focus.0 = Some(entity);
+                search.caret = search.value.len();
+                search.select_all = false;
+            } else {
+                focus.0 = None;
+            }
         }
 
         if was_fps
             && focus.0 != fps_entity
             && let Some(perf) = perf.as_deref_mut()
             && fps_input.dirty
-            && !fps_input.commit(perf)
+            && !fps_input.commit(perf, settings)
         {
             fps_input.sync_from_cap(perf.fps_cap);
         }
     }
 
-    if focus.0.is_none() {
-        if keys.just_pressed(KeyCode::Space)
-            && let Some(cue) = radar.primary
-        {
-            switch_to_slot(cue.slot, &mut director, bridge.as_deref_mut());
-        }
-        if keys.just_pressed(KeyCode::Escape) {
-            radar.dismiss_active(now);
-        }
-        const FKEYS: [KeyCode; SLOT_COUNT] = [
-            KeyCode::F1,
-            KeyCode::F2,
-            KeyCode::F3,
-            KeyCode::F4,
-            KeyCode::F5,
-            KeyCode::F6,
-            KeyCode::F7,
-            KeyCode::F8,
-            KeyCode::F9,
-            KeyCode::F10,
-            KeyCode::F11,
-            KeyCode::F12,
-        ];
-        for (slot, code) in FKEYS.iter().enumerate() {
-            if keys.just_pressed(*code) {
-                switch_to_slot(slot, &mut director, bridge.as_deref_mut());
-            }
-        }
-        const DIGITS: [KeyCode; 6] = [
-            KeyCode::Digit1,
-            KeyCode::Digit2,
-            KeyCode::Digit3,
-            KeyCode::Digit4,
-            KeyCode::Digit5,
-            KeyCode::Digit6,
-        ];
-        for (slot, code) in DIGITS.iter().enumerate() {
-            if keys.just_pressed(*code) {
-                switch_to_slot(slot, &mut director, bridge.as_deref_mut());
-            }
-        }
+    // 4. Close settings dialog on Esc (unless actively rebinding a key)
+    if settings.open
+        && settings.rebinding.is_none()
+        && focus.0.is_none()
+        && keys.just_pressed(KeyCode::Escape)
+    {
+        settings.open = false;
+        keyboard.clear();
+        return;
     }
 
-    if keys.just_pressed(KeyCode::Tab) {
-        focus.0 = match (focus.0, match_entity, fps_entity) {
-            (Some(cur), Some(m), Some(f)) if cur == m => Some(f),
-            (Some(cur), Some(m), Some(f)) if cur == f => Some(m),
-            (_, Some(m), _) => Some(m),
-            _ => None,
+    // 5. Text input editing for Match ID or FPS field
+    let Some(focused_entity) = focus.0 else {
+        keyboard.clear();
+        return;
+    };
+
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+
+    if Some(focused_entity) == fps_entity {
+        let Some(perf) = perf.as_deref_mut() else {
+            keyboard.clear();
+            return;
         };
-    }
-
-    let in_match = match_entity.is_some() && focus.0 == match_entity;
-    let in_fps = fps_entity.is_some() && focus.0 == fps_entity;
-    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-
-    for msg in keyboard.read() {
-        if msg.state != ButtonState::Pressed {
-            continue;
-        }
-        if in_match {
-            match &msg.logical_key {
-                Key::Escape => focus.0 = None,
-                Key::Enter => {
-                    submit_match(&mut search, &mut director, &mut radar);
-                    focus.0 = None;
-                }
-                Key::Backspace => {
-                    if search.select_all {
-                        search.value.clear();
-                        search.caret = 0;
-                        search.select_all = false;
-                    } else if search.caret > 0 {
-                        search.caret -= 1;
-                        let pos = search.caret;
-                        search.value.remove(pos);
-                    }
-                    search.error = None;
-                    search.relay = None;
-                }
-                Key::Character(s) if ctrl && s.eq_ignore_ascii_case("a") => {
-                    search.select_all = true;
-                }
-                Key::Character(s) if ctrl && s.eq_ignore_ascii_case("v") => {
-                    if let Some(clip) = crate::platform::clipboard_text() {
-                        apply_match_paste(&clip, &mut search);
-                    }
-                }
-                Key::Character(s) if !ctrl => {
-                    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if !digits.is_empty() {
-                        if search.select_all {
-                            search.value.clear();
-                            search.caret = 0;
-                            search.select_all = false;
-                        }
-                        if search.value.len() + digits.len() <= 20 {
-                            let pos = search.caret;
-                            search.value.insert_str(pos, &digits);
-                            search.caret += digits.len();
-                            search.error = None;
-                            search.relay = None;
-                        }
-                    }
-                }
-                _ => {}
+        for event in keyboard.read() {
+            if event.state != ButtonState::Pressed {
+                continue;
             }
-        } else if in_fps {
-            match &msg.logical_key {
-                Key::Escape => {
-                    if let Some(perf) = perf.as_deref() {
-                        fps_input.sync_from_cap(perf.fps_cap);
-                    }
-                    focus.0 = None;
-                }
+            if ctrl
+                && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
+            {
+                fps_input.select_all = true;
+                fps_input.caret = fps_input.value.len();
+                continue;
+            }
+            match &event.logical_key {
                 Key::Enter => {
-                    if let Some(perf) = perf.as_deref_mut()
-                        && fps_input.commit(perf)
-                    {
+                    if fps_input.commit(perf, settings) {
                         focus.0 = None;
                     }
+                }
+                Key::Escape => {
+                    fps_input.sync_from_cap(perf.fps_cap);
+                    focus.0 = None;
                 }
                 Key::Backspace => {
                     if fps_input.select_all {
@@ -378,62 +604,170 @@ pub(super) fn input(
                     fps_input.dirty = true;
                     fps_input.error = None;
                 }
-                Key::Character(s) if !ctrl => {
-                    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if !digits.is_empty() {
-                        if fps_input.select_all {
-                            fps_input.value.clear();
-                            fps_input.caret = 0;
-                            fps_input.select_all = false;
-                        }
-                        if fps_input.value.len() + digits.len() <= 4 {
-                            let pos = fps_input.caret;
-                            fps_input.value.insert_str(pos, &digits);
-                            fps_input.caret += digits.len();
-                            fps_input.dirty = true;
-                            fps_input.error = None;
+                Key::Delete => {
+                    if fps_input.select_all {
+                        fps_input.value.clear();
+                        fps_input.caret = 0;
+                        fps_input.select_all = false;
+                    } else if fps_input.caret < fps_input.value.len() {
+                        let pos = fps_input.caret;
+                        fps_input.value.remove(pos);
+                    }
+                    fps_input.dirty = true;
+                    fps_input.error = None;
+                }
+                Key::ArrowLeft => {
+                    fps_input.select_all = false;
+                    fps_input.caret = fps_input.caret.saturating_sub(1);
+                }
+                Key::ArrowRight => {
+                    fps_input.select_all = false;
+                    fps_input.caret = (fps_input.caret + 1).min(fps_input.value.len());
+                }
+                _ => {
+                    if let Some(raw) = event.text.as_deref() {
+                        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if !digits.is_empty() {
+                            if fps_input.select_all {
+                                fps_input.value.clear();
+                                fps_input.caret = 0;
+                                fps_input.select_all = false;
+                            }
+                            if fps_input.value.len() + digits.len() <= 4 {
+                                let pos = fps_input.caret;
+                                fps_input.value.insert_str(pos, &digits);
+                                fps_input.caret += digits.len();
+                                fps_input.dirty = true;
+                                fps_input.error = None;
+                            }
                         }
                     }
                 }
-                _ => {}
+            }
+        }
+        return;
+    }
+
+    if Some(focused_entity) != match_entity {
+        keyboard.clear();
+        return;
+    }
+
+    for event in keyboard.read() {
+        if event.state != ButtonState::Pressed {
+            continue;
+        }
+        if ctrl {
+            if matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
+                search.select_all = true;
+                search.caret = search.value.len();
+                continue;
+            }
+            if matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+                if let Some(clip) = platform::clipboard_text() {
+                    if search.select_all {
+                        search.value.clear();
+                        search.caret = 0;
+                        search.select_all = false;
+                    }
+                    apply_match_paste(search, &clip);
+                }
+                continue;
+            }
+        }
+        match &event.logical_key {
+            Key::Enter => {
+                if let Some(relay) = search.relay.clone() {
+                    search.error = None;
+                    focus.0 = None;
+                    director.open_relay(relay);
+                } else if let Ok(id) = search.value.trim().parse::<u64>()
+                    && id > 0
+                {
+                    search.error = None;
+                    focus.0 = None;
+                    director.open_match(id);
+                } else if !search.value.trim().is_empty() {
+                    search.error = Some("Enter a Match ID or SourceTV URL");
+                }
+            }
+            Key::Escape => {
+                focus.0 = None;
+            }
+            Key::Backspace => {
+                if search.select_all {
+                    search.value.clear();
+                    search.caret = 0;
+                    search.select_all = false;
+                } else if search.caret > 0 {
+                    search.caret -= 1;
+                    let pos = search.caret;
+                    search.value.remove(pos);
+                }
+                search.relay = None;
+                search.error = None;
+            }
+            Key::Delete => {
+                if search.select_all {
+                    search.value.clear();
+                    search.caret = 0;
+                    search.select_all = false;
+                } else if search.caret < search.value.len() {
+                    let pos = search.caret;
+                    search.value.remove(pos);
+                }
+                search.relay = None;
+                search.error = None;
+            }
+            Key::ArrowLeft => {
+                search.select_all = false;
+                search.caret = search.caret.saturating_sub(1);
+            }
+            Key::ArrowRight => {
+                search.select_all = false;
+                search.caret = (search.caret + 1).min(search.value.len());
+            }
+            _ => {
+                if let Some(raw) = event.text.as_deref() {
+                    let clean: String = raw
+                        .chars()
+                        .filter(|c| c.is_ascii_graphic() && !c.is_control())
+                        .collect();
+                    if !clean.is_empty() {
+                        if search.select_all {
+                            search.value.clear();
+                            search.caret = 0;
+                            search.select_all = false;
+                        }
+                        if clean.len() > 1 {
+                            apply_match_paste(search, &clean);
+                        } else if search.value.len() < 32 {
+                            let pos = search.caret;
+                            search.value.insert_str(pos, &clean);
+                            search.caret += clean.len();
+                            search.relay = None;
+                            search.error = None;
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-fn apply_match_paste(raw: &str, search: &mut Search) {
-    let trimmed = raw.trim();
-    if let Ok(relay) = trimmed.parse::<Relay>() {
+fn apply_match_paste(search: &mut Search, raw: &str) {
+    if let Ok(relay) = raw.trim().parse::<Relay>() {
         search.value = relay.match_id.to_string();
         search.caret = search.value.len();
         search.relay = Some(relay);
         search.error = None;
-        search.select_all = false;
-    } else if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        search.value = trimmed.chars().take(20).collect();
-        search.caret = search.value.len();
-        search.relay = None;
-        search.error = None;
-        search.select_all = false;
-    } else {
-        search.error = Some("Paste a match ID or Valve SourceTV link");
-    }
-}
-
-fn submit_match(search: &mut Search, director: &mut Director, radar: &mut RadarState) {
-    if let Some(relay) = search.relay.clone() {
-        radar.clear();
-        director.open_relay(relay);
-        search.error = None;
         return;
     }
-    if let Ok(id) = search.value.trim().parse::<u64>()
-        && id > 0
-    {
-        radar.clear();
-        director.open_match(id);
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        search.value.insert_str(search.caret, &digits);
+        search.caret += digits.len();
+        search.relay = None;
         search.error = None;
-    } else {
-        search.error = Some("Enter a valid match ID");
     }
 }
