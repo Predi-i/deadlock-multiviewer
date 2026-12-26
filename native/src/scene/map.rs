@@ -4,7 +4,7 @@ use crate::{
     ingest::Relay,
     map_vpk::{
         self,
-        materials::{LightmapData, TextureArrayData},
+        materials::{LightmapData, SkyboxData, TextureArrayData},
         ziplines::ZiplineRoute,
     },
     preview_clusters_format::PreviewClustersRaw,
@@ -25,6 +25,7 @@ pub(crate) struct PendingMapPayload {
     pub(crate) vis: VoxelVisibility,
     pub(crate) albedo_pages: Vec<TextureArrayData>,
     pub(crate) lightmap: LightmapData,
+    pub(crate) skybox: Option<SkyboxData>,
     pub(crate) ziplines: Vec<ZiplineRoute>,
     pub(crate) camera_clip: CameraClip,
 }
@@ -65,6 +66,7 @@ impl AsyncMapLoader {
                         vis: loaded.vis,
                         albedo_pages: loaded.albedo_pages,
                         lightmap: loaded.lightmap,
+                        skybox: loaded.skybox,
                         ziplines: loaded.ziplines,
                         camera_clip,
                     }
@@ -164,6 +166,7 @@ pub(crate) fn poll_async_map(
                 payload.vis,
                 payload.albedo_pages,
                 payload.lightmap,
+                payload.skybox,
             );
             crate::ziplines::spawn(&mut commands, &mut meshes, &mut materials, payload.ziplines);
             *camera_clip = payload.camera_clip.clone();

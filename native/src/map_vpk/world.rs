@@ -1561,19 +1561,24 @@ fn parse_tint(val: Option<&KvValue>) -> [f32; 4] {
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct SceneOverlay {
     declared: bool,
     render_order: i32,
 }
 
+const OBJECT_TYPE_OVERLAY: u64 = 0x2000;
+
 impl SceneOverlay {
     fn from_object(object: &KvValue, flags_key: &str) -> Self {
+        let declared = match object.get(flags_key) {
+            Some(KvValue::String(s)) => s.contains("OVERLAY"),
+            Some(KvValue::Int(n)) => (*n as u64 & OBJECT_TYPE_OVERLAY) != 0,
+            Some(KvValue::UInt(n)) => (*n & OBJECT_TYPE_OVERLAY) != 0,
+            _ => false,
+        };
         Self {
-            declared: object
-                .get(flags_key)
-                .and_then(KvValue::as_string)
-                .is_some_and(|s| s.contains("OVERLAY")),
+            declared,
             render_order: object
                 .get("m_nOverlayRenderOrder")
                 .and_then(KvValue::as_i64)
@@ -1613,6 +1618,45 @@ fn placed_entity_values(row: &KvValue) -> Option<&KvValue> {
         return None;
     }
     Some(values)
+}
+
+fn dedup_cell_tris(
+    tris: &mut Vec<u32>,
+    verts: &[ClusterVertex],
+    double_sided: bool,
+    seen: &mut std::collections::HashSet<([u32; 2], [u32; 2], [u32; 2])>,
+) {
+    seen.clear();
+    let mut write = 0usize;
+    for tri in (0..tris.len()).step_by(3) {
+        let i0 = tris[tri];
+        let i1 = tris[tri + 1];
+        let i2 = tris[tri + 2];
+        let p0 = verts[i0 as usize].pos_packed;
+        let p1 = verts[i1 as usize].pos_packed;
+        let p2 = verts[i2 as usize].pos_packed;
+        if p0 == p1 || p1 == p2 || p0 == p2 {
+            continue;
+        }
+        let key = if double_sided {
+            let mut pts = [p0, p1, p2];
+            pts.sort_unstable();
+            (pts[0], pts[1], pts[2])
+        } else if p0 <= p1 && p0 <= p2 {
+            (p0, p1, p2)
+        } else if p1 <= p0 && p1 <= p2 {
+            (p1, p2, p0)
+        } else {
+            (p2, p0, p1)
+        };
+        if seen.insert(key) {
+            tris[write] = i0;
+            tris[write + 1] = i1;
+            tris[write + 2] = i2;
+            write += 3;
+        }
+    }
+    tris.truncate(write);
 }
 
 pub(crate) fn build_world_clusters(
@@ -2230,7 +2274,11 @@ pub(crate) fn build_world_clusters(
         ]
     };
 
+    let mut tri_dedup_seen: std::collections::HashSet<([u32; 2], [u32; 2], [u32; 2])> =
+        std::collections::HashSet::with_capacity(1024);
+
     for (mat_idx, by_macro) in grouped.into_iter().enumerate() {
+        let double_sided = materials[mat_idx].double_sided;
         let macro_start = macro_blocks.len() as u32;
         for (_mkey, cell_list) in by_macro {
             let mut mmin = [f32::INFINITY; 3];
@@ -2240,7 +2288,14 @@ pub(crate) fn build_world_clusters(
 
             // Split any ultra-dense cell whose raw vertex refs exceed u16 capacity (65,535).
             let mut pieces: Vec<CellTris> = Vec::with_capacity(cell_list.len());
-            for cell in cell_list {
+            for mut cell in cell_list {
+                dedup_cell_tris(&mut cell.lod0, &vertices, double_sided, &mut tri_dedup_seen);
+                if !cell.lod1.is_empty() {
+                    dedup_cell_tris(&mut cell.lod1, &vertices, double_sided, &mut tri_dedup_seen);
+                }
+                if cell.lod0.is_empty() && cell.lod1.is_empty() {
+                    continue;
+                }
                 const MAX_INDICES_PER_PIECE: usize = 60_000;
                 if cell.lod0.len() + cell.lod1.len() <= MAX_INDICES_PER_PIECE {
                     pieces.push(cell);
@@ -2344,11 +2399,11 @@ pub(crate) fn build_world_clusters(
 
                 let normal_cone = compute_normal_cone(&vertex_positions, &cell.lod0, &cell.lod1);
                 let (mut smin, mut smax) = scene_aabb_to_source(min, max);
-                // Pad AABB by 24 Source units (~0.60m) so thin walls on voxel boundaries still
-                // register in adjacent air voxels without leaking PVS through walls into rooms behind.
+                // Pad AABB by 48 Source units (3/4 of a 64-unit vis voxel) so walls/trims near
+                // voxel boundaries register in adjacent air voxels and never pop/flicker on motion.
                 for a in 0..3 {
-                    smin[a] -= 24.0;
-                    smax[a] += 24.0;
+                    smin[a] -= 48.0;
+                    smax[a] += 48.0;
                 }
                 vis.get_clusters_for_box(smin, smax, &mut cbits);
                 let vis_start = vis_masks.len() as u32;
@@ -2460,6 +2515,76 @@ mod tests {
     }
 
     #[test]
+    fn scene_overlay_recognizes_string_and_integer_overlay_flags() {
+        let str_obj = KvValue::Object(std::collections::BTreeMap::from([
+            ("m_objectFlags".into(), KvValue::String("OVERLAY".into())),
+            ("m_nOverlayRenderOrder".into(), KvValue::Int(4)),
+        ]));
+        assert_eq!(
+            SceneOverlay::from_object(&str_obj, "m_objectFlags"),
+            SceneOverlay {
+                declared: true,
+                render_order: 4,
+            }
+        );
+
+        let bitmask_obj = KvValue::Object(std::collections::BTreeMap::from([
+            ("m_nObjectTypeFlags".into(), KvValue::Int(0x2000 | 0x10000)),
+            ("m_nOverlayRenderOrder".into(), KvValue::Int(-2)),
+        ]));
+        assert_eq!(
+            SceneOverlay::from_object(&bitmask_obj, "m_nObjectTypeFlags"),
+            SceneOverlay {
+                declared: true,
+                render_order: -2,
+            }
+        );
+
+        let non_overlay = KvValue::Object(std::collections::BTreeMap::from([(
+            "m_nObjectTypeFlags".into(),
+            KvValue::Int(0x10000),
+        )]));
+        assert_eq!(
+            SceneOverlay::from_object(&non_overlay, "m_nObjectTypeFlags"),
+            SceneOverlay {
+                declared: false,
+                render_order: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn dedup_cell_tris_removes_exact_and_double_sided_coplanar_duplicates() {
+        let mk = |p: [f32; 3]| ClusterVertex {
+            pos_packed: encode_pos_21(p),
+            uv0: [0, 0],
+            uv1: [0, 0],
+            color: [255; 4],
+            norm_surf: 0,
+        };
+        let verts = vec![
+            mk([0.0, 0.0, 0.0]),
+            mk([1.0, 0.0, 0.0]),
+            mk([0.0, 1.0, 0.0]),
+            // Separate vertex indices at identical quantized positions.
+            mk([0.0, 0.0, 0.0]),
+            mk([1.0, 0.0, 0.0]),
+            mk([0.0, 1.0, 0.0]),
+        ];
+        // Tri 0: (0,1,2), Tri 1: exact same-winding dup (3,4,5), Tri 2: opposite-winding (0,2,1).
+        let raw = vec![0u32, 1, 2, 3, 4, 5, 0, 2, 1];
+        let mut seen = std::collections::HashSet::new();
+
+        let mut single = raw.clone();
+        dedup_cell_tris(&mut single, &verts, false, &mut seen);
+        assert_eq!(single, vec![0, 1, 2, 0, 2, 1]);
+
+        let mut double = raw;
+        dedup_cell_tris(&mut double, &verts, true, &mut seen);
+        assert_eq!(double, vec![0, 1, 2]);
+    }
+
+    #[test]
     fn park_wall_drip_stays_above_receiver_but_behind_foreground_in_both_passes() {
         use crate::preview_clusters_format::decode_pos_21;
         // n0_lr0_agg_overlay_drip_a_0 projected onto n0_lr0_agg_merge_park_wall_01_2.
@@ -2553,7 +2678,18 @@ mod tests {
             assert_eq!(src.matches("out.clip_position.z =").count(), 1);
             let mut lines = src.lines().map(str::trim).rev();
             assert!(lines.any(|line| line.starts_with("out.clip_position.z = overlay_clip_z(")));
-            assert_eq!(lines.next().unwrap(), format!("#ifdef {pass}"));
+            let guard = format!("#ifdef {pass}");
+            let mut found_guard = false;
+            for line in lines {
+                if line == guard {
+                    found_guard = true;
+                    break;
+                }
+                if line.starts_with("#endif") || line.starts_with("#else") || line.starts_with("fn ") {
+                    break;
+                }
+            }
+            assert!(found_guard, "missing {guard} enclosing overlay_clip_z");
         }
     }
 

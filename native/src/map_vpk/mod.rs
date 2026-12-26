@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bevy::prelude::Vec3;
-use materials::{LightmapData, TextureArrayData};
+use materials::{LightmapData, SkyboxData, TextureArrayData};
 use serde::{Deserialize, Serialize};
 use source2_model::vpk_extract::VpkArchive;
 use std::{
@@ -42,6 +42,7 @@ pub(crate) struct LoadedMapCache {
     pub(crate) vis: VoxelVisibility,
     pub(crate) albedo_pages: Vec<TextureArrayData>,
     pub(crate) lightmap: LightmapData,
+    pub(crate) skybox: Option<SkyboxData>,
     pub(crate) collision_tris: Vec<[Vec3; 3]>,
     pub(crate) ziplines: Vec<ZiplineRoute>,
 }
@@ -163,16 +164,35 @@ fn try_load_from_cache(dir: &Path, expected: &MapCacheFingerprint) -> Result<Opt
         4 * 1024 * 1024,
         File::open(dir.join("lightmap.bin"))?,
     ))?;
+    let skybox = match File::open(dir.join("skybox.bin"))
+        .ok()
+        .and_then(|f| SkyboxData::read_from(&mut BufReader::with_capacity(1024 * 1024, f)).ok())
+    {
+        Some(sky) => Some(sky),
+        None => {
+            // Backfill skybox.bin lazily for warm v14 caches (~15 ms from VPK).
+            let extracted = midtown_vpk_paths().ok().and_then(|(map_p, pak_p)| {
+                let map_vpk = VpkArchive::open(&map_p).ok()?;
+                let pak_vpk = VpkArchive::open(&pak_p).ok()?;
+                materials::extract_skybox(&map_vpk, &pak_vpk).ok().flatten()
+            });
+            if let Some(sky) = &extracted {
+                let _ = write_atomic(&dir.join("skybox.bin"), |w| sky.write_to(w));
+            }
+            extracted
+        }
+    };
     let collision_tris = physics::read_collision_file(File::open(dir.join("collision.bin"))?)?;
     let ziplines: Vec<ZiplineRoute> =
         serde_json::from_slice(&fs::read(dir.join("ziplines.json"))?)?;
 
     eprintln!(
-        "Loaded dl_midtown disk cache in {:.2}s ({} mats, {} clusters, {} albedo pages, {} collision tris, {} ziplines)",
+        "Loaded dl_midtown disk cache in {:.2}s ({} mats, {} clusters, {} albedo pages, skybox={}, {} collision tris, {} ziplines)",
         t0.elapsed().as_secs_f64(),
         clusters.materials.len(),
         clusters.clusters.len(),
         albedo_pages.len(),
+        skybox.is_some(),
         collision_tris.len(),
         ziplines.len()
     );
@@ -181,6 +201,7 @@ fn try_load_from_cache(dir: &Path, expected: &MapCacheFingerprint) -> Result<Opt
         vis,
         albedo_pages,
         lightmap,
+        skybox,
         collision_tris,
         ziplines,
     }))
@@ -245,6 +266,10 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
     let ziplines = ziplines::extract_ziplines(&map_vpk)?;
     let collision_tris = physics::extract_camera_collision(&map_vpk)?;
     let lightmap = materials::extract_lightmap(&map_vpk)?;
+    let skybox = materials::extract_skybox(&map_vpk, &pak_vpk).unwrap_or_else(|err| {
+        eprintln!("Warning: skybox extraction skipped: {err:#}");
+        None
+    });
     let built = world::build_world_clusters(&map_vpk, &pak_vpk, &vis)?;
 
     eprintln!(
@@ -261,6 +286,9 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
         write_atomic(&dir.join(format!("albedo-{i}.bin")), |w| page.write_to(w))?;
     }
     write_atomic(&dir.join("lightmap.bin"), |w| lightmap.write_to(w))?;
+    if let Some(sky) = &skybox {
+        write_atomic(&dir.join("skybox.bin"), |w| sky.write_to(w))?;
+    }
     write_atomic(&dir.join("collision.bin"), |w| {
         physics::write_collision_cache(w, &collision_tris)
     })?;
@@ -308,6 +336,7 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
         vis,
         albedo_pages: built.albedo_pages,
         lightmap,
+        skybox,
         collision_tris,
         ziplines,
     })
@@ -368,11 +397,15 @@ mod tests {
         };
         let mut expected = cached.clone();
         assert!(fingerprint_matches(&cached, &expected));
+        // Steam micro-patches to core/pak01_dir.vpk do NOT invalidate the dl_midtown geometry cache.
         expected.core_vpk_stamp = Some((5, 7));
-        assert!(!fingerprint_matches(&cached, &expected));
+        assert!(fingerprint_matches(&cached, &expected));
         expected.core_vpk_stamp = None;
+        assert!(fingerprint_matches(&cached, &expected));
+        // Updating dl_midtown.vpk or CACHE_VERSION DOES invalidate the cache.
+        expected.map_vpk_len += 1;
         assert!(!fingerprint_matches(&cached, &expected));
-        expected.core_vpk_stamp = cached.core_vpk_stamp;
+        expected.map_vpk_len = cached.map_vpk_len;
         expected.version -= 1;
         assert!(!fingerprint_matches(&cached, &expected));
     }

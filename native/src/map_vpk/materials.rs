@@ -28,6 +28,9 @@ const EXTRA_COMPRESSED_MIP_SIZE: u32 = 4;
 
 const ATLAS_MAGIC: &[u8; 4] = b"DMTA";
 const LIGHTMAP_MAGIC: &[u8; 4] = b"DMLM";
+const SKYBOX_MAGIC: &[u8; 4] = b"DMSB";
+const SKYBOX_MAX_FACE_SIZE: u32 = 512;
+const VTEX_FLAG_CUBE_TEXTURE: u16 = 0x10;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TextureArrayData {
@@ -179,6 +182,253 @@ pub(crate) fn extract_lightmap(map_vpk: &VpkArchive) -> Result<LightmapData> {
         height,
         data: payload,
     })
+}
+
+/// HDR BC6H cubemap extracted from Midtown's active `env_sky` (`materials/skybox/dl_midtown_winter_01.vmat`).
+/// Stored mip-major (`mip 0..mip_levels`), 6 faces per mip in Source 2 cubemap order (`+X,-X,+Y,-Y,+Z,-Z`).
+#[derive(Clone, Debug)]
+pub(crate) struct SkyboxData {
+    pub(crate) face_size: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) brightness: f32,
+    pub(crate) tint: [f32; 3],
+    pub(crate) data: Vec<u8>,
+}
+
+impl SkyboxData {
+    pub(crate) fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        w.write_all(SKYBOX_MAGIC)?;
+        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&self.face_size.to_le_bytes())?;
+        w.write_all(&self.mip_levels.to_le_bytes())?;
+        w.write_all(&self.brightness.to_le_bytes())?;
+        for c in self.tint {
+            w.write_all(&c.to_le_bytes())?;
+        }
+        w.write_all(&(self.data.len() as u64).to_le_bytes())?;
+        w.write_all(&self.data)?;
+        Ok(())
+    }
+
+    pub(crate) fn read_from<R: Read>(r: &mut R) -> Result<Self> {
+        let mut hdr = [0u8; 40];
+        r.read_exact(&mut hdr)?;
+        anyhow::ensure!(&hdr[0..4] == SKYBOX_MAGIC, "Invalid skybox magic");
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        anyhow::ensure!(ver == 1, "Unsupported skybox version {ver}");
+        let face_size = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let mip_levels = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let brightness = f32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let tint = [
+            f32::from_le_bytes(hdr[20..24].try_into().unwrap()),
+            f32::from_le_bytes(hdr[24..28].try_into().unwrap()),
+            f32::from_le_bytes(hdr[28..32].try_into().unwrap()),
+        ];
+        let data_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+        let mut data = vec![0u8; data_len];
+        r.read_exact(&mut data)?;
+        Ok(Self {
+            face_size,
+            mip_levels,
+            brightness,
+            tint,
+            data,
+        })
+    }
+}
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn extract_skybox(
+    map_vpk: &VpkArchive,
+    pak_vpk: &VpkArchive,
+) -> Result<Option<SkyboxData>> {
+    let mut sky_vmat = "materials/skybox/dl_midtown_winter_01.vmat".to_owned();
+    let mut brightness = 1.0f32;
+    let mut tint = [1.0f32; 3];
+
+    if let Ok(root) = crate::vpk::read_kv3(map_vpk, "maps/dl_midtown/entities/default_ents.vents") {
+        for row in root
+            .get("m_entityKeyValues")
+            .and_then(KvValue::as_array)
+            .unwrap_or(&[])
+        {
+            let Some(vals) = row.get("keyValues3Data").and_then(|v| v.get("values")) else {
+                continue;
+            };
+            if vals.get("_template_lump_ent_index").is_some() {
+                continue;
+            }
+            if vals.get("classname").and_then(KvValue::as_string) != Some("env_sky") {
+                continue;
+            }
+            if vals.get("StartDisabled").and_then(KvValue::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(name) = vals
+                .get("skyname")
+                .and_then(KvValue::as_string)
+                .filter(|s| !s.is_empty())
+            {
+                sky_vmat = name.to_owned();
+            }
+            if let Some(scale) = vals.get("brightnessscale").and_then(|v| match v {
+                KvValue::Float(f) => Some(*f as f32),
+                KvValue::Int(i) => Some(*i as f32),
+                _ => None,
+            }) && scale.is_finite()
+                && scale > 0.0
+            {
+                brightness = scale;
+            }
+            if let Some(arr) = vals.get("tint_color").and_then(KvValue::as_array)
+                && arr.len() >= 3
+            {
+                for (i, v) in arr[..3].iter().enumerate() {
+                    let b = match v {
+                        KvValue::UInt(u) => (*u).min(255) as u8,
+                        KvValue::Int(n) => (*n).clamp(0, 255) as u8,
+                        KvValue::Float(f) => (*f).clamp(0.0, 255.0).round() as u8,
+                        _ => 255,
+                    };
+                    tint[i] = srgb_u8_to_linear(b);
+                }
+            }
+            break;
+        }
+    }
+
+    let mut norm_vmat = sky_vmat.replace('\\', "/").to_ascii_lowercase();
+    if !norm_vmat.ends_with("_c") {
+        norm_vmat.push_str("_c");
+    }
+    let Ok(vmat_bytes) = pak_vpk
+        .extract_entry(&norm_vmat)
+        .or_else(|_| map_vpk.extract_entry(&norm_vmat))
+    else {
+        return Ok(None);
+    };
+    let vmat_res = Resource::parse(vmat_bytes)?;
+    let Some(vmat_data) = vmat_res.block_bytes("DATA") else {
+        return Ok(None);
+    };
+    let vmat_kv = kv3::parse(vmat_data)?;
+    if let Some(fparams) = vmat_kv.get("m_floatParams").and_then(KvValue::as_array) {
+        for p in fparams {
+            let name = p.get("m_name").and_then(KvValue::as_string).unwrap_or("");
+            if name.eq_ignore_ascii_case("g_flBrightnessExposureBias")
+                || name.eq_ignore_ascii_case("g_flRenderOnlyExposureBias")
+            {
+                if let Some(ev) = p.get("m_flValue").and_then(|v| match v {
+                    KvValue::Float(f) => Some(*f as f32),
+                    KvValue::Int(i) => Some(*i as f32),
+                    _ => None,
+                }) && ev.is_finite()
+                {
+                    brightness *= 2.0f32.powf(ev);
+                }
+            }
+        }
+    }
+    let Some(sky_vtex) = vmat_kv
+        .get("m_textureParams")
+        .and_then(KvValue::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|p| {
+                let n = p.get("m_name")?.as_string()?;
+                (n.eq_ignore_ascii_case("g_tSkyTexture") || n.eq_ignore_ascii_case("g_tColor"))
+                    .then(|| p.get("m_pValue")?.as_string())
+                    .flatten()
+            })
+        })
+    else {
+        return Ok(None);
+    };
+    let mut norm_vtex = sky_vtex.replace('\\', "/").to_ascii_lowercase();
+    if !norm_vtex.ends_with("_c") {
+        norm_vtex.push_str("_c");
+    }
+    let Ok(vtex_bytes) = pak_vpk
+        .extract_entry(&norm_vtex)
+        .or_else(|_| map_vpk.extract_entry(&norm_vtex))
+    else {
+        return Ok(None);
+    };
+    let vtex_res = Resource::parse(vtex_bytes)?;
+    let hdr = VtexHeader::parse(&vtex_res)?;
+    if hdr.format != VtexFormat::Bc6h
+        || (hdr.flags & VTEX_FLAG_CUBE_TEXTURE) == 0
+        || hdr.width != hdr.height
+        || !hdr.width.is_power_of_two()
+        || hdr.width < 4
+    {
+        return Ok(None);
+    }
+
+    let w = u32::from(hdr.width);
+    let mips = u32::from(hdr.num_mip_levels.max(1));
+    let mut start_level = 0u32;
+    while start_level + 1 < mips && (w >> start_level) > SKYBOX_MAX_FACE_SIZE {
+        start_level += 1;
+    }
+    let face_size = (w >> start_level).max(4);
+    let out_mips = mips - start_level;
+
+    // Source 2 VTEX pixel data begins right after the DATA block end (which may include
+    // trailing header/extra metadata beyond `VtexHeader::data_offset`).
+    let data_blk = vtex_res.block("DATA").context("skybox vtex DATA block")?;
+    let mut cursor = (data_blk.offset + data_blk.size).max(hdr.data_offset);
+    let compressed_sizes = vtex_compressed_mip_sizes(&hdr, &vtex_res.data);
+
+    let mut mip_payloads: Vec<Option<Vec<u8>>> = vec![None; out_mips as usize];
+    for level in (0..mips).rev() {
+        let dim = (w >> level).max(1);
+        let unc = bc7_mip_size(dim, dim) * 6;
+        let stored = compressed_sizes
+            .as_ref()
+            .and_then(|s| s.get(level as usize).copied())
+            .unwrap_or(unc);
+        let slice = vtex_res
+            .data
+            .get(cursor..cursor + stored)
+            .context("skybox vtex mip oob")?;
+        cursor += stored;
+        if level >= start_level {
+            let mut decoded = if stored != unc {
+                lz4_flex::block::decompress(slice, unc)
+                    .map_err(|e| anyhow::anyhow!("skybox vtex lz4: {e}"))?
+            } else {
+                slice.to_vec()
+            };
+            anyhow::ensure!(decoded.len() >= unc, "skybox mip too short");
+            decoded.truncate(unc);
+            mip_payloads[(level - start_level) as usize] = Some(decoded);
+        }
+    }
+
+    let total_bytes: usize = mip_payloads
+        .iter()
+        .map(|m| m.as_ref().map_or(0, Vec::len))
+        .sum();
+    let mut data = Vec::with_capacity(total_bytes);
+    for mip in mip_payloads {
+        data.extend_from_slice(&mip.context("missing skybox mip")?);
+    }
+
+    Ok(Some(SkyboxData {
+        face_size,
+        mip_levels: out_mips,
+        brightness,
+        tint,
+        data,
+    }))
 }
 
 fn rd_u32(d: &[u8], p: usize) -> Option<u32> {
@@ -592,6 +842,16 @@ impl MaterialAtlasBuilder {
             || norm.contains("toolsnpcclip")
             || norm.contains("toolsoccluder")
             || norm.contains("toolsskip")
+            // Animated/additive sky smoke, fog planes, and searchlight cones cannot render
+            // cleanly in the static opaque/cutout cluster pass and appear as solid slabs.
+            || norm.contains("fog_plane_test")
+            || norm.contains("chimney_smoke")
+            || norm.contains("campus_smoke_animated")
+            || norm.contains("cloud_funnel")
+            || norm.contains("funnelcloudtest")
+            || norm.contains("abstract_additive_gradient")
+            || norm.contains("vertcolor_gradient_glow")
+            || norm.ends_with("/search_light.vmat_c")
         {
             return ResolvedMaterial {
                 skip: true,
@@ -667,6 +927,7 @@ impl MaterialAtlasBuilder {
         };
 
         let mut tint = [1.0f32; 4];
+        let mut self_illum_tint: Option<[f32; 3]> = None;
         if let Some(vparams) = kv.get("m_vectorParams").and_then(KvValue::as_array) {
             for p in vparams {
                 let name = p.get("m_name").and_then(KvValue::as_string).unwrap_or("");
@@ -676,9 +937,13 @@ impl MaterialAtlasBuilder {
                     if let Some(arr) = p.get("m_value").and_then(KvValue::as_array) {
                         apply_vmat_rgb_tint(&mut tint, arr);
                     }
-                    if name.eq_ignore_ascii_case("g_vColorTint") {
-                        break;
-                    }
+                } else if (name.eq_ignore_ascii_case("g_vSelfIllumTint")
+                    || name.eq_ignore_ascii_case("g_vSelfIllumTint1"))
+                    && let Some(arr) = p.get("m_value").and_then(KvValue::as_array)
+                {
+                    let mut si = [1.0f32; 4];
+                    apply_vmat_rgb_tint(&mut si, arr);
+                    self_illum_tint = Some([si[0], si[1], si[2]]);
                 }
             }
         }
@@ -697,11 +962,21 @@ impl MaterialAtlasBuilder {
                 if val.is_empty() {
                     continue;
                 }
+                let is_default_color = val
+                    .to_ascii_lowercase()
+                    .contains("materials/default/default_color");
                 let mut score = 0;
                 if name == "g_tcolor" || name == "g_tcolor1" || name == "g_talbedo" {
-                    score += 300;
+                    // When an environment_blend/layer material leaves g_tColor1 as
+                    // default_color_tga and supplies a real g_tColorWorldOverlay /
+                    // g_tColorOverlay (e.g. museum marble floors), let the overlay win.
+                    score += if is_default_color { 80 } else { 300 };
                 } else if name == "g_tcolora" || name == "g_tcolor0" {
                     score += 250;
+                } else if name == "g_tcolorworldoverlay" || name == "g_tcoloroverlay" {
+                    score += if is_default_color { 40 } else { 120 };
+                } else if name == "g_tcolor2" || name == "g_tcolor3" {
+                    score += 40;
                 } else if name.contains("color") || name.contains("albedo") {
                     score += 100;
                 } else {
@@ -764,10 +1039,38 @@ impl MaterialAtlasBuilder {
         } else {
             0
         };
+        // Source 2 `pbr.vfx` sets `F_SELF_ILLUM = 1` on many regular lit props (statues,
+        // foliage, truck windows) that only have a small masked emissive detail. Treating
+        // all `F_SELF_ILLUM` materials as fully unlit blows them out to bright HDR white.
+        let self_illum = int_param("F_SELF_ILLUM") != 0;
+        let is_emissive_surface = norm.contains("illum")
+            || norm.contains("emissive")
+            || norm.contains("neon")
+            || norm.contains("glow")
+            || norm.contains("bulb")
+            || norm.contains("flame")
+            || norm.contains("lamp")
+            || norm.contains("lantern")
+            || norm.contains("sign")
+            || norm.contains("sconce")
+            || norm.contains("portal")
+            || norm.contains("runes")
+            || norm.contains("waveform")
+            || norm.contains("emi_")
+            || norm.contains("_light_");
         let unlit = int_param("F_UNLIT") != 0
-            || int_param("F_SELF_ILLUM") != 0
             || shader.contains("unlit")
-            || shader.contains("selfillum");
+            || shader.contains("selfillum")
+            || (self_illum && is_emissive_surface);
+        if self_illum
+            && unlit
+            && let Some(si) = self_illum_tint
+            && (si[0] < 0.99 || si[1] < 0.99 || si[2] < 0.99)
+        {
+            for c in 0..3 {
+                tint[c] *= si[c];
+            }
+        }
         // Environment layer paint is TEXCOORD4, independent of COLOR0.
         // Do not turn on generic vertex tint for masked environment materials.
         let use_vertex_color = !shader.contains("blend")
@@ -1258,6 +1561,74 @@ fn midtown_uniform_coat_uses_real_secondary_vtex_and_reuses_the_atlas_tile() {
     // This VMAT has mask scale 0.233. It cannot share a unit-period bake.
     let mansion = atlas.resolve_material("materials/stone/stone_tile_01/stone_tile_01_mansion_01.vmat", &pak, &map);
     assert!(mansion.recipe.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn skybox_data_roundtrip_preserves_header_and_payload() {
+    let src = SkyboxData {
+        face_size: 4,
+        mip_levels: 1,
+        brightness: 1.25,
+        tint: [0.9, 0.95, 1.0],
+        data: vec![0x5A; 6 * 16],
+    };
+    let mut bytes = Vec::new();
+    src.write_to(&mut bytes).expect("write skybox");
+    let loaded = SkyboxData::read_from(&mut std::io::Cursor::new(&bytes)).expect("read skybox");
+    assert_eq!(loaded.face_size, src.face_size);
+    assert_eq!(loaded.mip_levels, src.mip_levels);
+    assert_eq!(loaded.brightness, src.brightness);
+    assert_eq!(loaded.tint, src.tint);
+    assert_eq!(loaded.data, src.data);
+}
+
+#[cfg(test)]
+#[test]
+fn midtown_skybox_and_material_fixes() {
+    let Ok((map_path, pak_path)) = crate::map_vpk::midtown_vpk_paths() else {
+        return;
+    };
+    let map = VpkArchive::open(&map_path).expect("open Midtown VPK");
+    let pak = VpkArchive::open(&pak_path).expect("open Citadel VPK");
+
+    let sky = extract_skybox(&map, &pak)
+        .expect("extract_skybox")
+        .expect("Midtown env_sky cubemap");
+    assert_eq!(sky.face_size, 512);
+    assert_eq!(sky.mip_levels, 8);
+    assert_eq!(sky.data.len(), 2_097_120);
+
+    let mut atlas = MaterialAtlasBuilder::new();
+    let cat = atlas.resolve_material(
+        "models/heroes_staging/nano/cat_statue/materials/cat_statue.vmat",
+        &pak,
+        &map,
+    );
+    assert!(!cat.unlit, "cat_statue should remain lit");
+    let truck_glass = atlas.resolve_material(
+        "models/props_vehicles/materials/classic_truck_01_glass.vmat",
+        &pak,
+        &map,
+    );
+    assert!(!truck_glass.unlit, "classic_truck_01_glass should remain lit");
+    let fairfax = atlas.resolve_material("models/factory/factory_fairfax_sign_01.vmat", &pak, &map);
+    assert!(
+        fairfax.unlit && fairfax.tint[0] > 0.9 && fairfax.tint[2] < 0.1,
+        "fairfax sign should keep authored orange self-illum tint: {:?}",
+        fairfax.tint
+    );
+    let fog = atlas.resolve_material("materials/effects/fog_plane_test_01.vmat", &pak, &map);
+    assert!(fog.skip, "sky fog plane VFX card should be skipped");
+    let marble = atlas.resolve_material(
+        "materials/marble/museum/museum_marble_floor_01_red.vmat",
+        &pak,
+        &map,
+    );
+    assert!(
+        !marble.skip && (marble.page_idx, marble.layer) != (0, 0),
+        "museum_marble_floor_01_red should resolve its world overlay texture"
+    );
 }
 
 #[cfg(test)]

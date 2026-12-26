@@ -2,7 +2,7 @@ use crate::{
     director::Director,
     particles::{NativeParticleEngine, render::lights},
     grid_material::{fog_range_for, specialize_view_color},
-    map_vpk::materials::{LightmapData, TextureArrayData},
+    map_vpk::materials::{LightmapData, SkyboxData, TextureArrayData},
     preview_clusters_format::{
         ClusterEntry, ClusterMacroBlock, ClusterMaterialDesc, PreviewClustersRaw, VisWordMask,
     },
@@ -49,8 +49,11 @@ use bevy::{
             ShaderStages, SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp,
             TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
             TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-            TextureViewDescriptor, VertexAttribute, VertexFormat, VertexState, VertexStepMode,
-            binding_types::{sampler, texture_2d, texture_2d_array, uniform_buffer_sized},
+            TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexFormat,
+            VertexState, VertexStepMode,
+            binding_types::{
+                sampler, texture_2d, texture_2d_array, texture_cube, uniform_buffer_sized,
+            },
         },
         renderer::{RenderDevice, RenderQueue},
         settings::WgpuFeatures,
@@ -67,7 +70,89 @@ use std::{
 };
 
 const CLUSTERS_SHADER: Handle<Shader> = uuid_handle!("8e5d0c91-52f8-4f66-a3d3-907aa4530001");
+const CLUSTERS_SKY_SHADER: Handle<Shader> = uuid_handle!("8e5d0c91-52f8-4f66-a3d3-907aa4530002");
 pub(crate) const LOD1_DIST_SQ: f32 = 24.0 * 24.0;
+
+const MIDTOWN_SKYBOX_WGSL: &str = r#"
+#import bevy_pbr::mesh_view_bindings::view
+
+@group(2) @binding(0) var skybox_tex: texture_cube<f32>;
+@group(2) @binding(1) var skybox_sampler: sampler;
+@group(2) @binding(2) var<uniform> sky_params: vec4<f32>;
+
+struct SkyRaster {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_ray: vec3<f32>,
+}
+
+fn dusk_sky_fallback(dir: vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let horizon_t = clamp(d.y * 2.2, 0.0, 1.0);
+    let zenith_t = pow(clamp(d.y, 0.0, 1.0), 0.55);
+    let ground_t = clamp(-d.y * 3.0, 0.0, 1.0);
+    let horizon = vec3<f32>(0.21, 0.145, 0.155);
+    let mid_sky = vec3<f32>(0.068, 0.115, 0.195);
+    let zenith = vec3<f32>(0.022, 0.050, 0.115);
+    let ground = vec3<f32>(0.028, 0.040, 0.062);
+    var sky = mix(horizon, mid_sky, smoothstep(0.0, 0.45, horizon_t));
+    sky = mix(sky, zenith, zenith_t);
+    sky = mix(sky, ground, ground_t);
+    return sky;
+}
+
+@vertex
+fn vertex(@builtin(vertex_index) vid: u32) -> SkyRaster {
+    var out: SkyRaster;
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    let ndc = vec2<f32>(x, y);
+    out.clip_position = vec4<f32>(ndc, 0.0, 1.0);
+    let inv_x = 1.0 / max(abs(view.clip_from_view[0][0]), 0.0001);
+    let inv_y = 1.0 / max(abs(view.clip_from_view[1][1]), 0.0001);
+    let view_ray = vec3<f32>(ndc.x * inv_x, ndc.y * inv_y, -1.0);
+    out.world_ray = (view.world_from_view * vec4<f32>(view_ray, 0.0)).xyz;
+    return out;
+}
+
+fn hable_partial(x: vec3<f32>) -> vec3<f32> {
+    let A = 0.3538;
+    let B = 0.3258;
+    let C = 0.2528;
+    let D = 0.6966;
+    let F = 0.7819;
+    return (x * (A * x + vec3<f32>(C * B))) / (x * (A * x + vec3<f32>(B)) + vec3<f32>(D * F));
+}
+
+fn scene_to_target(hdr: vec3<f32>) -> vec3<f32> {
+#ifdef DIRECTOR_LINEAR_HDR
+    return hdr;
+#else
+    let white_point = 3.9996;
+    let scaled = min(max(hdr, vec3<f32>(0.0)) * (2.8 * 0.8992), vec3<f32>(white_point));
+    let white_scale = vec3<f32>(1.0) / hable_partial(vec3<f32>(white_point));
+    return clamp(hable_partial(scaled) * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+#endif
+}
+
+@fragment
+fn fragment(in: SkyRaster) -> @location(0) vec4<f32> {
+    var sky: vec3<f32>;
+    if sky_params.w >= 0.0 {
+        let d = normalize(in.world_ray);
+        // Source 2 cubemaps are authored in Source Z-up coordinates; inverse of
+        // spatial::world([sx, sy, sz]) = [sx, sz, -sy] is [d.x, -d.z, d.y].
+        let cube_dir = vec3<f32>(d.x, -d.z, d.y);
+        sky = clamp(
+            textureSampleLevel(skybox_tex, skybox_sampler, cube_dir, 0.0).rgb * sky_params.rgb,
+            vec3<f32>(0.0),
+            vec3<f32>(12.0),
+        );
+    } else {
+        sky = dusk_sky_fallback(in.world_ray);
+    }
+    return vec4<f32>(scene_to_target(sky), 1.0);
+}
+"#;
 
 pub(crate) struct PreviewClustersPlugin;
 
@@ -79,14 +164,20 @@ impl Plugin for PreviewClustersPlugin {
             "midtown_clusters.wgsl",
             lights::receiver_shader
         );
+        let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(
+            &CLUSTERS_SKY_SHADER,
+            Shader::from_wgsl(MIDTOWN_SKYBOX_WGSL, "midtown_skybox.wgsl"),
+        );
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
         render_app
             .init_resource::<SpecializedRenderPipelines<ClusterPipeline>>()
+            .init_resource::<SpecializedRenderPipelines<ClusterSkyPipeline>>()
             .init_resource::<ClusterExtractState>()
             .init_resource::<ClusterGpuState>()
             .add_render_command::<Opaque3d, DrawClusterCommand>()
+            .add_render_command::<Opaque3d, DrawClusterSkyCommand>()
             .add_render_command::<AlphaMask3d, DrawClusterCommand>()
             .add_render_command::<Transparent3d, DrawClusterCommand>()
             .add_systems(ExtractSchedule, extract_preview_clusters)
@@ -101,12 +192,17 @@ impl Plugin for PreviewClustersPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
-        render_app.init_resource::<ClusterPipeline>();
+        render_app
+            .init_resource::<ClusterPipeline>()
+            .init_resource::<ClusterSkyPipeline>();
     }
 }
 
 #[derive(Component)]
 pub(crate) struct ClusterBatchEntity(pub(crate) usize);
+
+#[derive(Component)]
+pub(crate) struct ClusterSkyEntity;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ClusterRenderKind {
@@ -128,12 +224,14 @@ impl ClusterRenderKind {
 
     pub(crate) fn depth_bias(self, authored: i32) -> DepthBiasState {
         if self.is_overlay() {
-            // Handle exact ties. The vertex shader separately accounts for
-            // bounded positional quantization on non-axial projected decals.
+            // Reverse-Z (GreaterEqual): positive constant + slope_scale keeps coplanar
+            // decals on both axis-aligned and sloped surfaces cleanly above their
+            // receivers across grazing angles, while clamp caps max bias so overlays
+            // never poke through foreground geometry.
             DepthBiasState {
-                constant: 8,
-                slope_scale: 0.0,
-                clamp: 0.0,
+                constant: 48,
+                slope_scale: 1.5,
+                clamp: 0.0002,
             }
         } else {
             DepthBiasState {
@@ -211,6 +309,7 @@ pub(crate) struct ClusterUploadPayload {
     pub(crate) vertex_bytes: Vec<u8>,
     pub(crate) index_bytes: Vec<u8>,
     pub(crate) lightmap: Option<LightmapData>,
+    pub(crate) skybox: Option<SkyboxData>,
 }
 
 #[derive(Resource)]
@@ -226,6 +325,7 @@ pub(crate) fn load_clusters_from_vpk(
     vis: VoxelVisibility,
     albedo_pages: Vec<TextureArrayData>,
     lightmap: LightmapData,
+    skybox: Option<SkyboxData>,
 ) -> Vec<Handle<Image>> {
     let page_handles: Vec<Handle<Image>> = albedo_pages
         .into_iter()
@@ -258,6 +358,7 @@ pub(crate) fn load_clusters_from_vpk(
         });
         commands.spawn((ClusterBatchEntity(mat_idx), SyncToRenderWorld));
     }
+    commands.spawn((ClusterSkyEntity, SyncToRenderWorld));
 
     let mut macro_blocks = archive.macro_blocks;
     preserve_unmasked_children(&mut macro_blocks, &archive.clusters);
@@ -273,6 +374,7 @@ pub(crate) fn load_clusters_from_vpk(
             vertex_bytes: archive.vertex_bytes,
             index_bytes: archive.index_bytes,
             lightmap: Some(lightmap),
+            skybox,
         }))),
     });
 
@@ -289,6 +391,7 @@ pub(crate) struct ClusterExtractState {
     pub(crate) cull: Option<Arc<ClusterCullData>>,
     pub(crate) upload: Option<Arc<Mutex<Option<ClusterUploadPayload>>>>,
     batches: Vec<(Entity, MainEntity, usize)>,
+    sky_entity: Option<(Entity, MainEntity)>,
 }
 
 fn extract_preview_clusters(
@@ -300,11 +403,13 @@ fn extract_preview_clusters(
     cameras: Extract<Query<(&crate::cameras::Preview, &Camera, &GlobalTransform, &Projection)>>,
     map: Extract<Res<MidtownReady>>,
     batch_q: Extract<Query<(RenderEntity, Entity, &ClusterBatchEntity)>>,
+    sky_q: Extract<Query<(RenderEntity, Entity), With<ClusterSkyEntity>>>,
 ) {
     let Some(main) = main.as_ref() else {
         state.active = false;
         state.cull = None;
         state.batches.clear();
+        state.sky_entity = None;
         return;
     };
     state.cull = Some(Arc::clone(&main.cull));
@@ -340,6 +445,10 @@ fn extract_preview_clusters(
     for (re, me, b) in &batch_q {
         state.batches.push((re, MainEntity::from(me), b.0));
     }
+    state.sky_entity = sky_q
+        .iter()
+        .next()
+        .map(|(re, me)| (re, MainEntity::from(me)));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -370,6 +479,8 @@ impl FromWorld for ClusterPipeline {
                     texture_2d(TextureSampleType::Float { filterable: true }),
                     sampler(SamplerBindingType::Filtering),
                     uniform_buffer_sized(false, std::num::NonZeroU64::new(lights::uniform_size(16) as u64)),
+                    texture_cube(TextureSampleType::Float { filterable: true }),
+                    sampler(SamplerBindingType::Filtering),
                 ),
             ),
         );
@@ -480,6 +591,89 @@ impl SpecializedRenderPipeline for ClusterPipeline {
     }
 }
 
+#[derive(Resource)]
+pub(crate) struct ClusterSkyPipeline {
+    mesh_pipeline: MeshPipeline,
+    sky_layout: BindGroupLayoutDescriptor,
+}
+
+impl FromWorld for ClusterSkyPipeline {
+    fn from_world(world: &mut World) -> Self {
+        let mesh_pipeline = world.resource::<MeshPipeline>().clone();
+        let sky_layout = BindGroupLayoutDescriptor::new(
+            "preview_cluster_sky_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::FRAGMENT,
+                (
+                    texture_cube(TextureSampleType::Float { filterable: true }),
+                    sampler(SamplerBindingType::Filtering),
+                    uniform_buffer_sized(false, std::num::NonZeroU64::new(16)),
+                ),
+            ),
+        );
+        Self {
+            mesh_pipeline,
+            sky_layout,
+        }
+    }
+}
+
+impl SpecializedRenderPipeline for ClusterSkyPipeline {
+    type Key = MeshPipelineKey;
+
+    fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
+        let view_layout = self
+            .mesh_pipeline
+            .get_view_layout(MeshPipelineViewLayoutKey::from(key));
+        let mut frag_defs = Vec::new();
+        specialize_view_color(key, &mut frag_defs);
+        let format = if key.contains(MeshPipelineKey::HDR) {
+            ViewTarget::TEXTURE_FORMAT_HDR
+        } else {
+            TextureFormat::bevy_default()
+        };
+        RenderPipelineDescriptor {
+            label: Some("preview_clusters_sky_pipeline".into()),
+            layout: vec![
+                view_layout.main_layout.clone(),
+                view_layout.binding_array_layout.clone(),
+                self.sky_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: CLUSTERS_SKY_SHADER.clone(),
+                shader_defs: Vec::new(),
+                entry_point: Some("vertex".into()),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: CLUSTERS_SKY_SHADER.clone(),
+                shader_defs: frag_defs,
+                entry_point: Some("fragment".into()),
+                targets: vec![Some(ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: CompareFunction::GreaterEqual,
+                stencil: default(),
+                bias: default(),
+            }),
+            multisample: MultisampleState {
+                count: key.msaa_samples(),
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            push_constant_ranges: Vec::new(),
+            zero_initialize_workgroup_memory: false,
+        }
+    }
+}
+
 struct PendingBufferUpload {
     payload: ClusterUploadPayload,
     vb: Buffer,
@@ -495,6 +689,12 @@ pub(crate) struct ClusterGpuState {
     pub(crate) lightmap_view: Option<TextureView>,
     pub(crate) lightmap_sampler: Option<Sampler>,
     pub(crate) lightmap_bytes: u64,
+    pub(crate) skybox_view: Option<TextureView>,
+    pub(crate) skybox_sampler: Option<Sampler>,
+    pub(crate) skybox_params: Vec4,
+    pub(crate) skybox_bytes: u64,
+    sky_params_buf: Option<Buffer>,
+    sky_bind_group: Option<BindGroup>,
     pending_upload: Option<PendingBufferUpload>,
     indirect_buffer: Option<Buffer>,
     indirect_cap: usize,
@@ -506,6 +706,119 @@ pub(crate) struct ClusterGpuState {
     slices: HashMap<(RetainedViewEntity, usize), (u64, u32)>,
     cpu_args: Vec<[u32; 5]>,
     mat_by_main: HashMap<MainEntity, usize>,
+}
+
+fn upload_skybox_cubemap(
+    render_device: &RenderDevice,
+    render_queue: &RenderQueue,
+    skybox: Option<SkyboxData>,
+) -> (TextureView, Sampler, Vec4, u64) {
+    let linear_sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("midtown_skybox_sampler"),
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        address_mode_w: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: FilterMode::Linear,
+        ..default()
+    });
+    if let Some(sky) = skybox
+        && sky.face_size >= 4
+        && sky.mip_levels >= 1
+    {
+        let tex = render_device.create_texture(&TextureDescriptor {
+            label: Some("midtown_skybox_bc6h_cube"),
+            size: Extent3d {
+                width: sky.face_size,
+                height: sky.face_size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: sky.mip_levels,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bc6hRgbUfloat,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut cursor = 0usize;
+        let mut ok = true;
+        for mip in 0..sky.mip_levels {
+            let dim = (sky.face_size >> mip).max(1);
+            let bpr = dim.div_ceil(4) * 16;
+            let rows = dim.div_ceil(4);
+            let face_bytes = (bpr * rows) as usize;
+            for face in 0..6u32 {
+                let Some(slice) = sky.data.get(cursor..cursor + face_bytes) else {
+                    ok = false;
+                    break;
+                };
+                render_queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: mip,
+                        origin: Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: face,
+                        },
+                        aspect: TextureAspect::All,
+                    },
+                    slice,
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(rows),
+                    },
+                    Extent3d {
+                        width: dim,
+                        height: dim,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                cursor += face_bytes;
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            let view = tex.create_view(&TextureViewDescriptor {
+                label: Some("midtown_skybox_cube_view"),
+                dimension: Some(TextureViewDimension::Cube),
+                ..default()
+            });
+            let params = Vec4::new(
+                sky.tint[0] * sky.brightness,
+                sky.tint[1] * sky.brightness,
+                sky.tint[2] * sky.brightness,
+                (sky.mip_levels.saturating_sub(1)) as f32,
+            );
+            return (view, linear_sampler, params, sky.data.len() as u64);
+        }
+    }
+
+    // 1x1x6 dummy fallback cubemap; negative w tells shaders to use procedural dusk fallback.
+    let tex = render_device.create_texture(&TextureDescriptor {
+        label: Some("midtown_skybox_fallback_cube"),
+        size: Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&TextureViewDescriptor {
+        label: Some("midtown_skybox_fallback_view"),
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    (view, linear_sampler, Vec4::new(1.0, 1.0, 1.0, -1.0), 24)
 }
 
 /// 1-shot GPU 4x4 HDR box-filter downsample of the 8192x8192 BC6H lightmap (64 MiB) into a
@@ -1043,6 +1356,7 @@ pub(crate) fn prepare_preview_clusters(
     render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
     cluster_pipeline: Option<Res<ClusterPipeline>>,
+    sky_pipeline: Option<Res<ClusterSkyPipeline>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     state: Res<ClusterExtractState>,
     mut gpu: ResMut<ClusterGpuState>,
@@ -1071,6 +1385,18 @@ pub(crate) fn prepare_preview_clusters(
             gpu.lightmap_sampler = Some(lm_sampler);
             gpu.lightmap_bytes = lm_bytes;
         }
+        let (sky_view, sky_sampler, sky_params, sky_bytes) =
+            upload_skybox_cubemap(&render_device, &render_queue, payload.skybox.take());
+        gpu.skybox_view = Some(sky_view);
+        gpu.skybox_sampler = Some(sky_sampler);
+        gpu.skybox_params = sky_params;
+        gpu.skybox_bytes = sky_bytes;
+        gpu.sky_bind_group = None;
+        gpu.sky_params_buf = Some(render_device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("preview_cluster_sky_params"),
+            contents: bytemuck::bytes_of(&sky_params.to_array()),
+            usage: BufferUsages::UNIFORM,
+        }));
         gpu.supports_multi_draw = render_device
             .features()
             .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT);
@@ -1143,11 +1469,17 @@ pub(crate) fn prepare_preview_clusters(
         return;
     }
 
-    if gpu.fog_buffer.is_none() || gpu.last_fog != state.fog_range
+    let eff_fog = Vec4::new(
+        state.fog_range.x,
+        state.fog_range.y,
+        gpu.skybox_params.x,
+        gpu.skybox_params.w,
+    );
+    if gpu.fog_buffer.is_none() || gpu.last_fog != eff_fog
         || (lights::particle_lights_enabled() && gpu.last_lights != state.particle_lights)
     {
         let mut bytes = [0u8; 16 + size_of::<lights::ViewLights>()];
-        for (i, f) in state.fog_range.to_array().into_iter().enumerate() {
+        for (i, f) in eff_fog.to_array().into_iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
         }
         if lights::particle_lights_enabled() {
@@ -1164,13 +1496,32 @@ pub(crate) fn prepare_preview_clusters(
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             }));
         }
-        gpu.last_fog = state.fog_range;
+        gpu.last_fog = eff_fog;
+    }
+
+    if gpu.sky_bind_group.is_none()
+        && let (Some(sky_pipe), Some(sky_view), Some(sky_sampler), Some(sky_buf)) = (
+            sky_pipeline.as_deref(),
+            &gpu.skybox_view,
+            &gpu.skybox_sampler,
+            &gpu.sky_params_buf,
+        )
+    {
+        let layout = pipeline_cache.get_bind_group_layout(&sky_pipe.sky_layout);
+        gpu.sky_bind_group = Some(render_device.create_bind_group(
+            "preview_cluster_sky_bg",
+            &layout,
+            &BindGroupEntries::sequential((sky_view, sky_sampler, sky_buf.as_entire_binding())),
+        ));
     }
 
     if gpu.material_bind_groups.len() != cull.materials.len() {
-        let (Some(lm_view), Some(lm_sampler)) =
-            (&gpu.lightmap_view, &gpu.lightmap_sampler)
-        else {
+        let (Some(lm_view), Some(lm_sampler), Some(sky_view), Some(sky_sampler)) = (
+            &gpu.lightmap_view,
+            &gpu.lightmap_sampler,
+            &gpu.skybox_view,
+            &gpu.skybox_sampler,
+        ) else {
             return;
         };
         let Some(fog_buf) = &gpu.fog_buffer else {
@@ -1191,6 +1542,8 @@ pub(crate) fn prepare_preview_clusters(
                     lm_view,
                     lm_sampler,
                     fog_buf.as_entire_binding(),
+                    sky_view,
+                    sky_sampler,
                 )),
             ));
         }
@@ -1249,12 +1602,15 @@ pub(crate) fn prepare_preview_clusters(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_preview_clusters(
     opaque_draw_functions: Res<DrawFunctions<Opaque3d>>,
     alpha_mask_draw_functions: Res<DrawFunctions<AlphaMask3d>>,
     overlay_draw_functions: Res<DrawFunctions<Transparent3d>>,
     cluster_pipeline: Option<Res<ClusterPipeline>>,
+    sky_pipeline: Option<Res<ClusterSkyPipeline>>,
     mut pipelines: ResMut<SpecializedRenderPipelines<ClusterPipeline>>,
+    mut sky_pipelines: ResMut<SpecializedRenderPipelines<ClusterSkyPipeline>>,
     pipeline_cache: Res<PipelineCache>,
     view_key_cache: Res<ViewKeyCache>,
     state: Res<ClusterExtractState>,
@@ -1277,6 +1633,7 @@ fn queue_preview_clusters(
     *tick = tick.wrapping_add(1);
     let current_tick = bevy::ecs::change_detection::Tick::new(*tick);
     let opaque_draw = opaque_draw_functions.read().id::<DrawClusterCommand>();
+    let sky_draw = opaque_draw_functions.read().id::<DrawClusterSkyCommand>();
     let mask_draw = alpha_mask_draw_functions.read().id::<DrawClusterCommand>();
     let overlay_draw = overlay_draw_functions.read().id::<DrawClusterCommand>();
 
@@ -1287,6 +1644,30 @@ fn queue_preview_clusters(
         let Some(alpha_mask_phase) = alpha_mask_phases.get_mut(&retained_view) else {
             continue;
         };
+
+        if let (Some(sky_pipe), Some((sky_re, sky_me))) =
+            (sky_pipeline.as_deref(), state.sky_entity)
+            && gpu.sky_bind_group.is_some()
+        {
+            let sky_pid = sky_pipelines.specialize(&pipeline_cache, sky_pipe, view_key);
+            opaque_phase.add(
+                Opaque3dBatchSetKey {
+                    pipeline: sky_pid,
+                    draw_function: sky_draw,
+                    material_bind_group_index: None,
+                    vertex_slab: default(),
+                    index_slab: None,
+                    lightmap_slab: None,
+                },
+                Opaque3dBinKey {
+                    asset_id: UntypedAssetId::from(AssetId::<Image>::invalid()),
+                },
+                (sky_re, sky_me),
+                InputUniformIndex(0),
+                BinnedRenderPhaseType::NonMesh,
+                current_tick,
+            );
+        }
 
         for &(re, me, mat_idx) in &state.batches {
             if !gpu.slices.contains_key(&(retained_view, mat_idx)) {
@@ -1356,6 +1737,37 @@ fn queue_preview_clusters(
                 );
             }
         }
+    }
+}
+
+type DrawClusterSkyCommand = (
+    SetItemPipeline,
+    SetMeshViewBindGroup<0>,
+    SetMeshViewBindingArrayBindGroup<1>,
+    DrawClusterSky,
+);
+
+struct DrawClusterSky;
+
+impl<P: PhaseItem> RenderCommand<P> for DrawClusterSky {
+    type Param = SRes<ClusterGpuState>;
+    type ViewQuery = &'static ExtractedView;
+    type ItemQuery = ();
+
+    #[inline]
+    fn render<'w>(
+        _item: &P,
+        _view: ROQueryItem<'w, '_, Self::ViewQuery>,
+        _item_query: Option<()>,
+        gpu: SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some(bg) = gpu.into_inner().sky_bind_group.as_ref() else {
+            return RenderCommandResult::Skip;
+        };
+        pass.set_bind_group(2, bg, &[]);
+        pass.draw(0..3, 0..1);
+        RenderCommandResult::Success
     }
 }
 
@@ -1469,7 +1881,8 @@ mod tests {
         assert!(!ClusterRenderKind::Surface.is_overlay());
         let bias = overlay.depth_bias(64);
         assert!(bias.constant > 0);
-        assert_eq!(bias.slope_scale, 0.0);
+        assert!(bias.slope_scale > 0.0);
+        assert!(bias.clamp > 0.0);
         let sample = |kind: ClusterRenderKind, color, depth, over, z, alpha| {
             if alpha <= 0.0 || z < depth {
                 (color, depth)
@@ -1522,7 +1935,10 @@ mod tests {
             assert!(src.contains(&format!("#ifdef {prefix}_OVERLAY_FADE")));
             assert!(src.contains("overlay_alpha *= 1.0 - smoothstep(900.0, 1156.0"));
             assert!(src.contains("if overlay_alpha <= 0.0"));
-            assert!(src.contains("if source.a < (f32(in.surface.y) / 63.0)"));
+            assert!(
+                src.contains("if source.a < (f32(in.surface.y) / 63.0)")
+                    || src.contains("if source_a < (f32((in.surface >> 8u) & 0x3Fu) * (1.0 / 63.0))")
+            );
         }
         for rust in [include_str!("preview_clusters.rs"), include_str!("grid_atlas.rs")] {
             assert!(rust.contains("if key.render_kind == ClusterRenderKind::Overlay && !key.mask"));

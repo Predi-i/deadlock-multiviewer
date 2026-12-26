@@ -14,6 +14,8 @@ struct ClusterUniform {
 #endif
 }
 @group(2) @binding(4) var<uniform> scene: ClusterUniform;
+@group(2) @binding(5) var skybox_tex: texture_cube<f32>;
+@group(2) @binding(6) var skybox_sampler: sampler;
 
 fn decode_pos_21(p: vec2<u32>) -> vec3<f32> {
     let qx = p.x & 0x1FFFFFu;
@@ -176,8 +178,21 @@ fn fragment(in: Raster) -> @location(0) vec4<f32> {
     let view_vec = in.world_position - view.world_position;
     let distance = length(view_vec);
     let t = clamp((distance - scene.fog_range.x) / max(scene.fog_range.y - scene.fog_range.x, 0.001), 0.0, 1.0);
-    let fog = t * t * (3.0 - 2.0 * t) * 0.82;
-    let sky = dusk_fog_color(view_vec);
+    let fog = t * t * (3.0 - 2.0 * t) * 0.90;
+    var sky: vec3<f32>;
+    if scene.fog_range.w >= 0.0 {
+        let d = normalize(view_vec);
+        // Source 2 cubemap Z-up direction: inverse of spatial::world([sx, sy, sz]) = [sx, sz, -sy].
+        let cube_dir = vec3<f32>(d.x, -d.z, d.y);
+        let mip = min(4.5, scene.fog_range.w);
+        sky = clamp(
+            textureSampleLevel(skybox_tex, skybox_sampler, cube_dir, mip).rgb * scene.fog_range.z,
+            vec3<f32>(0.0),
+            vec3<f32>(12.0),
+        );
+    } else {
+        sky = dusk_fog_color(view_vec);
+    }
     let shaded = scene_to_target(mix(linear, sky, fog));
 #ifdef DIRECTOR_OVERLAY
     return vec4<f32>(shaded, overlay_alpha);
