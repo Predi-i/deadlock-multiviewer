@@ -129,9 +129,15 @@ pub(crate) struct RadarParams {
     pub cooldown_bins: usize,
     pub kill_cooldown_bins: usize,
 
-    // Target-switch hysteresis during Upcoming
+    // Target-switch hysteresis during Upcoming & anti-ping-pong stability
     pub switch_ratio: f32,
     pub switch_bonus: f32,
+    /// Minimum dwell after an observer camera switch before firing a non-emergency cue (bins).
+    pub post_switch_dwell_bins: usize,
+    /// Shorter dwell if the camera the observer landed on is completely idle (bins).
+    pub post_switch_idle_dwell_bins: usize,
+    /// Window after leaving a fight during which bouncing back to that same fight is gated (bins).
+    pub bounce_guard_bins: usize,
 }
 
 impl Default for RadarParams {
@@ -139,7 +145,7 @@ impl Default for RadarParams {
         Self {
             lead_bins: 88, // uses up to 22s seamlessly (flat plateau 16s..24s)
             past_ctx_bins: 12,
-            episode_gap_bins: 14,
+            episode_gap_bins: 16, // 4.0s: bridges reload/cover pauses without merging unrelated lane pokes
             afterglow_bins: 6,
 
             min_nokill_dmg: 1.15,
@@ -161,10 +167,13 @@ impl Default for RadarParams {
             confirm_ticks: 2,
             max_now_bins: 64,
             cooldown_bins: 36,
-            kill_cooldown_bins: 12,
+            kill_cooldown_bins: 12, // 3.0s idle kill cooldown (dwell + bounce guard protect active fights)
 
             switch_ratio: 1.40,
             switch_bonus: 25.0,
+            post_switch_dwell_bins: 24,      // 6.0s calm dwell after switching into an active fight
+            post_switch_idle_dwell_bins: 0,  // 0s when observer is scanning idle cams looking for action
+            bounce_guard_bins: 60,           // 15.0s anti-ping-pong guard against bouncing back to left fight
         }
     }
 }
@@ -190,6 +199,8 @@ struct ActiveCue {
     max_progress: f32,
     /// Last seen kill count / objective flag for continuity.
     has_kill: bool,
+    /// Consecutive invalid ticks during `Upcoming` before cancelling (prevents lull flickering).
+    upcoming_miss_ticks: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +240,12 @@ pub(crate) struct RadarState {
     pending: Option<PendingConfirm>,
     cooldown_since_tick: Option<i32>,
     last_eval_tick: Option<i32>,
+    /// Observer POV tracking for post-switch dwell grace and anti-ping-pong bounce protection.
+    last_pov: Option<usize>,
+    last_pov_switch_tick: Option<i32>,
+    last_accepted_cue_tick: Option<i32>,
+    recent_left_mask: u16,
+    recent_left_since_tick: Option<i32>,
 }
 
 impl Default for RadarState {
@@ -245,6 +262,11 @@ impl Default for RadarState {
             pending: None,
             cooldown_since_tick: None,
             last_eval_tick: None,
+            last_pov: None,
+            last_pov_switch_tick: None,
+            last_accepted_cue_tick: None,
+            recent_left_mask: 0,
+            recent_left_since_tick: None,
         }
     }
 }
@@ -269,6 +291,11 @@ impl RadarState {
         self.pending = None;
         self.cooldown_since_tick = None;
         self.last_eval_tick = None;
+        self.last_pov = None;
+        self.last_pov_switch_tick = None;
+        self.last_accepted_cue_tick = None;
+        self.recent_left_mask = 0;
+        self.recent_left_since_tick = None;
     }
 
     pub(crate) fn dismiss_active(&mut self, now: Instant) {
@@ -308,6 +335,16 @@ impl RadarState {
         }
         self.primary = None;
         self.pending = None;
+    }
+
+    fn accept_active(&mut self, cur_tick: i32) {
+        self.active = None;
+        self.primary = None;
+        self.pending = None;
+        // Always start cooldown + dedicated accepted-cue dwell so accepting a Prime/HeadsUp cue
+        // lets the observer actually watch the upcoming fight without being yanked away.
+        self.cooldown_since_tick = Some(cur_tick);
+        self.last_accepted_cue_tick = Some(cur_tick);
     }
 }
 
@@ -511,6 +548,12 @@ impl Episode {
         self.kills.iter().filter(|k| k.bin >= cur_idx).count()
     }
 
+    fn is_emergency_objective(&self) -> bool {
+        (self.rejuv_active && self.rejuv_slots != 0)
+            || self.is_boss_worthy()
+            || self.is_patron_worthy()
+    }
+
     fn anchors(&self, cur_idx: usize) -> (usize, usize) {
         if let Some(nk) = self.next_future_kill(cur_idx) {
             let up_anc = self.onset_bin.min(nk.bin);
@@ -663,12 +706,12 @@ pub(crate) fn update_radar(
     };
 
     // Instant Auto-Resolve: if observer switches directly to the cued camera,
-    // immediately clear the spotlight without waiting for the next 4 Hz bin.
+    // immediately clear the spotlight AND start cooldown without waiting for the next 4 Hz bin.
     if let Some(pov) = current_pov
         && let Some(act) = radar.active
         && pov == act.cam
     {
-        radar.finish_active(cursor_tick);
+        radar.accept_active(cursor_tick);
     }
 
     let bins = director.observations.bins();
@@ -685,6 +728,11 @@ pub(crate) fn update_radar(
             radar.active = None;
             radar.pending = None;
             radar.cooldown_since_tick = None;
+            radar.last_pov = None;
+            radar.last_pov_switch_tick = None;
+            radar.last_accepted_cue_tick = None;
+            radar.recent_left_mask = 0;
+            radar.recent_left_since_tick = None;
         }
         radar.last_eval_tick = Some(cur_bin_tick);
         evaluate_step(bins, cur_idx, cursor_tick, current_pov, now, &mut radar);
@@ -715,15 +763,48 @@ pub(crate) fn evaluate_step(
         return;
     }
 
-    // 1. Measure current camera busyness & interest.
-    let cur_ctx = current_pov.map_or(CurrentCamCtx::idle(), |pov| {
-        measure_current_cam(bins, cur_idx, pov, &p)
-    });
-
-    // 2. Cluster connected episodes across causal window [w_start .. w_end).
+    // 1. Cluster connected episodes across causal window [w_start .. w_end) first so
+    //    current-camera continuity and POV switch tracking see the full fight story.
     let mut episodes = cluster_window_episodes(bins, w_start, w_end, &p);
     for ep in &mut episodes {
         finalize_and_score_episode(bins, ep, &p);
+    }
+
+    // 1b. Track observer POV changes for post-switch dwell grace and anti-ping-pong bounce guard.
+    if let Some(new_pov) = current_pov {
+        if let Some(prev_pov) = radar.last_pov
+            && prev_pov != new_pov
+        {
+            radar.last_pov_switch_tick = Some(cursor_tick);
+            // Record ONLY an actual worthy fight the observer just switched away from
+            // (never block alerts for an idle camera the observer merely scanned past).
+            let mut left_mask = 0u16;
+            for ep in &episodes {
+                if ep.is_worthy(bins, cur_idx, &p)
+                    && ep.onset_bin <= cur_idx + 8
+                    && cur_idx <= ep.end_bin + 4
+                    && observer_already_frames_episode(bins, cur_idx, ep, prev_pov)
+                {
+                    left_mask |= ep.core_mask;
+                }
+            }
+            if left_mask != 0 {
+                radar.recent_left_mask = left_mask;
+                radar.recent_left_since_tick = Some(cursor_tick);
+            }
+        }
+        radar.last_pov = Some(new_pov);
+    } else {
+        radar.last_pov = None;
+    }
+
+    // 2. Measure current camera busyness & enrich with story-level fight continuity
+    //    so a 3-5s reload/cover lull in a live fight never gets mistaken for idle.
+    let mut cur_ctx = current_pov.map_or(CurrentCamCtx::idle(), |pov| {
+        measure_current_cam(bins, cur_idx, pov, &p)
+    });
+    if let Some(pov) = current_pov {
+        enrich_current_cam_from_episodes(bins, cur_idx, pov, &episodes, &mut cur_ctx, &p);
     }
 
     // 3. If an active cue exists, check termination / upgrade / camera survival.
@@ -822,7 +903,9 @@ pub(crate) fn evaluate_step(
                 }
             }
             EnginePhase::Upcoming => {
-                if dismissed || switched_onto_cam || already_framed {
+                if switched_onto_cam {
+                    radar.accept_active(cursor_tick);
+                } else if dismissed || already_framed {
                     radar.active = None;
                     radar.primary = None;
                     radar.pending = None;
@@ -833,13 +916,26 @@ pub(crate) fn evaluate_step(
                         && cur_idx <= ep.end_bin
                         && beats_current(bins, cur_idx, ep, &cur_ctx, true, calm_mode, &p);
                     if !valid {
+                        // Brief 0.5s stability grace against momentary dips when observer is idle.
+                        if !cur_ctx.busy
+                            && act.upcoming_miss_ticks < 2
+                            && is_cam_alive(bins, cur_idx, act.cam)
+                        {
+                            act.upcoming_miss_ticks += 1;
+                            let cue = build_ui_cue(&mut act, cursor_tick);
+                            radar.active = Some(act);
+                            radar.primary = Some(cue);
+                            return;
+                        }
                         radar.active = None;
                         radar.primary = None;
                     } else {
+                        act.upcoming_miss_ticks = 0;
                         // Allow target switch in Upcoming ONLY if another fight beats current by ratio + bonus.
                         let best_other = pick_best_candidate(
                             bins,
                             cur_idx,
+                            cursor_tick,
                             &episodes,
                             &cur_ctx,
                             current_pov,
@@ -866,6 +962,7 @@ pub(crate) fn evaluate_step(
                                     end_tick: bins[other.end_bin.min(bins.len() - 1)].tick,
                                     max_progress: 0.0,
                                     has_kill: !other.kills.is_empty(),
+                                    upcoming_miss_ticks: 0,
                                 };
                                 let cue = build_ui_cue(&mut new_act, cursor_tick);
                                 radar.active = Some(new_act);
@@ -974,14 +1071,21 @@ pub(crate) fn evaluate_step(
         }
     }
 
-    // 4. Idle state: check cooldown and find best new worthy off-camera episode.
+    // 4. Idle state: check cooldown, post-switch dwell, and find best new worthy off-camera episode.
     let cd_elapsed = radar
         .cooldown_since_tick
+        .map_or(usize::MAX, |t| ((cursor_tick - t).max(0) / STEP) as usize);
+    let since_switch_bins = radar
+        .last_pov_switch_tick
+        .map_or(usize::MAX, |t| ((cursor_tick - t).max(0) / STEP) as usize);
+    let since_accepted_bins = radar
+        .last_accepted_cue_tick
         .map_or(usize::MAX, |t| ((cursor_tick - t).max(0) / STEP) as usize);
 
     let best = pick_best_candidate(
         bins,
         cur_idx,
+        cursor_tick,
         &episodes,
         &cur_ctx,
         current_pov,
@@ -999,8 +1103,24 @@ pub(crate) fn evaluate_step(
     };
 
     let ep = &episodes[ep_idx];
+    let emergency = ep.is_emergency_objective();
+    let required_dwell = if cur_ctx.busy {
+        p.post_switch_dwell_bins
+    } else {
+        p.post_switch_idle_dwell_bins
+    };
+    let in_accepted_dwell = since_accepted_bins < p.post_switch_dwell_bins;
+    if !emergency && (since_switch_bins < required_dwell || in_accepted_dwell) {
+        radar.pending = None;
+        radar.primary = None;
+        radar.secondary = None;
+        return;
+    }
+
     let has_future_kill = ep.future_kill_count(cur_idx) > 0;
-    let in_cooldown = if !cur_ctx.busy && has_future_kill {
+    let in_cooldown = if emergency {
+        false
+    } else if !cur_ctx.busy && has_future_kill {
         cd_elapsed < p.kill_cooldown_bins
     } else {
         cd_elapsed < p.cooldown_bins
@@ -1047,6 +1167,7 @@ pub(crate) fn evaluate_step(
                 end_tick: bins[ep.end_bin.min(bins.len() - 1)].tick,
                 max_progress: 0.65,
                 has_kill: !ep.kills.is_empty(),
+                upcoming_miss_ticks: 0,
             };
             let cue = build_ui_cue(&mut act, cursor_tick);
             radar.pending = None;
@@ -1090,6 +1211,7 @@ pub(crate) fn evaluate_step(
         end_tick: bins[ep.end_bin.min(bins.len() - 1)].tick,
         max_progress: 0.0,
         has_kill: !ep.kills.is_empty(),
+        upcoming_miss_ticks: 0,
     };
     let cue = build_ui_cue(&mut act, cursor_tick);
     radar.pending = None;
@@ -1263,6 +1385,75 @@ fn measure_current_cam(
         busy_imm,
         busy,
         score,
+    }
+}
+
+/// Enriches `cur_ctx` using the full 22s lookahead episodes: if the observer's current camera
+/// is strictly IN THE MIDDLE of a real fight (already dealt >=35% HP damage before `cur_idx`
+/// AND has either a framed kill or >=65% HP damage coming up within the next 8s), keep `cur_ctx`
+/// protected through a 3-4s reload/cover lull without falsely silencing idle lanes.
+fn enrich_current_cam_from_episodes(
+    bins: &VecDeque<Observation>,
+    cur_idx: usize,
+    pov: usize,
+    episodes: &[Episode],
+    cur_ctx: &mut CurrentCamCtx,
+    p: &RadarParams,
+) {
+    for ep in episodes {
+        if !ep.is_worthy(bins, cur_idx, p)
+            || cur_idx > ep.end_bin
+            || ep.onset_bin > cur_idx
+        {
+            continue;
+        }
+        if !observer_already_frames_episode(bins, cur_idx, ep, pov) {
+            continue;
+        }
+
+        // Require proven prior engagement on this episode (fight actually started, not idle lane).
+        let past_lo = cur_idx.saturating_sub(24).max(ep.w_start);
+        let past_hi = cur_idx.min(ep.w_start + MAX_WIN_BINS - 1);
+        let mut past_dmg = 0.0f32;
+        if past_lo <= past_hi {
+            for b in past_lo..=past_hi {
+                past_dmg += ep.bin_dmg[b - ep.w_start];
+            }
+        }
+        if past_dmg < 0.35 {
+            continue;
+        }
+
+        // Require meaningful continuation within the next 8s (32 bins).
+        let fut_hi = (cur_idx + 32)
+            .min(ep.end_bin)
+            .min(ep.w_start + MAX_WIN_BINS - 1);
+        let mut fut_dmg_8s = 0.0f32;
+        if cur_idx <= fut_hi {
+            for b in cur_idx..=fut_hi {
+                fut_dmg_8s += ep.bin_dmg[b - ep.w_start];
+            }
+        }
+        let imminent_framed_kill = ep.kills.iter().any(|k| {
+            k.bin >= cur_idx
+                && k.bin <= cur_idx + 32
+                && (view_mask(&bins[k.vis_bin], pov) & (1u16 << k.victim)) != 0
+        });
+        if !imminent_framed_kill && fut_dmg_8s < 0.65 {
+            continue;
+        }
+
+        cur_ctx.busy = true;
+        cur_ctx.busy_imm = true;
+        cur_ctx.score = cur_ctx.score.max(ep.score);
+        if imminent_framed_kill {
+            cur_ctx.win_kills = cur_ctx.win_kills.max(1);
+        }
+        if ep.total_dmg >= 1.15 || ep.score >= 55.0 {
+            cur_ctx.imm_dmg = cur_ctx.imm_dmg.max(p.escalation_max_cur_dmg + 0.02);
+        } else {
+            cur_ctx.imm_dmg = cur_ctx.imm_dmg.max(p.cur_busy_recent_dmg);
+        }
     }
 }
 
@@ -2179,6 +2370,7 @@ fn select_best_camera(
 fn pick_best_candidate(
     bins: &VecDeque<Observation>,
     cur_idx: usize,
+    cursor_tick: i32,
     episodes: &[Episode],
     cur_ctx: &CurrentCamCtx,
     current_pov: Option<usize>,
@@ -2189,6 +2381,9 @@ fn pick_best_candidate(
 ) -> Option<(usize, usize)> {
     let p = &radar.params;
     let calm_mode = radar.mode == RadarMode::Calm;
+    let since_left_bins = radar
+        .recent_left_since_tick
+        .map_or(usize::MAX, |t| ((cursor_tick - t).max(0) / STEP) as usize);
     let mut best: Option<(usize, usize, f32)> = None;
 
     for (idx, ep) in episodes.iter().enumerate() {
@@ -2199,6 +2394,21 @@ fn pick_best_candidate(
             && observer_already_frames_episode(bins, cur_idx, ep, pov)
         {
             continue;
+        }
+        // Anti-ping-pong bounce guard: do not yank the observer back to the exact fight
+        // they just left within the last 15s while another fight is active (or right after
+        // accepting a cue), unless it escalates to an objective or multi-kill.
+        if since_left_bins < p.bounce_guard_bins && (ep.core_mask & radar.recent_left_mask) != 0 {
+            let fut_kills = ep.future_kill_count(cur_idx);
+            let recently_accepted = radar
+                .last_accepted_cue_tick
+                .is_some_and(|t| ((cursor_tick - t).max(0) / STEP) < p.bounce_guard_bins as i32);
+            let allow_bounce = ep.is_emergency_objective()
+                || (fut_kills >= 2 && cur_ctx.win_kills == 0 && !calm_mode)
+                || (!cur_ctx.busy && !recently_accepted && fut_kills >= 1 && since_left_bins >= 12);
+            if !allow_bounce {
+                continue;
+            }
         }
         if !beats_current(bins, cur_idx, ep, cur_ctx, for_upcoming, calm_mode, p) {
             continue;
@@ -3009,6 +3219,113 @@ mod tests {
     }
 
     #[test]
+    fn reload_lull_in_live_fight_does_not_pingpong_to_second_fight() {
+        let mut bins = build_empty_stream(120, &[&[0, 6], &[2, 8]]);
+        for b in 0..120 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in [20, 22, 24, 26] {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 0,
+                victim: 6,
+                damage: 160,
+                max_hp: 1000,
+            });
+        }
+        // 3.75s reload/cover lull (gap = 15 bins <= 16), then resumes and kills at bin 48
+        for b in [41, 43, 46, 48] {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 0,
+                victim: 6,
+                damage: 180,
+                max_hp: 1000,
+            });
+        }
+        let kt = bins[48].tick;
+        bins[48].kills.push(Kill {
+            tick: kt,
+            killer: 0,
+            victim: 6,
+        });
+        // Simultaneous Fight B during Fight A's reload pause
+        for b in [30, 32, 34, 36, 38, 40, 42] {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 210,
+                max_hp: 1000,
+            });
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        for cur in 20..=50 {
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(0), now, &mut radar);
+            assert!(
+                radar.primary.is_none(),
+                "must NOT pull observer off Fight A during 4.5s reload lull (fired {:?} at bin {cur})",
+                radar.primary
+            );
+        }
+    }
+
+    #[test]
+    fn switching_between_two_fights_enforces_dwell_and_blocks_pingpong_bounce() {
+        let mut bins = build_empty_stream(140, &[&[0, 6], &[2, 8]]);
+        for b in 0..140 {
+            bins[b].clock = Some(600.0 + b as f64 * 0.25);
+        }
+        for b in [16, 18, 20, 22, 32, 34, 36, 38, 40, 42] {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 0,
+                victim: 6,
+                damage: 220,
+                max_hp: 1000,
+            });
+        }
+        let kt = bins[42].tick;
+        bins[42].kills.push(Kill {
+            tick: kt,
+            killer: 0,
+            victim: 6,
+        });
+        for b in [26, 28, 30, 44, 46, 48] {
+            let t = bins[b].tick;
+            bins[b].hits.push(Hit {
+                tick: t,
+                attacker: 2,
+                victim: 8,
+                damage: 200,
+                max_hp: 1000,
+            });
+        }
+
+        let mut radar = RadarState::default();
+        let now = Instant::now();
+        for cur in 16..=46 {
+            let pov = if cur < 24 { 0 } else { 2 };
+            let t = bins[cur].tick;
+            evaluate_step(&bins, cur, t, Some(pov), now, &mut radar);
+            if cur >= 24 {
+                assert!(
+                    radar.primary.is_none_or(|c| c.slot != 0 && c.slot != 6),
+                    "must NOT bounce observer back to Fight A right after switching to Fight B (bin {cur}, cue={:?})",
+                    radar.primary
+                );
+            }
+        }
+    }
+
+    #[test]
     fn single_stray_ult_does_not_trigger_while_double_ult_or_heavy_ult_does() {
         let now = Instant::now();
 
@@ -3167,6 +3484,11 @@ mod tests {
             let mut total_idle_caught = 0usize;
             let mut total_all_missed = 0usize;
             let mut total_all_caught = 0usize;
+            // Closed-loop simulation (observer follows every Prime cue) to catch ping-ponging!
+            let mut cl_switches = 0usize;
+            let mut cl_rapid_8s = 0usize;
+            let mut cl_pingpong_18s = 0usize;
+            let mut cl_lull_abandon_kills = 0usize;
             let mut total_precise = 0usize;
             let mut warn_bins: Vec<usize> = Vec::new();
             let now = Instant::now();
@@ -3370,6 +3692,58 @@ mod tests {
                         }
                     }
                 }
+
+                // Closed-loop simulation: observer clicks every Prime cue 1s after it lights up.
+                let mut cl_radar = RadarState::default();
+                if mode == RadarMode::Calm {
+                    cl_radar.toggle_mode();
+                }
+                cl_radar.params.lead_bins = 80;
+                let mut cl_pov: usize = 0;
+                let mut cl_prime_at: Option<(usize, usize)> = None;
+                let mut cl_history: Vec<(usize, usize, usize)> = Vec::new();
+                for b in 0..n {
+                    let paused = frames[b].as_array().unwrap()[3].as_bool().unwrap_or(false);
+                    if paused {
+                        cl_radar.finish_active(bins[b].tick);
+                        cl_prime_at = None;
+                        continue;
+                    }
+                    let tick = bins[b].tick;
+                    evaluate_step(&bins, b, tick, Some(cl_pov), now, &mut cl_radar);
+                    if let Some(c) = cl_radar.primary
+                        && matches!(c.phase, CuePhase::Prime | CuePhase::Active)
+                    {
+                        match cl_prime_at {
+                            Some((cam, since_b)) if cam == c.slot && b >= since_b + 4 => {
+                                let prev = cl_pov;
+                                cl_pov = c.slot;
+                                cl_radar.accept_active(tick);
+                                cl_switches += 1;
+                                if let Some(&(last_b, last_from, _)) = cl_history.last() {
+                                    if b.saturating_sub(last_b) <= 32 {
+                                        cl_rapid_8s += 1;
+                                    }
+                                    if b.saturating_sub(last_b) <= 72 && cl_pov == last_from {
+                                        cl_pingpong_18s += 1;
+                                    }
+                                }
+                                let (_, abandoned_kills) = cam_range_combat(&bins, b, b + 32, prev);
+                                if abandoned_kills > 0 {
+                                    cl_lull_abandon_kills += 1;
+                                }
+                                cl_history.push((b, prev, cl_pov));
+                                cl_prime_at = None;
+                            }
+                            Some((cam, _)) if cam == c.slot => {}
+                            _ => {
+                                cl_prime_at = Some((c.slot, b));
+                            }
+                        }
+                    } else {
+                        cl_prime_at = None;
+                    }
+                }
             }
 
             warn_bins.sort_unstable();
@@ -3386,8 +3760,11 @@ mod tests {
                  precision={precision_pct:.1}% ({total_precise}), \
                  med_warn={med_warn:.2}s, \
                  idle_missed_kills={total_idle_caught}/{total_idle_missed} ({idle_recall:.1}%), \
-                 all_missed_kills={total_all_caught}/{total_all_missed} ({all_recall:.1}%)",
-                mode.label()
+                 all_missed_kills={total_all_caught}/{total_all_missed} ({all_recall:.1}%) | \
+                 CLOSED-LOOP: switches={cl_switches} ({:.2}/m), rapid<=8s={cl_rapid_8s}, \
+                 pingpong<=18s={cl_pingpong_18s}, abandoned_kill<=8s={cl_lull_abandon_kills}",
+                mode.label(),
+                cl_switches as f32 / 18.0
             );
             assert!(cues_per_match <= 20.0, "cues/match too high: {cues_per_match}");
             if mode == RadarMode::Calm {
