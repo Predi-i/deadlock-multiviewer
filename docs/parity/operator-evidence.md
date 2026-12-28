@@ -1,9 +1,0 @@
-# Authored direction and child orientation
-
-The mounted P22 guard requires the exact installed archive and checks three actual root recipes. Headshot reaches its direction-writing child at edge 0, the ordinary trooper muzzle reaches its selected child at edge 1, and Sprint reaches its four repeated CP3 routes through the declared sprint_pnt edge. The checks verify explicitly typed fields or declared defaults, including CP1 to CP0, full directional amount, group 0, four routes and Sprint's velocity orientation. A missing archive is a test failure, not a skipped result.
-
-Two saved broadcast headshot fallback pairs from separate lifetimes at ticks 111959 and 111966 differ by 3.66456 degrees. Feeding them in order during one test lifetime is a deliberately controlled motion case. The new child normal follows the new direction, the old birth is unchanged, and rewind rebuilds from the actual second pair; a coincident point uses a finite local fallback.
-
-The Sprint test uses the real child-routing and birth operations with two synthetic moving emitters and the exact verified authoring. They initially produce different X/Y forward directions, then one changes X to Z in the same lifetime. Only new births use the changed normal; a delayed sibling keeps its own direction at zero speed. A fresh zero vector does not create an orientation, and neither branch overwrites root CP3. Independent planar/away/endcap/zero and child-delay controls still pass. Separate mounted tests reach live CPU children for Sprint and the two direction writers.
-
-P22 passed 12 headless and four mounted/recorded controls. This verifies the authoring and simulator semantics on CPU. It does not infer a live muzzle socket that was absent in the recorded packet, claim full real-actor playback, compare GPU pixels, or close the separate D03 pose work.

@@ -3466,9 +3466,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Offline 18-match DLNS benchmark against local G:\\temp fixtures"]
+    #[ignore = "Offline 18-match DLNS benchmark; set DM_DLNS_FIXTURES to fixture directory"]
     fn verify_rust_radar_on_18_dlns_matches() {
-        let dir = std::path::Path::new(r"G:\temp\deadlock-multiviewer\2026-12-18-prealert");
+        let dir_raw = std::env::var_os("DM_DLNS_FIXTURES")
+            .expect("set DM_DLNS_FIXTURES to the 18-match DLNS fixture directory");
+        let dir = std::path::Path::new(&dir_raw);
         let mut fixtures: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
             .expect("fixture dir")
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -3778,11 +3780,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Offline E2E audit of Tap + BVH + live Frame hooks on a real DLNS68 .dem"]
+    #[ignore = "Offline E2E audit of Tap + BVH + live Frame hooks; set DM_DEMO_FILE to a .dem replay"]
     fn audit_live_tap_and_hooks_on_real_demo() {
-        let dem = std::path::Path::new(
-            r"D:\GitHub2\temp\deadlock-multiviewer\2026-12-14-dlns68\151564134.dem",
-        );
+        let dem_raw = std::env::var_os("DM_DEMO_FILE")
+            .expect("set DM_DEMO_FILE to a local Deadlock .dem replay");
+        let dem = std::path::Path::new(&dem_raw);
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let loaded = crate::map_vpk::load_or_build_map(&assets).expect("load map");
         let clip = crate::camera_clip::CameraClip::from_triangles(loaded.collision_tris);

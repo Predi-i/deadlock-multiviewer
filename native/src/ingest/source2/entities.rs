@@ -666,7 +666,11 @@ fn real_demo_decodes_positive_respawn_countdown_on_hero_deaths() {
         sync::{Arc, Mutex},
     };
 
-    let demo = Path::new(r"D:\GitHub2\temp\deadlock-multiviewer\2026-12-14-dlns68\151564134.dem");
+    let Some(demo_raw) = std::env::var_os("DM_DEMO_FILE") else {
+        eprintln!("SKIP respawn demo test: set DM_DEMO_FILE to a local Deadlock .dem replay");
+        return;
+    };
+    let demo = Path::new(&demo_raw);
     if !demo.is_file() {
         eprintln!("SKIP respawn demo test: missing {}", demo.display());
         return;

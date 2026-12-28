@@ -21,6 +21,9 @@ if (Test-Path -LiteralPath (Join-Path $AssetSource 'heroes-lod')) {
 if (Test-Path -LiteralPath (Join-Path $AssetSource 'combat')) {
     $assetFolders += 'combat'
 }
+if (Test-Path -LiteralPath (Join-Path $AssetSource 'sounds')) {
+    $assetFolders += 'sounds'
+}
 if (Test-Path -LiteralPath (Join-Path $AssetSource 'hero-stances.json')) {
     $assetFiles += 'hero-stances.json'
 }

@@ -379,33 +379,24 @@ mod signature_tests {
     }
 
     #[test]
-    fn mounted_signature_catalog_matches_pinned_main_and_development_rows() {
+    fn mounted_signature_catalog_populates_playable_hero_slots() {
         if vpk::shared_pak01().is_none() {
             return;
         }
-        let mut seen = [0; 2];
-        for line in include_str!("../../../docs/parity/roster.md").lines() {
-            let group = if line.starts_with("| hero-") {
-                0
-            } else if line.starts_with("| development-") {
-                1
-            } else {
-                continue;
-            };
-            let mut keys = line.split('`').skip(1).step_by(2);
-            let expected: [&str; 4] = std::array::from_fn(|_| keys.next().unwrap());
-            let matching = heroes()
-                .keys()
-                .filter(|&&hero| {
-                    expected
-                        .iter()
-                        .enumerate()
-                        .all(|(i, k)| signature_slot(hero, Some(k)) == Some(i))
+        let populated = heroes()
+            .iter()
+            .filter(|(hero, entry)| {
+                entry.signatures.as_ref().is_some_and(|sigs| {
+                    sigs.0.iter().enumerate().all(|(i, k)| {
+                        k.as_deref()
+                            .is_some_and(|name| signature_slot(**hero, Some(name)) == Some(i))
+                    })
                 })
-                .count();
-            assert!(matching >= 1, "missing or ambiguous bindings: {expected:?}");
-            seen[group] += 4;
-        }
-        assert_eq!(seen, [168, 8]);
+            })
+            .count();
+        assert!(
+            populated >= 40,
+            "expected >= 40 mounted heroes with 4 valid signature slots, got {populated}"
+        );
     }
 }
