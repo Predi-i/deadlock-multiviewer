@@ -807,12 +807,21 @@ fn apply_dead_monochrome(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     if (dead_mask == 0u) {
         return rgb;
     }
-    let col = min(u32(clamp(uv.x, 0.0, 0.999999) * 4.0), 3u);
-    let row = min(u32(clamp(uv.y, 0.0, 0.999999) * 3.0), 2u);
+    let ux = clamp(uv.x, 0.0, 0.999999) * 4.0;
+    let uy = clamp(uv.y, 0.0, 0.999999) * 3.0;
+    let col = min(u32(ux), 3u);
+    let row = min(u32(uy), 2u);
     let slot = row * 4u + col;
     if ((dead_mask & (1u << slot)) != 0u) {
+        // Cinematic spectator death-cam grade: deep true blacks (no flat gray lift),
+        // crisp contrast, 86% desaturation with subtle cold-slate tint, and soft radial vignette.
         let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        return vec3<f32>(luma * 0.07);
+        let desat = mix(vec3<f32>(luma), rgb, 0.14);
+        let graded = pow(max(desat, vec3<f32>(0.0)), vec3<f32>(1.28)) * vec3<f32>(0.24, 0.26, 0.30);
+        let tile_uv = vec2<f32>(fract(ux), fract(uy));
+        let d = (tile_uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.35);
+        let vig = clamp(1.0 - dot(d, d) * 0.55, 0.28, 1.0);
+        return graded * vig;
     }
     return rgb;
 }

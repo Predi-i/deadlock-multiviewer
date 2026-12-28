@@ -1043,8 +1043,9 @@ pub(super) fn refresh_tiles(
         let is_cue = primary.is_some_and(|c| c.slot == slot);
         let target = if let Some(p) = player {
             if !p.alive() {
-                // Layered over the shader's 7% luminance monochrome crush -> near-black dead tile.
-                0.55
+                // Dead-tile grading (contrast + cool desaturation + vignette) is handled purely
+                // in the GPU tonemap shader so no muddy flat UI quad washes out shadow depth.
+                0.0
             } else if is_cue || is_live {
                 0.0
             } else {
