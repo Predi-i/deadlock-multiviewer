@@ -7,9 +7,10 @@
 [![Rust](https://img.shields.io/badge/Rust-2024-000000?style=flat-square&logo=rust&logoColor=white)](native/Cargo.toml)
 [![Bevy](https://img.shields.io/badge/Bevy-0.18_Vulkan-232326?style=flat-square&logo=bevy&logoColor=white)](native/Cargo.toml)
 [![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=windows&logoColor=white)](docs/build-and-release.md)
-[![DLNS Benchmark](https://img.shields.io/badge/18_Pro_Matches-99.2%25_Precision-D4870C?style=flat-square)](#benchmarks)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-3B82F6?style=flat-square)](LICENSE)
+[![Tested on DLNS](https://img.shields.io/badge/18_DLNS_Matches-99%25_Real_Fights-D4870C?style=flat-square)](#tested-on-real-tournaments)
 
-[Overview](#overview) · [Features](#features) · [Benchmarks](#benchmarks) · [Controls](#controls) · [Quick Start](#quick-start) · [Build](#building-from-source)
+[Overview](#overview) · [Features](#features) · [Tournament Results](#tested-on-real-tournaments) · [Controls](#settings--controls) · [Quick Start](#quick-start) · [Build](#building-from-source)
 
 <br>
 
@@ -29,13 +30,11 @@ Valve's SourceTV relay runs **19–25 seconds ahead** of the in-game spectator c
 
 ## Features
 
-|               | Capability                         | Details                                                                                                                                                                                                                                                     |
-|:------------- |:---------------------------------- |:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **3D Grid**   | **12 live third-person cameras**   | Shared Bevy/wgpu Midtown scene with animated AG2 hero rigs, VPK hero portrait icons, ziplines, objectives, and combat particles. Dead heroes crush to dark monochrome with live Source 2 respawn timers so living action pops immediately.                  |
-| **Radar**     | **19–25s lookahead switch alerts** | 4 Hz causal episode clustering using 3D BVH frustum visibility and live Source 2 signals (kills, 1.5s burst DPS, ultimates, low-HP turnarounds, PvP parries & Spellbreaker reflects, Rejuvenator / Mid Boss, Weakened Patron, contested Walkers, and Urns). |
-| **Stability** | **Zero ping-pong mid-fight**       | Tracks ongoing fight continuity across 3–4s reload/cover pauses, enforces a post-switch dwell window, and blocks `A → B → A` bounce-backs between simultaneous fights. Two modes: **Escalate** and **Never Interrupt (`0.0%`)**.                            |
-| **Control**   | **Global hotkeys & alert audio**   | Fully rebindable hotkeys (including side mouse buttons) that work over fullscreen Deadlock—`Jump to Alert`, `Previous Camera`, `Dismiss Alert`, and `Toggle Alerts`—paired with built-in (`Ping` / `Chime`) or custom `.mp3`/`.wav` cue audio.              |
-| **Bridge**    | **Direct spectator camera sync**   | Ships with a lightweight Panorama bridge (`Deadlock-Mod`) for single-click / hotkey `spec_target` switching and freecam-aware `LIVE` tracking.                                                                                                              |
+- **All 12 player cameras live at once** — Hidden King on the left, Archmother on the right, rendered in real time on a shared 3D Midtown map with animated heroes, hero portrait icons, ziplines, objectives, and combat effects. Dead heroes turn dark monochrome with live respawn timers so active players stand out immediately.
+- **20-second lookahead switch alerts** — Uses SourceTV's built-in delay to spot upcoming kills, 1v1 duels, ganks, parries, teamfights, Mid Boss / Rejuvenator contests, Patron pushes, and Urn fights before they happen on the broadcast feed.
+- **Calm mid-fight behavior** — Knows when a fight on your current camera is still going (even across brief reload/cover pauses), avoids bouncing back and forth between two fights, and includes a strict **Never Interrupt** mode.
+- **Global hotkeys & alert sounds** — Bind `Jump to Alert`, `Previous Camera`, `Dismiss Alert`, or `Toggle Alerts` to any keyboard key or side mouse button—they work even while Deadlock is focused in fullscreen. Pair with built-in (`Ping` / `Chime`) or custom `.mp3`/`.wav` alert audio.
+- **Direct in-game camera switching** — Includes a lightweight Deadlock Panorama bridge (`Deadlock-Mod`) so clicking any tile or pressing your hotkey switches the spectator camera directly and keeps the `LIVE` indicator in sync (including Freecam).
 
 ---
 
@@ -46,35 +45,22 @@ flowchart LR
     Watch["Deadlock Watch / Match ID"] --> STV["Valve SourceTV (+19–25s)"]
     STV --> Dec["Single Rust Source 2 Decoder"]
     Dec --> Scene["Shared 3D Midtown Scene\n(12 GPU Atlas Cameras)"]
-    Dec --> Radar["4 Hz Interest Radar\n(3D BVH + Combat & Objective Hooks)"]
+    Dec --> Radar["Interest Radar\n(Visibility + Combat & Objective Signals)"]
     Radar --> UI["Spotlight UI + Global Hotkeys & Audio"]
     UI <--> Bridge["Panorama Bridge (Deadlock-Mod)\nspec_target · LIVE / Freecam Sync"]
 ```
 
 ---
 
-## Benchmarks
+## Tested on Real Tournaments
 
-### Interest Radar — 18 Real DLNS Tournament Matches
+We tested the alert engine on **18 real Deadlock Night Shift (DLNS) tournament matches**, comparing what the live human observer actually showed against what was happening off-camera:
 
-Evaluated causally in Rust on 18 Deadlock Night Shift broadcasts (6 development + 12 held-out matches):
-
-| Mode                       | Cues / match | Active-fight interrupts | Precision (`kill` or `≥50% HP`) | Median warning | Idle missed kills caught |
-|:-------------------------- | ------------:| -----------------------:| -------------------------------:| --------------:| ------------------------:|
-| **Escalate (Balanced)**    | 13.33        | **7.5%**                | **99.2%**                       | 3.00 s         | **78.9%** (86/109)       |
-| **Never Interrupt (Calm)** | 12.67        | **0.0%**                | **99.1%**                       | 2.75 s         | **75.2%** (82/109)       |
-
-> In closed-loop simulation across all 18 matches (accepting every alert), the radar averages **0.33** rapid re-switches (`≤8s`) and **0.39** `A → B → A` bounces (`≤18s`) per match.
-
-### 12-Camera Rendering Performance
-
-Measured on **NVIDIA GeForce RTX 3070 (Vulkan)** with all 12 cameras active in `Full` quality:
-
-| Metric                                  | Result                                                                                                                                |
-|:--------------------------------------- |:------------------------------------------------------------------------------------------------------------------------------------- |
-| Uncapped 12-camera throughput           | **254–380 FPS** (`p50 3.8 ms` · `p99 6.7 ms` · `0` frames `>33 ms`)                                                                   |
-| Default runtime FPS limit               | **60 FPS** (keeps GPU headroom free for Deadlock + OBS)                                                                               |
-| Quality presets (`Settings → Graphics`) | **Full** (`12/frame · 640p`), **Balanced** (`6/frame · 384p`), **Low** (`4/frame · 256p`) + manual tile res, bloom, and draw distance |
+- **99% real fights, almost zero false alarms** — Alerts only fire for genuine kills, heavy trades, parries, or major objectives (about 12–13 alerts per full match).
+- **~3 seconds of advance notice** — Enough time to glance at the highlighted camera and cut smoothly before the kill lands.
+- **Catches ~8 out of 10 missed off-camera kills** — Picks up the surprise 1v1s and cross-map ganks that happen while the broadcast camera is on a quiet lane.
+- **Zero interruptions if you want it** — In **Never Interrupt** mode, the alert system stays completely quiet whenever a fight is already happening on your live camera (`0.0%` interruptions across all 18 matches).
+- **Built to run alongside Deadlock + OBS** — Defaults to a **60 FPS** cap so your game and stream keep GPU headroom (tested at **250+ FPS** uncapped across all 12 3D cameras on an RTX 3070; `Full / Balanced / Low` presets available in `Settings → Graphics`).
 
 ---
 
@@ -86,14 +72,14 @@ Measured on **NVIDIA GeForce RTX 3070 (Vulkan)** with all 12 cameras active in `
 
 <br>
 
-| Action                                                                    | Control                                                                                                        |
-|:------------------------------------------------------------------------- |:-------------------------------------------------------------------------------------------------------------- |
-| Switch Deadlock camera                                                    | **Left-click** any camera tile                                                                                 |
-| Dismiss alert on a tile (15s)                                             | **Right-click** the tile                                                                                       |
-| Global hotkeys (`Jump`, `Previous Camera`, `Dismiss`, `Toggle Alerts`)    | Bind in **`Settings → Hotkeys`** *(all unbound by default; right-click the header notice to hide permanently)* |
-| Alert mode & sound (`Ping` / `Chime` / Custom `.mp3` / `.wav`)            | **`Settings → Alerts`**                                                                                        |
-| Quality presets, FPS limit, resolution, bloom & draw distance             | **`Settings → Graphics`**                                                                                      |
-| Offline `.dem` playback (`+20s` lookahead), LAN Phone Mirror, FPS counter | **`Settings → Dev`**                                                                                           |
+| Action | Control |
+| :--- | :--- |
+| Switch Deadlock camera | **Left-click** any camera tile |
+| Dismiss alert on a tile (15s) | **Right-click** the tile |
+| Global hotkeys (`Jump`, `Previous Camera`, `Dismiss`, `Toggle Alerts`) | Bind in **`Settings → Hotkeys`** *(all unbound by default; right-click the header reminder to hide permanently)* |
+| Alert mode & sound (`Ping` / `Chime` / Custom `.mp3` / `.wav`) | **`Settings → Alerts`** |
+| Quality presets, FPS limit, resolution, bloom & draw distance | **`Settings → Graphics`** |
+| Offline `.dem` playback (`+20s` lookahead), LAN Phone Mirror, FPS counter | **`Settings → Dev`** |
 
 ---
 
@@ -101,7 +87,7 @@ Measured on **NVIDIA GeForce RTX 3070 (Vulkan)** with all 12 cameras active in `
 
 1. Sign in to **Steam** on Windows with Deadlock installed.
 2. Launch Deadlock with `-condebug` and install the `Deadlock-Mod` Panorama bridge.
-3. Run `DeadlockMultiviewer.exe` with its sibling `assets/` folder intact (Midtown geometry caches automatically from your Deadlock install on first launch).
+3. Run `DeadlockMultiviewer.exe` with its sibling `assets/` folder intact (Midtown caches automatically from your Deadlock install on first launch).
 4. Open a live match in Deadlock **Watch** — Multiviewer attaches automatically via `console.log`, or paste a Match ID / SourceTV URL into the header field and press `Enter`.
 
 ---
@@ -111,7 +97,7 @@ Measured on **NVIDIA GeForce RTX 3070 (Vulkan)** with all 12 cameras active in `
 <details>
 <summary><strong>Prerequisites, build commands, and packaging</strong></summary>
 
-Requires **Windows x64**, **Rust (MSVC toolchain)**, and **`protoc`** (on `PATH` or via `PROTOC`). See [docs/build-and-release.md](docs/build-and-release.md) for the sibling crate layout (`haste`, `source2-model`) and asset extraction pipeline.
+Requires **Windows x64**, **Rust (MSVC toolchain)**, and **`protoc`** (on `PATH` or via `PROTOC`). All local Rust dependencies (`haste`, `source2-model`, `vpk-parser`) are bundled under `third_party/` so the repository builds standalone after cloning. See [docs/build-and-release.md](docs/build-and-release.md) for asset extraction and packaging details.
 
 ```powershell
 # Run core Rust unit tests
@@ -131,10 +117,10 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 
 ---
 
-## Documentation
+## Documentation & Credits
 
 - [Operator Guide](native/operator-guide.md) — Live booth setup, tile states, and controls
-- [Interest Radar](docs/interest-radar.md) — Scoring model, anti-ping-pong logic, and benchmark methodology
+- [Interest Radar](docs/interest-radar.md) — Full scoring formula, anti-ping-pong logic, and raw 18-match benchmark table
 - [Architecture](docs/architecture.md) · [Rendering](docs/rendering.md) · [Build & Release](docs/build-and-release.md) · [Docs Index](docs/README.md)
 
-<sub>Asset extraction uses <a href="https://s2v.app">Source 2 Viewer</a> (<a href="https://github.com/ValveResourceFormat/ValveResourceFormat">ValveResourceFormat</a>).</sub>
+<sub>Built with <a href="https://bevyengine.org">Bevy</a>, <a href="https://github.com/blukai/haste">haste</a> (BSD-3-Clause), <code>source2-model</code> &amp; <code>vpk-parser</code> from <a href="https://github.com/deadlock-mod-manager/deadlock-mod-manager">Deadlock Mod Manager</a> (GPL-3.0), and <a href="https://github.com/ValveResourceFormat/ValveResourceFormat">ValveResourceFormat / Source 2 Viewer</a>.</sub>
