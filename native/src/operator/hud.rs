@@ -1043,7 +1043,8 @@ pub(super) fn refresh_tiles(
         let is_cue = primary.is_some_and(|c| c.slot == slot);
         let target = if let Some(p) = player {
             if !p.alive() {
-                0.82
+                // Layered over the shader's 7% luminance monochrome crush -> near-black dead tile.
+                0.55
             } else if is_cue || is_live {
                 0.0
             } else {

@@ -256,6 +256,7 @@ struct GridAtlasExtract {
     tile_size: UVec2,
     preview_distance: f32,
     dirty_mask: u16,
+    dead_mask: u16,
     projectiles: AtlasProjectiles,
     cue_audit: cue_audit::CueAudit,
     mesh_audit: Option<mesh_audit::Frame>,
@@ -569,6 +570,12 @@ fn extract_grid_atlas(
     state.dirty_mask = perf
         .as_ref()
         .map_or(ALL_SLOTS_MASK, |p| p.dirty_slot_mask());
+    state.dead_mask = (0..SLOT_COUNT).fold(0u16, |mask, s| {
+        let dead = director.timeline.shown[s]
+            .as_ref()
+            .is_some_and(|p| !p.alive());
+        mask | (u16::from(dead) << s)
+    });
     state.tile_pixel_width = perf.as_ref().map_or(0.0, |p| p.tile_pixel_width);
     state.use_bloom = perf.as_ref().map_or(true, |p| p.effective_bloom());
     state.fxaa_allowed = perf.as_ref().map_or(true, |p| p.cadence.fxaa_allowed());
@@ -1673,6 +1680,11 @@ struct PostTargets {
     composite_bg: BindGroup,
     fxaa_bg: Option<BindGroup>,
     _fxaa_param_buf: Option<Buffer>,
+    pre_param_buf: Buffer,
+    comp_param_buf: Buffer,
+    pre_base: [f32; 3],
+    comp_base: [f32; 3],
+    last_dead_mask: u16,
     _param_bufs: Vec<Buffer>,
 }
 
@@ -1719,7 +1731,7 @@ fn make_param_buf(render_device: &RenderDevice, label: &'static str, params: [f3
     render_device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some(label),
         contents: &bytes,
-        usage: BufferUsages::UNIFORM,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     })
 }
 
@@ -2121,6 +2133,7 @@ struct GridAtlasGpu {
     use_bloom: bool,
     use_fxaa: bool,
     prev_active_mask: u16,
+    prev_dead_mask: u16,
     effective_mask: u16,
     projectiles: AtlasProjectiles,
     atlas_image_id: AssetId<Image>,
@@ -2321,7 +2334,15 @@ fn prepare_grid_atlas(
     // Skip separate full-atlas FXAA pass unless Full preset displays tiles near/above native atlas size.
     let use_fxaa = state.fxaa_allowed && state.tile_pixel_width > (ATLAS_TILE_W as f32 * 0.90);
     let target_changed = gpu.atlas_image_id != state.atlas_image_id || gpu.tile_size != tile_size;
-    let output_changed = target_changed || gpu.use_bloom != use_bloom || gpu.use_fxaa != use_fxaa;
+    let dead_changed = state.dead_mask ^ gpu.prev_dead_mask;
+    if dead_changed != 0 {
+        state.dirty_mask |= dead_changed;
+        gpu.prev_dead_mask = state.dead_mask;
+    }
+    let output_changed = target_changed
+        || gpu.use_bloom != use_bloom
+        || gpu.use_fxaa != use_fxaa
+        || dead_changed != 0;
     if !gpu.empty_output.should_draw(active_mask, output_changed) {
         return;
     }
@@ -2411,10 +2432,12 @@ fn prepare_grid_atlas(
         let single_layout = pipeline_cache.get_bind_group_layout(&p_pipe.single_layout);
         let dual_layout = pipeline_cache.get_bind_group_layout(&p_pipe.dual_layout);
 
+        let pre_base = [1.5 / atlas_w as f32, 1.5 / atlas_h as f32, 0.0];
+        let comp_base = [1.0 / w4 as f32, 1.0 / h4 as f32, 0.10];
         let b_pre = make_param_buf(
             &render_device,
             "atlas_post_pre_params",
-            [1.5 / atlas_w as f32, 1.5 / atlas_h as f32, 0.0, 0.0],
+            [pre_base[0], pre_base[1], pre_base[2], state.dead_mask as f32],
         );
         let b_d1 = make_param_buf(
             &render_device,
@@ -2429,7 +2452,7 @@ fn prepare_grid_atlas(
         let b_comp = make_param_buf(
             &render_device,
             "atlas_post_comp_params",
-            [1.0 / w4 as f32, 1.0 / h4 as f32, 0.10, 0.0],
+            [comp_base[0], comp_base[1], comp_base[2], state.dead_mask as f32],
         );
 
         let prefilter_bg = render_device.create_bind_group(
@@ -2474,8 +2497,26 @@ fn prepare_grid_atlas(
             composite_bg,
             fxaa_bg: None,
             _fxaa_param_buf: None,
-            _param_bufs: vec![b_pre, b_d1, b_u0, b_comp],
+            pre_param_buf: b_pre,
+            comp_param_buf: b_comp,
+            pre_base,
+            comp_base,
+            last_dead_mask: state.dead_mask,
+            _param_bufs: vec![b_d1, b_u0],
         });
+    } else if let Some(post) = gpu.post.as_mut()
+        && post.last_dead_mask != state.dead_mask
+    {
+        post.last_dead_mask = state.dead_mask;
+        let write_params = |buf: &Buffer, base: [f32; 3], mask: u16| {
+            let mut bytes = [0u8; 16];
+            for (i, f) in [base[0], base[1], base[2], mask as f32].into_iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+            }
+            render_queue.write_buffer(buf, 0, &bytes);
+        };
+        write_params(&post.pre_param_buf, post.pre_base, state.dead_mask);
+        write_params(&post.comp_param_buf, post.comp_base, state.dead_mask);
     }
 
     // Lazily allocate the LDR FXAA intermediate texture only when FXAA is actually enabled

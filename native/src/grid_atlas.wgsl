@@ -802,6 +802,21 @@ fn deadlock_filmic_tonemap(hdr: vec3<f32>) -> vec3<f32> {
     return clamp(hable_partial(scaled) * HABLE_WHITE_SCALE, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn apply_dead_monochrome(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let dead_mask = u32(post_params.w + 0.5);
+    if (dead_mask == 0u) {
+        return rgb;
+    }
+    let col = min(u32(clamp(uv.x, 0.0, 0.999999) * 4.0), 3u);
+    let row = min(u32(clamp(uv.y, 0.0, 0.999999) * 3.0), 2u);
+    let slot = row * 4u + col;
+    if ((dead_mask & (1u << slot)) != 0u) {
+        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        return vec3<f32>(luma * 0.07);
+    }
+    return rgb;
+}
+
 fn clamp_bloom_tap(t: vec3<f32>) -> vec3<f32> {
     let lum = max(t.r, max(t.g, t.b));
     let cap = 1.6;
@@ -843,7 +858,8 @@ fn bloom_down_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn tonemap_direct_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     let hdr = textureSampleLevel(post_tex_a, post_samp, in.uv, 0.0).rgb;
-    return vec4<f32>(deadlock_filmic_tonemap(hdr), 1.0);
+    let ldr = apply_dead_monochrome(deadlock_filmic_tonemap(hdr), in.uv);
+    return vec4<f32>(ldr, 1.0);
 }
 
 #ifdef POST_DUAL
@@ -868,7 +884,8 @@ fn tonemap_composite_fragment(in: PostVertexOut) -> @location(0) vec4<f32> {
     let bloom_bounds = tile_uv_bounds(in.uv, post_params.xy);
     let bloom = textureSampleLevel(post_tex_b, post_samp, clamp_tile(in.uv, bloom_bounds), 0.0).rgb;
     let combined = hdr + bloom * post_params.z;
-    return vec4<f32>(deadlock_filmic_tonemap(combined), 1.0);
+    let ldr = apply_dead_monochrome(deadlock_filmic_tonemap(combined), in.uv);
+    return vec4<f32>(ldr, 1.0);
 }
 #endif
 
