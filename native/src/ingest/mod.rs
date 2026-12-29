@@ -33,7 +33,7 @@ pub enum Message {
 }
 
 // Keep the subset needed by the preview from Valve's CMsgFireBullets.
-fn send(tx: &SyncSender<Message>, stop: &AtomicBool, mut message: Message) -> bool {
+pub(crate) fn send(tx: &SyncSender<Message>, stop: &AtomicBool, mut message: Message) -> bool {
     while !stop.load(Ordering::Relaxed) {
         match tx.try_send(message) {
             Ok(()) => return true,

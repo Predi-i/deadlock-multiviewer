@@ -61,10 +61,15 @@ pub(crate) fn read_cmd_header<R: Read>(mut rdr: R) -> Result<CmdHeader, ReadCmdH
 
 #[inline(always)]
 pub(crate) fn decode_cmd_send_tables(data: &[u8]) -> Result<CDemoSendTables, DecodeCmdError> {
+    let Some(payload) = data.get(4..) else {
+        return Err(DecodeCmdError::DecodeProtobufError(
+            prost::DecodeError::new("truncated DemSendTables payload"),
+        ));
+    };
     Ok(CDemoSendTables {
         // TODO: no-copy for send tables cmd
         // also think about how to do no-copy when decoding protobuf.
-        data: Some((&data[4..]).to_vec()),
+        data: Some(payload.to_vec()),
     })
 }
 
@@ -83,9 +88,8 @@ pub(crate) fn decode_cmd_packet(data: &[u8]) -> Result<CDemoPacket, DecodeCmdErr
 }
 
 #[inline(always)]
-pub(crate) fn decode_cmd_full_packet(_data: &[u8]) -> Result<CDemoFullPacket, DecodeCmdError> {
-    // NOTE: broadcasts don't seem to contain full packets
-    unreachable!()
+pub(crate) fn decode_cmd_full_packet(data: &[u8]) -> Result<CDemoFullPacket, DecodeCmdError> {
+    CDemoFullPacket::decode(data).map_err(DecodeCmdError::DecodeProtobufError)
 }
 
 // other

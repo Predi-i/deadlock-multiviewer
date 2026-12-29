@@ -176,7 +176,11 @@ impl<'client, C: HttpClient + 'client> BroadcasHttpClient<'client, C> {
         &self,
         signup_fragment: i32,
     ) -> Result<Bytes, BroadcastHttpClientError<C::Error>> {
-        assert!(signup_fragment >= 0);
+        if signup_fragment < 0 {
+            return Err(BroadcastHttpClientError::StatusCode(
+                http::StatusCode::BAD_REQUEST,
+            ));
+        }
         let url = format!("{}/{}/start", &self.base_url, signup_fragment);
         Ok(self.get(&url).await?.into_body()?)
     }
@@ -240,13 +244,17 @@ impl<'client, C: HttpClient + 'client> BroadcastHttp<'client, C> {
         Ok(Self {
             client,
             stream_fragment: sync_response.fragment,
-            keyframe_interval: Duration::from_secs(sync_response.keyframe_interval as u64),
+            keyframe_interval: Duration::from_secs(sync_response.keyframe_interval.clamp(1, 30) as u64),
             signup_fragment: sync_response.signup_fragment,
             sync_response,
             stream_state: StreamState::Start,
             stream_buffer: StreamBuffer::Last(None),
             total_ticks: None,
         })
+    }
+
+    pub fn current_fragment(&self) -> i32 {
+        self.stream_fragment
     }
 
     /// buffer all packets. this enables seeking on [`DemoStream`].

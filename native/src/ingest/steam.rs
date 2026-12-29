@@ -6,6 +6,7 @@ use prost::Message as _;
 use std::{
     ffi::{c_char, c_void},
     fs,
+    io::Read as _,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -18,7 +19,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
-    Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+    Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    },
     w,
 };
 
@@ -95,12 +98,24 @@ pub(super) fn broadcast_url(match_id: u64, stop: &AtomicBool) -> Result<Option<S
         .stderr(Stdio::null())
         .spawn()
         .context("Could not start Steam match lookup.")?;
+    // Drain stdout in a background reader so verbose Steam SDK output cannot
+    // fill the OS pipe buffer and deadlock try_wait().
+    let stdout_pipe = worker.stdout.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_secs(22);
     while worker.try_wait()?.is_none() {
         let cancelled = stop.load(Ordering::Relaxed);
         if cancelled || Instant::now() >= deadline {
             let _ = worker.kill();
             let _ = worker.wait();
+            let _ = stdout_reader.join();
             if cancelled {
                 return Ok(None);
             }
@@ -109,8 +124,9 @@ pub(super) fn broadcast_url(match_id: u64, stop: &AtomicBool) -> Result<Option<S
         thread::sleep(Duration::from_millis(40));
     }
 
-    let output = worker.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let _ = worker.wait()?;
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let reply = stdout
         .lines()
         .rev()
@@ -203,8 +219,9 @@ fn lookup_url(match_id: u64) -> Result<String> {
 
 pub(crate) fn find_deadlock() -> Result<PathBuf> {
     let root = steam_path()?;
-    let libraries =
-        fs::read_to_string(root.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+    let libraries = fs::read_to_string(root.join("steamapps/libraryfolders.vdf"))
+        .or_else(|_| fs::read_to_string(root.join("config/libraryfolders.vdf")))
+        .unwrap_or_default();
     std::iter::once(root)
         .chain(
             libraries
@@ -238,15 +255,15 @@ fn vdf_value(line: &str, key: &str) -> Option<String> {
     )
 }
 
-fn steam_path() -> Result<PathBuf> {
+fn read_reg_path(root: HKEY, subkey: *const u16, value: *const u16) -> Result<PathBuf> {
     let mut path = vec![0u16; 32_768];
     let mut bytes = (path.len() * size_of::<u16>()) as u32;
     // RegGetValueW writes a terminated UTF-16 string within the supplied byte count.
     let result = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Valve\\Steam"),
-            w!("SteamPath"),
+            root,
+            subkey,
+            value,
             RRF_RT_REG_SZ,
             ptr::null_mut(),
             path.as_mut_ptr().cast(),
@@ -258,6 +275,28 @@ fn steam_path() -> Result<PathBuf> {
     }
     let path = &path[..(bytes as usize / size_of::<u16>()).saturating_sub(1)];
     Ok(PathBuf::from(String::from_utf16(path)?))
+}
+
+fn steam_path() -> Result<PathBuf> {
+    read_reg_path(
+        HKEY_CURRENT_USER,
+        w!("Software\\Valve\\Steam"),
+        w!("SteamPath"),
+    )
+    .or_else(|_| {
+        read_reg_path(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\WOW6432Node\\Valve\\Steam"),
+            w!("InstallPath"),
+        )
+    })
+    .or_else(|_| {
+        read_reg_path(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Valve\\Steam"),
+            w!("InstallPath"),
+        )
+    })
 }
 
 fn client_version(game: &Path) -> Result<u32> {

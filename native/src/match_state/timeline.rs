@@ -13,6 +13,9 @@ use std::{collections::VecDeque, sync::atomic::{AtomicU64, Ordering::Relaxed}};
 const DEATH_VIEW_TICKS: f64 = 5. * TICKS_PER_SECOND;
 pub(crate) const LIVE_HISTORY_SECS: f64 = 45.;
 const LIVE_BUFFER_TICKS: i32 = (LIVE_HISTORY_SECS * TICKS_PER_SECOND) as i32;
+// Hold the playhead briefly when HUD sync drops out, then fall back to autonomous
+// SourceTV pacing instead of freezing all 12 cameras indefinitely.
+const MISSING_CLIENT_HOLD_SECS: f64 = 8.0;
 
 #[derive(Clone, Copy)]
 struct ClientPhase {
@@ -53,6 +56,7 @@ pub(crate) struct Timeline {
     live_clock_samples: VecDeque<(f64, i32)>,
     client_phase: Option<ClientPhase>,
     client_target_high_water: Option<f64>,
+    missing_client_secs: f64,
     pub(crate) following_client: bool,
     pub(crate) shown: [Option<Player>; SLOT_COUNT],
     pub(crate) objectives: Vec<Objective>,
@@ -103,6 +107,7 @@ impl Timeline {
             live_clock_samples: VecDeque::new(),
             client_phase: None,
             client_target_high_water: None,
+            missing_client_secs: 0.0,
             following_client: false,
             shown: std::array::from_fn(|_| None),
             objectives: Vec::new(),
@@ -135,6 +140,7 @@ impl Timeline {
         self.buffer.clear();
         self.live_clock_samples.clear();
         self.following_client = false;
+        self.missing_client_secs = 0.0;
         self.reset_presentation();
         self.replay_index = 0;
         self.source = source;
@@ -437,6 +443,7 @@ impl Timeline {
                 let last_tick = f64::from(last.tick);
                 let was_replaying = self.last_tick.is_some();
                 if let Some(client_secs) = client_secs {
+                    self.missing_client_secs = 0.0;
                     if !self.following_client {
                         self.reset_presentation();
                         self.following_client = true;
@@ -460,12 +467,19 @@ impl Timeline {
                         self.paced_client_tick(client_secs, target, delta_seconds)
                     };
                     self.clock = self.clock.max(next);
-                } else if self.following_client {
-                    self.client_phase = None;
-                    return;
                 } else {
+                    if self.following_client {
+                        self.client_phase = None;
+                        self.missing_client_secs += delta_seconds.max(0.0);
+                        if self.missing_client_secs < MISSING_CLIENT_HOLD_SECS {
+                            return;
+                        }
+                        self.following_client = false;
+                        self.client_target_high_water = None;
+                        self.missing_client_secs = 0.0;
+                    }
                     // SourceTV HTTP fragments arrive in bursts before the HUD
-                    // connects. Keep the existing 3.5s transport jitter buffer.
+                    // connects (or after it disconnects). Keep the 3.5s jitter buffer.
                     let target_lag = 3.5 * TICKS_PER_SECOND;
                     if self.clock < first_tick || last_tick - self.clock > 6.8 * TICKS_PER_SECOND {
                         self.reset_presentation();
@@ -1216,7 +1230,14 @@ mod tests {
         timeline.advance_with_client_clock(1., true, Some(101.1));
         assert_eq!(timeline.clock, 6480.);
         timeline.advance(1., true);
-        assert_eq!(timeline.clock, 6480., "hold when client timing goes away");
+        assert_eq!(timeline.clock, 6480., "hold briefly when client timing goes away");
+        // After sustained HUD loss (>= 8s), recover to autonomous SourceTV pacing
+        // instead of freezing all 12 cameras forever.
+        for _ in 0..8 {
+            timeline.advance(1., true);
+        }
+        assert!(!timeline.following_client);
+        assert!(timeline.clock > 7600., "clock should resume autonomous live pacing");
     }
 
     #[test]

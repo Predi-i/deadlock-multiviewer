@@ -169,6 +169,7 @@ pub(super) fn input(
     btns: ButtonQueries,
     ah: AlertsHotkeyQueries,
     gd: GraphicsDevQueries,
+    mut synced_match: Local<Option<u64>>,
 ) {
     let focus = &mut st.focus;
     let search = &mut st.search;
@@ -186,6 +187,20 @@ pub(super) fn input(
     let fps_entry = gd.fps_field.iter().next();
     let match_entity = match_entry.map(|(e, _)| e);
     let fps_entity = fps_entry.map(|(e, _)| e);
+
+    // Keep the Match ID field populated when a match was opened via CLI (--match / --broadcast-url).
+    if director.active_match != *synced_match {
+        *synced_match = director.active_match;
+        if let Some(id) = director.active_match
+            && focus.0 != match_entity
+            && search.value.is_empty()
+        {
+            search.value = id.to_string();
+            search.caret = search.value.len();
+            search.relay = director.active_relay.clone();
+            search.error = None;
+        }
+    }
 
     // Track live POV changes so `Previous Camera` returns to the prior watched camera.
     let current_live = if director.demo_stream.is_some() {
@@ -569,6 +584,20 @@ pub(super) fn input(
         && keys.just_pressed(KeyCode::Escape)
     {
         settings.open = false;
+        keyboard.clear();
+        return;
+    }
+
+    // 4b. Global Enter retry when a live feed stopped/failed and no input is focused
+    if !settings.open
+        && focus.0.is_none()
+        && !director.receiving()
+        && director.demo_stream.is_none()
+        && director.active_match.is_some()
+        && keys.just_pressed(KeyCode::Enter)
+    {
+        radar.clear();
+        director.retry_active();
         keyboard.clear();
         return;
     }

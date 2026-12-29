@@ -83,11 +83,27 @@ impl Director {
             .as_ref()
             .filter(|relay| relay.match_id == match_id)
             .cloned();
-        self.open_feed(match_id, relay);
+        self.open_feed(match_id, relay, false);
     }
 
     pub(crate) fn open_relay(&mut self, relay: ingest::Relay) {
-        self.open_feed(relay.match_id, Some(relay));
+        self.open_feed(relay.match_id, Some(relay), false);
+    }
+
+    /// Force a reconnect for the currently active match/relay (used by manual Enter retry).
+    pub(crate) fn retry_active(&mut self) -> bool {
+        if self.demo_stream.is_some() {
+            return false;
+        }
+        if let Some(relay) = self.active_relay.clone() {
+            self.open_feed(relay.match_id, Some(relay), true);
+            return true;
+        }
+        if let Some(match_id) = self.active_match {
+            self.open_feed(match_id, None, true);
+            return true;
+        }
+        false
     }
 
     /// New relay, including a reopen of the same selected match. Drop the
@@ -143,16 +159,24 @@ impl Director {
         self.status = format!("Demo · {name}");
         let clip = self.observer_clip.clone();
         thread::spawn(move || {
-            let status = match ingest::stream_demo_observed(&path, tx.clone(), Arc::clone(&stop), clip) {
-                Err(error) => {
+            let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ingest::stream_demo_observed(&path, tx.clone(), Arc::clone(&stop), clip)
+            })) {
+                Ok(Err(error)) => {
                     let msg = error.to_string();
-                    bevy::log::warn!("Demo stream {}: {error:#}", path.display());
+                    if !stop.load(Ordering::Relaxed) {
+                        bevy::log::warn!("Demo stream {}: {error:#}", path.display());
+                    }
                     msg
                 }
-                Ok(()) => format!("Demo ended · {name}"),
+                Ok(Ok(())) => format!("Demo ended · {name}"),
+                Err(_) => {
+                    bevy::log::error!("Demo stream {} panicked unexpectedly", path.display());
+                    format!("Demo decoder error · {name}")
+                }
             };
             if !stop.load(Ordering::Relaxed) {
-                let _ = tx.send(Message::Status(status));
+                let _ = ingest::send(&tx, &stop, Message::Status(status));
             }
         });
     }
@@ -178,8 +202,9 @@ impl Director {
         self.status.clear();
     }
 
-    fn open_feed(&mut self, match_id: u64, relay: Option<ingest::Relay>) {
-        if self.active_match == Some(match_id)
+    fn open_feed(&mut self, match_id: u64, relay: Option<ingest::Relay>, force: bool) {
+        if !force
+            && self.active_match == Some(match_id)
             && self.active_relay == relay
             && self.receiving()
             && (self.last_arrival.is_none() || self.signal_ok())
@@ -197,27 +222,30 @@ impl Director {
         };
         let clip = self.observer_clip.clone();
         thread::spawn(move || {
-            let status =
-                match ingest::run_observed(match_id, relay, tx.clone(), Arc::clone(&stop), clip) {
-                    Err(error) => {
-                        let message = error.to_string();
+            let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ingest::run_observed(match_id, relay, tx.clone(), Arc::clone(&stop), clip)
+            })) {
+                Ok(Err(error)) => {
+                    let message = error.to_string();
+                    if !stop.load(Ordering::Relaxed) {
                         bevy::log::warn!("Match {match_id}: {error:#}");
-                        message
                     }
-                    Ok(()) => format!("Match {match_id} broadcast ended."),
-                };
+                    message
+                }
+                Ok(Ok(())) => format!("Match {match_id} broadcast ended."),
+                Err(_) => {
+                    bevy::log::error!("Match {match_id}: SourceTV worker panicked unexpectedly");
+                    "SourceTV decoder error. Press Enter to retry.".into()
+                }
+            };
             if !stop.load(Ordering::Relaxed) {
-                let _ = tx.send(Message::Status(status));
+                let _ = ingest::send(&tx, &stop, Message::Status(status));
             }
         });
     }
 
     pub(crate) fn signal_ok(&self) -> bool {
         self.signal_ok_at(Instant::now())
-    }
-
-    pub(crate) fn source_age_at(&self, now: Instant) -> Option<std::time::Duration> {
-        now.checked_duration_since(self.last_arrival?)
     }
 
     pub(crate) fn signal_ok_at(&self, now: Instant) -> bool {

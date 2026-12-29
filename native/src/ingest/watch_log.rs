@@ -6,7 +6,7 @@ use std::{
 };
 
 const CONNECT: &str = "CCreateGameClientJob creating client connection to '";
-const TAIL_BYTES: u64 = 256 * 1024;
+const TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn path() -> anyhow::Result<PathBuf> {
     #[cfg(windows)]

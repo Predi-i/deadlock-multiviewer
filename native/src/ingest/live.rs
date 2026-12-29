@@ -130,75 +130,243 @@ pub(crate) fn run_observed(
                 .user_agent("Valve/Steam HTTP Client 1.0 (1422450)")
                 .timeout(Duration::from_secs(8))
                 .build()?;
-            let mut remaining = 5;
-            let stream = loop {
+
+            const MAX_INITIAL_ATTEMPTS: u32 = 5;
+            const MAX_RESYNC_TRANSIENT_ATTEMPTS: u32 = 12;
+            const MAX_RESYNC_404_ATTEMPTS: u32 = 6;
+            const MAX_PAUSE_WAIT: Duration = Duration::from_secs(300);
+
+            let mut received_any = false;
+            let mut last_fragment: Option<i32> = None;
+            let mut need_newer_fragment = false;
+            let mut pause_started: Option<std::time::Instant> = None;
+            let mut initial_remaining = MAX_INITIAL_ATTEMPTS;
+            let mut resync_errors: u32 = 0;
+            let mut resync_404s: u32 = 0;
+
+            'reconnect: loop {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                match BroadcastHttp::start_streaming(client.clone(), relay.url.clone()).await {
-                    Ok(broadcast) => break broadcast,
-                    Err(error) => {
-                        remaining -= 1;
-                        if remaining == 0 || !retry_source_tv(&error) {
-                            return Err(source_tv_start_error(match_id, error));
-                        }
-                        if remaining == 4
-                            && !send(
+
+                let Some(start_res) = await_or_stop(
+                    BroadcastHttp::start_streaming(client.clone(), relay.url.clone()),
+                    &stop,
+                )
+                .await
+                else {
+                    return Ok(());
+                };
+
+                let stream = match start_res {
+                    Ok(broadcast) => {
+                        resync_errors = 0;
+                        resync_404s = 0;
+                        let synced_frag = broadcast.sync_response().fragment;
+                        if need_newer_fragment
+                            && last_fragment.is_some_and(|prev| synced_frag <= prev)
+                        {
+                            let started = *pause_started.get_or_insert_with(std::time::Instant::now);
+                            if started.elapsed() >= MAX_PAUSE_WAIT {
+                                return Ok(());
+                            }
+                            if !send(
                                 &tx,
                                 &stop,
-                                Message::Status("Waiting for Valve SourceTVвЂ¦".into()),
-                            )
+                                Message::Status(format!(
+                                    "Match {match_id} · paused / waiting for SourceTV…"
+                                )),
+                            ) {
+                                return Ok(());
+                            }
+                            if !sleep_or_stop(Duration::from_secs(3), &stop).await {
+                                return Ok(());
+                            }
+                            continue 'reconnect;
+                        }
+                        pause_started = None;
+                        broadcast
+                    }
+                    Err(error) => {
+                        if !received_any {
+                            initial_remaining -= 1;
+                            if initial_remaining == 0 || !retry_source_tv(&error) {
+                                return Err(source_tv_start_error(match_id, error));
+                            }
+                            if initial_remaining == MAX_INITIAL_ATTEMPTS - 1
+                                && !send(
+                                    &tx,
+                                    &stop,
+                                    Message::Status("Waiting for Valve SourceTV…".into()),
+                                )
+                            {
+                                return Ok(());
+                            }
+                            if !sleep_or_stop(Duration::from_secs(2), &stop).await {
+                                return Ok(());
+                            }
+                            continue 'reconnect;
+                        }
+
+                        if matches!(error, StartError::StatusCode(StatusCode::NOT_FOUND)) {
+                            resync_404s += 1;
+                            if resync_404s >= MAX_RESYNC_404_ATTEMPTS {
+                                return Ok(());
+                            }
+                            if !send(
+                                &tx,
+                                &stop,
+                                Message::Status(format!(
+                                    "Match {match_id} · reconnecting to SourceTV…"
+                                )),
+                            ) {
+                                return Ok(());
+                            }
+                            if !sleep_or_stop(Duration::from_secs(3), &stop).await {
+                                return Ok(());
+                            }
+                            continue 'reconnect;
+                        }
+
+                        resync_errors += 1;
+                        if resync_errors >= MAX_RESYNC_TRANSIENT_ATTEMPTS
+                            || !retry_source_tv(&error)
                         {
+                            return Err(error)
+                                .context("SourceTV broadcast interrupted. Press Enter to retry.");
+                        }
+                        if !send(
+                            &tx,
+                            &stop,
+                            Message::Status(format!(
+                                "Match {match_id} · reconnecting to SourceTV…"
+                            )),
+                        ) {
                             return Ok(());
                         }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let backoff = Duration::from_secs((resync_errors + 1).min(5) as u64);
+                        if !sleep_or_stop(backoff, &stop).await {
+                            return Ok(());
+                        }
+                        continue 'reconnect;
                     }
+                };
+
+                if !send(
+                    &tx,
+                    &stop,
+                    Message::Status(format!("Match {match_id} · receiving SourceTV")),
+                ) {
+                    return Ok(());
                 }
-            };
-            if !send(
-                &tx,
-                &stop,
-                Message::Status(format!("Match {match_id} В· receiving SourceTV")),
-            ) {
-                return Ok(());
-            }
-            let visitor = RefCell::new(MatchVisitor::new(FrameSink::Channel {
-                tx,
-                stop: stop.clone(),
-                tap: clip.map(|c| Box::new(crate::dlns::live::Tap::new(c))),
-            }));
-            let mut parser = match_parser(stream, &visitor)
-                .context("Could not initialize the SourceTV decoder.")?;
-            while !stop.load(Ordering::Relaxed) {
-                let packet = parser.demo_stream_mut().next_packet().await;
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                match packet {
-                    Some(Ok(_)) => {
-                        visitor
-                            .borrow_mut()
-                            .received_fragment(std::time::Instant::now());
-                        if let Err(error) = parser.run_to_end() {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
+
+                let visitor = RefCell::new(MatchVisitor::new(FrameSink::Channel {
+                    tx: tx.clone(),
+                    stop: stop.clone(),
+                    tap: clip.clone().map(|c| Box::new(crate::dlns::live::Tap::new(c))),
+                }));
+                let mut parser = match_parser(stream, &visitor)
+                    .context("Could not initialize the SourceTV decoder.")?;
+                let mut session_packets = 0u64;
+
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(packet) =
+                        await_or_stop(parser.demo_stream_mut().next_packet(), &stop).await
+                    else {
+                        return Ok(());
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    match packet {
+                        Some(Ok(_)) => {
+                            received_any = true;
+                            session_packets += 1;
+                            last_fragment = Some(parser.demo_stream_mut().current_fragment());
+                            visitor
+                                .borrow_mut()
+                                .received_fragment(std::time::Instant::now());
+                            if let Err(error) = parser.run_to_end() {
+                                if stop.load(Ordering::Relaxed) {
+                                    return Ok(());
+                                }
+                                return Err(error)
+                                    .context("Could not decode the live SourceTV broadcast.");
+                            }
+                        }
+                        Some(Err(error)) => {
+                            let _ = visitor.borrow_mut().seal_pending(parser.context());
+                            if retry_source_tv(&error) {
+                                need_newer_fragment = false;
+                                if !send(
+                                    &tx,
+                                    &stop,
+                                    Message::Status(format!(
+                                        "Match {match_id} · reconnecting to SourceTV…"
+                                    )),
+                                ) {
+                                    return Ok(());
+                                }
+                                if !sleep_or_stop(Duration::from_secs(2), &stop).await {
+                                    return Ok(());
+                                }
+                                continue 'reconnect;
                             }
                             return Err(error)
-                                .context("Could not decode the live SourceTV broadcast.");
+                                .context("SourceTV broadcast interrupted. Press Enter to retry.");
+                        }
+                        None => {
+                            let _ = visitor.borrow_mut().seal_pending(parser.context());
+                            if !received_any {
+                                return Ok(());
+                            }
+                            // 5 consecutive 404s on delta can be a tournament pause (>15s) or match end.
+                            // Re-query /sync before giving up so pauses don't blank the 12-camera grid.
+                            need_newer_fragment = session_packets > 0;
+                            pause_started = Some(std::time::Instant::now());
+                            if !send(
+                                &tx,
+                                &stop,
+                                Message::Status(format!(
+                                    "Match {match_id} · paused / reconnecting…"
+                                )),
+                            ) {
+                                return Ok(());
+                            }
+                            if !sleep_or_stop(Duration::from_secs(2), &stop).await {
+                                return Ok(());
+                            }
+                            continue 'reconnect;
                         }
                     }
-                    Some(Err(error)) => {
-                        return Err(error)
-                            .context("SourceTV broadcast interrupted. Press Enter to retry.");
-                    }
-                    None => {
-                        visitor.borrow_mut().seal_pending(parser.context())?;
-                        break;
-                    }
                 }
+                return Ok(());
             }
-            Ok(())
         })
+}
+
+async fn sleep_or_stop(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let step = (deadline - tokio::time::Instant::now()).min(Duration::from_millis(100));
+        tokio::time::sleep(step).await;
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+async fn await_or_stop<F: std::future::Future>(fut: F, stop: &AtomicBool) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Ok(output) = tokio::time::timeout(Duration::from_millis(100), &mut fut).await {
+            return Some(output);
+        }
+    }
 }
 
 type StartError = BroadcastHttpClientError<reqwest::Error>;
