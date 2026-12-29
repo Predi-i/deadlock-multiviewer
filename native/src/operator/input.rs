@@ -150,11 +150,17 @@ fn switch_to_slot(slot: usize, director: &mut Director, bridge: Option<&mut Dead
         return;
     }
     if let (Some(player), Some(bridge)) = (director.timeline.shown[slot].as_ref(), bridge) {
-        let target = director
-            .timeline
-            .newest_live_player(slot)
-            .filter(|newest| player.same_player(newest))
-            .unwrap_or(player);
+        // Prefer the current client-time pawn_index (`shown`) so `spec_target` matches
+        // the live Deadlock client even if the pawn index changes in the +20s lookahead.
+        let target = if player.pawn_index > 0 {
+            player
+        } else {
+            director
+                .timeline
+                .newest_live_player(slot)
+                .filter(|newest| player.same_player(newest) && newest.pawn_index > 0)
+                .unwrap_or(player)
+        };
         bridge.spectate_player(slot, target, director.hero_name(target));
     }
 }

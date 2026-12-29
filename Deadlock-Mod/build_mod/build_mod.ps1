@@ -41,7 +41,13 @@ if (-not $Batch) { $Host.UI.RawUI.WindowTitle = "Deadlock Mod Compiler" }
 $ScriptDir = (Resolve-Path "$PSScriptRoot").Path
 $RepoRoot = (Resolve-Path "$ScriptDir\..").Path
 . (Join-Path $ScriptDir 'build_mod_helpers.ps1')
-if ($Model) { . (Join-Path $ScriptDir 'build_model_helpers.ps1') }
+if ($Model) {
+    $modelHelpers = Join-Path $ScriptDir 'build_model_helpers.ps1'
+    if (-not (Test-Path -LiteralPath $modelHelpers)) {
+        throw '-Model is not supported in this standalone Panorama mod compiler.'
+    }
+    . $modelHelpers
+}
 
 # A build_mod folder inside a mod builds its parent instead of showing a picker.
 # Batch mode retains its explicit source and output paths.

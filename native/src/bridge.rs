@@ -66,6 +66,7 @@ enum InboundMessage {
 #[derive(Debug)]
 enum BridgeEvent {
     ClientCount(usize),
+    ServerError(String),
     Sync {
         received: Instant,
         match_secs: Option<f64>,
@@ -134,6 +135,7 @@ pub(crate) struct DeadlockBridge {
     camera_generation:u64,
     pending_switch: Option<(usize, u32, Instant)>,
     switch_notice: Option<(Instant, String)>,
+    server_error: Option<String>,
     pub(crate) last_heartbeat: Option<Instant>,
     pub(crate) last_switched: Option<(usize, Instant)>,
 }
@@ -166,15 +168,6 @@ impl DeadlockBridge {
         Self::detached()
     }
 
-    #[cfg(test)]
-    pub(crate) fn queue_connection_changes(&mut self, counts: &[usize]) {
-        let (sender, events) = mpsc::channel();
-        for &count in counts {
-            sender.send(BridgeEvent::ClientCount(count)).unwrap();
-        }
-        self.evt_rx = Mutex::new(events);
-    }
-
     /// Explicit offline benchmarks need no socket, listener or game client.
     pub(crate) fn detached() -> Self {
         let (cmd_tx, _) = broadcast::channel(1);
@@ -200,6 +193,7 @@ impl DeadlockBridge {
             camera_generation:0,
             pending_switch: None,
             switch_notice: None,
+            server_error: None,
             last_heartbeat: None,
             last_switched: None,
         }
@@ -229,6 +223,11 @@ impl DeadlockBridge {
 
     pub(crate) fn spectate_player(&mut self, slot: usize, player: &Player, hero_name: &str) {
         let now = Instant::now();
+        if let Some(err) = self.server_error.as_deref() {
+            self.switch_notice = Some((now, err.to_owned()));
+            bevy::log::warn!("Camera {}: {err}", slot + 1);
+            return;
+        }
         if self.client_count == 0 {
             let message = "Deadlock bridge is offline. Load the Panorama mod in the game.";
             self.switch_notice = Some((now, message.into()));
@@ -244,7 +243,7 @@ impl DeadlockBridge {
             return;
         }
         let spec_slot = if player.controller_index > 0 {
-            player.controller_index as u8
+            (player.controller_index.min(u8::MAX as i32)) as u8
         } else {
             (slot + 1) as u8
         };
@@ -259,21 +258,22 @@ impl DeadlockBridge {
         if let Ok(json) = serde_json::to_string(&cmd)
             && self.cmd_tx.send(json).is_ok()
         {
-            self.camera_generation=self.camera_generation.wrapping_add(1);
-            self.pending_switch = Some((slot, player.hero, now));
-            self.switch_notice = Some((now, format!("Switching to camera {}…", slot + 1)));
+            self.camera_generation = self.camera_generation.wrapping_add(1);
+            if self.is_spectating(player, hero_name) {
+                // Already watching this player; no need to wait 2s for a new heartbeat.
+                self.pending_switch = None;
+                self.switch_notice = None;
+                self.last_switched = Some((slot, now));
+            } else {
+                self.pending_switch = Some((slot, player.hero, now));
+                self.switch_notice = Some((now, format!("Switching to camera {}…", slot + 1)));
+            }
             bevy::log::info!(
                 "Camera {}: sending spec_target {}",
                 slot + 1,
                 player.pawn_index
             );
         }
-    }
-
-    /// Identifies a local two-click gesture. It is not a match
-    /// attestation and it never sends a command by itself.
-    pub(crate) fn gesture_generation(&self) -> u64 {
-        self.camera_generation
     }
 
     pub(crate) fn switch_notice(&self) -> Option<&str> {
@@ -331,16 +331,43 @@ impl DeadlockBridge {
     /// A missing label is not a contradiction. An exact label belonging
     /// solely to a *different* player in this roster is.
     pub(crate) fn unique_target(&self, director: &Director) -> Option<usize> {
-        let roster=&director.timeline.shown;
-        let mut matched=roster.iter().enumerate().filter_map(|(slot, p)|{
-            let p=p.as_ref()?;
-            self.is_spectating(p,director.hero_name(p)).then_some(slot)
-        });
-        let slot=matched.next()?;
-        if matched.next().is_some() {return None;}
-        if let Some(name)=self.spectating_name.as_deref().map(str::trim).filter(|s|!s.is_empty()) {
-            let named=|p:&Player|p.name.trim().eq_ignore_ascii_case(name);
-            if !named(roster[slot].as_ref()?) && roster.iter().flatten().any(named) {return None;}
+        let roster = &director.timeline.shown;
+        let matches: Vec<usize> = roster
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, p)| {
+                let p = p.as_ref()?;
+                self.is_spectating(p, director.hero_name(p)).then_some(slot)
+            })
+            .collect();
+        let name = self
+            .spectating_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let slot = match matches.as_slice() {
+            [] => return None,
+            [only] => *only,
+            many => {
+                // Disambiguate duplicate heroes (e.g. practice/custom lobbies) by player name.
+                let target_name = name?;
+                let mut by_name = many.iter().copied().filter(|&s| {
+                    roster[s]
+                        .as_ref()
+                        .is_some_and(|p| p.name.trim().eq_ignore_ascii_case(target_name))
+                });
+                let found = by_name.next()?;
+                if by_name.next().is_some() {
+                    return None;
+                }
+                found
+            }
+        };
+        if let Some(name) = name {
+            let named = |p: &Player| p.name.trim().eq_ignore_ascii_case(name);
+            if !named(roster[slot].as_ref()?) && roster.iter().flatten().any(named) {
+                return None;
+            }
         }
         Some(slot)
     }
@@ -448,6 +475,9 @@ pub(crate) fn poll_bridge(
         }
         for evt in pending {
             match evt {
+                BridgeEvent::ServerError(msg) => {
+                    bridge.server_error = Some(msg);
+                }
                 BridgeEvent::ClientCount(count) => {
                     if bridge.client_count != count {
                         // A return from two clients to one needs a new Sync.
@@ -571,6 +601,9 @@ async fn run_server(cmd_tx: broadcast::Sender<String>, evt_tx: mpsc::Sender<Brid
         Ok(l) => l,
         Err(err) => {
             bevy::log::warn!("Deadlock bridge could not bind {addr}: {err}");
+            let _ = evt_tx.send(BridgeEvent::ServerError(format!(
+                "Bridge port {BRIDGE_PORT} is busy (another Multiviewer running?)"
+            )));
             return;
         }
     };
@@ -586,6 +619,26 @@ async fn run_server(cmd_tx: broadcast::Sender<String>, evt_tx: mpsc::Sender<Brid
             let _ = handle_connection(stream, cmd_rx, evt_tx, clients).await;
         });
     }
+}
+
+fn allowed_ws_origin(origin: Option<&str>) -> bool {
+    let Some(origin) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if origin.eq_ignore_ascii_case("null") {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("DM_BRIDGE_ORIGIN")
+        && !extra.trim().is_empty()
+        && origin.eq_ignore_ascii_case(extra.trim())
+    {
+        return true;
+    }
+    let lower = origin.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower == "https://modding-predi.github.io"
+        || lower == "https://predi-i.github.io"
 }
 
 async fn handle_connection(
@@ -609,7 +662,12 @@ async fn handle_connection(
             )
             .await;
         }
-        let n = stream.read(&mut chunk).await?;
+        let Ok(read_res) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk)).await
+        else {
+            return Ok(());
+        };
+        let n = read_res?;
         if n == 0 {
             break None;
         }
@@ -619,21 +677,38 @@ async fn handle_connection(
         return Ok(());
     };
     let req = String::from_utf8_lossy(&buf[..header_end]);
-    let first_line = req.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut first_parts = req.lines().next().unwrap_or("").split_whitespace();
+    let method = first_parts.next().unwrap_or("");
+    let path = first_parts.next().unwrap_or("/");
+    if method != "GET" {
+        return write_http(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            b"Method Not Allowed",
+        )
+        .await;
+    }
 
     let mut ws_key: Option<String> = None;
+    let mut origin: Option<String> = None;
     for line in req.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("sec-websocket-key")
-        {
-            ws_key = Some(v.trim().to_owned());
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(v.trim().to_owned());
+            } else if k.trim().eq_ignore_ascii_case("origin") {
+                origin = Some(v.trim().to_owned());
+            }
         }
     }
 
     if path.starts_with("/ws")
         && let Some(key) = ws_key
     {
+        if !allowed_ws_origin(origin.as_deref()) {
+            return write_http(&mut stream, "403 Forbidden", "text/plain", b"Forbidden origin")
+                .await;
+        }
         let accept = ws_accept_key(&key);
         let response = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
@@ -642,10 +717,11 @@ async fn handle_connection(
              Sec-WebSocket-Accept: {accept}\r\n\r\n"
         );
         stream.write_all(response.as_bytes()).await?;
+        let leftover = buf[header_end..].to_vec();
         let count = clients.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = evt_tx.send(BridgeEvent::ClientCount(count));
 
-        let res = run_ws_loop(stream, cmd_rx, &evt_tx).await;
+        let res = run_ws_loop(stream, leftover, cmd_rx, &evt_tx).await;
 
         let count = clients.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
         let _ = evt_tx.send(BridgeEvent::ClientCount(count));
@@ -679,7 +755,6 @@ async fn write_http(
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
-         Access-Control-Allow-Origin: *\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -690,20 +765,34 @@ async fn write_http(
 
 async fn run_ws_loop(
     stream: TcpStream,
+    leftover: Vec<u8>,
     mut cmd_rx: broadcast::Receiver<String>,
     evt_tx: &mpsc::Sender<BridgeEvent>,
 ) -> std::io::Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
-    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+    const WS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = std::io::Cursor::new(leftover).chain(reader);
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
 
     let write_task = tokio::spawn(async move {
+        let mut last_ping = Instant::now();
         loop {
-            while let Ok(frame) = pong_rx.try_recv() {
-                if writer.write_all(&frame).await.is_err() {
+            while let Ok(frame) = ctrl_rx.try_recv() {
+                let is_close = frame.first().is_some_and(|b| (b & 0x0F) == 0x8);
+                if writer.write_all(&frame).await.is_err() || is_close {
+                    let _ = writer.flush().await;
                     return;
                 }
             }
-            match tokio::time::timeout(std::time::Duration::from_millis(50), cmd_rx.recv()).await {
+            if last_ping.elapsed() >= WS_PING_INTERVAL {
+                last_ping = Instant::now();
+                if writer.write_all(&encode_ws_frame(0x9, b"mv")).await.is_err() {
+                    return;
+                }
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(25), cmd_rx.recv()).await {
                 Ok(Ok(payload)) => {
                     let frame = encode_ws_frame(0x1, payload.as_bytes());
                     if writer.write_all(&frame).await.is_err() {
@@ -720,7 +809,18 @@ async fn run_ws_loop(
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
     let read_res = loop {
-        match read_ws_frame(&mut reader).await {
+        let frame_res = match tokio::time::timeout(WS_READ_TIMEOUT, read_ws_frame(&mut reader)).await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                // Reap zombie connections (e.g. crashed Deadlock/CEF) so client_count never sticks > 1.
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ws read timeout",
+                ));
+            }
+        };
+        match frame_res {
             Ok((fin, opcode, payload)) => match opcode {
                 0x0 => {
                     if frag_opcode.is_none() {
@@ -754,12 +854,19 @@ async fn run_ws_loop(
                     }
                 }
                 0x8 => {
-                    let _ = pong_tx.try_send(encode_ws_frame(0x8, &[]));
+                    let _ = ctrl_tx.try_send(encode_ws_frame(0x8, &[]));
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                        while !write_task.is_finished() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await;
                     break Ok(());
                 }
                 0x9 => {
-                    let _ = pong_tx.try_send(encode_ws_frame(0xA, &payload));
+                    let _ = ctrl_tx.try_send(encode_ws_frame(0xA, &payload));
                 }
+                0xA => {} // Pong keeps the connection alive (resets WS_READ_TIMEOUT).
                 _ => {}
             },
             Err(err) => break Err(err),
@@ -767,32 +874,6 @@ async fn run_ws_loop(
     };
     write_task.abort();
     read_res
-}
-
-/// In-memory transport only: feed the exact production JSON parser and retain
-/// a spy on outgoing game commands. Never opens a network socket.
-#[cfg(test)]
-pub(crate) struct RecordedBridge {
-    events: mpsc::Sender<BridgeEvent>,
-    outgoing: broadcast::Receiver<String>,
-}
-#[cfg(test)]
-impl RecordedBridge {
-    pub(crate) fn attach(app: &mut App) -> Self {
-        let (cmd, outgoing) = broadcast::channel(8);
-        let (events, rx) = mpsc::channel();
-        app.insert_resource(DeadlockBridge::new(cmd, rx));
-        Self { events, outgoing }
-    }
-    pub(crate) fn clients(&self, n: usize) {
-        self.events.send(BridgeEvent::ClientCount(n)).unwrap();
-    }
-    pub(crate) fn packet(&self, json: &str, at: Instant) {
-        handle_ws_text_at(json.as_bytes(), &self.events, at);
-    }
-    pub(crate) fn assert_no_commands(&mut self) {
-        assert!(matches!(self.outgoing.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
-    }
 }
 
 fn handle_ws_text(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>) {

@@ -15,21 +15,22 @@
     const TITLE_PREFIX = "MV:";
     const POLL_INTERVAL_SEC = 0.25;
     const HEARTBEAT_INTERVAL_MS = 2000;
-    const RELOAD_RETRY_SEC = 5.0;
+    const RELOAD_MIN_SEC = 5.0;
+    const RELOAD_MAX_SEC = 60.0;
 
     // Deadlock's SetURL filter only permits valid https:// URLs.
-    // Hosted on modding-predi/qollock-relay GitHub Pages; opens ws://127.0.0.1:47821/ws locally inside CEF.
+    // Relay source lives in Deadlock-Mod/relay/bridge.html; it opens ws://127.0.0.1:47821/ws locally inside CEF.
     const BRIDGE_URL = "https://modding-predi.github.io/qollock-relay/mv_bridge.html";
 
     let hostPanel = null;
     let bridgeReady = false;
+    let reloadDelaySec = RELOAD_MIN_SEC;
     let lastTitle = "";
     let lastSeq = 0;
     let lastReadyMs = 0;
     let outSeq = 0;
     let lastSentKey = "";
     let lastSentMs = 0;
-    let lastLoggedSpecKey = "";
     let hudBinding = null;
     let bindingCheckMs = 0;
 
@@ -101,11 +102,11 @@
                 return;
             }
             bridgeReady = true;
+            reloadDelaySec = RELOAD_MIN_SEC;
             lastReadyMs = now;
             lastTitle = title;
             lastSeq = seq ?? 0;
             lastSentKey = "";
-            lastLoggedSpecKey = "";
             $.Msg(`${TAG} Connected to Multiviewer on port ${msg.port || 47821}`);
             pushSync(true);
             return;
@@ -124,6 +125,7 @@
 
         if (msg.cmd === "bridge_closed") {
             bridgeReady = false;
+            reloadDelaySec = RELOAD_MIN_SEC;
         } else if (msg.cmd === "spectate") {
             handleSpectate(msg);
         }
@@ -212,7 +214,10 @@
             return null;
         }
         const now = Date.now();
-        if (hudBinding?.root === root && hudBinding.clockLabel?.IsValid()
+        if (hudBinding?.root === root
+            && hudBinding.topBar?.IsValid()
+            && (!hudBinding.clockLabel || hudBinding.clockLabel.IsValid())
+            && (!hudBinding.specBar || hudBinding.specBar.IsValid())
             && now - bindingCheckMs < 1000) {
             return hudBinding;
         }
@@ -232,19 +237,29 @@
             return null;
         }
         const { root, topBar, clockLabel, specBar } = binding;
+        if (!isObserving(root)) {
+            return {
+                type: "sync",
+                clock_text: null,
+                spectating: null,
+                spectating_hero: null,
+                spectating_hero_id: null,
+                is_spectator: false,
+                is_freecam: false,
+            };
+        }
         const clockText = clockLabel && clockLabel.IsValid() && clockLabel.text
             ? stripHtml(clockLabel.text)
             : "";
 
-        const { playerName, heroName, heroId, hasTarget, isFreecam } = readSpectatorTarget(topBar, specBar);
-        const isSpectator = hasTarget || isFreecam || Boolean(isObserving(root));
+        const { playerName, heroName, heroId, isFreecam } = readSpectatorTarget(topBar, specBar);
         return {
             type: "sync",
-            clock_text: isSpectator && clockText ? clockText : null,
+            clock_text: clockText || null,
             spectating: playerName || null,
             spectating_hero: heroName || null,
             spectating_hero_id: heroId,
-            is_spectator: isSpectator,
+            is_spectator: true,
             is_freecam: isFreecam,
         };
     }
@@ -256,16 +271,6 @@
         const state = readHudState();
         if (!state) {
             return;
-        }
-
-        if (state.is_spectator && (state.spectating_hero_id || state.spectating)) {
-            const specLogKey = `${state.spectating_hero_id || 0}|${state.spectating || ""}`;
-            if (specLogKey !== lastLoggedSpecKey) {
-                lastLoggedSpecKey = specLogKey;
-                $.Msg(
-                    `${TAG} Active spec sync: clock=${state.clock_text || "-"} hero_id=${state.spectating_hero_id || "-"} player=${state.spectating || "-"}`
-                );
-            }
         }
 
         const stateKey = `${state.clock_text || ""}|${state.spectating_hero_id || 0}|${state.spectating || ""}|${state.spectating_hero || ""}|${state.is_spectator ? 1 : 0}|${state.is_freecam ? 1 : 0}`;
@@ -300,13 +305,15 @@
     }
 
     function scheduleReloadWatchdog() {
-        $.Schedule(RELOAD_RETRY_SEC, () => {
+        const delay = reloadDelaySec;
+        $.Schedule(delay, () => {
             if (!hostPanel || !hostPanel.IsValid() || !context.IsValid()) {
                 return;
             }
             if (!bridgeReady) {
                 lastTitle = "";
                 lastSeq = 0;
+                reloadDelaySec = Math.min(reloadDelaySec * 2.0, RELOAD_MAX_SEC);
                 try {
                     hostPanel.SetURL(BRIDGE_URL);
                 } catch (_) {}
