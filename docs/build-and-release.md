@@ -1,90 +1,77 @@
-# Build, packaging and release
+# Build, Packaging & Release
 
-## Build environment
+## Prerequisites
 
-Use Windows x64, Rust with Cargo and a working MSVC toolchain, and PowerShell 7. The verified development build used Rust 1.96 and Node.js 24.16. Node.js is needed for capture and export tools. Install a Protocol Buffers compiler for Haste; the compiler can be on PATH or set in `PROTOC`. Asset preparation also uses Source 2 Viewer CLI, FFmpeg and DirectXTex's `texconv`. The built Multiviewer is a Windows executable and can run from a package with its sibling `assets` directory.
+- **Windows x64** with **Steam** and **Deadlock** installed.
+- **Rust** (MSVC toolchain, edition 2024).
+- **`protoc`** (Protocol Buffers compiler) on `PATH` or pointed to by `PROTOC` (required by `haste`).
+- **Node.js 20+** (for JS tests and offline asset scripts; not needed at runtime).
 
-All non-crates.io Rust dependencies are bundled directly under `third_party/` (`haste`, `source2-model`, and `vpk-parser`), so `native/` and `extractor/` build standalone after cloning without external sibling checkouts:
+All local Rust crates (`haste`, `source2-model`, `vpk-parser`) are vendored under `third_party/`. `haste` fetches `valveprotos-rs` and `mars` through the checked-in `native/Cargo.lock`.
 
-| Dependency | Origin & License |
-| --- | --- |
-| `third_party/haste` | Based on [blukai/haste](https://github.com/blukai/haste) (BSD-3-Clause), with Deadlock serializer template and visibility-leave extensions |
-| `third_party/source2-model` & `third_party/vpk-parser` | From [deadlock-mod-manager](https://github.com/deadlock-mod-manager/deadlock-mod-manager) (GPL-3.0; includes ValveResourceFormat MIT attribution) |
-| Bevy renderer | Cargo-locked Bevy 0.18.1 |
-
-Native particle workers share the process's mounted Citadel/Core indexes. Close Multiviewer before replacing VPKs, and restart after a Steam update; neither switching matches nor a missing asset triggers a new particle mount.
-
-From the repository root, build and test using the checked-in lockfiles:
+## Build & Test
 
 ```powershell
-cargo test --locked --manifest-path native/Cargo.toml
+# Run all Rust unit tests
+cargo test --locked --manifest-path native/Cargo.toml --bins
+
+# Run Node unit tests (Panorama bridge, WGSL shaders, asset helpers)
+Get-ChildItem tools\*.test.mjs | ForEach-Object { node --test $_.FullName }
+
+# Build optimized Windows release binary
 cargo build --release --locked --manifest-path native/Cargo.toml
-cargo build --release --locked --manifest-path extractor/Cargo.toml
 ```
 
-The packaged binary targets the Windows spectator workflow. Rust handles the feed, renderer, animation and UI in one application. Node is used for offline extraction and inspection and does not have to run alongside Multiviewer.
-
-## Source and generated inputs
-
-| Directory or file | Source and package usage |
-| --- | --- |
-| `native/assets/fonts/`, `native/assets/hero-names.json` | Checked-in Barlow font resources and hero labels |
-| `native/assets/midtown/`, `native/assets/preview/` | Generated glTF, buffers, DDS maps and arrays. See [asset extraction](game-assets.md). |
-| `native/assets/heroes/`, `native/assets/heroes-lod/` | Detailed and optional grid hero GLBs from the local game archives |
-| `native/assets/combat/` | Optional extracted combat textures, ability names and the imported particle package |
-| `native/assets/camera-collision.bin`, `native/assets/ziplines.json` | Outputs of the map helpers |
-| `native/assets/demo/player-poses.ndjson` | Normalized rehearsal data. Use a valid local sample as described in [Telemetry](telemetry.md#rehearsal-file-format). |
-| `native/assets/demo/shots.ndjson`, `native/assets/demo/combat.ndjson` | Optional rehearsal effects |
-| `captures/`, `dist/`, build outputs and legacy generated web data | Local to the machine. Source control includes scripts and documentation for generating or inspecting them. |
-
-The historical `native/assets/midtown.glb` and projected `native/surfaces/` directory are unnecessary for the current package. Source control excludes raw match archives and logs, game archives, generated geometry and textures, rehearsal telemetry and the package itself.
-
-## Package and smoke-test
+## Packaging a Release
 
 ```powershell
-./native/package.ps1
+# Stage a clean portable folder in dist/Deadlock Multiviewer
+./native/package.ps1 -NoBuild
+
+# Offline layout, asset, and license notice check
+./native/verify-package.ps1 -Offline
+
+# Optional GPU benchmark smoke-test against the packaged exe
 ./native/verify-package.ps1 -MinimumFps 30 -MinimumCameraFps 30
 ```
 
-[Packaging](../native/package.ps1) uses a release build, copies `DeadlockMultiviewer.exe`, `assets/` and `Start Here.md` under `dist/Deadlock Multiviewer`, and checks that required inputs exist. Pass `-AssetSource` to use a separately prepared asset tree, `-Destination` to stage a candidate in a clean directory, or `-NoBuild` to package the existing release executable. The atlas preview is included when its folder exists. Supply all of its DDS array files as well as the checked glTF and buffer. The application locates its default assets beside the executable and the verifier launches it outside the checkout.
+`package.ps1` always starts from a clean destination directory and bundles:
+- `DeadlockMultiviewer.exe` and `Start Here.md`
+- `LICENSE` (GPL-3.0) and `licenses/` (`haste` BSD-3-Clause, ValveResourceFormat MIT)
+- `Deadlock-Mod/` (`panorama/` and `relay/` bridge sources)
+- `assets/` (Grid hero LODs, Grid world-models/pickups, fonts, synthesized alert sounds, hero names, rehearsal demo — no local caches or `settings.json`)
 
-[Verification](../native/verify-package.ps1) uses Node.js to probe the packaged Midtown preview and camera collision together when the preview is present. Pass `-Offline` to require this check and exit without launching the viewer. Normal verification then runs Balanced and Economy rehearsal checks. Providing a positive `-MinimumCameraFps` adds an uncapped Full rate test. It checks all twelve rendered rigs, the loaded map, the screenshot and the requested thresholds, including p95 frame time at or below `1000 / MinimumCameraFps` in the Full rate test. Add `-MatchId <active-match-id>` to check a reachable live match. `-Package` and `-Output` override the candidate and evidence directories.
+> **Note on public distribution:** `DeadlockMultiviewer.exe` and this repository's code are licensed under GPL-3.0. Pre-extracted Valve 3D hero/world assets in `native/assets/` are gitignored and belong to Valve — do not redistribute them as GPL-3.0 code.
 
-Use an active match to check that the twelve cameras load, the roster fills in and the app can retry an interrupted feed. [Verification](verification.md) describes the measured results and remaining checks.
+## Deadlock-Mod Bridge
 
-## Executable options
+`Deadlock-Mod/panorama/` hooks `citadel_hud_combat_log.xml` to load `multiviewer_bridge.js`, which opens a hidden `CitadelHTMLPanel` pointing at an HTTPS relay page (`Deadlock-Mod/relay/bridge.html`) that connects locally to `ws://127.0.0.1:47821/ws`.
 
-Launch with no flags to auto-follow Deadlock's Watch log (`-condebug`) or enter a Match ID / SourceTV URL directly in the top bar. Options can also be supplied to the release binary under `native/target` with `--assets` pointing to the project asset tree.
+- Deadlock's `SetURL` filter requires an `https://` URL (local `http://127.0.0.1` is blocked by the client).
+- To self-host the relay, publish `Deadlock-Mod/relay/bridge.html` on any static HTTPS host (e.g. GitHub Pages), update `BRIDGE_URL` in `Deadlock-Mod/panorama/scripts/multiviewer_bridge.js`, and set `DM_BRIDGE_ORIGIN=https://<your-host>` when running Multiviewer.
+- Compile `Deadlock-Mod` into a Source 2 addon `.vpk` using your own Deadlock/CSDK mod compiler and place it in `Deadlock/game/citadel/addons/`.
 
-| Option | Behavior |
+## CLI Options
+
+Launching with no flags auto-follows Deadlock's `console.log` (`-condebug`) or lets you enter a Match ID / SourceTV URL in the header.
+
+| Flag | Behavior |
 | --- | --- |
-| `--match <id>` | Resolve the match from the Watch log or Steam, then open its SourceTV broadcast |
-| `--broadcast-url <url>` | Open an existing Valve SourceTV broadcast address directly |
-| `--follow-watch` | Require and follow the SourceTV connection logged by Deadlock's Watch menu (`-condebug`) |
-| `--phone` | Enable the built-in LAN Phone Companion HTTP mirror at startup (off by default; can also be toggled in the top bar) |
-| `--assets <dir>` | Resolve preview resources under the supplied directory |
-| `--replay-file <path>` | Stream a local `.dem` replay with simulated +20s lookahead for offline testing, or load a normalized pose capture |
-| `--cadence <full\|balanced\|low>` | Set the initial camera update cadence (`full` = 12/frame, `balanced` = 6/frame, `low` = 4/frame) |
+| `--match <id>` | Look up a live match via `console.log` or Steam GC and open its SourceTV feed |
+| `--broadcast-url <url>` | Open a Valve SourceTV broadcast URL directly |
+| `--follow-watch` | Require and follow Deadlock's Watch log (`-condebug`) |
+| `--replay-file <path>` | Stream a local `.dem` replay (+20s lookahead) or load a normalized pose capture |
+| `--assets <dir>` | Override the sibling `assets/` directory |
+| `--cadence <full\|balanced\|low>` | Initial quality preset (`12` / `6` / `4` cameras per frame) |
 | `--fps-cap <0\|10–1000>` | Override the default 60 FPS cap (`0` = uncapped) |
-| `--focus <1–12>` | Render a single camera with detailed geometry and HDR tone mapping for diagnostic captures |
-| `--preview-distance <40–220>` | Override the default map preview distance of 95 scene units |
-| `--uncapped` | Request the non-vsync present mode for a throughput benchmark |
-| `--benchmark <report.json>` | Run an automated sample and write its result |
-| `--seconds <5–180>` | Set benchmark duration |
-| `--screenshot <image.png>` | Request a screenshot after the readiness gate |
-| `--screenshot-tick <tick>` | Capture the first ready benchmark frame at or after a rehearsal tick |
+| `--preview-distance <40–220>` | Override the default `95 m` draw distance |
+| `--focus <1–12>` | Render a single detailed camera for diagnostics |
+| `--phone` | Enable the opt-in LAN Phone Mirror on startup (also in `Settings → Dev`) |
+| `--uncapped` | Request non-vsync present mode for throughput benchmarks |
+| `--benchmark <report.json>` | Run automated benchmark and write JSON metrics |
+| `--seconds <5–180>` | Benchmark duration |
+| `--screenshot <image.png>` | Capture a screenshot once scene warmup finishes |
+| `--screenshot-tick <tick>` | Capture at or after a specific rehearsal tick |
 | `--profile-full-replay` | Profile a full local `.dem` replay alongside `--benchmark` |
-
-## Historical browser prototype
-
-The browser renderer uses one Three.js WebGL canvas and multiple scissor viewports. Its replay exporter reads local `.dem` data with Haste and writes the browser's JSON format. It includes player identity and team, hero ID, position, angles, health, level, net worth, alive state and recent damage where exposed by the replay. The browser uses its own interpolation, proximity/damage indicators and camera controls. It predates the native asset and live broadcast reader.
-
-After configuring the archive paths in the map extractor, from the project root:
-
-```powershell
-cargo run --release --locked --manifest-path extractor/Cargo.toml -- <path-to-demo.dem> web/data/match_frames.json 10
-cargo run --release --locked --manifest-path map-extractor/Cargo.toml -- export web/data/dl_midtown_simple.glb
-python -m http.server 8123 --directory web
-```
-
-Open [the local prototype](http://127.0.0.1:8123). The historical model loader also uses GLBs under `web/data/heroes/` when available. They are separate from the native prepared bundle.
+| `--resolve-broadcast <id>` | CLI utility: resolve a Match ID to its SourceTV URL |
+| `--trace-live <id>` | CLI utility: print live UTC timestamps for deaths and heavy HP drops |

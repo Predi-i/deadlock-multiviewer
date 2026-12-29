@@ -31,7 +31,7 @@ Deadlock Multiviewer receives Valve SourceTV fragments **19–25 seconds ahead**
 
 ## 18-Match DLNS Benchmark
 
-Evaluated causally on 18 Deadlock Night Shift broadcasts (6 development + 12 held-out matches):
+Evaluated causally on 18 Deadlock Night Shift broadcasts (6 development + 12 held-out matches). This offline dataset validates the core PvP damage, kill, and 3D visibility scoring; live Source 2 hooks (parry, ultimates, Mid Boss / Rejuvenator, Patron, Urn, roam gank) are covered by unit tests in `native/src/dlns/radar.rs`:
 
 ```powershell
 $env:DM_DLNS_FIXTURES = "<path-to-18-match-fixtures>"
