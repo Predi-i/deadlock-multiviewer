@@ -12,15 +12,36 @@ use crate::{
     director::{Director, Source},
     dlns::radar::{CuePhase, RadarMode, RadarState},
     hero_icons::HeroIcons,
+    mod_install::{ModInstaller, ModStatusTone},
     perf::PerformanceSettings,
     platform,
     scene::map::MidtownReady,
 };
 use bevy::{
-    ecs::system::SystemParam,
+    ecs::system::{NonSendMarker, SystemParam},
     input_focus::InputFocus,
     window::{CursorIcon, PrimaryWindow, SystemCursorIcon},
 };
+
+/// Installs the Windows `MA_NOACTIVATE` subclass once and keeps its header split synced
+/// so clicks on camera tiles never steal focus from Borderless Windowed Deadlock.
+pub(super) fn sync_window_behavior(
+    _main_thread: NonSendMarker,
+    settings: Res<UiSettings>,
+    focus: Res<InputFocus>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut installed: Local<bool>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    if !*installed {
+        *installed = platform::install_grid_no_activate(&window.title);
+    }
+    let header_bottom_px = (46.0 * window.scale_factor()).round() as i32;
+    let no_activate = !settings.open && focus.0.is_none();
+    platform::set_grid_no_activate(no_activate, header_bottom_px);
+}
 
 #[derive(SystemParam)]
 pub(super) struct HeaderQueries<'w, 's> {
@@ -59,6 +80,7 @@ pub(super) fn refresh(
     bridge: Option<Res<DeadlockBridge>>,
     radar: Res<RadarState>,
     settings: Res<UiSettings>,
+    mod_installer: Res<ModInstaller>,
     phone: Res<PhoneMirror>,
     perf: Res<PerformanceSettings>,
     map: Res<MidtownReady>,
@@ -260,6 +282,15 @@ pub(super) fn refresh(
         (String::new(), MUTED)
     };
 
+    let (mod_status_text, mod_status_tone) = mod_installer.status_display();
+    let mod_status_col = match mod_status_tone {
+        ModStatusTone::Normal => SUBTLE,
+        ModStatusTone::Accent => ON_AIR_BLUE,
+        ModStatusTone::Warn => STATUS_WARN,
+    };
+    let mod_btn_label = mod_installer.action_button_label();
+    let mod_btn_col = if mod_installer.is_busy() { MUTED } else { TEXT };
+
     let fps_shown = if fps_input.dirty {
         let (a, b) = fps_input.value.split_at(fps_input.caret.min(fps_input.value.len()));
         format!("{a}|{b}")
@@ -329,6 +360,18 @@ pub(super) fn refresh(
                 } else {
                     MUTED
                 }));
+            }
+            HudLabel::ModInstallStatus => {
+                if txt.0 != mod_status_text {
+                    txt.0 = mod_status_text.clone();
+                }
+                col.set_if_neq(TextColor(mod_status_col));
+            }
+            HudLabel::ModInstallBtnLabel => {
+                if txt.0 != mod_btn_label {
+                    txt.0 = mod_btn_label.into();
+                }
+                col.set_if_neq(TextColor(mod_btn_col));
             }
             HudLabel::FightBehaviorDesc => {
                 if txt.0 != fight_desc {
@@ -456,6 +499,16 @@ type SettingsGraphicsParam<'w, 's> = ParamSet<
     ),
 >;
 
+type SettingsGeneralParam<'w, 's> = ParamSet<
+    'w,
+    's,
+    (
+        Query<'static, 'static, &'static mut Node, With<ModUninstallButton>>,
+        Query<'static, 'static, (&'static TileClickModeButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static AlwaysOnTopButton, &'static Interaction, &'static mut BackgroundColor)>,
+    ),
+>;
+
 type ChromeButtonsParam<'w, 's> = ParamSet<
     'w,
     's,
@@ -465,7 +518,13 @@ type ChromeButtonsParam<'w, 's> = ParamSet<
             'static,
             'static,
             (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
-            Or<(With<SoundTestButton>, With<CustomSoundPickButton>, With<OpenDemoButton>)>,
+            Or<(
+                With<SoundTestButton>,
+                With<CustomSoundPickButton>,
+                With<OpenDemoButton>,
+                With<ModInstallButton>,
+                With<ModUninstallButton>,
+            )>,
         >,
         Query<'static, 'static, (&'static Interaction, &'static mut BackgroundColor), With<HotkeyClearButton>>,
         Query<
@@ -603,6 +662,29 @@ pub(super) fn refresh_settings_modal(
         };
         bg.set_if_neq(BackgroundColor(bg_col));
         border.set_if_neq(BorderColor::all(bdr_col));
+    }
+}
+
+pub(super) fn refresh_settings_general(
+    settings: Res<UiSettings>,
+    mod_installer: Res<ModInstaller>,
+    mut p: SettingsGeneralParam,
+) {
+    if !settings.open {
+        return;
+    }
+    let show_remove = mod_installer.installed_name().is_some() && !mod_installer.is_busy();
+    let remove_disp = if show_remove { Display::Flex } else { Display::None };
+    if let Ok(mut node) = p.p0().single_mut()
+        && node.display != remove_disp
+    {
+        node.display = remove_disp;
+    }
+    for (TileClickModeButton(double_click), interaction, mut bg) in &mut p.p1() {
+        style_segment(*double_click == settings.config.double_click_switch, *interaction, &mut bg);
+    }
+    for (AlwaysOnTopButton(topmost), interaction, mut bg) in &mut p.p2() {
+        style_segment(*topmost == settings.config.always_on_top, *interaction, &mut bg);
     }
 }
 

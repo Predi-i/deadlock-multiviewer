@@ -113,7 +113,8 @@ foreach ($file in $assetFiles) {
     Copy-Item -LiteralPath (Join-Path $AssetSource $file) -Destination $assetOutput.FullName -Force
 }
 
-# Include Deadlock-Mod bridge sources (excluding any local compiler cache/config under build_mod/data).
+# Include Deadlock-Mod bridge sources (and prebuilt VPK if present locally),
+# excluding any local compiler cache/config under build_mod/data.
 $modSrc = Join-Path $repoRoot 'Deadlock-Mod'
 if (Test-Path -LiteralPath $modSrc) {
     $modDst = New-Item -ItemType Directory -Force -Path (Join-Path $output.FullName 'Deadlock-Mod')
@@ -121,6 +122,13 @@ if (Test-Path -LiteralPath $modSrc) {
         $subSrc = Join-Path $modSrc $sub
         if (Test-Path -LiteralPath $subSrc) {
             Copy-Item -LiteralPath $subSrc -Destination $modDst.FullName -Recurse -Force
+        }
+    }
+    foreach ($prebuilt in @('multiviewer_bridge.vpk', 'Deadlock-Mod.vpk')) {
+        $vpkSrc = Join-Path $modSrc $prebuilt
+        if (Test-Path -LiteralPath $vpkSrc) {
+            Copy-Item -LiteralPath $vpkSrc -Destination $modDst.FullName -Force
+            break
         }
     }
 }

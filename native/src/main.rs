@@ -13,6 +13,7 @@ mod hero_icons;
 mod ingest;
 mod map_vpk;
 mod match_state;
+mod mod_install;
 mod operator;
 mod particles;
 mod perf;

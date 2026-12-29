@@ -531,7 +531,7 @@ fn spawn_settings_modal(
                             .with_children(|top| {
                                 top.spawn((
                                     HudLabel::SettingsSectionTitle,
-                                    text("Alerts", semibold, 16., TEXT),
+                                    text("General", semibold, 16., TEXT),
                                 ));
                                 top.spawn((
                                     SettingsCloseButton,
@@ -551,12 +551,123 @@ fn spawn_settings_modal(
                                 });
                             });
 
-                        // === TAB 1: ALERTS ===
+                        // === TAB 1: GENERAL ===
+                        content
+                            .spawn((
+                                SettingsTabBody(SettingsTab::General),
+                                Node {
+                                    display: Display::Flex,
+                                    flex_direction: FlexDirection::Column,
+                                    flex_grow: 1.,
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|body| {
+                                flat_row(
+                                    body,
+                                    "Deadlock Mod",
+                                    None,
+                                    Some(HudLabel::ModInstallStatus),
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        ctrl.spawn((
+                                            ModInstallButton,
+                                            Interaction::None,
+                                            Node {
+                                                height: px(28),
+                                                padding: UiRect::horizontal(px(11)),
+                                                border: UiRect::all(px(1)),
+                                                border_radius: BorderRadius::all(px(4)),
+                                                align_items: AlignItems::Center,
+                                                justify_content: JustifyContent::Center,
+                                                ..default()
+                                            },
+                                            BorderColor::all(EDGE),
+                                            BackgroundColor(BUTTON_BG),
+                                        ))
+                                        .with_children(|btn| {
+                                            btn.spawn((
+                                                FocusPolicy::Pass,
+                                                HudLabel::ModInstallBtnLabel,
+                                                text("Install", regular, 12.5, TEXT),
+                                            ));
+                                        });
+                                        ctrl.spawn((
+                                            ModUninstallButton,
+                                            Interaction::None,
+                                            Node {
+                                                display: Display::None,
+                                                height: px(28),
+                                                padding: UiRect::horizontal(px(10)),
+                                                border: UiRect::all(px(1)),
+                                                border_radius: BorderRadius::all(px(4)),
+                                                align_items: AlignItems::Center,
+                                                justify_content: JustifyContent::Center,
+                                                ..default()
+                                            },
+                                            BorderColor::all(EDGE),
+                                            BackgroundColor(BUTTON_BG),
+                                        ))
+                                        .with_children(|btn| {
+                                            btn.spawn((
+                                                FocusPolicy::Pass,
+                                                text("Remove", regular, 12.5, MUTED),
+                                            ));
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Click to Switch",
+                                    Some("Switch Deadlock camera on single or double tile click"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(
+                                                seg,
+                                                TileClickModeButton(false),
+                                                "Single",
+                                                regular,
+                                            );
+                                            segment(
+                                                seg,
+                                                TileClickModeButton(true),
+                                                "Double",
+                                                regular,
+                                            );
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Always on Top",
+                                    Some("Keep Multiviewer above other windows"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    false,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, AlwaysOnTopButton(false), "Off", regular);
+                                            segment(seg, AlwaysOnTopButton(true), "On", regular);
+                                        });
+                                    },
+                                );
+                            });
+
+                        // === TAB 2: ALERTS ===
                         content
                             .spawn((
                                 SettingsTabBody(SettingsTab::Alerts),
                                 Node {
-                                    display: Display::Flex,
+                                    display: Display::None,
                                     flex_direction: FlexDirection::Column,
                                     flex_grow: 1.,
                                     ..default()

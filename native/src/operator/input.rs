@@ -15,6 +15,7 @@ use crate::{
     director::Director,
     dlns::radar::{RadarMode, RadarState},
     ingest::Relay,
+    mod_install::ModInstaller,
     perf::{PerformanceSettings, parse_fps_cap},
     platform,
     scene::map::{AsyncMapLoader, MidtownReady, PendingStartSource},
@@ -27,9 +28,11 @@ use bevy::{
     },
     input_focus::InputFocus,
     prelude::*,
-    window::PrimaryWindow,
+    window::{PrimaryWindow, WindowLevel},
 };
 use std::time::Instant;
+
+const DOUBLE_CLICK_WINDOW_MS: u128 = 400;
 
 #[derive(Resource, Default)]
 pub(super) struct Search {
@@ -104,6 +107,10 @@ pub(super) struct ButtonQueries<'w, 's> {
 
 #[derive(SystemParam)]
 pub(super) struct AlertsHotkeyQueries<'w, 's> {
+    mod_install_btn: Query<'w, 's, &'static Interaction, With<ModInstallButton>>,
+    mod_uninstall_btn: Query<'w, 's, &'static Interaction, With<ModUninstallButton>>,
+    tile_click_btns: Query<'w, 's, (&'static TileClickModeButton, &'static Interaction)>,
+    always_on_top_btns: Query<'w, 's, (&'static AlwaysOnTopButton, &'static Interaction)>,
     alerts_enable: Query<'w, 's, (&'static AlertsEnableButton, &'static Interaction)>,
     fight_behavior: Query<'w, 's, (&'static FightBehaviorButton, &'static Interaction)>,
     sound_presets: Query<'w, 's, (&'static SoundPresetButton, &'static Interaction)>,
@@ -138,6 +145,7 @@ pub(super) struct InputStateParams<'w> {
     bridge: Option<ResMut<'w, DeadlockBridge>>,
     radar: ResMut<'w, RadarState>,
     settings: ResMut<'w, UiSettings>,
+    mod_installer: ResMut<'w, ModInstaller>,
     phone: ResMut<'w, PhoneMirror>,
     perf: Option<ResMut<'w, PerformanceSettings>>,
     map: Res<'w, MidtownReady>,
@@ -170,15 +178,15 @@ fn switch_to_slot(slot: usize, director: &mut Director, bridge: Option<&mut Dead
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn input(
-    mouse: Res<ButtonInput<MouseButton>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut st: InputStateParams,
     btns: ButtonQueries,
     ah: AlertsHotkeyQueries,
     gd: GraphicsDevQueries,
-    mut synced_match: Local<Option<u64>>,
+    mut local: Local<(Option<u64>, Option<(usize, Instant)>)>,
 ) {
     let focus = &mut st.focus;
     let search = &mut st.search;
@@ -187,10 +195,14 @@ pub(super) fn input(
     let bridge = &mut st.bridge;
     let radar = &mut st.radar;
     let settings = &mut st.settings;
+    let mod_installer = &mut st.mod_installer;
     let phone = &mut st.phone;
     let perf = &mut st.perf;
     let map = &st.map;
     let map_loader = &mut st.map_loader;
+    let (synced_match, last_tile_click) = &mut *local;
+
+    mod_installer.poll();
 
     let now = Instant::now();
     let window_focused = windows.single().ok().is_some_and(|w| w.focused);
@@ -322,6 +334,44 @@ pub(super) fn input(
                         settings.rebinding = None;
                         handled_ui = true;
                         break;
+                    }
+                }
+
+                // General controls
+                if !handled_ui && ah.mod_install_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    mod_installer.start_install();
+                    handled_ui = true;
+                }
+                if !handled_ui && ah.mod_uninstall_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    mod_installer.start_uninstall();
+                    handled_ui = true;
+                }
+                if !handled_ui {
+                    for (TileClickModeButton(double_click), i) in &ah.tile_click_btns {
+                        if *i == Interaction::Pressed {
+                            settings.config.double_click_switch = *double_click;
+                            *last_tile_click = None;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (AlwaysOnTopButton(topmost), i) in &ah.always_on_top_btns {
+                        if *i == Interaction::Pressed {
+                            settings.config.always_on_top = *topmost;
+                            if let Ok(mut window) = windows.single_mut() {
+                                window.window_level = if *topmost {
+                                    WindowLevel::AlwaysOnTop
+                                } else {
+                                    WindowLevel::Normal
+                                };
+                            }
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
                     }
                 }
 
@@ -577,10 +627,36 @@ pub(super) fn input(
                 for (TileFrame(slot), interaction) in &btns.tiles {
                     if *interaction == Interaction::Pressed {
                         clicked_tile = true;
-                        switch_to_slot(*slot, director, bridge.as_deref_mut());
+                        let has_player = director
+                            .timeline
+                            .shown
+                            .get(*slot)
+                            .and_then(|p| p.as_ref())
+                            .is_some();
+                        if !settings.config.double_click_switch {
+                            *last_tile_click = None;
+                            switch_to_slot(*slot, director, bridge.as_deref_mut());
+                        } else if has_player {
+                            let is_double = last_tile_click.is_some_and(|(prev_slot, prev_at)| {
+                                prev_slot == *slot
+                                    && now.duration_since(prev_at).as_millis()
+                                        <= DOUBLE_CLICK_WINDOW_MS
+                            });
+                            if is_double {
+                                *last_tile_click = None;
+                                switch_to_slot(*slot, director, bridge.as_deref_mut());
+                            } else {
+                                *last_tile_click = Some((*slot, now));
+                            }
+                        } else {
+                            *last_tile_click = None;
+                        }
                         break;
                     }
                 }
+            }
+            if !clicked_tile {
+                *last_tile_click = None;
             }
 
             if handled_ui || clicked_tile {
@@ -603,6 +679,23 @@ pub(super) fn input(
             && !fps_input.commit(perf, settings)
         {
             fps_input.sync_from_cap(perf.fps_cap);
+        }
+    }
+
+    // Release mouse buttons if the user pressed on an unfocused MA_NOACTIVATE window
+    // and released outside the window (where Win32 SetCapture cannot receive WM_*BUTTONUP).
+    if !window_focused {
+        if mouse.pressed(MouseButton::Left)
+            && !mouse.just_pressed(MouseButton::Left)
+            && !platform::is_logical_mouse_button_down(false)
+        {
+            mouse.release(MouseButton::Left);
+        }
+        if mouse.pressed(MouseButton::Right)
+            && !mouse.just_pressed(MouseButton::Right)
+            && !platform::is_logical_mouse_button_down(true)
+        {
+            mouse.release(MouseButton::Right);
         }
     }
 

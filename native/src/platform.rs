@@ -460,3 +460,155 @@ fn short_or_lossy_path(path: &std::path::Path) -> String {
 
 #[cfg(not(windows))]
 pub(crate) fn play_sound_file(_path: &std::path::Path, _volume: u8) {}
+
+/// Returns true if the logical primary (`right = false`) or secondary (`right = true`)
+/// mouse button is physically pressed, respecting Windows left-handed button swap.
+#[cfg(windows)]
+pub(crate) fn is_logical_mouse_button_down(right: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
+    let vk = if right ^ swapped { 0x02u16 } else { 0x01u16 };
+    is_global_vk_down(vk)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_logical_mouse_button_down(_right: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod no_activate {
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        System::Threading::GetCurrentProcessId,
+        UI::WindowsAndMessaging::{
+            CallWindowProcW, DefWindowProcW, EnumWindows, GWLP_WNDPROC, GetCursorPos,
+            GetWindowInfo, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HTCLIENT,
+            IsWindowVisible, MA_NOACTIVATE, SetWindowLongPtrW, WINDOWINFO, WM_MOUSEACTIVATE,
+            WNDPROC,
+        },
+    };
+
+    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static HEADER_BOTTOM_PX: AtomicI32 = AtomicI32::new(48);
+
+    struct FindWindowCtx {
+        pid: u32,
+        title: Vec<u16>,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut FindWindowCtx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != ctx.pid {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 && &buf[..len as usize] == ctx.title.as_slice() {
+            ctx.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    unsafe extern "system" fn grid_no_activate_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_MOUSEACTIVATE && ENABLED.load(Ordering::Relaxed) {
+            let hit_test = (lparam as usize & 0xFFFF) as u32;
+            if hit_test == HTCLIENT {
+                let mut pt = POINT { x: 0, y: 0 };
+                let mut wi = WINDOWINFO {
+                    cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetCursorPos(&mut pt) != 0 && GetWindowInfo(hwnd, &mut wi) != 0 } {
+                    let client_y = pt.y - wi.rcClient.top;
+                    if client_y >= HEADER_BOTTOM_PX.load(Ordering::Relaxed) {
+                        return MA_NOACTIVATE as LRESULT;
+                    }
+                }
+            }
+        }
+        let prev = ORIG_WNDPROC.load(Ordering::Acquire);
+        if prev != 0 {
+            let orig: WNDPROC = Some(unsafe {
+                std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(prev)
+            });
+            return unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub(crate) fn install(window_title: &str) -> bool {
+        if SUBCLASSED_HWND.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let mut ctx = FindWindowCtx {
+            pid: unsafe { GetCurrentProcessId() },
+            title: window_title.encode_utf16().collect(),
+            found: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_window_cb), &mut ctx as *mut FindWindowCtx as LPARAM);
+        }
+        if ctx.found.is_null() {
+            return false;
+        }
+        let new_proc = grid_no_activate_wndproc as *const () as isize;
+        let current = unsafe { GetWindowLongPtrW(ctx.found, GWLP_WNDPROC) };
+        if current == 0 || current == new_proc {
+            return current == new_proc;
+        }
+        ORIG_WNDPROC.store(current, Ordering::Release);
+        let prev = unsafe { SetWindowLongPtrW(ctx.found, GWLP_WNDPROC, new_proc) };
+        if prev == 0 {
+            ORIG_WNDPROC.store(0, Ordering::Release);
+            return false;
+        }
+        ORIG_WNDPROC.store(prev, Ordering::Release);
+        SUBCLASSED_HWND.store(ctx.found as isize, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn update(enabled: bool, header_bottom_px: i32) {
+        HEADER_BOTTOM_PX.store(header_bottom_px.max(0), Ordering::Relaxed);
+        ENABLED.store(enabled, Ordering::Relaxed);
+    }
+}
+
+/// Subclasses the primary window on Windows so clicks in the camera grid return
+/// `MA_NOACTIVATE` and switch Deadlock cameras without stealing foreground focus.
+/// Must be called from the main UI thread.
+#[cfg(windows)]
+pub(crate) fn install_grid_no_activate(window_title: &str) -> bool {
+    no_activate::install(window_title)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn install_grid_no_activate(_window_title: &str) -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn set_grid_no_activate(enabled: bool, header_bottom_px: i32) {
+    no_activate::update(enabled, header_bottom_px);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_grid_no_activate(_enabled: bool, _header_bottom_px: i32) {}

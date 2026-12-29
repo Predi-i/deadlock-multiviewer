@@ -6,13 +6,17 @@ use crate::{
     perf::{PerformanceSettings, TileCadence},
     platform,
 };
-use bevy::prelude::*;
+use bevy::{
+    prelude::*,
+    window::{PrimaryWindow, WindowLevel},
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     #[default]
+    General,
     Alerts,
     Hotkeys,
     Graphics,
@@ -20,10 +24,17 @@ pub(super) enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub(super) const ALL: [Self; 4] = [Self::Alerts, Self::Hotkeys, Self::Graphics, Self::Dev];
+    pub(super) const ALL: [Self; 5] = [
+        Self::General,
+        Self::Alerts,
+        Self::Hotkeys,
+        Self::Graphics,
+        Self::Dev,
+    ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::General => "General",
             Self::Alerts => "Alerts",
             Self::Hotkeys => "Hotkeys",
             Self::Graphics => "Graphics",
@@ -116,6 +127,8 @@ pub(super) struct PersistedConfig {
     pub dismiss_cue_vk: u16,
     pub toggle_mute_vk: u16,
     pub hotkeys_notice_dismissed: bool,
+    pub double_click_switch: bool,
+    pub always_on_top: bool,
     pub show_fps: bool,
     pub cadence: String,
     pub fps_cap: Option<u32>,
@@ -138,6 +151,8 @@ impl Default for PersistedConfig {
             dismiss_cue_vk: 0,
             toggle_mute_vk: 0,
             hotkeys_notice_dismissed: false,
+            double_click_switch: false,
+            always_on_top: false,
             show_fps: false,
             cadence: "full".to_owned(),
             fps_cap: Some(crate::perf::DEFAULT_FPS_CAP),
@@ -217,10 +232,11 @@ impl Default for UiSettings {
         let config = load_config(&config_path).unwrap_or_default();
         let open_env = std::env::var("DM_OPEN_SETTINGS").ok();
         let tab = match open_env.as_deref() {
+            Some("alerts") => SettingsTab::Alerts,
             Some("hotkeys") => SettingsTab::Hotkeys,
             Some("graphics") => SettingsTab::Graphics,
             Some("dev") => SettingsTab::Dev,
-            _ => SettingsTab::Alerts,
+            _ => SettingsTab::General,
         };
         Self {
             open: open_env.is_some(),
@@ -339,7 +355,15 @@ pub(super) fn apply_saved_settings_on_startup(
     mut radar: ResMut<RadarState>,
     mut perf: ResMut<PerformanceSettings>,
     mut fps_input: ResMut<super::input::FpsInput>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
+    if let Ok(mut window) = windows.single_mut() {
+        window.window_level = if settings.config.always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+    }
     // Preserve explicit CLI overrides (`--benchmark`, `--uncapped`, `--fps-cap`, `--cadence`,
     // `--preview-distance`) while applying saved alert, audio, hotkey, and graphics preferences.
     let cli_args: Vec<String> = std::env::args().collect();

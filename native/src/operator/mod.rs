@@ -65,6 +65,7 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
     }
     app.init_resource::<bevy::input_focus::InputFocus>()
         .init_resource::<settings::UiSettings>()
+        .insert_resource(crate::mod_install::ModInstaller::spawn_initial_scan())
         .insert_resource(phone_mirror)
         .init_resource::<input::Search>()
         .init_resource::<input::FpsInput>()
@@ -88,8 +89,10 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
             Update,
             (
                 settings::play_cue_audio_on_transition,
+                hud::sync_window_behavior,
                 hud::refresh,
                 hud::refresh_settings_modal,
+                hud::refresh_settings_general,
                 hud::refresh_settings_graphics,
                 hud::refresh_interactive_chrome,
                 hud::refresh_tiles,
@@ -133,6 +136,16 @@ struct SettingsTabButton(settings::SettingsTab);
 struct SettingsTabRail(settings::SettingsTab);
 #[derive(Component, Clone, Copy)]
 struct SettingsTabBody(settings::SettingsTab);
+
+// General controls
+#[derive(Component)]
+struct ModInstallButton;
+#[derive(Component)]
+struct ModUninstallButton;
+#[derive(Component, Clone, Copy)]
+struct TileClickModeButton(bool); // false=Single, true=Double
+#[derive(Component, Clone, Copy)]
+struct AlwaysOnTopButton(bool); // false=Off, true=On
 
 // Alerts & Audio controls
 #[derive(Component, Clone, Copy)]
@@ -194,6 +207,8 @@ enum HudLabel {
     // Settings labels
     SettingsSectionTitle,
     TabLabel(settings::SettingsTab),
+    ModInstallStatus,
+    ModInstallBtnLabel,
     FightBehaviorDesc,
     CustomSoundName,
     HotkeyValue(settings::HotkeyAction),
@@ -255,10 +270,14 @@ mod tests {
         s2.initialize(&mut world);
         let mut s2b = bevy::ecs::system::IntoSystem::into_system(hud::refresh_settings_modal);
         s2b.initialize(&mut world);
+        let mut s2g = bevy::ecs::system::IntoSystem::into_system(hud::refresh_settings_general);
+        s2g.initialize(&mut world);
         let mut s2c = bevy::ecs::system::IntoSystem::into_system(hud::refresh_settings_graphics);
         s2c.initialize(&mut world);
         let mut s2d = bevy::ecs::system::IntoSystem::into_system(hud::refresh_interactive_chrome);
         s2d.initialize(&mut world);
+        let mut s2w = bevy::ecs::system::IntoSystem::into_system(hud::sync_window_behavior);
+        s2w.initialize(&mut world);
         let mut s3 = bevy::ecs::system::IntoSystem::into_system(layout::fit_grids);
         s3.initialize(&mut world);
         let mut s4 = bevy::ecs::system::IntoSystem::into_system(layout::fit_targets);

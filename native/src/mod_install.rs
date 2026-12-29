@@ -1,0 +1,854 @@
+//! One-click installer for the Deadlock Panorama bridge mod (`Deadlock-Mod`).
+//!
+//! Locates Deadlock via Steam (`vpk::find_deadlock_root`), installs or updates the compiled
+//! bridge `.vpk` in `game/citadel/addons/pakXX_dir.vpk` (from a local bundled VPK or GitHub
+//! Releases), validates the archive contains `panorama/scripts/multiviewer_bridge.vjs_c`
+//! before touching `addons/`, and ensures `game/citadel/gameinfo.gi` mounts `citadel/addons`.
+
+use anyhow::{Context, Result, bail, ensure};
+use bevy::prelude::Resource;
+use source2_model::vpk_extract::VpkArchive;
+use std::{
+    fs,
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::Duration,
+};
+
+pub(crate) const BRIDGE_VPK_ENTRY: &str = "panorama/scripts/multiviewer_bridge.vjs_c";
+const DEFAULT_MOD_DOWNLOAD_URL: &str =
+    "https://github.com/Predi-i/deadlock-multiviewer/releases/latest/download/multiviewer_bridge.vpk";
+const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/Predi-i/deadlock-multiviewer/releases/latest";
+const MAX_MOD_VPK_BYTES: u64 = 16 * 1024 * 1024;
+const USER_AGENT: &str = "Deadlock-Multiviewer";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModStatusTone {
+    Normal,
+    Accent,
+    Warn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstallOutcome {
+    pub(crate) file_name: String,
+    pub(crate) updated_existing: bool,
+    pub(crate) patched_gameinfo: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ModJobResult {
+    Scanned {
+        deadlock_found: bool,
+        installed: Option<String>,
+    },
+    Installed(Result<InstallOutcome, String>),
+    Uninstalled(Result<Vec<String>, String>),
+}
+
+#[derive(Clone, Debug)]
+enum ModState {
+    Scanning,
+    DeadlockNotFound,
+    NotInstalled,
+    Installed(String),
+    Busy {
+        installed: Option<String>,
+        label: String,
+    },
+    Done {
+        installed: Option<String>,
+        message: String,
+    },
+    Error {
+        installed: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Resource)]
+pub(crate) struct ModInstaller {
+    state: ModState,
+    rx: Option<Mutex<Receiver<ModJobResult>>>,
+}
+
+impl ModInstaller {
+    pub(crate) fn spawn_initial_scan() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("mod-scan".to_owned())
+            .spawn(move || {
+                let res = match crate::vpk::find_deadlock_root() {
+                    Ok(root) => {
+                        let addons = root.join("game/citadel/addons");
+                        let installed = detect_installed_slots(&addons)
+                            .into_iter()
+                            .next()
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+                        ModJobResult::Scanned {
+                            deadlock_found: true,
+                            installed,
+                        }
+                    }
+                    Err(_) => ModJobResult::Scanned {
+                        deadlock_found: false,
+                        installed: None,
+                    },
+                };
+                let _ = tx.send(res);
+            });
+        Self {
+            state: ModState::Scanning,
+            rx: Some(Mutex::new(rx)),
+        }
+    }
+
+    pub(crate) fn poll(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        let Ok(result) = rx.lock().ok().and_then(|r| r.try_recv().ok()).ok_or(()) else {
+            return;
+        };
+        self.rx = None;
+        let prev_installed = self.installed_name().map(str::to_owned);
+        self.state = match result {
+            ModJobResult::Scanned {
+                deadlock_found: false,
+                ..
+            } => ModState::DeadlockNotFound,
+            ModJobResult::Scanned {
+                deadlock_found: true,
+                installed: Some(name),
+            } => ModState::Installed(name),
+            ModJobResult::Scanned {
+                deadlock_found: true,
+                installed: None,
+            } => ModState::NotInstalled,
+            ModJobResult::Installed(Ok(out)) => {
+                let verb = if out.updated_existing {
+                    "Updated"
+                } else {
+                    "Installed"
+                };
+                let gi = if out.patched_gameinfo {
+                    " + gameinfo.gi"
+                } else {
+                    ""
+                };
+                ModState::Done {
+                    installed: Some(out.file_name.clone()),
+                    message: format!("{verb} ({}{gi}) — restart Deadlock", out.file_name),
+                }
+            }
+            ModJobResult::Installed(Err(err)) => ModState::Error {
+                installed: prev_installed,
+                message: err,
+            },
+            ModJobResult::Uninstalled(Ok(removed)) => {
+                let msg = if removed.is_empty() {
+                    "Mod was not installed".to_owned()
+                } else {
+                    format!("Removed {} — restart Deadlock", removed.join(", "))
+                };
+                ModState::Done {
+                    installed: None,
+                    message: msg,
+                }
+            }
+            ModJobResult::Uninstalled(Err(err)) => ModState::Error {
+                installed: prev_installed,
+                message: err,
+            },
+        };
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self.state, ModState::Busy { .. } | ModState::Scanning)
+    }
+
+    pub(crate) fn installed_name(&self) -> Option<&str> {
+        match &self.state {
+            ModState::Installed(name) => Some(name.as_str()),
+            ModState::Busy { installed, .. }
+            | ModState::Done { installed, .. }
+            | ModState::Error { installed, .. } => installed.as_deref(),
+            ModState::Scanning | ModState::DeadlockNotFound | ModState::NotInstalled => None,
+        }
+    }
+
+    pub(crate) fn action_button_label(&self) -> &'static str {
+        match &self.state {
+            ModState::Busy { .. } => "Working...",
+            ModState::Scanning => "Checking...",
+            _ if self.installed_name().is_some() => "Update",
+            _ => "Install",
+        }
+    }
+
+    pub(crate) fn status_display(&self) -> (String, ModStatusTone) {
+        match &self.state {
+            ModState::Scanning => ("Checking Deadlock addons...".to_owned(), ModStatusTone::Normal),
+            ModState::DeadlockNotFound => (
+                "Deadlock not found in Steam — install Deadlock first".to_owned(),
+                ModStatusTone::Warn,
+            ),
+            ModState::NotInstalled => (
+                "Not installed — required for clicking tiles to switch Deadlock camera".to_owned(),
+                ModStatusTone::Normal,
+            ),
+            ModState::Installed(name) => (
+                format!("Installed in addons ({name})"),
+                ModStatusTone::Accent,
+            ),
+            ModState::Busy { label, .. } => (label.clone(), ModStatusTone::Accent),
+            ModState::Done { message, .. } => (message.clone(), ModStatusTone::Accent),
+            ModState::Error { message, .. } => (message.clone(), ModStatusTone::Warn),
+        }
+    }
+
+    pub(crate) fn start_install(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let installed = self.installed_name().map(str::to_owned);
+        let prefer_remote = installed.is_some();
+        let label = if prefer_remote {
+            "Downloading Deadlock-Mod update...".to_owned()
+        } else {
+            "Installing Deadlock-Mod...".to_owned()
+        };
+        self.state = ModState::Busy { installed, label };
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(Mutex::new(rx));
+        let _ = thread::Builder::new()
+            .name("mod-install".to_owned())
+            .spawn(move || {
+                let res = install_or_update(exe_dir.as_deref(), prefer_remote)
+                    .map_err(|e| format_user_error(&e));
+                let _ = tx.send(ModJobResult::Installed(res));
+            });
+    }
+
+    pub(crate) fn start_uninstall(&mut self) {
+        if self.is_busy() || self.installed_name().is_none() {
+            return;
+        }
+        let installed = self.installed_name().map(str::to_owned);
+        self.state = ModState::Busy {
+            installed,
+            label: "Removing Deadlock-Mod...".to_owned(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(Mutex::new(rx));
+        let _ = thread::Builder::new()
+            .name("mod-uninstall".to_owned())
+            .spawn(move || {
+                let res = crate::vpk::find_deadlock_root()
+                    .and_then(|root| uninstall_from_root(&root))
+                    .map_err(|e| format_user_error(&e));
+                let _ = tx.send(ModJobResult::Uninstalled(res));
+            });
+    }
+}
+
+fn format_user_error(err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    if msg.len() > 96 {
+        let mut cut = 93;
+        while cut > 0 && !msg.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &msg[..cut])
+    } else {
+        msg
+    }
+}
+
+fn install_or_update(exe_dir: Option<&Path>, prefer_remote: bool) -> Result<InstallOutcome> {
+    let root = crate::vpk::find_deadlock_root()
+        .context("Deadlock not found in Steam. Install Deadlock or set DEADLOCK_DIR.")?;
+    let bytes = acquire_vpk_bytes(exe_dir, prefer_remote)?;
+    install_vpk_bytes(&root, &bytes)
+}
+
+fn acquire_vpk_bytes(exe_dir: Option<&Path>, prefer_remote: bool) -> Result<Vec<u8>> {
+    let custom_url = std::env::var("DM_MOD_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(url) = custom_url {
+        return download_from_explicit_url(&url);
+    }
+
+    let local_vpk = find_local_bundled_vpk(exe_dir);
+    if !prefer_remote && let Some(path) = &local_vpk {
+        return fs::read(path).with_context(|| format!("Reading {}", path.display()));
+    }
+
+    match download_from_github_release() {
+        Ok(bytes) => Ok(bytes),
+        Err(remote_err) => {
+            if let Some(path) = local_vpk {
+                fs::read(&path).with_context(|| format!("Reading {}", path.display()))
+            } else {
+                Err(remote_err)
+            }
+        }
+    }
+}
+
+fn find_local_bundled_vpk(exe_dir: Option<&Path>) -> Option<PathBuf> {
+    let exe_dir = exe_dir?;
+    let mut dirs = vec![exe_dir.join("Deadlock-Mod")];
+    if let Some(repo_root) = exe_dir.parent().and_then(Path::parent).and_then(Path::parent) {
+        dirs.push(repo_root.join("Deadlock-Mod"));
+        dirs.push(repo_root.join("Deadlock-Mod/build_mod/builds"));
+    }
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for preferred in ["multiviewer_bridge.vpk", "Deadlock-Mod.vpk"] {
+            let candidate = dir.join(preferred);
+            if candidate.is_file() && is_bridge_vpk(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("vpk"))
+                    && is_bridge_vpk(&path)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_http_client() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .build()
+        .context("Could not initialize HTTPS client")
+}
+
+fn download_from_explicit_url(url: &str) -> Result<Vec<u8>> {
+    ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "DM_MOD_URL must start with https:// or http://"
+    );
+    let client = build_http_client()?;
+    fetch_bounded(&client, url)
+}
+
+fn download_from_github_release() -> Result<Vec<u8>> {
+    let client = build_http_client()?;
+    match fetch_bounded(&client, DEFAULT_MOD_DOWNLOAD_URL) {
+        Ok(bytes) => return Ok(bytes),
+        Err(direct_err) => {
+            // Fall back to GitHub Releases API in case the release asset has a different .vpk name.
+            let api_resp = client
+                .get(GITHUB_LATEST_RELEASE_API)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .map_err(|_| direct_err)?;
+            if !api_resp.status().is_success() {
+                bail!("No Deadlock-Mod .vpk found in GitHub Releases yet");
+            }
+            let body = api_resp
+                .text()
+                .context("Could not read GitHub release metadata")?;
+            let Some(asset_url) = extract_release_vpk_url(&body) else {
+                bail!("Latest GitHub Release has no .vpk asset attached");
+            };
+            fetch_bounded(&client, &asset_url)
+        }
+    }
+}
+
+fn fetch_bounded(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
+    let resp = client
+        .get(url)
+        .send()
+        .context("Download failed — check internet connection")?;
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        bail!("No Deadlock-Mod .vpk found in GitHub Releases yet");
+    }
+    ensure!(status.is_success(), "Download failed (HTTP {status})");
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= MAX_MOD_VPK_BYTES,
+            "Mod archive exceeds 16 MiB safety limit"
+        );
+    }
+    let mut bytes = Vec::new();
+    resp.take(MAX_MOD_VPK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("Download interrupted")?;
+    ensure!(
+        (bytes.len() as u64) <= MAX_MOD_VPK_BYTES,
+        "Mod archive exceeds 16 MiB safety limit"
+    );
+    ensure!(
+        has_vpk_magic(&bytes),
+        "Downloaded file is not a valid Source 2 VPK"
+    );
+    Ok(bytes)
+}
+
+fn has_vpk_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0x55AA_1234
+}
+
+fn extract_release_vpk_url(release_json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(release_json).ok()?;
+    let assets = parsed.get("assets")?.as_array()?;
+    let mut fallback = None;
+    for asset in assets {
+        let name = asset.get("name")?.as_str()?;
+        let url = asset.get("browser_download_url")?.as_str()?;
+        if !url.starts_with("https://") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".vpk") {
+            continue;
+        }
+        if lower.contains("bridge") || lower.contains("multiviewer") {
+            return Some(url.to_owned());
+        }
+        if fallback.is_none() {
+            fallback = Some(url.to_owned());
+        }
+    }
+    fallback
+}
+
+/// Parses `pakNN_dir.vpk` (`is_dir = true`) or `pakNN_NNN.vpk` (`is_dir = false`)
+/// for slot numbers `01..=99`.
+fn parse_pak_slot(file_name: &str) -> Option<(u8, bool)> {
+    let lower = file_name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("pak")?.strip_suffix(".vpk")?;
+    let (slot_str, suffix) = rest.split_once('_')?;
+    if slot_str.len() != 2 || !slot_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let slot: u8 = slot_str.parse().ok()?;
+    if !(1..=99).contains(&slot) {
+        return None;
+    }
+    if suffix == "dir" {
+        Some((slot, true))
+    } else if suffix.len() == 3 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        Some((slot, false))
+    } else {
+        None
+    }
+}
+
+fn next_free_pak_name<'a>(existing_names: impl IntoIterator<Item = &'a str>) -> Result<String> {
+    let mut occupied = [false; 100];
+    for name in existing_names {
+        if let Some((slot, _)) = parse_pak_slot(name) {
+            occupied[usize::from(slot)] = true;
+        }
+    }
+    for slot in 1..=99u8 {
+        if !occupied[usize::from(slot)] {
+            return Ok(format!("pak{slot:02}_dir.vpk"));
+        }
+    }
+    bail!("All addon slots pak01..pak99 are occupied")
+}
+
+pub(crate) fn is_bridge_vpk(path: &Path) -> bool {
+    VpkArchive::open(path)
+        .ok()
+        .is_some_and(|vpk| vpk.contains_entry(BRIDGE_VPK_ENTRY))
+}
+
+pub(crate) fn detect_installed_slots(addons_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(addons_dir) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(u8, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((slot, true)) = parse_pak_slot(name)
+            && is_bridge_vpk(&path)
+        {
+            matches.push((slot, path));
+        }
+    }
+    matches.sort_by_key(|(slot, _)| *slot);
+    matches.into_iter().map(|(_, p)| p).collect()
+}
+
+pub(crate) fn find_free_pak_slot(addons_dir: &Path) -> Result<PathBuf> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(addons_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    let next = next_free_pak_name(names.iter().map(String::as_str))?;
+    Ok(addons_dir.join(next))
+}
+
+fn is_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub(crate) fn install_vpk_bytes(deadlock_root: &Path, bytes: &[u8]) -> Result<InstallOutcome> {
+    ensure!(has_vpk_magic(bytes), "File is not a valid Source 2 VPK");
+    let citadel_dir = deadlock_root.join("game/citadel");
+    ensure!(
+        citadel_dir.is_dir(),
+        "Missing game/citadel folder in Deadlock install"
+    );
+    let addons_dir = citadel_dir.join("addons");
+    fs::create_dir_all(&addons_dir).context("Could not create game/citadel/addons folder")?;
+
+    // Write and validate in a temporary file before touching any real addon slot.
+    let tmp_path = addons_dir.join(".dmv_bridge_install.tmp");
+    fs::write(&tmp_path, bytes).context("Could not write temporary mod file")?;
+    let valid = is_bridge_vpk(&tmp_path);
+    if !valid {
+        let _ = fs::remove_file(&tmp_path);
+        bail!("VPK does not contain Deadlock-Mod bridge script");
+    }
+
+    let existing = detect_installed_slots(&addons_dir);
+    let updated_existing = !existing.is_empty();
+    let target_path = if let Some(first) = existing.first() {
+        first.clone()
+    } else {
+        match find_free_pak_slot(&addons_dir) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    };
+
+    if target_path.exists() {
+        let backup_path = addons_dir.join(".dmv_bridge_prev.tmp");
+        let _ = fs::remove_file(&backup_path);
+        if let Err(err) = fs::rename(&target_path, &backup_path) {
+            let _ = fs::remove_file(&tmp_path);
+            if is_sharing_or_lock_error(&err) {
+                bail!("Close Deadlock first, then click Update");
+            }
+            return Err(err).context("Could not replace existing mod VPK");
+        }
+        if let Err(err) = fs::rename(&tmp_path, &target_path) {
+            let _ = fs::rename(&backup_path, &target_path);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).context("Could not install updated mod VPK");
+        }
+        let _ = fs::remove_file(&backup_path);
+    } else if let Err(err) = fs::rename(&tmp_path, &target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).context("Could not install mod VPK");
+    }
+
+    // Remove any duplicate older copies of our own bridge mod in higher slots.
+    for dup in existing.iter().skip(1) {
+        let _ = fs::remove_file(dup);
+    }
+
+    let patched_gameinfo = ensure_gameinfo_addons(&citadel_dir)?;
+    let file_name = target_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pak01_dir.vpk".to_owned());
+
+    Ok(InstallOutcome {
+        file_name,
+        updated_existing,
+        patched_gameinfo,
+    })
+}
+
+pub(crate) fn uninstall_from_root(deadlock_root: &Path) -> Result<Vec<String>> {
+    let addons_dir = deadlock_root.join("game/citadel/addons");
+    if !addons_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let slots = detect_installed_slots(&addons_dir);
+    let mut removed = Vec::new();
+    for path in slots {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(err) = fs::remove_file(&path) {
+            if is_sharing_or_lock_error(&err) {
+                bail!("Close Deadlock first, then click Remove");
+            }
+            return Err(err).with_context(|| format!("Could not delete {name}"));
+        }
+        removed.push(name);
+    }
+    Ok(removed)
+}
+
+/// Ensures `gameinfo.gi` mounts `citadel/addons` inside `SearchPaths`.
+/// Creates a one-time `gameinfo.gi.dmv.bak` backup before modifying.
+/// Returns `Ok(true)` if `gameinfo.gi` was updated, `Ok(false)` if already configured.
+pub(crate) fn ensure_gameinfo_addons(citadel_dir: &Path) -> Result<bool> {
+    let gi_path = citadel_dir.join("gameinfo.gi");
+    if !gi_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&gi_path).context("Could not read gameinfo.gi")?;
+    let Some(patched) = patch_gameinfo_text(&raw)? else {
+        return Ok(false);
+    };
+
+    let backup = citadel_dir.join("gameinfo.gi.dmv.bak");
+    if !backup.exists() {
+        let _ = fs::write(&backup, &raw);
+    }
+
+    let tmp = citadel_dir.join("gameinfo.gi.dmv.tmp");
+    fs::write(&tmp, &patched).context("Could not write temporary gameinfo.gi")?;
+    if fs::rename(&tmp, &gi_path).is_err() {
+        let write_res = fs::write(&gi_path, &patched);
+        let _ = fs::remove_file(&tmp);
+        write_res.context("Could not update gameinfo.gi")?;
+    }
+    Ok(true)
+}
+
+/// Pure string transformation for `gameinfo.gi`.
+/// Returns `Ok(None)` when `citadel/addons` is already enabled in `SearchPaths`,
+/// or `Ok(Some(updated))` when `Game\t\tcitadel/addons` was inserted.
+fn patch_gameinfo_text(raw: &str) -> Result<Option<String>> {
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = raw.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+
+    let mut search_paths_header: Option<usize> = None;
+    let mut open_brace_line: Option<usize> = None;
+    let mut close_brace_line: Option<usize> = None;
+    let mut depth = 0i32;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let code = strip_line_comment(line);
+        if search_paths_header.is_none() {
+            let trimmed = code.trim().trim_matches('"');
+            if trimmed.eq_ignore_ascii_case("SearchPaths")
+                || trimmed.to_ascii_lowercase().starts_with("searchpaths")
+                    && trimmed["searchpaths".len()..].trim_start().starts_with('{')
+            {
+                search_paths_header = Some(idx);
+                if code.contains('{') {
+                    open_brace_line = Some(idx);
+                    depth = count_brace_delta(code);
+                    if depth <= 0 {
+                        close_brace_line = Some(idx);
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if open_brace_line.is_none() {
+            if code.contains('{') {
+                open_brace_line = Some(idx);
+                depth = count_brace_delta(code);
+                if depth <= 0 {
+                    close_brace_line = Some(idx);
+                    break;
+                }
+            }
+            continue;
+        }
+        depth += count_brace_delta(code);
+        if depth <= 0 {
+            close_brace_line = Some(idx);
+            break;
+        }
+    }
+
+    let (Some(open_idx), Some(close_idx)) = (open_brace_line, close_brace_line) else {
+        bail!("Could not locate SearchPaths block in gameinfo.gi");
+    };
+
+    for line in &lines[open_idx..=close_idx] {
+        let code = strip_line_comment(line);
+        if line_mounts_citadel_addons(code) {
+            return Ok(None);
+        }
+    }
+
+    // Match indentation of the first non-empty line inside SearchPaths, falling back to 3 tabs.
+    let indent = lines[open_idx + 1..close_idx]
+        .iter()
+        .find_map(|l| {
+            let trimmed = l.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let ws_len = l.len() - l.trim_start().len();
+                Some(&l[..ws_len])
+            }
+        })
+        .unwrap_or("\t\t\t");
+
+    let insert_line = format!("{indent}Game\t\tcitadel/addons");
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    out.extend_from_slice(&lines[..=open_idx]);
+    out.push(&insert_line);
+    out.extend_from_slice(&lines[open_idx + 1..]);
+    Ok(Some(out.join(newline)))
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    match line.find("//") {
+        Some(pos) => &line[..pos],
+        None => line,
+    }
+}
+
+fn count_brace_delta(code: &str) -> i32 {
+    let mut delta = 0i32;
+    for ch in code.chars() {
+        match ch {
+            '{' => delta += 1,
+            '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn line_mounts_citadel_addons(code: &str) -> bool {
+    let mut parts = code.split_whitespace();
+    let Some(key) = parts.next() else {
+        return false;
+    };
+    let Some(val) = parts.next() else {
+        return false;
+    };
+    let key = key.trim_matches('"');
+    let val = val.trim_matches('"').replace('\\', "/");
+    key.eq_ignore_ascii_case("Game") && val.eq_ignore_ascii_case("citadel/addons")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pak_slot_parser_accepts_dir_and_shards_only() {
+        assert_eq!(parse_pak_slot("pak01_dir.vpk"), Some((1, true)));
+        assert_eq!(parse_pak_slot("PAK99_DIR.VPK"), Some((99, true)));
+        assert_eq!(parse_pak_slot("pak07_000.vpk"), Some((7, false)));
+        assert_eq!(parse_pak_slot("pak00_dir.vpk"), None);
+        assert_eq!(parse_pak_slot("pak100_dir.vpk"), None);
+        assert_eq!(parse_pak_slot("multiviewer_bridge.vpk"), None);
+        assert_eq!(parse_pak_slot("pak01_dir.vpk.bak"), None);
+    }
+
+    #[test]
+    fn next_free_pak_slot_skips_dir_and_orphaned_shards() {
+        let name = next_free_pak_name(["pak01_dir.vpk", "pak02_000.vpk", "other.txt"]).unwrap();
+        assert_eq!(name, "pak03_dir.vpk");
+
+        let first = next_free_pak_name(["pak02_dir.vpk"]).unwrap();
+        assert_eq!(first, "pak01_dir.vpk");
+    }
+
+    #[test]
+    fn patch_gameinfo_inserts_addons_and_is_idempotent() {
+        let vanilla = "\"GameInfo\"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\tSearchPaths\r\n\t\t{\r\n\t\t\t// Game\t\tcitadel/addons\r\n\t\t\tGame_UILanguage\t\tcitadel_*LANGUAGE*\r\n\t\t\tGame\t\t\t\tcitadel\r\n\t\t\tGame\t\t\t\tcore\r\n\t\t}\r\n\t}\r\n}\r\n";
+        let patched = patch_gameinfo_text(vanilla)
+            .unwrap()
+            .expect("should patch vanilla gameinfo");
+        assert!(patched.contains("\t\t\tGame\t\tcitadel/addons\r\n"));
+        // Preserves CRLF endings.
+        assert!(patched.contains("\r\n"));
+        // Second pass must be a no-op.
+        assert_eq!(patch_gameinfo_text(&patched).unwrap(), None);
+    }
+
+    #[test]
+    fn patch_gameinfo_recognizes_existing_quoted_or_backslash_entry() {
+        let already = "FileSystem\n{\n\tSearchPaths\n\t{\n\t\t\"Game\" \"citadel\\addons\"\n\t\tGame citadel\n\t}\n}\n";
+        assert_eq!(patch_gameinfo_text(already).unwrap(), None);
+    }
+
+    #[test]
+    fn ensure_gameinfo_addons_creates_backup_once_in_temp_dir() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dmv_gi_test_{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        let vanilla = "FileSystem\n{\n\tSearchPaths\n\t{\n\t\tGame\tcitadel\n\t}\n}\n";
+        fs::write(dir.join("gameinfo.gi"), vanilla).unwrap();
+
+        assert!(ensure_gameinfo_addons(&dir).unwrap());
+        assert_eq!(fs::read_to_string(dir.join("gameinfo.gi.dmv.bak")).unwrap(), vanilla);
+        let updated = fs::read_to_string(dir.join("gameinfo.gi")).unwrap();
+        assert!(updated.contains("Game\t\tcitadel/addons"));
+        assert!(!ensure_gameinfo_addons(&dir).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vpk_magic_rejects_html_and_short_payloads() {
+        assert!(!has_vpk_magic(b"<html>404 Not Found</html>"));
+        assert!(!has_vpk_magic(&[0x34, 0x12, 0xAA, 0x55]));
+        assert!(has_vpk_magic(&[
+            0x34, 0x12, 0xAA, 0x55, 2, 0, 0, 0, 0, 0, 0, 0
+        ]));
+    }
+
+    #[test]
+    fn extract_release_vpk_url_prefers_bridge_named_asset() {
+        let json = r#"{
+            "assets": [
+                {"name": "Deadlock-Multiviewer.zip", "browser_download_url": "https://example.com/app.zip"},
+                {"name": "pak01_dir.vpk", "browser_download_url": "https://example.com/pak01_dir.vpk"},
+                {"name": "multiviewer_bridge.vpk", "browser_download_url": "https://example.com/multiviewer_bridge.vpk"}
+            ]
+        }"#;
+        assert_eq!(
+            extract_release_vpk_url(json).as_deref(),
+            Some("https://example.com/multiviewer_bridge.vpk")
+        );
+    }
+}
