@@ -33,7 +33,7 @@ struct HeroMaterialSource {
 }
 
 #[derive(Resource, Default)]
-struct HeroMaterials {
+pub(crate) struct HeroMaterials {
     adjusted: HashSet<AssetId<StandardMaterial>>,
     grid: HashMap<AssetId<StandardMaterial>, Handle<GridActorMaterial>>,
 }
@@ -166,8 +166,17 @@ pub(crate) fn update_actors(
     mut child_transforms: Query<&mut Transform, Without<Actor>>,
     mut child_visibility: Query<&mut Visibility, Without<Actor>>,
     motions: Query<&crate::animation::Motion>,
+    mut hero_materials: Option<ResMut<HeroMaterials>>,
+    mut last_opened: Local<Option<std::time::Instant>>,
 ) {
     let _timing_scope = crate::perf::Phase::Actors.enter();
+    if *last_opened != director.opened_at {
+        *last_opened = director.opened_at;
+        if let Some(hm) = hero_materials.as_deref_mut() {
+            hm.grid.clear();
+            hm.adjusted.clear();
+        }
+    }
     for (entity, mut actor, mut transform, mut visibility) in &mut actors {
         let player = director.timeline.shown[actor.slot].as_ref();
         // Replacement roots start hidden. Commit both sides of the handoff here, after

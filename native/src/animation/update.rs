@@ -118,10 +118,15 @@ pub(super) fn animate(
     models: Res<Assets<Gltf>>,
     mut clips: ResMut<Assets<AnimationClip>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
-    mut sets: Local<HashMap<AssetId<Gltf>, AnimationSet>>,
+    mut sets_cache: Local<(HashMap<AssetId<Gltf>, AnimationSet>, Option<std::time::Instant>)>,
     mut players: Query<&mut AnimationPlayer>,
 ) {
     let _timing_scope = crate::perf::Phase::Animate.enter();
+    let (sets, last_opened) = &mut *sets_cache;
+    if *last_opened != director.opened_at {
+        *last_opened = director.opened_at;
+        sets.clear();
+    }
     let RigHierarchy {
         children,
         names,

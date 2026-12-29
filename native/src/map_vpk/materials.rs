@@ -94,7 +94,12 @@ impl TextureArrayData {
         let layers = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
         let mip_levels = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
         let is_bc7 = hdr[24] != 0;
-        let data_len = u64::from_le_bytes(hdr[28..36].try_into().unwrap()) as usize;
+        let data_len = usize::try_from(u64::from_le_bytes(hdr[28..36].try_into().unwrap()))
+            .context("Texture array length overflow")?;
+        anyhow::ensure!(
+            data_len <= 512 * 1024 * 1024,
+            "Texture array payload exceeds safety limit ({data_len} bytes)"
+        );
         let mut data = vec![0u8; data_len];
         r.read_exact(&mut data)?;
         Ok(Self {
@@ -116,23 +121,6 @@ pub(crate) struct LightmapData {
 }
 
 impl LightmapData {
-    pub(crate) fn to_bevy_image(self) -> Image {
-        let mut img = Image::new(
-            Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            self.data,
-            TextureFormat::Bc6hRgbUfloat,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        img.texture_descriptor.mip_level_count = 1;
-        img.sampler = ImageSampler::linear();
-        img
-    }
-
     pub(crate) fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
         w.write_all(LIGHTMAP_MAGIC)?;
         w.write_all(&1u32.to_le_bytes())?;
@@ -151,7 +139,12 @@ impl LightmapData {
         anyhow::ensure!(ver == 1, "Unsupported lightmap version {ver}");
         let width = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
         let height = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-        let data_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+        let data_len = usize::try_from(u64::from_le_bytes(hdr[16..24].try_into().unwrap()))
+            .context("Lightmap length overflow")?;
+        anyhow::ensure!(
+            data_len <= 256 * 1024 * 1024,
+            "Lightmap payload exceeds safety limit ({data_len} bytes)"
+        );
         let mut data = vec![0u8; data_len];
         r.read_exact(&mut data)?;
         Ok(Self {
@@ -224,7 +217,12 @@ impl SkyboxData {
             f32::from_le_bytes(hdr[24..28].try_into().unwrap()),
             f32::from_le_bytes(hdr[28..32].try_into().unwrap()),
         ];
-        let data_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+        let data_len = usize::try_from(u64::from_le_bytes(hdr[32..40].try_into().unwrap()))
+            .context("Skybox length overflow")?;
+        anyhow::ensure!(
+            data_len <= 128 * 1024 * 1024,
+            "Skybox payload exceeds safety limit ({data_len} bytes)"
+        );
         let mut data = vec![0u8; data_len];
         r.read_exact(&mut data)?;
         Ok(Self {

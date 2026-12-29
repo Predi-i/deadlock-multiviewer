@@ -330,11 +330,42 @@ impl PreviewClustersArchive {
         let vert_cnt = read_u32(&hdr[24..28]) as usize;
         let idx_cnt = read_u32(&hdr[28..32]) as usize;
 
+        // Guard against corrupt cache headers triggering OOM allocations.
+        let checked_bytes = |count: usize, stride: usize, limit: usize| -> io::Result<usize> {
+            let bytes = count.checked_mul(stride).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Cluster cache size overflow")
+            })?;
+            if bytes > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Cluster cache section exceeds safety limit",
+                ));
+            }
+            Ok(bytes)
+        };
+        if mat_cnt > 100_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Cluster cache material count exceeds safety limit",
+            ));
+        }
+        let mbuf_len = checked_bytes(macro_cnt, 40, 256 * 1024 * 1024)?;
+        let cbuf_len = checked_bytes(cluster_cnt, 56, 256 * 1024 * 1024)?;
+        let vbuf_len = checked_bytes(vis_cnt, 8, 256 * 1024 * 1024)?;
+        let vert_bytes_len = checked_bytes(vert_cnt, CLUSTER_VERTEX_BYTES, 1024 * 1024 * 1024)?;
+        let idx_byte_len = checked_bytes(idx_cnt, 2, 512 * 1024 * 1024)?;
+
         let mut materials = Vec::with_capacity(mat_cnt);
         for _ in 0..mat_cnt {
             let mut lbuf = [0u8; 4];
             r.read_exact(&mut lbuf)?;
             let len = read_u32(&lbuf) as usize;
+            if len > 4096 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Cluster cache URI length exceeds safety limit",
+                ));
+            }
             let mut sbuf = vec![0u8; len];
             r.read_exact(&mut sbuf)?;
             let page_uri = String::from_utf8(sbuf)
@@ -366,7 +397,7 @@ impl PreviewClustersArchive {
             });
         }
 
-        let mut mbuf = vec![0u8; macro_cnt * 40];
+        let mut mbuf = vec![0u8; mbuf_len];
         r.read_exact(&mut mbuf)?;
         let macro_blocks = mbuf
             .chunks_exact(40)
@@ -380,7 +411,7 @@ impl PreviewClustersArchive {
             })
             .collect();
 
-        let mut cbuf = vec![0u8; cluster_cnt * 56];
+        let mut cbuf = vec![0u8; cbuf_len];
         r.read_exact(&mut cbuf)?;
         let clusters = cbuf
             .chunks_exact(56)
@@ -398,7 +429,7 @@ impl PreviewClustersArchive {
             })
             .collect();
 
-        let mut vbuf = vec![0u8; vis_cnt * 8];
+        let mut vbuf = vec![0u8; vbuf_len];
         r.read_exact(&mut vbuf)?;
         let vis_masks = vbuf
             .chunks_exact(8)
@@ -409,10 +440,9 @@ impl PreviewClustersArchive {
             })
             .collect();
 
-        let mut vertex_bytes = vec![0u8; vert_cnt * CLUSTER_VERTEX_BYTES];
+        let mut vertex_bytes = vec![0u8; vert_bytes_len];
         r.read_exact(&mut vertex_bytes)?;
 
-        let idx_byte_len = idx_cnt * 2;
         let padded_idx_len = (idx_byte_len + 3) & !3;
         let mut index_bytes = vec![0u8; padded_idx_len];
         r.read_exact(&mut index_bytes[..idx_byte_len])?;

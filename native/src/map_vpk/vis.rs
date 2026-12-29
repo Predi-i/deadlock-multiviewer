@@ -41,6 +41,23 @@ fn block_range(data: &KvValue, name: &str) -> Result<(usize, usize)> {
     Ok((offset, count))
 }
 
+fn vxvs_slice<'a>(
+    vxvs: &'a [u8],
+    offset: usize,
+    count: usize,
+    stride: usize,
+    name: &str,
+) -> Result<&'a [u8]> {
+    let byte_len = count
+        .checked_mul(stride)
+        .with_context(|| format!("{name} byte length overflow"))?;
+    let end = offset
+        .checked_add(byte_len)
+        .with_context(|| format!("{name} range overflow"))?;
+    vxvs.get(offset..end)
+        .with_context(|| format!("{name} range {offset}..{end} out of VXVS bounds ({})", vxvs.len()))
+}
+
 pub(crate) fn parse_visibility(map_vpk: &VpkArchive) -> Result<VoxelVisibility> {
     let bytes = map_vpk
         .extract_entry("maps/dl_midtown/world_visibility.vvis_c")
@@ -68,7 +85,7 @@ pub(crate) fn parse_visibility(map_vpk: &VpkArchive) -> Result<VoxelVisibility> 
         .context("m_flGridSize")? as f32;
 
     let (off, cnt) = block_range(&data, "m_NodeBlock")?;
-    let nodes = vxvs[off..off + cnt * 8]
+    let nodes = vxvs_slice(vxvs, off, cnt, 8, "m_NodeBlock")?
         .chunks_exact(8)
         .map(|c| VisNode {
             first: u32::from_le_bytes(c[0..4].try_into().unwrap()),
@@ -77,7 +94,7 @@ pub(crate) fn parse_visibility(map_vpk: &VpkArchive) -> Result<VoxelVisibility> 
         .collect();
 
     let (off, cnt) = block_range(&data, "m_RegionBlock")?;
-    let regions = vxvs[off..off + cnt * 8]
+    let regions = vxvs_slice(vxvs, off, cnt, 8, "m_RegionBlock")?
         .chunks_exact(8)
         .map(|c| VisRegion {
             value: u64::from_le_bytes(c.try_into().unwrap()),
@@ -85,7 +102,7 @@ pub(crate) fn parse_visibility(map_vpk: &VpkArchive) -> Result<VoxelVisibility> 
         .collect();
 
     let (off, cnt) = block_range(&data, "m_EnclosedClusterListBlock")?;
-    let enclosed_cluster_list = vxvs[off..off + cnt * 8]
+    let enclosed_cluster_list = vxvs_slice(vxvs, off, cnt, 8, "m_EnclosedClusterListBlock")?
         .chunks_exact(8)
         .map(|c| {
             (
@@ -96,19 +113,19 @@ pub(crate) fn parse_visibility(map_vpk: &VpkArchive) -> Result<VoxelVisibility> 
         .collect();
 
     let (off, cnt) = block_range(&data, "m_EnclosedClustersBlock")?;
-    let enclosed_clusters = vxvs[off..off + cnt * 2]
+    let enclosed_clusters = vxvs_slice(vxvs, off, cnt, 2, "m_EnclosedClustersBlock")?
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
         .collect();
 
     let (off, cnt) = block_range(&data, "m_MasksBlock")?;
-    let masks = vxvs[off..off + cnt * 8]
+    let masks = vxvs_slice(vxvs, off, cnt, 8, "m_MasksBlock")?
         .chunks_exact(8)
         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
         .collect();
 
     let (off, cnt) = block_range(&data, "m_nVisBlocks")?;
-    let vis_blocks = vxvs[off..off + cnt].to_vec();
+    let vis_blocks = vxvs_slice(vxvs, off, cnt, 1, "m_nVisBlocks")?.to_vec();
 
     Ok(VoxelVisibility::from_parts(
         base_cluster_count,

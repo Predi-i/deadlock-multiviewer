@@ -384,7 +384,10 @@ pub(crate) fn update_cameras(
     let _timing_scope = crate::perf::Phase::Cameras.enter();
     let use_atlas = grid_atlas.is_some() && !director.focus;
     if let Some(perf) = perf.as_deref_mut() {
-        perf.advance_cadence(!use_atlas || !map.ready());
+        let active_mask = (0..SLOT_COUNT).fold(0u16, |mask, s| {
+            mask | (u16::from(director.timeline.shown[s].is_some()) << s)
+        });
+        perf.advance_cadence_for_active(!use_atlas || !map.ready(), active_mask);
     }
     if !map.ready() {
         for rig in &mut rigs.0 {

@@ -867,6 +867,14 @@ fn build_downsampled_lightmap(
 
     let dst_w = (lm.width / 4).max(256);
     let dst_h = (lm.height / 4).max(256);
+    let dst_format = if render_device
+        .features()
+        .contains(WgpuFeatures::RG11B10UFLOAT_RENDERABLE)
+    {
+        TextureFormat::Rg11b10Ufloat
+    } else {
+        TextureFormat::Rgba16Float
+    };
     let dst_tex = render_device.create_texture(&TextureDescriptor {
         label: Some("lightmap_2k_hdr"),
         size: Extent3d {
@@ -877,7 +885,7 @@ fn build_downsampled_lightmap(
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::Rg11b10Ufloat,
+        format: dst_format,
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -970,7 +978,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {{
             entry_point: Some("fs"),
             compilation_options: Default::default(),
             targets: &[Some(ColorTargetState {
-                format: TextureFormat::Rg11b10Ufloat,
+                format: dst_format,
                 blend: None,
                 write_mask: ColorWrites::ALL,
             })],
@@ -990,7 +998,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {{
                 depth_slice: None,
                 resolve_target: None,
                 ops: Operations {
-                    load: LoadOp::Load,
+                    load: LoadOp::Clear(Default::default()),
                     store: StoreOp::Store,
                 },
             })],

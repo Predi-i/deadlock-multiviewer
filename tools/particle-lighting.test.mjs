@@ -36,10 +36,10 @@ test('Omni2: inverse square, near regularization, far skirt and exposure', () =>
 test('Grid and Focus use the same local light math on lit surfaces before fog', () => {
   const grid = read('grid_atlas.wgsl');
   const focus = read('midtown_clusters.wgsl');
-  for (const shader of [grid, focus]) {
-    assert.match(shader, /if in\.surface\.w == 0u \{[^}]*illumination \+= particle_diffuse/);
-    assert.ok(shader.indexOf('particle_diffuse(') < shader.indexOf('let linear = source.rgb * illumination'));
-  }
+  assert.match(grid, /if is_unlit == 0u \{[^}]*illumination \+= particle_diffuse/);
+  assert.ok(grid.indexOf('particle_diffuse(') < grid.indexOf('let linear = source_rgb * illumination'));
+  assert.match(focus, /if in\.surface\.w == 0u \{[^}]*illumination \+= particle_diffuse/);
+  assert.ok(focus.indexOf('particle_diffuse(') < focus.indexOf('let linear = source.rgb * illumination'));
   assert.match(grid, /key_light \+= particle_diffuse\(view\.lights\.sources\[i\], in\.world_position, n, view\.fog_range\.z\)/);
   assert.match(focus, /particle_diffuse\(scene\.lights\.sources\[i\], in\.world_position, n, view\.exposure\)/);
 });

@@ -3099,7 +3099,16 @@ fn prepare_grid_atlas(
     gpu.inst_gpu.reserve(state.items.len());
     let mut inst_idx: u32 = 0;
 
-    let res_layout = pipeline_cache.get_bind_group_layout(&m_pipe.res_layout);
+        let res_layout = pipeline_cache.get_bind_group_layout(&m_pipe.res_layout);
+    // Bound bind-group and pipeline caches across match switches / long tournament sessions
+    // so retired hero textures, destructible chunk meshes, and particle batches cannot leak VRAM/RAM.
+    if active_mask == 0 || gpu.mesh_bgs.len() > 2048 {
+        gpu.mesh_bgs.clear();
+        gpu.mesh_bg_cache.clear();
+    }
+    if active_mask == 0 || gpu.mesh_pipe_cache.len() > 4096 {
+        gpu.mesh_pipe_cache.clear();
+    }
     let (Some(fb_view), Some(fb_samp), Some(hero_bones_buf)) = (
         gpu.fallback_view.clone(),
         gpu.fallback_sampler.clone(),
@@ -4385,6 +4394,33 @@ impl Node for GridAtlasNode {
                     effective_mask,
                 )
             }
+        } else if gpu.use_fxaa
+            && let (Some(ldr), Some(fxaa_bg)) = (&post.ldr, &post.fxaa_bg)
+        {
+            encoded_inputs &= run_post_pass(
+                render_context,
+                pipeline_cache,
+                "atlas_tonemap_direct",
+                post_pipelines.tonemap_direct,
+                &post.prefilter_bg,
+                &ldr.view,
+                ldr.width,
+                ldr.height,
+                full_redraw,
+                effective_mask,
+            );
+            run_post_pass(
+                render_context,
+                pipeline_cache,
+                "atlas_fxaa",
+                post_pipelines.fxaa,
+                fxaa_bg,
+                &atlas_img.texture_view,
+                atlas_w,
+                atlas_h,
+                full_redraw,
+                effective_mask,
+            )
         } else {
             run_post_pass(
                 render_context,

@@ -316,10 +316,11 @@ pub(crate) fn ready_rig_mask(
         .filter(|actor| {
             let focused = director.focus && director.selected == actor.slot;
             actor.preferred_appearance(focused) == actor.appearance
-                && actor
-                    .appearance
-                    .and_then(|entity| rigs.get(entity).ok())
-                    .is_some_and(|rig| rig.ready(assets))
+                && actor.appearance.is_some_and(|entity| match rigs.get(entity) {
+                    Ok(rig) => rig.ready(assets),
+                    // Missing hero GLB falls back to an immediately ready capsule silhouette.
+                    Err(_) => true,
+                })
         })
         .fold(0, |mask, actor| mask | (1u16 << actor.slot))
 }

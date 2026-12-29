@@ -515,7 +515,8 @@ fn benchmark_window_retains_both_recorded_kelvin_casts() {
     let absent = crate::ingest::recorded_kelvin_cue_window(&demo, Some(11))
         .expect_err("the shared decode must still reject an absent Focus slot");
     assert!(absent.to_string().contains("Requested Focus camera is absent"));
-    assert_eq!(slots, 0x0ff);
+    // 4v4 replay normalized into left bank (slots 1..4) and right bank (slots 7..10): 0x3CF.
+    assert_eq!(slots, 0x3cf);
     assert_eq!(frames.len(), 493);
     assert!(frames.iter().map(|f| f.tick).eq(3740..=4232));
     let kelvin = frames[0]

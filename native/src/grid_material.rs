@@ -27,10 +27,10 @@ impl Plugin for GridMaterialPlugin {
             Shader::from_wgsl
         );
         load_internal_asset!(app, GRID_UNIT_SHADER, "grid_unit.wgsl", Shader::from_wgsl);
-        app.add_plugins((
-            MaterialPlugin::<GridActorMaterial>::default(),
-            MaterialPlugin::<GridUnitMaterial>::default(),
-        ));
+        // GridUnitMaterial is consumed directly by `grid_atlas.rs` from the Main World;
+        // registering only its Asset storage avoids allocating unused Bevy PBR GPU uniform buffers.
+        app.add_plugins(MaterialPlugin::<GridActorMaterial>::default())
+            .init_asset::<GridUnitMaterial>();
     }
 }
 

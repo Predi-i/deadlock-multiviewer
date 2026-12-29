@@ -216,7 +216,8 @@ fn unfiltered_kelvin_window() -> Option<&'static [Frame]> {
     }
     let (frames, slots) = crate::ingest::recorded_kelvin_cue_window(&demo, Some(1))
         .expect("decode 115804130.dem ticks 3740:4232, Focus 2");
-    assert_eq!(slots, 0x0ff);
+    // 4v4 replay normalized into left bank (slots 1..4) and right bank (slots 7..10): 0x3CF.
+    assert_eq!(slots, 0x3cf);
     assert!(frames.iter().map(|f| f.tick).eq(3740..=4232));
     Some(frames)
 }
@@ -227,11 +228,12 @@ fn unfiltered_kelvin_roster_pose_continuity() {
     let Some(frames) = unfiltered_kelvin_window() else {
         return;
     };
+    let active_indices = [0usize, 1, 2, 3, 6, 7, 8, 9];
     let mut timeline = Timeline::new(frames.to_vec());
-    let mut previous = [None; 8];
-    let mut max_step = [(0.0_f32, 3740); 8];
-    let mut hidden = [0; 8];
-    let mut dead = [0; 8];
+    let mut previous = [None; 12];
+    let mut max_step = [(0.0_f32, 3740); 12];
+    let mut hidden = [0; 12];
+    let mut dead = [0; 12];
     let mut jumps = Vec::new();
     for tick in 3740..=4232 {
         timeline.advance(
@@ -245,7 +247,7 @@ fn unfiltered_kelvin_roster_pose_continuity() {
         assert_eq!(timeline.last_tick, Some(tick));
         assert_eq!(timeline.shown.iter().flatten().count(), 8);
         let mut pawns = HashSet::new();
-        for index in 0..8 {
+        for index in active_indices {
             let slot = index + 1;
             let p = timeline.shown[index]
                 .as_ref()

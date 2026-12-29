@@ -63,14 +63,6 @@ impl TileCadence {
         }
     }
 
-    pub(crate) fn subtitle(self) -> &'static str {
-        match self {
-            Self::Full => "12/frame",
-            Self::Balanced => "6/frame · 384p",
-            Self::Low => "4/frame · 256p",
-        }
-    }
-
     /// Maximum atlas tile resolution allowed for this preset (exact 16:10 multiples of 64x16).
     pub(crate) fn max_tile_size(self) -> UVec2 {
         match self {
@@ -101,15 +93,42 @@ impl TileCadence {
     }
 
     pub(crate) fn dirty_mask_for_frame(self, frame_index: u64) -> u16 {
+        self.dirty_mask_for_active(frame_index, ALL_SLOTS_MASK)
+    }
+
+    /// Schedules up to `slots_per_frame()` active slots per frame, avoiding wasted
+    /// half-rate rotation in 3v3 Street Brawl (where all 6 active cameras fit in Balanced).
+    pub(crate) fn dirty_mask_for_active(self, frame_index: u64, active_mask: u16) -> u16 {
         let count = self.slots_per_frame();
-        if count >= SLOT_COUNT {
-            return ALL_SLOTS_MASK;
+        let active_count = active_mask.count_ones() as usize;
+        if active_count == 0 {
+            return 0;
         }
-        let groups = SLOT_COUNT / count;
-        let group = (frame_index as usize) % groups;
-        let start = group * count;
+        if count >= active_count {
+            return active_mask;
+        }
+        if active_mask == ALL_SLOTS_MASK {
+            let groups = SLOT_COUNT / count;
+            let group = (frame_index as usize) % groups;
+            let start = group * count;
+            let mut mask = 0u16;
+            for slot in start..(start + count) {
+                mask |= 1u16 << slot;
+            }
+            return mask;
+        }
+        let mut active_slots = [0usize; SLOT_COUNT];
+        let mut n = 0;
+        for slot in 0..SLOT_COUNT {
+            if (active_mask & (1u16 << slot)) != 0 {
+                active_slots[n] = slot;
+                n += 1;
+            }
+        }
+        let start = ((frame_index as usize) * count) % n;
         let mut mask = 0u16;
-        for slot in start..(start + count) {
+        for i in 0..count {
+            let slot = active_slots[(start + i) % n];
             mask |= 1u16 << slot;
         }
         mask
@@ -225,11 +244,20 @@ impl PerformanceSettings {
     }
 
     pub(crate) fn advance_cadence(&mut self, force_all: bool) {
+        self.advance_cadence_for_active(force_all, ALL_SLOTS_MASK);
+    }
+
+    pub(crate) fn advance_cadence_for_active(&mut self, force_all: bool, active_mask: u16) {
         if force_all || self.force_all_frames > 0 {
             self.force_all_frames = self.force_all_frames.saturating_sub(1);
             self.dirty_slot_mask = ALL_SLOTS_MASK;
         } else {
-            self.dirty_slot_mask = self.cadence.dirty_mask_for_frame(self.frame_counter);
+            let mask = if active_mask == 0 {
+                ALL_SLOTS_MASK
+            } else {
+                active_mask
+            };
+            self.dirty_slot_mask = self.cadence.dirty_mask_for_active(self.frame_counter, mask);
         }
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }

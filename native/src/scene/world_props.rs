@@ -320,6 +320,9 @@ fn update_world_props(
                             render_color,
                             translucent,
                         };
+                        if vpk_materials.len() > 256 {
+                            vpk_materials.clear();
+                        }
                         let mat_handle = vpk_materials
                             .entry(mat_key)
                             .or_insert_with(|| {
