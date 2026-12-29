@@ -305,8 +305,8 @@ pub(crate) fn poll_any_bindable_vk() -> Option<u16> {
             return Some(vk);
         }
     }
-    // Standard keyboard keys (Back..=F12, Oem keys, Numpad, Space, Tab, etc.)
-    for vk in 0x08u16..=0xDF {
+    // Standard keyboard keys (Back..=F24, Oem keys, Numpad, Space, Tab, ISO <> key 0xE2)
+    for vk in (0x08u16..=0xDF).chain(std::iter::once(0xE2u16)) {
         // Skip generic Shift/Ctrl/Alt wrappers in favor of specific keys, and skip L/R Win
         if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) {
             continue;
@@ -353,7 +353,7 @@ pub(crate) fn vk_display_name(vk: u16) -> String {
         0x6D => "Num-".to_owned(),
         0x6E => "Num.".to_owned(),
         0x6F => "Num/".to_owned(),
-        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
         0xA0 => "LShift".to_owned(),
         0xA1 => "RShift".to_owned(),
         0xA2 => "LCtrl".to_owned(),
@@ -371,48 +371,91 @@ pub(crate) fn vk_display_name(vk: u16) -> String {
         0xDC => "\\".to_owned(),
         0xDD => "]".to_owned(),
         0xDE => "'".to_owned(),
+        0xE2 => "<>".to_owned(),
         other => format!("Key(0x{other:02X})"),
     }
 }
 
-/// Non-blocking playback of `.mp3` or `.wav` via Windows `winmm.dll` (`mciSendStringW`)
-/// with `volume` in `0..=100`. Zero external crates or DLLs required.
+/// Non-blocking playback of `.mp3` or `.wav` via a single dedicated Windows `winmm.dll`
+/// (`mciSendStringW`) worker thread with `volume` in `0..=100`. New cues immediately stop
+/// any previous sound so long custom files cannot pile up or leak threads.
 #[cfg(windows)]
 pub(crate) fn play_sound_file(path: &std::path::Path, volume: u8) {
     if volume == 0 || !path.is_file() {
         return;
     }
-    let path = path.to_path_buf();
-    let mci_vol = (u32::from(volume.min(100)) * 10).min(1000);
-    static SOUND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = SOUND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::thread::spawn(move || {
-        use std::ptr;
-        type MciSendStringW = unsafe extern "system" fn(*const u16, *mut u16, u32, usize) -> u32;
-        let Ok(lib) = (unsafe { libloading::Library::new("winmm.dll") }) else {
-            return;
-        };
-        let Ok(mci) = (unsafe { lib.get::<MciSendStringW>(b"mciSendStringW\0") }) else {
-            return;
-        };
-        let send = |cmd: &str| -> u32 {
-            let wide: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
-            unsafe { mci(wide.as_ptr(), ptr::null_mut(), 0, 0) }
-        };
-        let alias = format!("dmv_cue_{seq}");
-        let p_str = path.to_string_lossy().replace('"', "");
-        let open_cmd = format!("open \"{p_str}\" type mpegvideo alias {alias}");
-        if send(&open_cmd) != 0 {
-            // Fallback without explicit type (for some PCM WAV headers).
-            let open_fb = format!("open \"{p_str}\" alias {alias}");
-            if send(&open_fb) != 0 {
-                return;
-            }
+    let sender = audio_worker();
+    let _ = sender.try_send((path.to_path_buf(), volume.min(100)));
+}
+
+#[cfg(windows)]
+fn audio_worker() -> &'static std::sync::mpsc::SyncSender<(std::path::PathBuf, u8)> {
+    use std::sync::{OnceLock, mpsc};
+    static TX: OnceLock<mpsc::SyncSender<(std::path::PathBuf, u8)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(std::path::PathBuf, u8)>(4);
+        let _ = std::thread::Builder::new()
+            .name("cue-audio".to_owned())
+            .spawn(move || {
+                use std::ptr;
+                type MciSendStringW =
+                    unsafe extern "system" fn(*const u16, *mut u16, u32, usize) -> u32;
+                let Ok(lib) = (unsafe { libloading::Library::new("winmm.dll") }) else {
+                    return;
+                };
+                let Ok(mci) = (unsafe { lib.get::<MciSendStringW>(b"mciSendStringW\0") }) else {
+                    return;
+                };
+                let send = |cmd: &str| -> u32 {
+                    let wide: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
+                    unsafe { mci(wide.as_ptr(), ptr::null_mut(), 0, 0) }
+                };
+                let alias = "dmv_cue_active";
+                while let Ok(mut job) = rx.recv() {
+                    // Drain any queued older requests and play only the latest cue.
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let (path, volume) = job;
+                    let mci_vol = (u32::from(volume) * 10).min(1000);
+                    let _ = send(&format!("stop {alias}"));
+                    let _ = send(&format!("close {alias}"));
+                    let p_str = short_or_lossy_path(&path).replace('"', "");
+                    let open_cmd = format!("open \"{p_str}\" type mpegvideo alias {alias}");
+                    if send(&open_cmd) != 0 {
+                        let open_fb = format!("open \"{p_str}\" alias {alias}");
+                        if send(&open_fb) != 0 {
+                            continue;
+                        }
+                    }
+                    let _ = send(&format!("setaudio {alias} volume to {mci_vol}"));
+                    let _ = send(&format!("play {alias} from 0"));
+                }
+                let _ = send(&format!("close {alias}"));
+            });
+        tx
+    })
+}
+
+/// Uses Win32 `GetShortPathNameW` (when available on the volume) so legacy MCI drivers
+/// handle non-ANSI Unicode characters and long paths cleanly.
+#[cfg(windows)]
+fn short_or_lossy_path(path: &std::path::Path) -> String {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    type GetShortPathNameW = unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32;
+    if let Ok(k32) = unsafe { libloading::Library::new("kernel32.dll") }
+        && let Ok(func) = unsafe { k32.get::<GetShortPathNameW>(b"GetShortPathNameW\0") }
+    {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe { func(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len > 0 && len < buf.len() {
+            return std::ffi::OsString::from_wide(&buf[..len])
+                .to_string_lossy()
+                .into_owned();
         }
-        let _ = send(&format!("setaudio {alias} volume to {mci_vol}"));
-        let _ = send(&format!("play {alias} wait"));
-        let _ = send(&format!("close {alias}"));
-    });
+    }
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(not(windows))]

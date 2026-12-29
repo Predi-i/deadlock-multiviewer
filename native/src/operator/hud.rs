@@ -12,7 +12,7 @@ use crate::{
     director::{Director, Source},
     dlns::radar::{CuePhase, RadarMode, RadarState},
     hero_icons::HeroIcons,
-    perf::{PerformanceSettings, TileCadence},
+    perf::PerformanceSettings,
     platform,
     scene::map::MidtownReady,
 };
@@ -38,7 +38,8 @@ pub(super) struct HeaderQueries<'w, 's> {
         (With<HotkeysNoticeButton>, Without<MatchField>, Without<SettingsOpenButton>, Without<DemoControlChip>, Without<HudLabel>),
     >,
     tab_interactions: Query<'w, 's, (&'static SettingsTabButton, &'static Interaction)>,
-    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<HudLabel>, Without<HotkeysNoticeButton>)>,
+    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<HudLabel>, Without<HotkeysNoticeButton>, Without<MapLoadingBanner>)>,
+    map_banner: Query<'w, 's, &'static mut Node, (With<MapLoadingBanner>, Without<HudLabel>, Without<HotkeysNoticeButton>, Without<DemoControlChip>)>,
     labels: Query<
         'w,
         's,
@@ -139,6 +140,17 @@ pub(super) fn refresh(
         }
     }
 
+    let banner_disp = if !map.ready() && !map.status.is_empty() && !settings.open {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut header.map_banner {
+        if node.display != banner_disp {
+            node.display = banner_disp;
+        }
+    }
+
     let (match_shown, match_col) = if match_focused {
         let (a, b) = search.value.split_at(search.caret.min(search.value.len()));
         (format!("{a}|{b}"), TEXT)
@@ -157,13 +169,21 @@ pub(super) fn refresh(
     } else if let Some(msg) = bridge.as_deref().and_then(|b| b.switch_notice()) {
         (msg.to_owned(), ON_AIR_BLUE)
     } else if is_demo {
-        let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
-        let lead = radar
-            .lead_secs
-            .filter(|&l| l >= 0.5)
-            .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
-        let state = if director.demo_paused { "PAUSED" } else { "DEMO" };
-        (format!("{state} {:02}:{:02}{lead}", secs / 60, secs % 60), ON_AIR_BLUE)
+        if !director.receiving() && !director.status.is_empty() {
+            (director.status.clone(), STATUS_WARN)
+        } else {
+            let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
+            let lead = radar
+                .lead_secs
+                .filter(|&l| l >= 0.5)
+                .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
+            let state = if director.demo_paused { "PAUSED" } else { "DEMO" };
+            let suffix = if radar.muted { " · Alerts Off" } else { "" };
+            (
+                format!("{state} {:02}:{:02}{lead}{suffix}", secs / 60, secs % 60),
+                if radar.muted { STATUS_WARN } else { ON_AIR_BLUE },
+            )
+        }
     } else if director.timeline.source == Source::Live && director.active_match.is_some() {
         let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
         let lead = radar
@@ -213,11 +233,24 @@ pub(super) fn refresh(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "No file selected".to_owned());
 
-    let graphics_desc = match perf.cadence {
-        TileCadence::Full => "12 cams/frame · 640p · Bloom + FXAA · 95m draw",
-        TileCadence::Balanced => "6 cams/frame · 384p · No bloom · 72m draw",
-        TileCadence::Low => "4 cams/frame · 256p · No bloom · 56m draw",
+    let tile_w = perf.effective_max_tile_size().x;
+    let bloom_str = if perf.effective_bloom() {
+        if perf.cadence.fxaa_allowed() {
+            "Bloom + FXAA"
+        } else {
+            "Bloom"
+        }
+    } else if perf.cadence.fxaa_allowed() {
+        "FXAA"
+    } else {
+        "No bloom"
     };
+    let draw_m = perf.effective_preview_distance(director.preview_distance).round() as u32;
+    let graphics_desc = format!(
+        "{} cams/frame · {}p · {bloom_str} · {draw_m}m draw",
+        perf.cadence.slots_per_frame(),
+        tile_w
+    );
 
     let (phone_status, phone_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
         ("Copied to clipboard".to_owned(), TEXT)
@@ -345,7 +378,7 @@ pub(super) fn refresh(
             }
             HudLabel::GraphicsDesc => {
                 if txt.0 != graphics_desc {
-                    txt.0 = graphics_desc.into();
+                    txt.0 = graphics_desc.clone();
                 }
             }
             HudLabel::PhoneStatus => {
@@ -353,6 +386,12 @@ pub(super) fn refresh(
                     txt.0 = phone_status.clone();
                 }
                 col.set_if_neq(TextColor(phone_col));
+            }
+            HudLabel::MapLoadingText => {
+                if !map.status.is_empty() && txt.0 != map.status {
+                    txt.0 = map.status.clone();
+                }
+                col.set_if_neq(TextColor(if map.failed() { STATUS_WARN } else { TEXT }));
             }
         }
     }
@@ -445,8 +484,10 @@ type ChromeButtonsParam<'w, 's> = ParamSet<
                 Without<SettingsPanel>,
                 Without<MatchField>,
                 Without<FpsField>,
+                Without<TileFrame>,
             ),
         >,
+        Query<'static, 'static, (&'static TileFrame, &'static Interaction)>,
     ),
 >;
 
@@ -617,6 +658,7 @@ pub(super) fn refresh_settings_graphics(
 /// Applies subtle desktop hover/pressed states to action buttons and updates the native OS cursor.
 pub(super) fn refresh_interactive_chrome(
     mut commands: Commands,
+    director: Res<Director>,
     windows: Query<Entity, With<PrimaryWindow>>,
     mut last_cursor: Local<Option<SystemCursorIcon>>,
     mut p: ChromeButtonsParam,
@@ -659,10 +701,20 @@ pub(super) fn refresh_interactive_chrome(
         .p4()
         .iter()
         .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed));
+    let tile_hover = p.p6().iter().any(|(TileFrame(slot), i)| {
+        matches!(*i, Interaction::Hovered | Interaction::Pressed)
+            && director
+                .timeline
+                .shown
+                .get(*slot)
+                .and_then(|p| p.as_ref())
+                .is_some()
+    });
     let pointer_hover = !text_hover
-        && p.p5()
-            .iter()
-            .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed));
+        && (tile_hover
+            || p.p5()
+                .iter()
+                .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed)));
     let desired_cursor = if text_hover {
         SystemCursorIcon::Text
     } else if pointer_hover {

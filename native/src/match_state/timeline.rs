@@ -538,6 +538,69 @@ impl Timeline {
         }
     }
 
+    /// Tick-driven playback for streamed local `.dem` files with a fixed lookahead
+    /// behind the decoded head (`lead_secs`). Unlike `advance_with_client_clock`,
+    /// this never deadlocks during pre-game (`00:00`) or in-game pauses where match
+    /// clock freezes, and plays all remaining frames once the decoder hits EOF.
+    pub(crate) fn advance_demo_stream(
+        &mut self,
+        delta_seconds: f64,
+        map_ready: bool,
+        eof: bool,
+        lead_secs: f64,
+    ) {
+        for glow in &mut self.ult_glow {
+            *glow = (*glow - delta_seconds as f32).max(0.);
+        }
+        if !map_ready {
+            return;
+        }
+        let (Some(first), Some(last)) = (self.buffer.front(), self.buffer.back()) else {
+            return;
+        };
+        let first_tick = f64::from(first.tick);
+        let last_tick = f64::from(last.tick);
+        let desired = if eof {
+            last_tick
+        } else {
+            (last_tick - lead_secs * TICKS_PER_SECOND).max(first_tick)
+        };
+        if self.last_tick.is_none() || self.clock < first_tick {
+            self.reset_presentation();
+            self.clock = desired.min(first_tick).max(first_tick);
+        } else {
+            self.clock = (self.clock + delta_seconds * TICKS_PER_SECOND).min(desired);
+        }
+        let first_index = if self.last_tick.is_none() {
+            let warmup_at = self.clock - 2. * TICKS_PER_SECOND;
+            self.buffer
+                .partition_point(|frame| f64::from(frame.tick) < warmup_at)
+        } else {
+            self.live_next_frame_index()
+        };
+        let end_index = self
+            .buffer
+            .partition_point(|frame| f64::from(frame.tick) <= self.clock);
+        if first_index < end_index {
+            let frames = std::mem::take(&mut self.buffer);
+            for frame in frames.range(first_index..end_index) {
+                self.latch(frame);
+            }
+            self.buffer = frames;
+            self.combat_events.clear();
+        }
+        let clock_tick = self.clock.ceil() as i32;
+        while self
+            .pending_effects
+            .front()
+            .is_some_and(|effect| effect.tick <= clock_tick)
+        {
+            if let Some(effect) = self.pending_effects.pop_front() {
+                self.effects.push(effect);
+            }
+        }
+    }
+
     fn latch_from_replay(&mut self, index: usize) {
         // Like the live queue, detach the owner for the duration of the borrow.
         // latch only mutates presentation state and already reuses its own buffers.

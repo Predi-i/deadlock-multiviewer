@@ -38,6 +38,7 @@ pub(crate) fn read_feed(
     warmup: Option<Res<SceneWarmup>>,
     bounded_demo: Option<Res<BoundedDemo>>,
     mut director: ResMut<Director>,
+    mut radar: Option<ResMut<crate::dlns::radar::RadarState>>,
     bridge: Res<DeadlockBridge>,
     #[cfg(test)] mut stamps: Option<ResMut<ReceiptProbe>>,
     #[cfg(test)] sim: Option<Res<crate::bridge::SimTime>>,
@@ -100,9 +101,12 @@ pub(crate) fn read_feed(
             d.timeline.reset(super::Source::Live);
             d.observations.clear();
             d.lead_secs = None;
+            if let Some(radar) = radar.as_deref_mut() {
+                radar.clear();
+            }
         }
     }
-    let mut delta = time.delta_secs_f64();
+    let mut delta = time.delta_secs_f64().min(0.25);
     if let Some(tick) = d.capture_tick {
         delta = delta.min((f64::from(tick) - d.timeline.clock).max(0.) / crate::TICKS_PER_SECOND);
     }
@@ -114,18 +118,12 @@ pub(crate) fn read_feed(
     let map_ready = map.ready() && !starting_rehearsal;
     if d.timeline.source == super::Source::Live {
         if d.demo_stream.is_some() {
-            // Streamed `.dem` quick-test mode: play 20s behind decoded head (1x or 2x speed).
+            // Streamed `.dem` quick-test mode: play 20s behind decoded head (1x or 2x speed),
+            // and play through the final 20s once the decoder reaches EOF.
+            let eof = d.receiver.is_none();
             if !d.demo_paused {
                 let step_dt = delta * d.demo_speed.clamp(0.5, 4.0);
-                let target_secs = if let Some(head_s) = d.timeline.exact_live_head_time() {
-                    let earliest_s = d.timeline.live_earliest_time().unwrap_or(0.0);
-                    let desired = (head_s - 20.0).max(earliest_s);
-                    let cur = d.timeline.match_time_secs().unwrap_or(desired);
-                    Some((cur + step_dt).min(desired))
-                } else {
-                    None
-                };
-                d.timeline.advance_with_client_clock(step_dt, map_ready, target_secs);
+                d.timeline.advance_demo_stream(step_dt, map_ready, eof, 20.0);
             }
             if let (Some(head), Some(shown)) = (d.timeline.live_head_tick(), d.timeline.last_tick) {
                 d.lead_secs = Some(((head - f64::from(shown)) / crate::TICKS_PER_SECOND).max(0.0) as f32);

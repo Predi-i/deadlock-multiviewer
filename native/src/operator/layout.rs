@@ -73,6 +73,9 @@ pub(crate) fn setup(
                     .spawn(Node {
                         align_items: AlignItems::Center,
                         column_gap: px(12),
+                        min_width: px(0),
+                        flex_shrink: 1.,
+                        overflow: Overflow::clip_x(),
                         ..default()
                     })
                     .with_children(|left| {
@@ -99,6 +102,7 @@ pub(crate) fn setup(
                     .spawn(Node {
                         align_items: AlignItems::Center,
                         column_gap: px(8),
+                        flex_shrink: 0.,
                         ..default()
                     })
                     .with_children(|right| {
@@ -251,6 +255,51 @@ pub(crate) fn setup(
                 spawn_settings_modal(root, &regular, &semibold);
                 return;
             }
+
+            // Centered map-loading / first-launch cache progress banner (hidden once Midtown is ready)
+            root.spawn((
+                MapLoadingBanner,
+                Node {
+                    display: Display::None,
+                    position_type: PositionType::Absolute,
+                    left: percent(0),
+                    right: percent(0),
+                    top: px(46),
+                    bottom: px(10),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+                ZIndex(40),
+            ))
+            .with_children(|overlay| {
+                overlay
+                    .spawn((
+                        Node {
+                            flex_direction: FlexDirection::Column,
+                            align_items: AlignItems::Center,
+                            row_gap: px(8),
+                            padding: UiRect::axes(px(24), px(18)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(8)),
+                            ..default()
+                        },
+                        BorderColor::all(EDGE),
+                        BackgroundColor(Color::srgba_u8(20, 22, 26, 238)),
+                    ))
+                    .with_children(|card| {
+                        card.spawn((
+                            HudLabel::MapLoadingText,
+                            text("Loading Midtown…", &semibold, 15., TEXT),
+                        ));
+                        card.spawn(text(
+                            "Midtown caches from your local Deadlock install automatically on first launch.",
+                            &regular,
+                            12.5,
+                            MUTED,
+                        ));
+                    });
+            });
 
             // === Two Team Banks: Hidden King (#D4870C) & Archmother (#4E76C4) ===
             root.spawn((
@@ -612,6 +661,9 @@ fn spawn_settings_modal(
                                     row.spawn(Node {
                                         flex_direction: FlexDirection::Column,
                                         row_gap: px(2),
+                                        min_width: px(0),
+                                        flex_shrink: 1.,
+                                        overflow: Overflow::clip_x(),
                                         ..default()
                                     })
                                     .with_children(|lhs| {
@@ -1396,8 +1448,8 @@ pub(super) fn fit_grids(
         }
         let (cols, rows) = match per_team {
             3 => {
-                // Street Brawl 3v3: 1x3 stacked tall or 3x1 on ultrawide so all 6 cameras fill the screen.
-                if size.x >= size.y * 2.2 {
+                // Street Brawl 3v3: 1x3 on standard/21:9 screens, 3x1 on super-ultrawide.
+                if size.x >= size.y * 1.75 {
                     (3, 1)
                 } else {
                     (1, 3)
@@ -1405,7 +1457,8 @@ pub(super) fn fit_grids(
             }
             4 => (2, 2),
             _ => {
-                if size.x >= size.y * 1.125 && size.y > 0. {
+                // Keep 2x3 landscape tiles on 16:9 and 21:9; switch to 3x2 only on super-ultrawide.
+                if size.x >= size.y * 1.65 && size.y > 0. {
                     (3, 2)
                 } else {
                     (2, 3)

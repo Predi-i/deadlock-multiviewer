@@ -17,6 +17,7 @@ use crate::{
     ingest::Relay,
     perf::{PerformanceSettings, parse_fps_cap},
     platform,
+    scene::map::{AsyncMapLoader, MidtownReady, PendingStartSource},
 };
 use bevy::{
     ecs::system::SystemParam,
@@ -139,6 +140,8 @@ pub(super) struct InputStateParams<'w> {
     settings: ResMut<'w, UiSettings>,
     phone: ResMut<'w, PhoneMirror>,
     perf: Option<ResMut<'w, PerformanceSettings>>,
+    map: Res<'w, MidtownReady>,
+    map_loader: Option<ResMut<'w, AsyncMapLoader>>,
 }
 
 fn switch_to_slot(slot: usize, director: &mut Director, bridge: Option<&mut DeadlockBridge>) {
@@ -186,6 +189,8 @@ pub(super) fn input(
     let settings = &mut st.settings;
     let phone = &mut st.phone;
     let perf = &mut st.perf;
+    let map = &st.map;
+    let map_loader = &mut st.map_loader;
 
     let now = Instant::now();
     let window_focused = windows.single().ok().is_some_and(|w| w.focused);
@@ -229,8 +234,8 @@ pub(super) fn input(
     }
 
     // 1. Poll user-configured global hotkeys (works even when Deadlock is focused!) & rebind capture
-    let [jump_fired, back_fired, dismiss_fired, mute_fired] =
-        settings.poll_hotkeys(window_focused, focus.0.is_some());
+    let hk = settings.poll_hotkeys(window_focused, focus.0.is_some());
+    let [jump_fired, back_fired, dismiss_fired, mute_fired] = hk.fired;
     if !settings.open {
         if jump_fired && let Some(cue) = radar.primary {
             if let Some(cur) = current_live
@@ -240,7 +245,13 @@ pub(super) fn input(
             }
             switch_to_slot(cue.slot, director, bridge.as_deref_mut());
         }
-        if back_fired && let Some(prev) = settings.previous_slot {
+        if back_fired
+            && settings
+                .last_back_trigger
+                .is_none_or(|t| now.duration_since(t).as_millis() >= 350)
+            && let Some(prev) = settings.previous_slot
+        {
+            settings.last_back_trigger = Some(now);
             if let Some(cur) = current_live
                 && cur != prev
             {
@@ -288,9 +299,11 @@ pub(super) fn input(
             settings.open = true;
             settings.tab = settings::SettingsTab::Hotkeys;
             settings.rebinding = None;
+            focus.0 = None;
         } else if btns.settings_open_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.open = !settings.open;
             settings.rebinding = None;
+            focus.0 = None;
         } else if settings.open {
             let panel_hit = btns
                 .settings_panel
@@ -301,6 +314,7 @@ pub(super) fn input(
             {
                 settings.open = false;
                 settings.rebinding = None;
+                focus.0 = None;
             } else {
                 for (SettingsTabButton(tab), i) in &btns.tab_btns {
                     if *i == Interaction::Pressed {
@@ -385,6 +399,7 @@ pub(super) fn input(
                     for (GlobalHotkeysButton(enable), i) in &ah.global_hk_btns {
                         if *i == Interaction::Pressed {
                             settings.config.global_hotkeys = *enable;
+                            settings.rebinding = None;
                             settings.save();
                             handled_ui = true;
                             break;
@@ -478,8 +493,15 @@ pub(super) fn input(
                     #[cfg(windows)]
                     if let Ok(Some(path)) = platform::pick_rehearsal_demo() {
                         radar.clear();
-                        director.open_demo_stream(path);
+                        settings.clear_camera_history();
+                        if map.ready() {
+                            director.open_demo_stream(path);
+                        } else if let Some(loader) = map_loader.as_deref_mut() {
+                            loader.set_pending_source(PendingStartSource::DemoStream(path));
+                            director.status = "Queued replay (waiting for Midtown map…)".into();
+                        }
                         settings.open = false;
+                        focus.0 = None;
                     }
                     handled_ui = true;
                 }
@@ -544,6 +566,7 @@ pub(super) fn input(
             } else if btns.demo_stop_btn.iter().any(|i| *i == Interaction::Pressed) {
                 if director.demo_stream.is_some() {
                     radar.clear();
+                    settings.clear_camera_history();
                     director.stop_demo_stream();
                 }
                 handled_ui = true;
@@ -583,9 +606,10 @@ pub(super) fn input(
         }
     }
 
-    // 4. Close settings dialog on Esc (unless actively rebinding a key)
+    // 4. Close settings dialog on Esc (unless actively rebinding a key or Esc just cancelled rebind)
     if settings.open
         && settings.rebinding.is_none()
+        && !hk.consumed_escape
         && focus.0.is_none()
         && keys.just_pressed(KeyCode::Escape)
     {
@@ -731,13 +755,43 @@ pub(super) fn input(
                 if let Some(relay) = search.relay.clone() {
                     search.error = None;
                     focus.0 = None;
-                    director.open_relay(relay);
+                    radar.clear();
+                    settings.clear_camera_history();
+                    if map.ready() {
+                        director.open_relay(relay);
+                    } else if let Some(loader) = map_loader.as_deref_mut() {
+                        let id = relay.match_id;
+                        loader.set_pending_source(PendingStartSource::Relay(relay));
+                        director.status = format!("Queued match {id} (waiting for Midtown map…)");
+                    }
+                } else if let Ok(relay) = search.value.trim().parse::<Relay>() {
+                    search.value = relay.match_id.to_string();
+                    search.caret = search.value.len();
+                    search.relay = Some(relay.clone());
+                    search.error = None;
+                    focus.0 = None;
+                    radar.clear();
+                    settings.clear_camera_history();
+                    if map.ready() {
+                        director.open_relay(relay);
+                    } else if let Some(loader) = map_loader.as_deref_mut() {
+                        let id = relay.match_id;
+                        loader.set_pending_source(PendingStartSource::Relay(relay));
+                        director.status = format!("Queued match {id} (waiting for Midtown map…)");
+                    }
                 } else if let Ok(id) = search.value.trim().parse::<u64>()
                     && id > 0
                 {
                     search.error = None;
                     focus.0 = None;
-                    director.open_match(id);
+                    radar.clear();
+                    settings.clear_camera_history();
+                    if map.ready() {
+                        director.open_match(id);
+                    } else if let Some(loader) = map_loader.as_deref_mut() {
+                        loader.set_pending_source(PendingStartSource::Match(id));
+                        director.status = format!("Queued match {id} (waiting for Midtown map…)");
+                    }
                 } else if !search.value.trim().is_empty() {
                     search.error = Some("Enter a Match ID or SourceTV URL");
                 }
@@ -792,7 +846,7 @@ pub(super) fn input(
                         }
                         if clean.len() > 1 {
                             apply_match_paste(search, &clean);
-                        } else if search.value.len() < 32 {
+                        } else if search.value.len() < 160 {
                             let pos = search.caret;
                             search.value.insert_str(pos, &clean);
                             search.caret += clean.len();
@@ -814,7 +868,12 @@ fn apply_match_paste(search: &mut Search, raw: &str) {
         search.error = None;
         return;
     }
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let remaining = 32usize.saturating_sub(search.value.len());
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(remaining)
+        .collect();
     if !digits.is_empty() {
         search.value.insert_str(search.caret, &digits);
         search.caret += digits.len();

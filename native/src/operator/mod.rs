@@ -201,9 +201,12 @@ enum HudLabel {
     FpsError,
     GraphicsDesc,
     PhoneStatus,
+    MapLoadingText,
 }
 
 // Grid & tile components
+#[derive(Component)]
+struct MapLoadingBanner;
 #[derive(Component)]
 struct CameraGrid;
 #[derive(Component)]

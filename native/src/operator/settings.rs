@@ -165,6 +165,21 @@ impl PersistedConfig {
     }
 
     pub(super) fn set_vk(&mut self, action: HotkeyAction, vk: u16) {
+        if vk != 0 {
+            // Prevent duplicate bindings across actions.
+            if self.jump_cue_vk == vk {
+                self.jump_cue_vk = 0;
+            }
+            if self.back_camera_vk == vk {
+                self.back_camera_vk = 0;
+            }
+            if self.dismiss_cue_vk == vk {
+                self.dismiss_cue_vk = 0;
+            }
+            if self.toggle_mute_vk == vk {
+                self.toggle_mute_vk = 0;
+            }
+        }
         match action {
             HotkeyAction::JumpCue => self.jump_cue_vk = vk,
             HotkeyAction::BackCamera => self.back_camera_vk = vk,
@@ -172,6 +187,11 @@ impl PersistedConfig {
             HotkeyAction::ToggleMute => self.toggle_mute_vk = vk,
         }
     }
+}
+
+pub(super) struct HotkeyPoll {
+    pub fired: [bool; 4],
+    pub consumed_escape: bool,
 }
 
 #[derive(Resource)]
@@ -182,11 +202,13 @@ pub(crate) struct UiSettings {
     pub phone_copied_until: Option<std::time::Instant>,
     pub previous_slot: Option<usize>,
     pub last_live_slot: Option<usize>,
+    pub last_back_trigger: Option<std::time::Instant>,
     pub config: PersistedConfig,
     pub config_path: PathBuf,
     prev_global_down: [bool; 4],
     rebind_wait_release: bool,
     last_alerted_cue: Option<(usize, CuePhase)>,
+    last_sound_at: Option<std::time::Instant>,
 }
 
 impl Default for UiSettings {
@@ -207,19 +229,39 @@ impl Default for UiSettings {
             phone_copied_until: None,
             previous_slot: None,
             last_live_slot: None,
+            last_back_trigger: None,
             config,
             config_path,
             prev_global_down: [false; 4],
             rebind_wait_release: false,
             last_alerted_cue: None,
+            last_sound_at: None,
         }
     }
 }
 
 impl UiSettings {
+    pub(super) fn clear_camera_history(&mut self) {
+        self.previous_slot = None;
+        self.last_live_slot = None;
+        self.last_back_trigger = None;
+    }
+
     pub(super) fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
-            let _ = std::fs::write(&self.config_path, json);
+        let Ok(json) = serde_json::to_string_pretty(&self.config) else {
+            return;
+        };
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.config_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            if std::fs::rename(&tmp, &self.config_path).is_err() {
+                let _ = std::fs::write(&self.config_path, &json);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(&self.config_path, &json);
         }
     }
 
@@ -240,13 +282,22 @@ impl UiSettings {
 
     /// Polls rebind capture (when waiting for user key press) and global hotkeys
     /// (works even while Deadlock is focused in fullscreen).
-    pub(super) fn poll_hotkeys(&mut self, window_focused: bool, text_focused: bool) -> [bool; 4] {
-        let mut fired = [false; 4];
+    pub(super) fn poll_hotkeys(&mut self, window_focused: bool, text_focused: bool) -> HotkeyPoll {
+        let mut out = HotkeyPoll {
+            fired: [false; 4],
+            consumed_escape: false,
+        };
         if let Some(action) = self.rebinding {
+            // Only capture rebind keys while Multiviewer itself has focus (don't bind LAlt on Alt+Tab).
+            if !window_focused {
+                self.rebind_wait_release = true;
+                return out;
+            }
             if let Some(vk) = platform::poll_any_bindable_vk() {
                 if !self.rebind_wait_release {
                     if vk == 0x1B {
                         self.rebinding = None;
+                        out.consumed_escape = true;
                     } else {
                         self.config.set_vk(action, vk);
                         self.rebinding = None;
@@ -261,30 +312,25 @@ impl UiSettings {
             } else {
                 self.rebind_wait_release = false;
             }
-            return fired;
+            return out;
         }
 
-        if text_focused {
+        if text_focused || (!window_focused && !self.config.global_hotkeys) {
             for (i, act) in HotkeyAction::ALL.iter().enumerate() {
                 self.prev_global_down[i] = platform::is_global_vk_down(self.config.vk_for(*act));
             }
-            return fired;
-        }
-
-        if !window_focused && !self.config.global_hotkeys {
-            self.prev_global_down = [false; 4];
-            return fired;
+            return out;
         }
 
         for (i, act) in HotkeyAction::ALL.iter().enumerate() {
             let vk = self.config.vk_for(*act);
             let down = platform::is_global_vk_down(vk);
             if down && !self.prev_global_down[i] {
-                fired[i] = true;
+                out.fired[i] = true;
             }
             self.prev_global_down[i] = down;
         }
-        fired
+        out
     }
 }
 
@@ -294,15 +340,20 @@ pub(super) fn apply_saved_settings_on_startup(
     mut perf: ResMut<PerformanceSettings>,
     mut fps_input: ResMut<super::input::FpsInput>,
 ) {
-    // Preserve explicit CLI overrides (`--uncapped`, `--fps-cap`, `--cadence`)
-    // while applying saved alert, audio, hotkey, and graphics preferences.
+    // Preserve explicit CLI overrides (`--benchmark`, `--uncapped`, `--fps-cap`, `--cadence`,
+    // `--preview-distance`) while applying saved alert, audio, hotkey, and graphics preferences.
     let cli_args: Vec<String> = std::env::args().collect();
-    let has_cli_fps = cli_args
-        .iter()
-        .any(|a| a == "--uncapped" || a == "--fps-cap" || a.starts_with("--fps-cap="));
+    let is_benchmark = cli_args.iter().any(|a| a == "--benchmark");
+    let has_cli_fps = is_benchmark
+        || cli_args
+            .iter()
+            .any(|a| a == "--uncapped" || a == "--fps-cap" || a.starts_with("--fps-cap="));
     let has_cli_cadence = cli_args
         .iter()
         .any(|a| a == "--cadence" || a.starts_with("--cadence="));
+    let has_cli_distance = cli_args
+        .iter()
+        .any(|a| a == "--preview-distance" || a.starts_with("--preview-distance="));
 
     radar.muted = settings.config.radar_muted;
     let desired_mode = if settings.config.radar_calm {
@@ -323,14 +374,16 @@ pub(super) fn apply_saved_settings_on_startup(
     }
     fps_input.sync_from_cap(perf.fps_cap);
 
-    if settings.config.bloom_override.is_some() {
-        perf.bloom_override = settings.config.bloom_override;
-    }
-    if settings.config.tile_max_width_override.is_some() {
-        perf.tile_max_width_override = settings.config.tile_max_width_override;
-    }
-    if settings.config.draw_distance_override.is_some() {
-        perf.draw_distance_override = settings.config.draw_distance_override;
+    if !is_benchmark {
+        if settings.config.bloom_override.is_some() {
+            perf.bloom_override = settings.config.bloom_override;
+        }
+        if settings.config.tile_max_width_override.is_some() {
+            perf.tile_max_width_override = settings.config.tile_max_width_override;
+        }
+        if !has_cli_distance && settings.config.draw_distance_override.is_some() {
+            perf.draw_distance_override = settings.config.draw_distance_override;
+        }
     }
 }
 
@@ -342,16 +395,25 @@ pub(super) fn play_cue_audio_on_transition(
 ) {
     let cur_key = radar.primary.map(|c| (c.slot, c.phase));
     if cur_key != settings.last_alerted_cue {
+        let prev = settings.last_alerted_cue;
         if let Some((slot, phase)) = cur_key {
             let entering_prime = phase == CuePhase::Prime;
             let entering_cold_active = phase == CuePhase::Active
-                && settings
-                    .last_alerted_cue
-                    .is_none_or(|(prev_slot, prev_phase)| {
-                        prev_slot != slot || prev_phase == CuePhase::HeadsUp
-                    });
-            if (entering_prime || entering_cold_active) && !radar.muted {
+                && prev.is_none_or(|(prev_slot, prev_phase)| {
+                    prev_slot != slot || prev_phase == CuePhase::HeadsUp
+                });
+            // Avoid double-chime when the radar swaps to a replacement POV mid-fight.
+            let was_already_prime_or_active = prev
+                .is_some_and(|(_, p)| matches!(p, CuePhase::Prime | CuePhase::Active));
+            let recently_played = settings
+                .last_sound_at
+                .is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
+            if (entering_prime || entering_cold_active)
+                && !radar.muted
+                && !(was_already_prime_or_active && recently_played)
+            {
                 settings.play_cue_sound(&director.assets);
+                settings.last_sound_at = Some(std::time::Instant::now());
             }
         }
         settings.last_alerted_cue = cur_key;
@@ -359,10 +421,26 @@ pub(super) fn play_cue_audio_on_transition(
 }
 
 fn default_config_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("settings.json")))
-        .unwrap_or_else(|| PathBuf::from("settings.json"))
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("settings.json");
+        if sibling.is_file() {
+            return sibling;
+        }
+        // Check if sibling directory is writable (avoid silent write failure in Program Files).
+        let probe = dir.join(".dmv_write_probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return sibling;
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("DeadlockMultiviewer")
+            .join("settings.json");
+    }
+    PathBuf::from("settings.json")
 }
 
 fn load_config(path: &Path) -> Option<PersistedConfig> {

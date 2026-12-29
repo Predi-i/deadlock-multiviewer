@@ -287,6 +287,7 @@ impl RadarState {
         self.primary = None;
         self.secondary = None;
         self.lead_secs = None;
+        self.dismissed_until = [None; SLOT_COUNT];
         self.active = None;
         self.pending = None;
         self.cooldown_since_tick = None;
@@ -1519,6 +1520,11 @@ fn beats_current(
     if !cur_ctx.busy {
         return true;
     }
+    if calm_mode {
+        // Strict "Never Interrupt": stay completely silent while any fight is active
+        // on the observer's live camera.
+        return false;
+    }
     if for_upcoming
         && !cur_ctx.busy_imm
         && let Some(pov) = cur_ctx.pov
@@ -1535,13 +1541,9 @@ fn beats_current(
         }
     }
 
-    let max_cur_dmg = if calm_mode {
-        p.escalation_max_cur_dmg.min(0.22)
-    } else {
-        p.escalation_max_cur_dmg
-    };
+    let max_cur_dmg = p.escalation_max_cur_dmg;
 
-    // Major Escalation: allow interrupting light poke (<35% HP in Balanced, <22% in Calm, 0 kills)
+    // Major Escalation: allow interrupting light poke (<35% HP in Balanced, 0 kills)
     // ONLY for multi-kills, big teamfight kills, contested MidBoss/Rejuvenator, or Weakened Patron.
     let fut_kills = ep.future_kill_count(cur_idx);
     let is_major = ep.is_boss_worthy()
@@ -1549,12 +1551,8 @@ fn beats_current(
         || fut_kills >= 2
         || (ep.class == EpisodeClass::Teamfight && fut_kills >= 1 && ep.total_dmg >= 2.2);
     // Rejuvenator crystal drop is the single biggest moment of the match:
-    // in Balanced interrupts any non-kill camera; in Calm still respects strict 0% active-fight rule.
-    if ep.rejuv_active
-        && ep.rejuv_slots != 0
-        && cur_ctx.win_kills == 0
-        && (!calm_mode || cur_ctx.imm_dmg < max_cur_dmg)
-    {
+    // in Balanced interrupts any non-kill camera.
+    if ep.rejuv_active && ep.rejuv_slots != 0 && cur_ctx.win_kills == 0 {
         return true;
     }
     cur_ctx.win_kills == 0

@@ -79,6 +79,10 @@ impl AsyncMapLoader {
             initial_status,
         }
     }
+
+    pub(crate) fn set_pending_source(&mut self, source: PendingStartSource) {
+        self.pending_source = Some(source);
+    }
 }
 
 #[derive(Resource, Default)]
