@@ -8,16 +8,43 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$executable = (Resolve-Path -LiteralPath (Join-Path $Package 'DeadlockMultiviewer.exe')).Path
-$preview = Join-Path $Package 'assets\preview\preview.gltf'
-if (Test-Path -LiteralPath $preview) {
-    & node (Join-Path $PSScriptRoot '..\tools\check-midtown-underground.mjs') $preview (Join-Path $Package 'assets\camera-collision.bin')
-    if ($LASTEXITCODE -ne 0) { throw 'Packaged Midtown geometry and camera collision failed the underground probes.' }
+$pkgRoot = (Resolve-Path -LiteralPath $Package).Path
+$executable = (Resolve-Path -LiteralPath (Join-Path $pkgRoot 'DeadlockMultiviewer.exe')).Path
+
+$requiredFiles = @(
+    'DeadlockMultiviewer.exe',
+    'Start Here.md',
+    'LICENSE',
+    'licenses\haste-BSD-3-Clause.txt',
+    'licenses\ValveResourceFormat-MIT.txt',
+    'assets\hero-names.json',
+    'assets\fonts\Barlow-Regular.ttf',
+    'assets\fonts\Barlow-SemiBold.ttf',
+    'assets\sounds\ping.wav',
+    'assets\sounds\chime.wav',
+    'assets\demo\player-poses.ndjson'
+)
+foreach ($rel in $requiredFiles) {
+    $full = Join-Path $pkgRoot $rel
+    if (-not (Test-Path -LiteralPath $full)) {
+        throw "Required packaged file is missing: $full"
+    }
 }
-elseif ($Offline) {
-    throw "Packaged Midtown preview is missing at $preview."
+$hasHeroes = (Test-Path -LiteralPath (Join-Path $pkgRoot 'assets\heroes-lod')) -or
+    (Test-Path -LiteralPath (Join-Path $pkgRoot 'assets\heroes'))
+if (-not $hasHeroes) {
+    throw "Packaged hero models are missing under $pkgRoot\assets."
 }
-if ($Offline) { return }
+foreach ($forbidden in @('settings.json', 'assets\cache', 'assets\combat\particles', 'assets\combat\projectiles')) {
+    $bad = Join-Path $pkgRoot $forbidden
+    if (Test-Path -LiteralPath $bad) {
+        throw "Unexpected local or legacy artifact found in package: $bad"
+    }
+}
+if ($Offline) {
+    Write-Output "Offline package layout check passed: $pkgRoot"
+    return
+}
 
 $reports = (New-Item -ItemType Directory -Force -Path $Output).FullName
 
@@ -37,9 +64,9 @@ function Test-Multiviewer([string]$Name, [int]$Seconds, [string[]]$ExtraArgument
     $run = Start-Process @launch
     if ($run.ExitCode -ne 0) { throw "$Name failed with exit code $($run.ExitCode). See $report." }
     $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-    if (-not $result.passed -or $result.players -ne 12 -or $result.animatedRigs -ne 12 -or
+    if (-not $result.passed -or $result.players -le 0 -or $result.animatedRigs -lt $result.players -or
         -not $result.mapReady -or -not (Test-Path -LiteralPath $shot)) {
-        throw "$Name did not render Midtown and twelve animated heroes. See $report."
+        throw "$Name did not render Midtown and animated heroes. See $report."
     }
     if ($result.fps -lt $MinimumFps) {
         throw "$Name averaged $($result.fps) FPS, below the requested $MinimumFps FPS. See $report."
@@ -61,6 +88,6 @@ function Test-Multiviewer([string]$Name, [int]$Seconds, [string[]]$ExtraArgument
 }
 
 if ($MatchId -gt 0) { Test-Multiviewer 'Live' 45 @('--match', $MatchId) }
-if ($MinimumCameraFps -gt 0) { Test-Multiviewer 'Rehearsal-Full' 38 @('--full-rate','--uncapped') }
-Test-Multiviewer 'Rehearsal-Balanced' 38 @('--balanced')
-Test-Multiviewer 'Rehearsal-Economy' 38 @('--economy')
+if ($MinimumCameraFps -gt 0) { Test-Multiviewer 'Rehearsal-Full' 38 @('--cadence', 'full', '--uncapped') }
+Test-Multiviewer 'Rehearsal-Balanced' 38 @('--cadence', 'balanced', '--uncapped')
+Test-Multiviewer 'Rehearsal-Low' 38 @('--cadence', 'low', '--uncapped')

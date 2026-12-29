@@ -62,28 +62,44 @@ fn file_stamp(path: &Path) -> Result<(u64, u128)> {
     Ok((meta.len(), mtime))
 }
 
-fn cache_dir(assets_dir: &Path) -> PathBuf {
-    let preferred = assets_dir.join("cache").join("dl_midtown");
-    if fs::create_dir_all(&preferred).is_ok() {
-        return preferred;
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let fallback = PathBuf::from(local)
+fn local_appdata_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|local| {
+        PathBuf::from(local)
             .join("DeadlockMultiviewer")
             .join("cache")
-            .join("dl_midtown");
-        let _ = fs::create_dir_all(&fallback);
-        return fallback;
-    }
-    preferred
+            .join("dl_midtown")
+    })
 }
 
-/// Only a missing local install (not a bad map decode or GPU fault) is recoverable by a folder picker.
+fn cache_write_dir(assets_dir: &Path) -> PathBuf {
+    if let Some(local) = local_appdata_cache_dir()
+        && fs::create_dir_all(&local).is_ok()
+    {
+        return local;
+    }
+    let fallback = assets_dir.join("cache").join("dl_midtown");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn cache_search_dirs(assets_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(local) = local_appdata_cache_dir() {
+        dirs.push(local);
+    }
+    let sibling = assets_dir.join("cache").join("dl_midtown");
+    if !dirs.contains(&sibling) {
+        dirs.push(sibling);
+    }
+    dirs
+}
+
+/// Only a missing local Deadlock install prevents resolving map VPKs.
 #[derive(Debug)]
 pub(crate) struct MissingGameResources;
 impl std::fmt::Display for MissingGameResources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Deadlock map files were not found. Install Deadlock through Steam or choose its game folder.")
+        f.write_str("Deadlock map files were not found. Install Deadlock through Steam or set DEADLOCK_DIR to your Deadlock install folder.")
     }
 }
 impl std::error::Error for MissingGameResources {}
@@ -132,8 +148,9 @@ pub(crate) fn is_cache_warm(assets_dir: &Path) -> bool {
     let Ok((_, _, expected)) = current_vpk_stamp() else {
         return false;
     };
-    let dir = cache_dir(assets_dir);
-    read_cached_fingerprint(&dir).is_some_and(|cached| fingerprint_matches(&cached, &expected))
+    cache_search_dirs(assets_dir).into_iter().any(|dir| {
+        read_cached_fingerprint(&dir).is_some_and(|cached| fingerprint_matches(&cached, &expected))
+    })
 }
 
 fn try_load_from_cache(dir: &Path, expected: &MapCacheFingerprint) -> Result<Option<LoadedMapCache>> {
@@ -242,14 +259,17 @@ fn invalidate_fingerprint(dir:&Path) -> Result<()> {
 }
 
 /// Load Midtown map, visibility, lightmap, albedo pages, camera collision, and ziplines.
-/// Uses an auto-invalidating disk cache stamped with Midtown, Citadel and optional Core VPKs.
+/// Uses an auto-invalidating disk cache keyed by `dl_midtown.vpk` size/mtime and cache version.
 pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
     let (map_path, pak_path, mut fp) = current_vpk_stamp()?;
-    let dir = cache_dir(assets_dir);
 
-    if let Ok(Some(cached)) = try_load_from_cache(&dir, &fp) {
-        return Ok(cached);
+    for candidate in cache_search_dirs(assets_dir) {
+        if let Ok(Some(cached)) = try_load_from_cache(&candidate, &fp) {
+            return Ok(cached);
+        }
     }
+
+    let dir = cache_write_dir(assets_dir);
 
     let t0 = Instant::now();
     eprintln!(
@@ -285,9 +305,20 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
     for (i, page) in built.albedo_pages.iter().enumerate() {
         write_atomic(&dir.join(format!("albedo-{i}.bin")), |w| page.write_to(w))?;
     }
+    // Remove stale extra albedo pages or skybox files from previous map builds.
+    for extra in built.albedo_pages.len()..32 {
+        let stale = dir.join(format!("albedo-{extra}.bin"));
+        if stale.exists() {
+            let _ = fs::remove_file(stale);
+        } else {
+            break;
+        }
+    }
     write_atomic(&dir.join("lightmap.bin"), |w| lightmap.write_to(w))?;
     if let Some(sky) = &skybox {
         write_atomic(&dir.join("skybox.bin"), |w| sky.write_to(w))?;
+    } else {
+        let _ = fs::remove_file(dir.join("skybox.bin"));
     }
     write_atomic(&dir.join("collision.bin"), |w| {
         physics::write_collision_cache(w, &collision_tris)
@@ -346,13 +377,14 @@ pub(crate) fn load_or_build_map(assets_dir: &Path) -> Result<LoadedMapCache> {
 #[cfg(test)]
 pub(crate) fn load_or_build_collision(assets_dir: &Path) -> Result<Vec<[Vec3; 3]>> {
     let (map_path, _pak_path, expected) = current_vpk_stamp()?;
-    let dir = cache_dir(assets_dir);
-    if let Some(cached_fp) = read_cached_fingerprint(&dir)
-        && fingerprint_matches(&cached_fp, &expected)
-        && let Ok(f) = File::open(dir.join("collision.bin"))
-        && let Ok(tris) = physics::read_collision_file(f)
-    {
-        return Ok(tris);
+    for dir in cache_search_dirs(assets_dir) {
+        if let Some(cached_fp) = read_cached_fingerprint(&dir)
+            && fingerprint_matches(&cached_fp, &expected)
+            && let Ok(f) = File::open(dir.join("collision.bin"))
+            && let Ok(tris) = physics::read_collision_file(f)
+        {
+            return Ok(tris);
+        }
     }
     let map_vpk = VpkArchive::open(&map_path)?;
     physics::extract_camera_collision(&map_vpk)
