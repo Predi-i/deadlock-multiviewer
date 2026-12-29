@@ -23,7 +23,7 @@ use bevy::{
         transition::AnimationTransitions,
     },
     camera::visibility::VisibilityRange,
-    gltf::{Gltf, GltfMesh, GltfNode},
+    gltf::{Gltf, GltfMesh},
     mesh::skinning::SkinnedMeshInverseBindposes,
     prelude::*,
     render::storage::ShaderStorageBuffer,
@@ -100,46 +100,6 @@ fn part_visibility(group: u64, mask: u64) -> Visibility {
     } else {
         Visibility::Hidden
     }
-}
-
-struct RigidModel {
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
-    local: Transform,
-}
-
-fn rigid_model(
-    gltf: &Gltf,
-    nodes: &Assets<GltfNode>,
-    meshes: &Assets<GltfMesh>,
-    materials: &Assets<StandardMaterial>,
-) -> Option<RigidModel> {
-    // Keep scene spawning for animated, skinned, composite and transparent assets.
-    let [node] = gltf.nodes.as_slice() else {
-        return None;
-    };
-    if !gltf.animations.is_empty() || gltf.scenes.len() != 1 {
-        return None;
-    }
-    let node = nodes.get(node)?;
-    if node.skin.is_some() || !node.children.is_empty() {
-        return None;
-    }
-    let [primitive] = meshes.get(node.mesh.as_ref()?)?.primitives.as_slice() else {
-        return None;
-    };
-    let material = primitive.material.as_ref()?;
-    if !matches!(
-        materials.get(material)?.alpha_mode,
-        AlphaMode::Opaque | AlphaMode::Mask(_)
-    ) {
-        return None;
-    }
-    Some(RigidModel {
-        mesh: primitive.mesh.clone(),
-        material: material.clone(),
-        local: node.transform,
-    })
 }
 
 #[derive(Resource)]
@@ -318,7 +278,6 @@ pub(crate) struct WorldVisuals {
     vpk_materials: HashMap<(u64, usize), Handle<StandardMaterial>>,
     patched_gltfs: HashSet<AssetId<Gltf>>,
     mesh_group_masks: HashMap<AssetId<Gltf>, HashMap<AssetId<Mesh>, u64>>,
-    rigid_models: HashMap<AssetId<Gltf>, Option<RigidModel>>,
     animations: HashMap<AssetId<Gltf>, Option<ModelAnimation>>,
     baked_models: HashMap<(AssetId<Gltf>, bool), Option<BakedGridModel>>,
     breakable_chunks: BreakableChunks,
@@ -326,7 +285,6 @@ pub(crate) struct WorldVisuals {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ObjectiveAssets<'w> {
-    nodes: Res<'w, Assets<GltfNode>>,
     gltf_meshes: Res<'w, Assets<GltfMesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     scenes: Res<'w, Assets<Scene>>,
@@ -372,7 +330,6 @@ pub(crate) fn update_objectives(
     let (mut meta_time, mut bake_time, mut chunks_time) =
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let ObjectiveAssets {
-        nodes: _,
         gltf_meshes,
         mut materials,
         scenes,
@@ -532,7 +489,7 @@ pub(crate) fn update_objectives(
                     state.mesh_group_masks.insert(gltf_id, masks);
                 }
                 let gltf_masks = state.mesh_group_masks.get(&gltf_id);
-                let mut pose = model_pose(obj, next_obj, blend);
+                let pose = model_pose(obj, next_obj, blend);
                 if !director.focus {
                     let empty_masks = HashMap::new();
                     let masks_ref = gltf_masks.unwrap_or(&empty_masks);
@@ -774,30 +731,15 @@ pub(crate) fn update_objectives(
                     && let Some(gltf) = gltfs.get(gltf_id)
                     && let Some(scene) = gltf.scenes.first()
                 {
-                let rigid: Option<&RigidModel> = None;
-                if let Some(rigid) = rigid {
-                    pose = pose.mul_transform(rigid.local);
-                }
                 let model = *visual.model.get_or_insert_with(|| {
-                    if let Some(rigid) = rigid {
-                        commands
-                            .spawn((
-                                WorldModel,
-                                Mesh3d(rigid.mesh.clone()),
-                                MeshMaterial3d(rigid.material.clone()),
-                                pose,
-                            ))
-                            .id()
-                    } else {
-                        commands
-                            .spawn((WorldModel, SceneRoot(scene.clone()), pose))
-                            .id()
-                    }
+                    commands
+                        .spawn((WorldModel, SceneRoot(scene.clone()), pose))
+                        .id()
                 });
                 if let Ok((mut current_pose, instance)) = models.get_mut(model) {
                     current_pose.set_if_neq(pose);
-                    model_ready = rigid.is_some()
-                        || instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
+                    model_ready =
+                        instance.is_some_and(|instance| spawner.instance_is_ready(**instance));
                 }
                 if model_ready
                     && let Some(masks) = gltf_masks
@@ -819,7 +761,6 @@ pub(crate) fn update_objectives(
                     }
                 }
                 if model_ready
-                    && rigid.is_none()
                     && let Some(animation) = state
                         .animations
                         .entry(gltf_id)

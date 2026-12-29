@@ -122,12 +122,6 @@ struct GridAtlasNodeLabel;
 #[derive(Resource, Clone, Default)]
 pub(crate) struct GridAtlasStats(pub(crate) Arc<AtomicUsize>);
 
-impl GridAtlasStats {
-    pub(crate) fn drawn_items(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
 /// Counts encoded final atlas updates, not GPU completions or display presents.
 #[derive(Resource, Clone, Default)]
 pub(crate) struct AtlasBenchmarkCounters(Arc<[AtomicU32; SLOT_COUNT]>);

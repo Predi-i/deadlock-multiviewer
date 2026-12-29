@@ -29,7 +29,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const MAX_END_TICK: i32 = 16_384;
@@ -42,17 +42,6 @@ pub(crate) struct DemoReadControl {
 }
 
 impl DemoReadControl {
-    pub(crate) fn new(timeout: Duration) -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + timeout,
-        }
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Relaxed),
@@ -144,24 +133,6 @@ pub(super) fn scan_demo(
     inspect: impl FnMut(&Frame) -> bool + Send + 'static,
 ) -> Result<()> {
     scan_stream(path, open_demo(path)?, through, inspect)
-}
-
-pub(super) fn scan_demo_controlled(
-    path: &Path,
-    through: i32,
-    control: DemoReadControl,
-    inspect: impl FnMut(&Frame) -> bool + Send + 'static,
-) -> Result<()> {
-    scan_with_control(
-        path,
-        open_demo(path)?,
-        FrameSink::Inspect {
-            through,
-            inspect: Box::new(inspect),
-        },
-        Some(control),
-    )
-    .map(|_| ())
 }
 
 pub(super) fn open_demo(path: &Path) -> Result<DemoFile<BufReader<File>>> {

@@ -1096,6 +1096,7 @@ fn recorded_talon_first_packet_entity_witness() -> Result<()> {
     const OWL: &str = "CCitadel_Projectile_Guided_Arrow";
 
     #[derive(Debug)]
+    #[allow(dead_code)]
     struct Sample {
         tick: i32,
         entity: i32,

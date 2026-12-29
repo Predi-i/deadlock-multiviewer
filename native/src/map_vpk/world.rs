@@ -80,6 +80,7 @@ pub(crate) struct BuiltWorld {
 }
 
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub(crate) struct WorldBuildStats {
     pub(crate) worldnodes: usize,
     pub(crate) aggregate_objects: usize,

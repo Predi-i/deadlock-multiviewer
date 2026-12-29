@@ -92,6 +92,7 @@ impl TileCadence {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn dirty_mask_for_frame(self, frame_index: u64) -> u16 {
         self.dirty_mask_for_active(frame_index, ALL_SLOTS_MASK)
     }
@@ -243,6 +244,7 @@ impl PerformanceSettings {
         self.dirty_slot_mask
     }
 
+    #[cfg(test)]
     pub(crate) fn advance_cadence(&mut self, force_all: bool) {
         self.advance_cadence_for_active(force_all, ALL_SLOTS_MASK);
     }

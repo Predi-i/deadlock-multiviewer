@@ -9,29 +9,6 @@ use crate::{
 use bevy::prelude::*;
 use std::{sync::mpsc, time::Instant};
 
-#[cfg(test)]
-#[derive(Resource)]
-pub(crate) struct ReceiptProbe(Vec<(i32, Instant, Instant)>);
-
-#[cfg(test)]
-impl Director {
-    pub(crate) fn attach_recorded_channel(app: &mut App, rx: mpsc::Receiver<Message>) {
-        let mut d = Self::new(std::path::PathBuf::new(), Vec::new(), None);
-        d.active_match = Some(147950421);
-        d.timeline.reset(super::Source::Live);
-        d.receiver = Some(std::sync::Mutex::new(rx));
-        app.insert_resource(ReceiptProbe(Vec::with_capacity(512)))
-            .insert_resource(d);
-    }
-
-    pub(crate) fn take_recorded_receipts(app: &mut App) -> Vec<(i32, Instant, Instant)> {
-        std::mem::replace(
-            &mut app.world_mut().resource_mut::<ReceiptProbe>().0,
-            Vec::with_capacity(512),
-        )
-    }
-}
-
 pub(crate) fn read_feed(
     time: Res<Time>,
     map: Res<MidtownReady>,
@@ -40,7 +17,6 @@ pub(crate) fn read_feed(
     mut director: ResMut<Director>,
     mut radar: Option<ResMut<crate::dlns::radar::RadarState>>,
     bridge: Res<DeadlockBridge>,
-    #[cfg(test)] mut stamps: Option<ResMut<ReceiptProbe>>,
     #[cfg(test)] sim: Option<Res<crate::bridge::SimTime>>,
 ) {
     let _timing_scope = crate::perf::Phase::Feed.enter();
@@ -66,8 +42,6 @@ pub(crate) fn read_feed(
                 }
                 Message::ResolvedRelay(_) => {}
                 Message::Frame(frame, observation) => {
-                    #[cfg(test)]
-                    let received = stamps.is_some().then(Instant::now);
                     if d.last_ingress_tick.is_none_or(|last| last < frame.tick) {
                         d.last_ingress_tick = Some(frame.tick);
                         if let Some(observation) = observation {
@@ -77,10 +51,6 @@ pub(crate) fn read_feed(
                             d.last_arrival = Some(Instant::now());
                         }
                         d.timeline.push_live(frame);
-                        #[cfg(test)]
-                        if let (Some(q), Some(at)) = (&mut stamps, received) {
-                            q.0.push((d.last_ingress_tick.unwrap(), at, Instant::now()));
-                        }
                     }
                     // For local `.dem` streaming, keep a ~22s lookahead ahead of the playhead.
                     if d.demo_stream.is_some()

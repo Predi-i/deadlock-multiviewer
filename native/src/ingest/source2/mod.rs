@@ -10,7 +10,6 @@ pub(super) mod entities;
 pub(super) mod events;
 #[cfg(test)]
 pub(crate) mod ingest_tests;
-pub(super) mod local_replay;
 mod native_particles;
 pub(crate) mod particle_systems;
 mod particles;

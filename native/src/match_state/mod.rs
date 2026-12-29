@@ -128,6 +128,7 @@ pub struct Effect {
     pub kind: EffectKind,
     pub team: u8,
     pub slot: Option<u8>,
+    #[allow(dead_code)]
     pub target_slot: Option<u8>,
     pub amount: i32,
     pub position: [f32; 3],

@@ -205,8 +205,4 @@ impl Motion {
     pub(crate) fn pose_joints(&self) -> [Option<Entity>; 4] {
         self.pose_joints
     }
-
-    pub(crate) fn right_hand(&self) -> Option<Entity> {
-        self.pose_joints[1]
-    }
 }

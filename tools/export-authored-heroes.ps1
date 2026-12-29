@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)] [string]$Viewer,
     [Parameter(Mandatory)] [string]$GameArchive,
     [Parameter(Mandatory)] [string]$WorkDirectory,
-    [string]$ModelList = (Join-Path $PSScriptRoot '..\web\data\heroes_models.json'),
+    [Parameter(Mandatory)] [string]$ModelList,
     [int[]]$HeroIds,
     [switch]$AllAnimations
 )

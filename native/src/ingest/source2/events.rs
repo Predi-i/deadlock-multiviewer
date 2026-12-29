@@ -192,15 +192,6 @@ impl MeleeHitMsg {
     }
 }
 
-pub(in crate::ingest) fn shot_effect(
-    tick: i32,
-    data: &[u8],
-    pawn_slots: &HashMap<i32, (u8, u8)>,
-) -> Option<Effect> {
-    let (shot, ability_as_bullet, _) = decode_shot(tick, data, pawn_slots)?;
-    show_shot(&shot, ability_as_bullet, pawn_slots).then_some(shot)
-}
-
 pub(super) fn show_shot(
     shot: &Effect,
     ability_as_bullet: bool,

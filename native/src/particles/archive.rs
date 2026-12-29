@@ -600,6 +600,7 @@ pub(crate) enum RendererDef {
         blend_mode: BlendMode,
         overbright: FloatExpr,
         add_self: FloatExpr,
+        #[allow(dead_code)]
         orientation: OrientationType,
         animation_rate: f32,
         animation_type: AnimationType,
@@ -619,6 +620,7 @@ pub(crate) enum RendererDef {
         blend_mode: BlendMode,
         overbright: FloatExpr,
         add_self: FloatExpr,
+        #[allow(dead_code)]
         orientation: OrientationType,
         radius_scale: FloatExpr,
         alpha_scale: FloatExpr,

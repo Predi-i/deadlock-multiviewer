@@ -2,6 +2,8 @@
 target/
 /dist/
 node_modules/
+__pycache__/
+*.pyc
 .ruff_cache/
 .superpowers/
 settings.json
@@ -14,25 +16,16 @@ Thumbs.db
 # Local match recordings and capture data
 /captures/
 /native/assets/demo/
-/web/data/match_frames.json
 *.dem
 *.ndjson
 
 # Game archives and generated render assets
 *.vpk
-/native/surfaces/
 /native/assets/cache/
-/native/assets/midtown/
-/native/assets/preview/
 /native/assets/heroes/
 /native/assets/heroes-lod/
 /native/assets/hero-stances.json
 /native/assets/combat/
-/native/assets/midtown.glb
-/native/assets/camera-collision.bin
-/native/assets/ziplines.json
-/web/data/*.glb
-/web/data/heroes/
 
 # Local Panorama builder state
 /Deadlock-Mod/build_mod/data/build_cache.json

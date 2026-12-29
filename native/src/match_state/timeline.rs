@@ -216,12 +216,9 @@ impl Timeline {
         self.buffer.back().map(|frame| f64::from(frame.tick))
     }
 
-    pub(crate) fn live_earliest_time(&self) -> Option<f64> {
-        self.live_clock_samples.front().map(|&(secs, _)| secs)
-    }
-
     /// Current head only. An earlier valid clock can still support historical
     /// interpolation, but must never be reported as a measurement of a newer frame.
+    #[cfg(test)]
     pub(crate) fn exact_live_head_time(&self) -> Option<f64> {
         let frame = self.buffer.back()?;
         let &(secs, tick) = self.live_clock_samples.back()?;
