@@ -151,11 +151,10 @@ pub(crate) fn setup(
                                 });
                         }
 
-                        // Subtle clickable notice when no hotkeys have been configured yet
-                        // (Left-click opens Hotkeys tab; Right-click dismisses permanently)
+                        // One-click Bridge / Deadlock-Mod setup pill (auto-hides once installed & mounted)
                         right
                             .spawn((
-                                HotkeysNoticeButton,
+                                SetupBridgeButton,
                                 Interaction::None,
                                 Node {
                                     display: Display::None,
@@ -166,14 +165,70 @@ pub(crate) fn setup(
                                     align_items: AlignItems::Center,
                                     ..default()
                                 },
-                                BorderColor::all(Color::srgba_u8(245, 158, 11, 95)),
-                                BackgroundColor(Color::srgba_u8(245, 158, 11, 20)),
+                                BorderColor::all(Color::srgba_u8(56, 189, 248, 120)),
+                                BackgroundColor(Color::srgba_u8(56, 189, 248, 28)),
                             ))
                             .with_children(|btn| {
                                 btn.spawn((
                                     FocusPolicy::Pass,
-                                    text("Set up hotkeys", &regular, 12.5, STATUS_WARN),
+                                    HudLabel::SetupBridgeLabel,
+                                    text("Setup Bridge", &semibold, 12.5, ON_AIR_BLUE),
                                 ));
+                            });
+
+                        // Subtle clickable notice when no hotkeys have been configured yet
+                        // (Left-click text opens Hotkeys tab; click × or Right-click to hide)
+                        right
+                            .spawn((
+                                HotkeysNoticeGroup,
+                                Node {
+                                    display: Display::None,
+                                    height: px(28),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    overflow: Overflow::clip(),
+                                    ..default()
+                                },
+                                BorderColor::all(Color::srgba_u8(245, 158, 11, 95)),
+                                BackgroundColor(Color::srgba_u8(245, 158, 11, 20)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    HotkeysNoticeButton,
+                                    Interaction::None,
+                                    Node {
+                                        height: percent(100),
+                                        padding: UiRect::new(px(10), px(6), px(0), px(0)),
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        FocusPolicy::Pass,
+                                        text("Set up hotkeys", &regular, 12.5, STATUS_WARN),
+                                    ));
+                                });
+                                pill.spawn((
+                                    HotkeysNoticeDismissButton,
+                                    Interaction::None,
+                                    Node {
+                                        width: px(22),
+                                        height: percent(100),
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        FocusPolicy::Pass,
+                                        text("×", &regular, 14., STATUS_WARN),
+                                    ));
+                                });
                             });
 
                         // Compact Match ID input
@@ -430,8 +485,8 @@ fn spawn_settings_modal(
                 Node {
                     width: px(760),
                     max_width: percent(94),
-                    height: px(444),
-                    max_height: percent(88),
+                    height: px(488),
+                    max_height: percent(90),
                     flex_direction: FlexDirection::Row,
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(6)),
@@ -876,6 +931,19 @@ fn spawn_settings_modal(
                                         },
                                     );
                                 }
+
+                                body.spawn(Node {
+                                    padding: UiRect::top(px(8)),
+                                    ..default()
+                                })
+                                .with_children(|note| {
+                                    note.spawn(text_wrap(
+                                        "Tip: global keys also pass through to Deadlock — prefer Mouse4/5, F1–F4, or Numpad (avoid Space).",
+                                        regular,
+                                        11.5,
+                                        SUBTLE,
+                                    ));
+                                });
                             });
 
                         // === TAB 3: GRAPHICS ===
@@ -1114,12 +1182,25 @@ fn spawn_settings_modal(
                                     None,
                                     regular,
                                     semibold,
-                                    false,
+                                    true,
                                     |ctrl| {
                                         segmented_group(ctrl, |seg| {
                                             segment(seg, ShowFpsButton(true), "On", regular);
                                             segment(seg, ShowFpsButton(false), "Off", regular);
                                         });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Session Logs",
+                                    Some("Diagnostics for radar cues, alert audio, and bridge events"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    false,
+                                    |ctrl| {
+                                        flat_button(ctrl, OpenLogsButton, "Open Folder", regular);
                                     },
                                 );
                             });
@@ -1155,6 +1236,7 @@ fn flat_row(
             row.spawn(Node {
                 flex_direction: FlexDirection::Column,
                 row_gap: px(2),
+                flex_grow: 1.,
                 flex_shrink: 1.,
                 min_width: px(0),
                 ..default()
@@ -1162,9 +1244,9 @@ fn flat_row(
             .with_children(|lhs| {
                 lhs.spawn(text(title, semibold, 13.5, TEXT));
                 if let Some(lbl) = dynamic_desc {
-                    lhs.spawn((lbl, text("", regular, 12., SUBTLE)));
+                    lhs.spawn((lbl, text_wrap("", regular, 12., SUBTLE)));
                 } else if let Some(desc) = static_desc {
-                    lhs.spawn(text(desc, regular, 12., SUBTLE));
+                    lhs.spawn(text_wrap(desc, regular, 12., SUBTLE));
                 }
             });
             row.spawn(Node {
@@ -1683,5 +1765,14 @@ pub(super) fn text(value: &str, font: &TextFont, size: f32, color: Color) -> imp
         font.clone().with_font_size(size),
         TextColor(color),
         TextLayout::new_with_no_wrap(),
+    )
+}
+
+pub(super) fn text_wrap(value: &str, font: &TextFont, size: f32, color: Color) -> impl Bundle {
+    (
+        Text::new(value),
+        font.clone().with_font_size(size),
+        TextColor(color),
+        TextLayout::new_with_linebreak(LineBreak::WordBoundary),
     )
 }

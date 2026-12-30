@@ -96,20 +96,6 @@ pub fn startup_error(message: &str) {
 #[cfg(not(windows))]
 pub fn startup_error(_: &str) {}
 
-/// Lower process CPU priority so a simultaneously running Deadlock client always wins P-cores.
-#[cfg(windows)]
-pub fn lower_process_priority() {
-    use windows_sys::Win32::System::Threading::{
-        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
-    };
-    unsafe {
-        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-    }
-}
-
-#[cfg(not(windows))]
-pub fn lower_process_priority() {}
-
 /// Low-CPU, sub-millisecond accurate sleeper backed by Windows High-Resolution Waitable Timer.
 pub struct HighResSleeper {
     #[cfg(windows)]
@@ -279,6 +265,45 @@ pub(crate) fn pick_audio_file() -> anyhow::Result<Option<std::path::PathBuf>> {
     Ok(None)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn pick_rehearsal_demo() -> anyhow::Result<Option<std::path::PathBuf>> {
+    Ok(None)
+}
+
+/// Runs the native `.dem` picker off the Bevy main thread so live feeds and the bridge keep running.
+pub(crate) fn pick_rehearsal_demo_async()
+-> std::sync::mpsc::Receiver<anyhow::Result<Option<std::path::PathBuf>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("demo-picker".to_owned())
+        .spawn(move || {
+            let _ = tx.send(pick_rehearsal_demo());
+        });
+    rx
+}
+
+/// Runs the native custom sound picker off the Bevy main thread so live feeds and the bridge keep running.
+pub(crate) fn pick_audio_file_async()
+-> std::sync::mpsc::Receiver<anyhow::Result<Option<std::path::PathBuf>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("audio-picker".to_owned())
+        .spawn(move || {
+            let _ = tx.send(pick_audio_file());
+        });
+    rx
+}
+
+/// Opens a directory in Windows Explorer (best-effort).
+#[cfg(windows)]
+pub(crate) fn open_folder_in_explorer(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_folder_in_explorer(_dir: &std::path::Path) {}
+
 /// Returns true if the given Windows Virtual-Key code is currently held down globally,
 /// even when Deadlock (or any other fullscreen app) has foreground focus.
 #[cfg(windows)]
@@ -411,6 +436,7 @@ fn audio_worker() -> &'static std::sync::mpsc::SyncSender<(std::path::PathBuf, u
                     unsafe { mci(wide.as_ptr(), ptr::null_mut(), 0, 0) }
                 };
                 let alias = "dmv_cue_active";
+                let mut opened_path: Option<std::path::PathBuf> = None;
                 while let Ok(mut job) = rx.recv() {
                     // Drain any queued older requests and play only the latest cue.
                     while let Ok(newer) = rx.try_recv() {
@@ -418,18 +444,31 @@ fn audio_worker() -> &'static std::sync::mpsc::SyncSender<(std::path::PathBuf, u
                     }
                     let (path, volume) = job;
                     let mci_vol = (u32::from(volume) * 10).min(1000);
-                    let _ = send(&format!("stop {alias}"));
-                    let _ = send(&format!("close {alias}"));
-                    let p_str = short_or_lossy_path(&path).replace('"', "");
-                    let open_cmd = format!("open \"{p_str}\" type mpegvideo alias {alias}");
-                    if send(&open_cmd) != 0 {
-                        let open_fb = format!("open \"{p_str}\" alias {alias}");
-                        if send(&open_fb) != 0 {
+                    let mut ready = opened_path.as_ref() == Some(&path);
+                    if ready {
+                        let _ = send(&format!("stop {alias}"));
+                        let _ = send(&format!("setaudio {alias} volume to {mci_vol}"));
+                        if send(&format!("play {alias} from 0")) == 0 {
                             continue;
                         }
+                        ready = false;
                     }
-                    let _ = send(&format!("setaudio {alias} volume to {mci_vol}"));
-                    let _ = send(&format!("play {alias} from 0"));
+                    if !ready {
+                        let _ = send(&format!("stop {alias}"));
+                        let _ = send(&format!("close {alias}"));
+                        opened_path = None;
+                        let p_str = short_or_lossy_path(&path).replace('"', "");
+                        let open_cmd = format!("open \"{p_str}\" type mpegvideo alias {alias}");
+                        if send(&open_cmd) != 0 {
+                            let open_fb = format!("open \"{p_str}\" alias {alias}");
+                            if send(&open_fb) != 0 {
+                                continue;
+                            }
+                        }
+                        opened_path = Some(path);
+                        let _ = send(&format!("setaudio {alias} volume to {mci_vol}"));
+                        let _ = send(&format!("play {alias} from 0"));
+                    }
                 }
                 let _ = send(&format!("close {alias}"));
             });

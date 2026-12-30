@@ -85,6 +85,8 @@ pub(crate) enum CuePhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct Cue {
+    /// Monotonic identifier unique to each cue lifecycle (`Upcoming -> Prime -> Active`).
+    pub id: u64,
     pub slot: usize,
     pub kind: CueKind,
     pub phase: CuePhase,
@@ -186,6 +188,7 @@ enum EnginePhase {
 
 #[derive(Clone, Copy, Debug)]
 struct ActiveCue {
+    id: u64,
     phase: EnginePhase,
     cam: usize,
     kind: CueKind,
@@ -201,6 +204,8 @@ struct ActiveCue {
     has_kill: bool,
     /// Consecutive invalid ticks during `Upcoming` before cancelling (prevents lull flickering).
     upcoming_miss_ticks: u8,
+    /// Consecutive soft-drop ticks during `Now` before finishing (prevents 1-bin fight lull flapping).
+    now_miss_ticks: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,7 +243,10 @@ pub(crate) struct RadarState {
     dismissed_until: [Option<Instant>; SLOT_COUNT],
     active: Option<ActiveCue>,
     pending: Option<PendingConfirm>,
+    next_cue_id: u64,
     cooldown_since_tick: Option<i32>,
+    last_finished_mask: u16,
+    last_finished_tick: Option<i32>,
     last_eval_tick: Option<i32>,
     /// Observer POV tracking for post-switch dwell grace and anti-ping-pong bounce protection.
     last_pov: Option<usize>,
@@ -260,7 +268,10 @@ impl Default for RadarState {
             dismissed_until: [None; SLOT_COUNT],
             active: None,
             pending: None,
+            next_cue_id: 0,
             cooldown_since_tick: None,
+            last_finished_mask: 0,
+            last_finished_tick: None,
             last_eval_tick: None,
             last_pov: None,
             last_pov_switch_tick: None,
@@ -291,6 +302,8 @@ impl RadarState {
         self.active = None;
         self.pending = None;
         self.cooldown_since_tick = None;
+        self.last_finished_mask = 0;
+        self.last_finished_tick = None;
         self.last_eval_tick = None;
         self.last_pov = None;
         self.last_pov_switch_tick = None;
@@ -299,8 +312,17 @@ impl RadarState {
         self.recent_left_since_tick = None;
     }
 
+    fn alloc_cue_id(&mut self) -> u64 {
+        self.next_cue_id = self.next_cue_id.wrapping_add(1).max(1);
+        self.next_cue_id
+    }
+
     pub(crate) fn dismiss_active(&mut self, now: Instant) {
         if let Some(cue) = self.primary.take() {
+            crate::session_log::info(
+                "RADAR",
+                &format!("DISMISSED id={} slot={} kind={}", cue.id, cue.slot + 1, cue.kind.label()),
+            );
             self.dismissed_until[cue.slot] = Some(now + Duration::from_secs(15));
             self.active = None;
             self.pending = None;
@@ -310,7 +332,11 @@ impl RadarState {
     pub(crate) fn dismiss_slot(&mut self, slot: usize, now: Instant) {
         if slot < SLOT_COUNT {
             self.dismissed_until[slot] = Some(now + Duration::from_secs(15));
-            if self.primary.is_some_and(|c| c.slot == slot) {
+            if let Some(cue) = self.primary.filter(|c| c.slot == slot) {
+                crate::session_log::info(
+                    "RADAR",
+                    &format!("DISMISSED_SLOT id={} slot={} kind={}", cue.id, slot + 1, cue.kind.label()),
+                );
                 self.primary = None;
                 self.active = None;
                 self.pending = None;
@@ -328,18 +354,45 @@ impl RadarState {
             .is_some_and(|until| now < until)
     }
 
-    fn finish_active(&mut self, cur_tick: i32) {
-        if let Some(act) = self.active.take()
-            && act.phase == EnginePhase::Now
-        {
-            self.cooldown_since_tick = Some(cur_tick);
+    fn finish_active(&mut self, cur_tick: i32, reason: &str) {
+        if let Some(act) = self.active.take() {
+            crate::session_log::info(
+                "RADAR",
+                &format!(
+                    "FINISHED id={} slot={} kind={} phase={:?} score={:.0} reason={reason}",
+                    act.id,
+                    act.cam + 1,
+                    act.kind.label(),
+                    act.phase,
+                    act.score
+                ),
+            );
+            if act.phase == EnginePhase::Now {
+                self.cooldown_since_tick = Some(cur_tick);
+                self.last_finished_mask = act.core_mask;
+                self.last_finished_tick = Some(cur_tick);
+            }
         }
         self.primary = None;
         self.pending = None;
     }
 
     fn accept_active(&mut self, cur_tick: i32) {
-        self.active = None;
+        if let Some(act) = self.active.take() {
+            crate::session_log::info(
+                "RADAR",
+                &format!(
+                    "ACCEPTED id={} slot={} kind={} phase={:?} score={:.0}",
+                    act.id,
+                    act.cam + 1,
+                    act.kind.label(),
+                    act.phase,
+                    act.score
+                ),
+            );
+            self.last_finished_mask = act.core_mask;
+            self.last_finished_tick = Some(cur_tick);
+        }
         self.primary = None;
         self.pending = None;
         // Always start cooldown + dedicated accepted-cue dwell so accepting a Prime/HeadsUp cue
@@ -759,7 +812,26 @@ pub(crate) fn evaluate_step(
     let w_start = cur_idx.saturating_sub(p.past_ctx_bins);
     let w_end = (cur_idx + p.lead_bins + 1).min(bins.len());
     if w_end <= cur_idx + 8 {
-        radar.primary = None;
+        // Never desync `primary = None` while leaving `active = Some(...)` (otherwise the
+        // next frame resurrects `primary` and re-triggers alert audio every 250ms).
+        if let Some(mut act) = radar.active {
+            let dismissed = radar.is_dismissed(act.cam, now);
+            let switched = current_pov == Some(act.cam);
+            if switched {
+                radar.accept_active(cursor_tick);
+            } else if dismissed || cursor_tick > act.end_tick {
+                radar.finish_active(
+                    cursor_tick,
+                    if dismissed { "dismissed" } else { "low_lead_expired" },
+                );
+            } else {
+                let cue = build_ui_cue(&mut act, cursor_tick);
+                radar.active = Some(act);
+                radar.primary = Some(cue);
+            }
+        } else {
+            radar.primary = None;
+        }
         radar.secondary = None;
         return;
     }
@@ -860,6 +932,16 @@ pub(crate) fn evaluate_step(
                         now,
                         radar,
                     ) {
+                        crate::session_log::info(
+                            "RADAR",
+                            &format!(
+                                "CAM_REPLACE id={} slot={}->{} kind={}",
+                                act.id,
+                                act.cam + 1,
+                                repl + 1,
+                                act.kind.label()
+                            ),
+                        );
                         act.cam = repl;
                         cam_ok = true;
                     } else if is_cam_alive(bins, cur_idx, act.cam) {
@@ -877,16 +959,44 @@ pub(crate) fn evaluate_step(
                     p.max_now_bins
                 };
 
-                if dismissed
+                let hard_drop = dismissed
                     || switched_onto_cam
                     || already_framed
-                    || fight_over
-                    || obs_got_busy
                     || !cam_ok
                     || now_elapsed_bins >= effective_max_now
-                {
-                    radar.finish_active(cursor_tick);
+                    || (obs_got_busy && calm_mode);
+                let soft_drop = fight_over || obs_got_busy;
+
+                if hard_drop {
+                    let reason = if switched_onto_cam {
+                        "switched"
+                    } else if dismissed {
+                        "dismissed"
+                    } else if already_framed {
+                        "already_framed"
+                    } else if !cam_ok {
+                        "cam_dead"
+                    } else if now_elapsed_bins >= effective_max_now {
+                        "max_duration"
+                    } else {
+                        "obs_busy_calm"
+                    };
+                    radar.finish_active(cursor_tick, reason);
+                } else if soft_drop && act.now_miss_ticks < 2 && cursor_tick <= act.end_tick {
+                    // Brief 0.5s grace in Now prevents a 1-bin fight lull from terminating and
+                    // immediately re-beeping the same fight.
+                    act.now_miss_ticks += 1;
+                    let cue = build_ui_cue(&mut act, cursor_tick);
+                    radar.active = Some(act);
+                    radar.primary = Some(cue);
+                    radar.secondary =
+                        pick_secondary(bins, cur_idx, &episodes, &cur_ctx, current_pov, act, now, radar);
+                    return;
+                } else if soft_drop {
+                    let reason = if obs_got_busy { "obs_busy" } else { "fight_over" };
+                    radar.finish_active(cursor_tick, reason);
                 } else {
+                    act.now_miss_ticks = 0;
                     // Keep locked camera; refresh end_tick & participants smoothly.
                     if let Some(idx) = matched_idx {
                         let ep = &episodes[idx];
@@ -951,7 +1061,9 @@ pub(crate) fn evaluate_step(
                                 && other.score >= ep.score * p.switch_ratio + p.switch_bonus
                             {
                                 let (_, o_now_anc) = other.anchors(cur_idx);
+                                let new_id = radar.alloc_cue_id();
                                 let mut new_act = ActiveCue {
+                                    id: new_id,
                                     phase: EnginePhase::Upcoming,
                                     cam: other_cam,
                                     kind: other.kind,
@@ -964,8 +1076,22 @@ pub(crate) fn evaluate_step(
                                     max_progress: 0.0,
                                     has_kill: !other.kills.is_empty(),
                                     upcoming_miss_ticks: 0,
+                                    now_miss_ticks: 0,
                                 };
                                 let cue = build_ui_cue(&mut new_act, cursor_tick);
+                                crate::session_log::info(
+                                    "RADAR",
+                                    &format!(
+                                        "SWITCH_UPCOMING id={} slot={} kind={} score={:.0} eta={:.1}s pov={:?} mask=0x{:03x}",
+                                        new_act.id,
+                                        new_act.cam + 1,
+                                        new_act.kind.label(),
+                                        new_act.score,
+                                        cue.eta_secs,
+                                        current_pov.map(|p| p + 1),
+                                        new_act.core_mask
+                                    ),
+                                );
                                 radar.active = Some(new_act);
                                 radar.primary = Some(cue);
                                 radar.secondary = pick_secondary(
@@ -1013,7 +1139,23 @@ pub(crate) fn evaluate_step(
                                     act.end_tick = bins[ep.end_bin.min(bins.len() - 1)].tick;
                                     act.max_progress = act.max_progress.max(0.65);
                                     act.has_kill = !ep.kills.is_empty();
+                                    act.now_miss_ticks = 0;
                                     let cue = build_ui_cue(&mut act, cursor_tick);
+                                    crate::session_log::info(
+                                        "RADAR",
+                                        &format!(
+                                            "UPGRADE_NOW id={} slot={} kind={} phase={:?} score={:.0} eta={:.1}s pov={:?} busy={} mask=0x{:03x}",
+                                            act.id,
+                                            act.cam + 1,
+                                            act.kind.label(),
+                                            cue.phase,
+                                            act.score,
+                                            cue.eta_secs,
+                                            current_pov.map(|p| p + 1),
+                                            cur_ctx.busy,
+                                            act.core_mask
+                                        ),
+                                    );
                                     radar.active = Some(act);
                                     radar.primary = Some(cue);
                                     radar.secondary = pick_secondary(
@@ -1119,8 +1261,11 @@ pub(crate) fn evaluate_step(
     }
 
     let has_future_kill = ep.future_kill_count(cur_idx) > 0;
+    let same_recent_finished = radar.last_finished_tick.is_some_and(|t| {
+        ((cursor_tick - t).max(0) / STEP) < 16 && (radar.last_finished_mask & ep.core_mask) != 0
+    });
     let in_cooldown = if emergency {
-        false
+        same_recent_finished
     } else if !cur_ctx.busy && has_future_kill {
         cd_elapsed < p.kill_cooldown_bins
     } else {
@@ -1156,7 +1301,9 @@ pub(crate) fn evaluate_step(
                 bins, cur_idx, ep, current_pov, None, true, now, radar,
             )
         {
+            let new_id = radar.alloc_cue_id();
             let mut act = ActiveCue {
+                id: new_id,
                 phase: EnginePhase::Now,
                 cam: live_cam,
                 kind: ep.kind,
@@ -1169,8 +1316,24 @@ pub(crate) fn evaluate_step(
                 max_progress: 0.65,
                 has_kill: !ep.kills.is_empty(),
                 upcoming_miss_ticks: 0,
+                now_miss_ticks: 0,
             };
             let cue = build_ui_cue(&mut act, cursor_tick);
+            crate::session_log::info(
+                "RADAR",
+                &format!(
+                    "COLD_NOW id={} slot={} kind={} phase={:?} score={:.0} eta={:.1}s pov={:?} busy={} mask=0x{:03x}",
+                    act.id,
+                    act.cam + 1,
+                    act.kind.label(),
+                    cue.phase,
+                    act.score,
+                    cue.eta_secs,
+                    current_pov.map(|p| p + 1),
+                    cur_ctx.busy,
+                    act.core_mask
+                ),
+            );
             radar.pending = None;
             radar.active = Some(act);
             radar.primary = Some(cue);
@@ -1200,7 +1363,9 @@ pub(crate) fn evaluate_step(
         return;
     }
 
+    let new_id = radar.alloc_cue_id();
     let mut act = ActiveCue {
+        id: new_id,
         phase: EnginePhase::Upcoming,
         cam,
         kind: ep.kind,
@@ -1213,8 +1378,23 @@ pub(crate) fn evaluate_step(
         max_progress: 0.0,
         has_kill: !ep.kills.is_empty(),
         upcoming_miss_ticks: 0,
+        now_miss_ticks: 0,
     };
     let cue = build_ui_cue(&mut act, cursor_tick);
+    crate::session_log::info(
+        "RADAR",
+        &format!(
+            "NEW_UPCOMING id={} slot={} kind={} score={:.0} eta={:.1}s pov={:?} busy={} mask=0x{:03x}",
+            act.id,
+            act.cam + 1,
+            act.kind.label(),
+            act.score,
+            cue.eta_secs,
+            current_pov.map(|p| p + 1),
+            cur_ctx.busy,
+            act.core_mask
+        ),
+    );
     radar.pending = None;
     radar.active = Some(act);
     radar.primary = Some(cue);
@@ -1249,6 +1429,7 @@ fn build_ui_cue(act: &mut ActiveCue, cursor_tick: i32) -> Cue {
     let progress = raw_progress.max(act.max_progress).min(cap);
     act.max_progress = progress;
     Cue {
+        id: act.id,
         slot: act.cam,
         kind: act.kind,
         phase,
@@ -3619,7 +3800,7 @@ mod tests {
                 for b in 0..n {
                     let paused = frames[b].as_array().unwrap()[3].as_bool().unwrap_or(false);
                     if paused || program[b] == 0 {
-                        radar.finish_active(bins[b].tick);
+                        radar.finish_active(bins[b].tick, "test_pause");
                         prev_phase = None;
                         up_start = None;
                         continue;
@@ -3705,7 +3886,7 @@ mod tests {
                 for b in 0..n {
                     let paused = frames[b].as_array().unwrap()[3].as_bool().unwrap_or(false);
                     if paused {
-                        cl_radar.finish_active(bins[b].tick);
+                        cl_radar.finish_active(bins[b].tick, "test_pause");
                         cl_prime_at = None;
                         continue;
                     }
@@ -3933,5 +4114,46 @@ mod tests {
         assert!(grid_ok > 1000, "expected real 3D BVH visibility grids");
         assert!(total_kills > 10, "expected real kills decoded from .dem");
         assert!(total_now > 5 && total_now <= 40, "unexpected cue volume: {total_now}");
+    }
+
+    #[test]
+    fn low_lead_window_never_desyncs_primary_from_active() {
+        let mut bins = VecDeque::new();
+        for i in 0..8 {
+            bins.push_back(make_obs(1000 + i * STEP, [true; SLOT_COUNT], &[]));
+        }
+        let now = Instant::now();
+        let mut radar = RadarState::default();
+        let id = radar.alloc_cue_id();
+        let mut act = ActiveCue {
+            id,
+            phase: EnginePhase::Now,
+            cam: 3,
+            kind: CueKind::Kill,
+            core_mask: 1u16 << 3,
+            score: 80.0,
+            started_tick: 900,
+            now_started_tick: Some(960),
+            now_anchor_tick: 1000,
+            end_tick: 1200,
+            max_progress: 1.0,
+            has_kill: true,
+            upcoming_miss_ticks: 0,
+            now_miss_ticks: 0,
+        };
+        radar.primary = Some(build_ui_cue(&mut act, 1000));
+        radar.active = Some(act);
+
+        // With only 8 bins total, `w_end <= cur_idx + 8` triggers on cur_idx = 0.
+        evaluate_step(&bins, 0, 1000, Some(0), now, &mut radar);
+        assert!(radar.active.is_some());
+        let kept = radar.primary.expect("primary must stay synced with active during low lead");
+        assert_eq!(kept.id, id);
+        assert_eq!(kept.slot, 3);
+
+        // Once cursor passes `end_tick`, both `active` and `primary` must clear together.
+        evaluate_step(&bins, 0, 1264, Some(0), now, &mut radar);
+        assert!(radar.active.is_none());
+        assert!(radar.primary.is_none());
     }
 }

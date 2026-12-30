@@ -22,7 +22,7 @@ Valve's SourceTV relay runs **19–25 seconds ahead** of the in-game spectator c
 1. Download the latest release from **Releases** and extract it (keep `DeadlockMultiviewer.exe` and `assets/` together).
 2. Make sure Steam is running with Deadlock installed, and add `-condebug` to Deadlock's launch options.
 3. Run `DeadlockMultiviewer.exe` (first launch builds the Midtown map cache automatically, ~1–2 min).
-4. Open **Settings → General** and click **Install** next to **Deadlock Mod** (then restart Deadlock).
+4. Click **Setup Bridge** in the top bar (or **Settings → General → Install**) to install `Deadlock-Mod`, then restart Deadlock.
 5. Open a live match in Deadlock **Watch** — it attaches automatically, or paste a Match ID / SourceTV URL in the top bar and press `Enter`.
 
 ## Controls

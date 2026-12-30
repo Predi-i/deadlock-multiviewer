@@ -47,8 +47,10 @@ enum ModJobResult {
     Scanned {
         deadlock_found: bool,
         installed: Option<String>,
+        gameinfo_mounted: bool,
     },
     Installed(Result<InstallOutcome, String>),
+    Repaired(Result<String, String>),
     Uninstalled(Result<Vec<String>, String>),
 }
 
@@ -57,6 +59,7 @@ enum ModState {
     Scanning,
     DeadlockNotFound,
     NotInstalled,
+    NeedsGameInfoPatch(String),
     Installed(String),
     Busy {
         installed: Option<String>,
@@ -80,33 +83,61 @@ pub(crate) struct ModInstaller {
 
 impl ModInstaller {
     pub(crate) fn spawn_initial_scan() -> Self {
+        let mut installer = Self {
+            state: ModState::Scanning,
+            rx: None,
+        };
+        installer.spawn_scan_thread();
+        installer
+    }
+
+    pub(crate) fn refresh_scan(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.spawn_scan_thread();
+    }
+
+    fn spawn_scan_thread(&mut self) {
         let (tx, rx) = mpsc::channel();
+        self.rx = Some(Mutex::new(rx));
         let _ = thread::Builder::new()
             .name("mod-scan".to_owned())
             .spawn(move || {
                 let res = match crate::vpk::find_deadlock_root() {
                     Ok(root) => {
-                        let addons = root.join("game/citadel/addons");
+                        let citadel = root.join("game/citadel");
+                        let addons = citadel.join("addons");
                         let installed = detect_installed_slots(&addons)
                             .into_iter()
                             .next()
                             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+                        let gameinfo_mounted = is_gameinfo_addons_enabled(&citadel);
+                        crate::session_log::info(
+                            "MOD",
+                            &format!(
+                                "scan root={} installed={:?} gameinfo_mounted={gameinfo_mounted}",
+                                root.display(),
+                                installed
+                            ),
+                        );
                         ModJobResult::Scanned {
                             deadlock_found: true,
                             installed,
+                            gameinfo_mounted,
                         }
                     }
-                    Err(_) => ModJobResult::Scanned {
-                        deadlock_found: false,
-                        installed: None,
-                    },
+                    Err(err) => {
+                        crate::session_log::warn("MOD", &format!("scan failed: {err}"));
+                        ModJobResult::Scanned {
+                            deadlock_found: false,
+                            installed: None,
+                            gameinfo_mounted: false,
+                        }
+                    }
                 };
                 let _ = tx.send(res);
             });
-        Self {
-            state: ModState::Scanning,
-            rx: Some(Mutex::new(rx)),
-        }
     }
 
     pub(crate) fn poll(&mut self) {
@@ -126,10 +157,17 @@ impl ModInstaller {
             ModJobResult::Scanned {
                 deadlock_found: true,
                 installed: Some(name),
+                gameinfo_mounted: true,
             } => ModState::Installed(name),
             ModJobResult::Scanned {
                 deadlock_found: true,
+                installed: Some(name),
+                gameinfo_mounted: false,
+            } => ModState::NeedsGameInfoPatch(name),
+            ModJobResult::Scanned {
+                deadlock_found: true,
                 installed: None,
+                ..
             } => ModState::NotInstalled,
             ModJobResult::Installed(Ok(out)) => {
                 let verb = if out.updated_existing {
@@ -142,16 +180,38 @@ impl ModInstaller {
                 } else {
                     ""
                 };
+                crate::session_log::info(
+                    "MOD",
+                    &format!("{verb} {} (patched_gameinfo={})", out.file_name, out.patched_gameinfo),
+                );
                 ModState::Done {
                     installed: Some(out.file_name.clone()),
                     message: format!("{verb} ({}{gi}) — restart Deadlock", out.file_name),
                 }
             }
-            ModJobResult::Installed(Err(err)) => ModState::Error {
-                installed: prev_installed,
-                message: err,
-            },
+            ModJobResult::Installed(Err(err)) => {
+                crate::session_log::warn("MOD", &format!("install failed: {err}"));
+                ModState::Error {
+                    installed: prev_installed,
+                    message: err,
+                }
+            }
+            ModJobResult::Repaired(Ok(name)) => {
+                crate::session_log::info("MOD", &format!("repaired gameinfo.gi for {name}"));
+                ModState::Done {
+                    installed: Some(name.clone()),
+                    message: format!("Repaired gameinfo.gi ({name}) — restart Deadlock"),
+                }
+            }
+            ModJobResult::Repaired(Err(err)) => {
+                crate::session_log::warn("MOD", &format!("repair failed: {err}"));
+                ModState::Error {
+                    installed: prev_installed,
+                    message: err,
+                }
+            }
             ModJobResult::Uninstalled(Ok(removed)) => {
+                crate::session_log::info("MOD", &format!("removed {:?}", removed));
                 let msg = if removed.is_empty() {
                     "Mod was not installed".to_owned()
                 } else {
@@ -162,10 +222,13 @@ impl ModInstaller {
                     message: msg,
                 }
             }
-            ModJobResult::Uninstalled(Err(err)) => ModState::Error {
-                installed: prev_installed,
-                message: err,
-            },
+            ModJobResult::Uninstalled(Err(err)) => {
+                crate::session_log::warn("MOD", &format!("remove failed: {err}"));
+                ModState::Error {
+                    installed: prev_installed,
+                    message: err,
+                }
+            }
         };
     }
 
@@ -173,9 +236,37 @@ impl ModInstaller {
         matches!(self.state, ModState::Busy { .. } | ModState::Scanning)
     }
 
+    pub(crate) fn needs_repair(&self) -> bool {
+        matches!(self.state, ModState::NeedsGameInfoPatch(_))
+    }
+
+    /// True when the header should show a clickable `Setup Bridge` / `Repair Bridge` pill.
+    pub(crate) fn header_pill(&self, bridge_connected: bool) -> Option<(&'static str, ModStatusTone)> {
+        if bridge_connected {
+            return None;
+        }
+        match &self.state {
+            ModState::NotInstalled | ModState::DeadlockNotFound => {
+                Some(("Setup Bridge", ModStatusTone::Warn))
+            }
+            ModState::NeedsGameInfoPatch(_) => Some(("Repair Bridge", ModStatusTone::Warn)),
+            ModState::Busy { .. } => Some(("Installing Bridge...", ModStatusTone::Accent)),
+            ModState::Done {
+                installed: Some(_),
+                ..
+            } => Some(("Restart Deadlock", ModStatusTone::Accent)),
+            ModState::Error { .. } => Some(("Bridge Setup Error", ModStatusTone::Warn)),
+            ModState::Scanning
+            | ModState::Installed(_)
+            | ModState::Done {
+                installed: None, ..
+            } => None,
+        }
+    }
+
     pub(crate) fn installed_name(&self) -> Option<&str> {
         match &self.state {
-            ModState::Installed(name) => Some(name.as_str()),
+            ModState::Installed(name) | ModState::NeedsGameInfoPatch(name) => Some(name.as_str()),
             ModState::Busy { installed, .. }
             | ModState::Done { installed, .. }
             | ModState::Error { installed, .. } => installed.as_deref(),
@@ -187,12 +278,19 @@ impl ModInstaller {
         match &self.state {
             ModState::Busy { .. } => "Working...",
             ModState::Scanning => "Checking...",
+            ModState::NeedsGameInfoPatch(_) => "Repair",
             _ if self.installed_name().is_some() => "Update",
             _ => "Install",
         }
     }
 
-    pub(crate) fn status_display(&self) -> (String, ModStatusTone) {
+    pub(crate) fn status_display(&self, bridge_connected: bool) -> (String, ModStatusTone) {
+        if bridge_connected && let Some(name) = self.installed_name() && !self.is_busy() {
+            return (
+                format!("Connected to Deadlock ({name})"),
+                ModStatusTone::Accent,
+            );
+        }
         match &self.state {
             ModState::Scanning => ("Checking Deadlock addons...".to_owned(), ModStatusTone::Normal),
             ModState::DeadlockNotFound => (
@@ -200,8 +298,12 @@ impl ModInstaller {
                 ModStatusTone::Warn,
             ),
             ModState::NotInstalled => (
-                "Not installed — required for clicking tiles to switch Deadlock camera".to_owned(),
-                ModStatusTone::Normal,
+                "Not installed — needed to switch cameras in Deadlock".to_owned(),
+                ModStatusTone::Warn,
+            ),
+            ModState::NeedsGameInfoPatch(name) => (
+                format!("gameinfo.gi reset by Deadlock update ({name}) — click Repair"),
+                ModStatusTone::Warn,
             ),
             ModState::Installed(name) => (
                 format!("Installed in addons ({name})"),
@@ -211,6 +313,37 @@ impl ModInstaller {
             ModState::Done { message, .. } => (message.clone(), ModStatusTone::Accent),
             ModState::Error { message, .. } => (message.clone(), ModStatusTone::Warn),
         }
+    }
+
+    pub(crate) fn start_primary_action(&mut self) {
+        if self.needs_repair() {
+            self.start_repair();
+        } else {
+            self.start_install();
+        }
+    }
+
+    pub(crate) fn start_repair(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let installed = self.installed_name().map(str::to_owned);
+        let name = installed.clone().unwrap_or_else(|| "pak01_dir.vpk".to_owned());
+        self.state = ModState::Busy {
+            installed,
+            label: "Repairing gameinfo.gi...".to_owned(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(Mutex::new(rx));
+        let _ = thread::Builder::new()
+            .name("mod-repair".to_owned())
+            .spawn(move || {
+                let res = crate::vpk::find_deadlock_root()
+                    .and_then(|root| ensure_gameinfo_addons(&root.join("game/citadel")))
+                    .map(|_| name)
+                    .map_err(|e| format_user_error(&e));
+                let _ = tx.send(ModJobResult::Repaired(res));
+            });
     }
 
     pub(crate) fn start_install(&mut self) {
@@ -622,6 +755,15 @@ pub(crate) fn uninstall_from_root(deadlock_root: &Path) -> Result<Vec<String>> {
     Ok(removed)
 }
 
+/// Returns true if `gameinfo.gi` already mounts `citadel/addons` inside `SearchPaths`.
+pub(crate) fn is_gameinfo_addons_enabled(citadel_dir: &Path) -> bool {
+    let gi_path = citadel_dir.join("gameinfo.gi");
+    let Ok(raw) = fs::read_to_string(&gi_path) else {
+        return false;
+    };
+    matches!(patch_gameinfo_text(&raw), Ok(None))
+}
+
 /// Ensures `gameinfo.gi` mounts `citadel/addons` inside `SearchPaths`.
 /// Creates a one-time `gameinfo.gi.dmv.bak` backup before modifying.
 /// Returns `Ok(true)` if `gameinfo.gi` was updated, `Ok(false)` if already configured.
@@ -820,12 +962,24 @@ mod tests {
         fs::write(dir.join("gameinfo.gi"), vanilla).unwrap();
 
         assert!(ensure_gameinfo_addons(&dir).unwrap());
+        assert!(is_gameinfo_addons_enabled(&dir));
         assert_eq!(fs::read_to_string(dir.join("gameinfo.gi.dmv.bak")).unwrap(), vanilla);
         let updated = fs::read_to_string(dir.join("gameinfo.gi")).unwrap();
         assert!(updated.contains("Game\t\tcitadel/addons"));
         assert!(!ensure_gameinfo_addons(&dir).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_bridge_vpk_if_present_is_valid() {
+        let vpk = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Deadlock-Mod/multiviewer_bridge.vpk");
+        if vpk.is_file() {
+            assert!(is_bridge_vpk(&vpk), "bundled VPK must contain {BRIDGE_VPK_ENTRY}");
+        }
     }
 
     #[test]

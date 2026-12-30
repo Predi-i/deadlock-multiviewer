@@ -30,9 +30,20 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, WindowLevel},
 };
-use std::time::Instant;
+use std::{
+    path::PathBuf,
+    sync::{Mutex, mpsc::Receiver},
+    time::Instant,
+};
 
-const DOUBLE_CLICK_WINDOW_MS: u128 = 400;
+const DOUBLE_CLICK_WINDOW_MS: u128 = 500;
+
+#[derive(Default)]
+pub(super) struct InputLocalState {
+    synced_match: Option<u64>,
+    demo_pick_rx: Option<Mutex<Receiver<anyhow::Result<Option<PathBuf>>>>>,
+    audio_pick_rx: Option<Mutex<Receiver<anyhow::Result<Option<PathBuf>>>>>,
+}
 
 #[derive(Resource, Default)]
 pub(super) struct Search {
@@ -94,7 +105,9 @@ impl FpsInput {
 pub(super) struct ButtonQueries<'w, 's> {
     tiles: Query<'w, 's, (&'static TileFrame, &'static Interaction)>,
     match_field: Query<'w, 's, (Entity, &'static Interaction), With<MatchField>>,
+    setup_bridge_btn: Query<'w, 's, &'static Interaction, With<SetupBridgeButton>>,
     hotkeys_notice_btn: Query<'w, 's, &'static Interaction, With<HotkeysNoticeButton>>,
+    hotkeys_dismiss_btn: Query<'w, 's, &'static Interaction, With<HotkeysNoticeDismissButton>>,
     settings_open_btn: Query<'w, 's, &'static Interaction, With<SettingsOpenButton>>,
     settings_backdrop: Query<'w, 's, &'static Interaction, With<SettingsBackdrop>>,
     settings_panel: Query<'w, 's, &'static Interaction, With<SettingsPanel>>,
@@ -134,6 +147,7 @@ pub(super) struct GraphicsDevQueries<'w, 's> {
     phone_btns: Query<'w, 's, (&'static PhoneToggleButton, &'static Interaction)>,
     phone_copy_btn: Query<'w, 's, &'static Interaction, With<PhoneUrlCopyButton>>,
     show_fps_btns: Query<'w, 's, (&'static ShowFpsButton, &'static Interaction)>,
+    open_logs_btn: Query<'w, 's, &'static Interaction, With<OpenLogsButton>>,
 }
 
 #[derive(SystemParam)]
@@ -186,7 +200,7 @@ pub(super) fn input(
     btns: ButtonQueries,
     ah: AlertsHotkeyQueries,
     gd: GraphicsDevQueries,
-    mut local: Local<(Option<u64>, Option<(usize, Instant)>)>,
+    mut local: Local<InputLocalState>,
 ) {
     let focus = &mut st.focus;
     let search = &mut st.search;
@@ -200,20 +214,71 @@ pub(super) fn input(
     let perf = &mut st.perf;
     let map = &st.map;
     let map_loader = &mut st.map_loader;
-    let (synced_match, last_tile_click) = &mut *local;
 
     mod_installer.poll();
 
+    // Poll non-blocking file picker dialogs so live feeds & bridge never freeze.
+    if let Some(rx) = &local.demo_pick_rx
+        && let Some(res) = rx.lock().ok().and_then(|r| r.try_recv().ok())
+    {
+        local.demo_pick_rx = None;
+        if let Ok(Some(path)) = res {
+            crate::session_log::info("FEED", &format!("opening demo {}", path.display()));
+            radar.clear();
+            settings.clear_camera_history();
+            if map.ready() {
+                director.open_demo_stream(path);
+            } else if let Some(loader) = map_loader.as_deref_mut() {
+                loader.set_pending_source(PendingStartSource::DemoStream(path));
+                director.status = "Queued replay (waiting for Midtown map…)".into();
+            }
+            settings.open = false;
+            focus.0 = None;
+        }
+    }
+    if let Some(rx) = &local.audio_pick_rx
+        && let Some(res) = rx.lock().ok().and_then(|r| r.try_recv().ok())
+    {
+        local.audio_pick_rx = None;
+        if let Ok(Some(path)) = res {
+            settings.config.custom_sound_path = Some(path.to_string_lossy().into_owned());
+            settings.config.sound_preset = SoundPreset::Custom;
+            settings.save();
+            settings.play_cue_sound(&director.assets);
+        }
+    }
+
     let now = Instant::now();
+    if settings
+        .pending_double_click
+        .is_some_and(|(_, at)| now.duration_since(at).as_millis() > DOUBLE_CLICK_WINDOW_MS)
+    {
+        settings.pending_double_click = None;
+    }
+
     let window_focused = windows.single().ok().is_some_and(|w| w.focused);
     let match_entry = btns.match_field.iter().next();
     let fps_entry = gd.fps_field.iter().next();
     let match_entity = match_entry.map(|(e, _)| e);
     let fps_entity = fps_entry.map(|(e, _)| e);
 
+    // Clear text focus immediately when Alt-Tabbing to Deadlock so global hotkeys
+    // and non-activating tile clicks (`MA_NOACTIVATE`) stay active!
+    if !window_focused && focus.0.is_some() {
+        if fps_entity.is_some()
+            && focus.0 == fps_entity
+            && let Some(perf) = perf.as_deref_mut()
+            && fps_input.dirty
+            && !fps_input.commit(perf, settings)
+        {
+            fps_input.sync_from_cap(perf.fps_cap);
+        }
+        focus.0 = None;
+    }
+
     // Keep the Match ID field populated when a match was opened via CLI (--match / --broadcast-url).
-    if director.active_match != *synced_match {
-        *synced_match = director.active_match;
+    if director.active_match != local.synced_match {
+        local.synced_match = director.active_match;
         if let Some(id) = director.active_match
             && focus.0 != match_entity
             && search.value.is_empty()
@@ -288,6 +353,7 @@ pub(super) fn input(
         if btns
             .hotkeys_notice_btn
             .iter()
+            .chain(btns.hotkeys_dismiss_btn.iter())
             .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed))
         {
             settings.config.hotkeys_notice_dismissed = true;
@@ -307,13 +373,35 @@ pub(super) fn input(
         let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
         let mut handled_ui = false;
 
-        if btns.hotkeys_notice_btn.iter().any(|i| *i == Interaction::Pressed) {
+        if btns.setup_bridge_btn.iter().any(|i| *i == Interaction::Pressed) {
+            focus.0 = None;
+            if mod_installer.is_busy() {
+                settings.open = true;
+                settings.tab = settings::SettingsTab::General;
+                settings.rebinding = None;
+            } else if mod_installer.needs_repair() || mod_installer.installed_name().is_none() {
+                // One-click install/repair straight from the header pill.
+                mod_installer.start_primary_action();
+            } else {
+                settings.open = true;
+                settings.tab = settings::SettingsTab::General;
+                settings.rebinding = None;
+                mod_installer.refresh_scan();
+            }
+        } else if btns.hotkeys_dismiss_btn.iter().any(|i| *i == Interaction::Pressed) {
+            settings.config.hotkeys_notice_dismissed = true;
+            settings.save();
+            focus.0 = None;
+        } else if btns.hotkeys_notice_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.open = true;
             settings.tab = settings::SettingsTab::Hotkeys;
             settings.rebinding = None;
             focus.0 = None;
         } else if btns.settings_open_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.open = !settings.open;
+            if settings.open {
+                mod_installer.refresh_scan();
+            }
             settings.rebinding = None;
             focus.0 = None;
         } else if settings.open {
@@ -339,7 +427,7 @@ pub(super) fn input(
 
                 // General controls
                 if !handled_ui && ah.mod_install_btn.iter().any(|i| *i == Interaction::Pressed) {
-                    mod_installer.start_install();
+                    mod_installer.start_primary_action();
                     handled_ui = true;
                 }
                 if !handled_ui && ah.mod_uninstall_btn.iter().any(|i| *i == Interaction::Pressed) {
@@ -350,7 +438,7 @@ pub(super) fn input(
                     for (TileClickModeButton(double_click), i) in &ah.tile_click_btns {
                         if *i == Interaction::Pressed {
                             settings.config.double_click_switch = *double_click;
-                            *last_tile_click = None;
+                            settings.pending_double_click = None;
                             settings.save();
                             handled_ui = true;
                             break;
@@ -434,12 +522,8 @@ pub(super) fn input(
                     handled_ui = true;
                 }
                 if !handled_ui && ah.custom_sound_btn.iter().any(|i| *i == Interaction::Pressed) {
-                    if let Ok(Some(path)) = platform::pick_audio_file() {
-                        settings.config.custom_sound_path =
-                            Some(path.to_string_lossy().into_owned());
-                        settings.config.sound_preset = SoundPreset::Custom;
-                        settings.save();
-                        settings.play_cue_sound(&director.assets);
+                    if local.audio_pick_rx.is_none() {
+                        local.audio_pick_rx = Some(Mutex::new(platform::pick_audio_file_async()));
                     }
                     handled_ui = true;
                 }
@@ -541,18 +625,14 @@ pub(super) fn input(
                 // Dev controls
                 if !handled_ui && gd.open_demo_btn.iter().any(|i| *i == Interaction::Pressed) {
                     #[cfg(windows)]
-                    if let Ok(Some(path)) = platform::pick_rehearsal_demo() {
-                        radar.clear();
-                        settings.clear_camera_history();
-                        if map.ready() {
-                            director.open_demo_stream(path);
-                        } else if let Some(loader) = map_loader.as_deref_mut() {
-                            loader.set_pending_source(PendingStartSource::DemoStream(path));
-                            director.status = "Queued replay (waiting for Midtown map…)".into();
-                        }
-                        settings.open = false;
-                        focus.0 = None;
+                    if local.demo_pick_rx.is_none() {
+                        local.demo_pick_rx =
+                            Some(Mutex::new(platform::pick_rehearsal_demo_async()));
                     }
+                    handled_ui = true;
+                }
+                if !handled_ui && gd.open_logs_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    platform::open_folder_in_explorer(&crate::session_log::log_dir());
                     handled_ui = true;
                 }
                 if !handled_ui {
@@ -634,29 +714,30 @@ pub(super) fn input(
                             .and_then(|p| p.as_ref())
                             .is_some();
                         if !settings.config.double_click_switch {
-                            *last_tile_click = None;
+                            settings.pending_double_click = None;
                             switch_to_slot(*slot, director, bridge.as_deref_mut());
                         } else if has_player {
-                            let is_double = last_tile_click.is_some_and(|(prev_slot, prev_at)| {
-                                prev_slot == *slot
-                                    && now.duration_since(prev_at).as_millis()
-                                        <= DOUBLE_CLICK_WINDOW_MS
-                            });
+                            let is_double =
+                                settings.pending_double_click.is_some_and(|(prev_slot, prev_at)| {
+                                    prev_slot == *slot
+                                        && now.duration_since(prev_at).as_millis()
+                                            <= DOUBLE_CLICK_WINDOW_MS
+                                });
                             if is_double {
-                                *last_tile_click = None;
+                                settings.pending_double_click = None;
                                 switch_to_slot(*slot, director, bridge.as_deref_mut());
                             } else {
-                                *last_tile_click = Some((*slot, now));
+                                settings.pending_double_click = Some((*slot, now));
                             }
                         } else {
-                            *last_tile_click = None;
+                            settings.pending_double_click = None;
                         }
                         break;
                     }
                 }
             }
             if !clicked_tile {
-                *last_tile_click = None;
+                settings.pending_double_click = None;
             }
 
             if handled_ui || clicked_tile {

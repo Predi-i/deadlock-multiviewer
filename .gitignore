@@ -7,6 +7,7 @@ __pycache__/
 .ruff_cache/
 .superpowers/
 settings.json
+logs/
 .env
 .env.*
 *.log
@@ -21,6 +22,7 @@ Thumbs.db
 
 # Game archives and generated render assets
 *.vpk
+!Deadlock-Mod/multiviewer_bridge.vpk
 /native/assets/cache/
 /native/assets/heroes/
 /native/assets/heroes-lod/

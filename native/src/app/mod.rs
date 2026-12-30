@@ -7,7 +7,7 @@ use crate::{
     camera_clip, cameras, diagnostics,
     director::{Director, read_feed},
     dlns::radar,
-    ingest, map_vpk, operator, perf, platform,
+    ingest, map_vpk, operator, perf,
     scene::{self, actors, effects, map, objectives},
 };
 use bevy::{
@@ -57,7 +57,6 @@ fn configure_startup_window(
 }
 
 pub(crate) fn run() -> anyhow::Result<AppExit> {
-    platform::lower_process_priority();
     let launched_at = std::time::Instant::now();
     let options::Options {
         assets,
@@ -308,6 +307,11 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
         crate::grid_material::GridMaterialPlugin,
         crate::grid_atlas::GridAtlasPlugin,
     ))
+    // FramePacer (`perf::pace_frame`) owns pacing with a high-res waitable timer and
+    // 10 FPS empty-idle throttling. Keeping winit in Continuous mode prevents Bevy's
+    // default unfocused ReactiveLowPower(16.67ms) timer from double-sleeping and halving
+    // Multiviewer FPS whenever Deadlock has foreground focus.
+    .insert_resource(bevy::winit::WinitSettings::continuous())
     .insert_resource(ClearColor(operator::BACKGROUND))
     .insert_resource(camera_clip)
     .insert_resource(map_loader)

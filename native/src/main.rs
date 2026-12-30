@@ -23,6 +23,7 @@ mod platform;
 mod preview_clusters;
 mod preview_clusters_format;
 mod scene;
+mod session_log;
 mod voxel_vis;
 mod source2_resource;
 mod source2_pickups;
@@ -42,6 +43,8 @@ fn main() -> std::process::ExitCode {
     if let Some(result) = ingest::run_lookup_worker() {
         return result;
     }
+    session_log::init();
+    session_log::install_panic_hook();
     if let Some(result) = diagnostics::run_live_command() {
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,

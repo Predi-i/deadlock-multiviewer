@@ -50,17 +50,67 @@ pub(super) struct HeaderQueries<'w, 's> {
         'w,
         's,
         (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
-        (With<SettingsOpenButton>, Without<MatchField>, Without<HotkeysNoticeButton>),
+        (
+            With<SettingsOpenButton>,
+            Without<MatchField>,
+            Without<SetupBridgeButton>,
+            Without<HotkeysNoticeGroup>,
+        ),
     >,
-    hotkeys_notice: Query<
+    setup_bridge: Query<
         'w,
         's,
         (&'static Interaction, &'static mut Node, &'static mut BackgroundColor, &'static mut BorderColor),
-        (With<HotkeysNoticeButton>, Without<MatchField>, Without<SettingsOpenButton>, Without<DemoControlChip>, Without<HudLabel>),
+        (
+            With<SetupBridgeButton>,
+            Without<MatchField>,
+            Without<SettingsOpenButton>,
+            Without<HotkeysNoticeGroup>,
+            Without<DemoControlChip>,
+            Without<MapLoadingBanner>,
+            Without<HudLabel>,
+        ),
     >,
+    hotkeys_group: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<HotkeysNoticeGroup>,
+            Without<MatchField>,
+            Without<SettingsOpenButton>,
+            Without<SetupBridgeButton>,
+            Without<DemoControlChip>,
+            Without<MapLoadingBanner>,
+            Without<HudLabel>,
+        ),
+    >,
+    hotkeys_notice_interaction: Query<'w, 's, &'static Interaction, With<HotkeysNoticeButton>>,
     tab_interactions: Query<'w, 's, (&'static SettingsTabButton, &'static Interaction)>,
-    demo_chips: Query<'w, 's, &'static mut Node, (With<DemoControlChip>, Without<HudLabel>, Without<HotkeysNoticeButton>, Without<MapLoadingBanner>)>,
-    map_banner: Query<'w, 's, &'static mut Node, (With<MapLoadingBanner>, Without<HudLabel>, Without<HotkeysNoticeButton>, Without<DemoControlChip>)>,
+    demo_chips: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<DemoControlChip>,
+            Without<HudLabel>,
+            Without<SetupBridgeButton>,
+            Without<HotkeysNoticeGroup>,
+            Without<MapLoadingBanner>,
+        ),
+    >,
+    map_banner: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<MapLoadingBanner>,
+            Without<HudLabel>,
+            Without<SetupBridgeButton>,
+            Without<HotkeysNoticeGroup>,
+            Without<DemoControlChip>,
+        ),
+    >,
     labels: Query<
         'w,
         's,
@@ -127,7 +177,54 @@ pub(super) fn refresh(
         border.set_if_neq(BorderColor::all(bdr_col));
     }
 
-    if let Ok((interaction, mut node, mut bg, mut border)) = header.hotkeys_notice.single_mut() {
+    let bridge_connected = bridge.as_deref().is_some_and(|b| b.connected);
+    let bridge_pill = mod_installer.header_pill(bridge_connected);
+    if let Ok((interaction, mut node, mut bg, mut border)) = header.setup_bridge.single_mut() {
+        let want = if bridge_pill.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != want {
+            node.display = want;
+        }
+        let is_warn = bridge_pill.is_some_and(|(_, t)| t == ModStatusTone::Warn);
+        let (bg_col, bdr_col) = if is_warn {
+            match *interaction {
+                Interaction::Pressed => (
+                    Color::srgba_u8(239, 68, 68, 66),
+                    Color::srgba_u8(248, 113, 113, 200),
+                ),
+                Interaction::Hovered => (
+                    Color::srgba_u8(239, 68, 68, 44),
+                    Color::srgba_u8(248, 113, 113, 165),
+                ),
+                Interaction::None => (
+                    Color::srgba_u8(239, 68, 68, 24),
+                    Color::srgba_u8(248, 113, 113, 115),
+                ),
+            }
+        } else {
+            match *interaction {
+                Interaction::Pressed => (
+                    Color::srgba_u8(56, 189, 248, 64),
+                    Color::srgba_u8(56, 189, 248, 190),
+                ),
+                Interaction::Hovered => (
+                    Color::srgba_u8(56, 189, 248, 42),
+                    Color::srgba_u8(56, 189, 248, 155),
+                ),
+                Interaction::None => (
+                    Color::srgba_u8(56, 189, 248, 24),
+                    Color::srgba_u8(56, 189, 248, 110),
+                ),
+            }
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
+    }
+
+    if let Ok((mut node, mut bg, mut border)) = header.hotkeys_group.single_mut() {
         let want = if !settings.config.has_any_hotkey() && !settings.config.hotkeys_notice_dismissed
         {
             Display::Flex
@@ -137,7 +234,12 @@ pub(super) fn refresh(
         if node.display != want {
             node.display = want;
         }
-        let (bg_col, bdr_col) = match *interaction {
+        let interaction = header
+            .hotkeys_notice_interaction
+            .single()
+            .copied()
+            .unwrap_or(Interaction::None);
+        let (bg_col, bdr_col) = match interaction {
             Interaction::Pressed => (
                 Color::srgba_u8(245, 158, 11, 52),
                 Color::srgba_u8(245, 158, 11, 170),
@@ -189,7 +291,12 @@ pub(super) fn refresh(
     } else if let Some(err) = search.error {
         (err.to_owned(), STATUS_WARN)
     } else if let Some(msg) = bridge.as_deref().and_then(|b| b.switch_notice()) {
-        (msg.to_owned(), ON_AIR_BLUE)
+        let col = if bridge.as_deref().is_some_and(|b| b.switch_notice_is_error()) {
+            STATUS_WARN
+        } else {
+            ON_AIR_BLUE
+        };
+        (msg.to_owned(), col)
     } else if is_demo {
         if !director.receiving() && !director.status.is_empty() {
             (director.status.clone(), STATUS_WARN)
@@ -282,11 +389,16 @@ pub(super) fn refresh(
         (String::new(), MUTED)
     };
 
-    let (mod_status_text, mod_status_tone) = mod_installer.status_display();
+    let (mod_status_text, mod_status_tone) = mod_installer.status_display(bridge_connected);
     let mod_status_col = match mod_status_tone {
         ModStatusTone::Normal => SUBTLE,
         ModStatusTone::Accent => ON_AIR_BLUE,
         ModStatusTone::Warn => STATUS_WARN,
+    };
+    let (setup_bridge_text, setup_bridge_col) = match bridge_pill {
+        Some((lbl, ModStatusTone::Warn)) => (lbl, Color::srgb_u8(252, 165, 165)),
+        Some((lbl, _)) => (lbl, ON_AIR_BLUE),
+        None => ("Setup Bridge", ON_AIR_BLUE),
     };
     let mod_btn_label = mod_installer.action_button_label();
     let mod_btn_col = if mod_installer.is_busy() { MUTED } else { TEXT };
@@ -321,6 +433,12 @@ pub(super) fn refresh(
                     txt.0 = match_shown.clone();
                 }
                 col.set_if_neq(TextColor(match_col));
+            }
+            HudLabel::SetupBridgeLabel => {
+                if txt.0 != setup_bridge_text {
+                    txt.0 = setup_bridge_text.into();
+                }
+                col.set_if_neq(TextColor(setup_bridge_col));
             }
             HudLabel::DemoPause => {
                 let s = if director.demo_paused { "Resume" } else { "Pause" };
@@ -522,11 +640,17 @@ type ChromeButtonsParam<'w, 's> = ParamSet<
                 With<SoundTestButton>,
                 With<CustomSoundPickButton>,
                 With<OpenDemoButton>,
+                With<OpenLogsButton>,
                 With<ModInstallButton>,
                 With<ModUninstallButton>,
             )>,
         >,
-        Query<'static, 'static, (&'static Interaction, &'static mut BackgroundColor), With<HotkeyClearButton>>,
+        Query<
+            'static,
+            'static,
+            (&'static Interaction, &'static mut BackgroundColor),
+            Or<(With<HotkeyClearButton>, With<HotkeysNoticeDismissButton>)>,
+        >,
         Query<
             'static,
             'static,
@@ -1236,6 +1360,10 @@ pub(super) fn refresh_tiles(
         }
         let is_live = live_slot == Some(*slot);
         let is_sec = secondary == Some(*slot);
+        let is_pending_dbl = !settings.open
+            && settings
+                .pending_double_click
+                .is_some_and(|(s, at)| s == *slot && at.elapsed().as_millis() <= 500);
         let is_hovered = !settings.open
             && director.timeline.shown[*slot].is_some()
             && matches!(*interaction, Interaction::Hovered | Interaction::Pressed);
@@ -1252,6 +1380,8 @@ pub(super) fn refresh_tiles(
             }
         } else if is_live {
             ON_AIR_BLUE
+        } else if is_pending_dbl {
+            ON_AIR_BLUE.with_alpha(0.85)
         } else if is_sec {
             CUE_SECONDARY
         } else if is_hovered {

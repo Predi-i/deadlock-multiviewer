@@ -1,5 +1,6 @@
 use super::input;
 use crate::{
+    bridge::DeadlockBridge,
     director::Director,
     ingest::{Relay, watch_log},
 };
@@ -10,12 +11,17 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// Ignore a `console.log` that hasn't been touched for >10 minutes on initial attach so
+/// yesterday's crashed match doesn't auto-open and immediately 404 on startup.
+const STALE_CONSOLE_LOG_SECS: u64 = 600;
+
 #[derive(Resource)]
 struct Watch {
     path: PathBuf,
     next_poll: Instant,
     last_relay: Option<Relay>,
     last_stamp: Option<(u64, Option<SystemTime>)>,
+    skipped_stale_stamp: Option<(u64, Option<SystemTime>)>,
 }
 
 pub(crate) fn register(app: &mut App, path: PathBuf) {
@@ -24,6 +30,7 @@ pub(crate) fn register(app: &mut App, path: PathBuf) {
         next_poll: Instant::now(),
         last_relay: None,
         last_stamp: None,
+        skipped_stale_stamp: None,
     })
     .add_systems(Update, poll.after(input::input).before(crate::scene::actors::update_actors));
 }
@@ -33,6 +40,7 @@ fn poll(
     mut director: ResMut<Director>,
     mut radar: ResMut<crate::dlns::radar::RadarState>,
     mut search: ResMut<input::Search>,
+    bridge: Option<Res<DeadlockBridge>>,
     map: Res<crate::scene::map::MidtownReady>,
 ) {
     if director.demo_stream.is_some() || !map.ready() {
@@ -56,10 +64,39 @@ fn poll(
     if stamp.is_some() && stamp == watch.last_stamp && director.active_match.is_some() {
         return;
     }
+
+    let is_stale = stamp
+        .and_then(|(_, modified)| modified)
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age.as_secs() > STALE_CONSOLE_LOG_SECS);
+    if is_stale && director.active_match.is_none() {
+        if watch.skipped_stale_stamp != stamp {
+            watch.skipped_stale_stamp = stamp;
+            crate::session_log::info(
+                "FEED",
+                &format!(
+                    "ignoring stale console.log (> {}s old) until Deadlock writes a new watch session",
+                    STALE_CONSOLE_LOG_SECS
+                ),
+            );
+        }
+        if bridge.as_deref().is_some_and(|b| b.connected) {
+            director.status = "Add -condebug to Deadlock launch options (or enter Match ID).".into();
+        } else {
+            director.status = "Open a live match in Deadlock Watch.".into();
+        }
+        watch.last_stamp = stamp;
+        return;
+    }
     watch.last_stamp = stamp;
+    watch.skipped_stale_stamp = None;
 
     match watch_log::read(&watch.path, None) {
         Ok(Some(relay)) if watch.last_relay.as_ref() != Some(&relay) => {
+            crate::session_log::info(
+                "FEED",
+                &format!("watch_log attached match={}", relay.match_id),
+            );
             watch.last_relay = Some(relay.clone());
             search.value = relay.match_id.to_string();
             search.caret = search.value.len();
@@ -76,7 +113,11 @@ fn poll(
             }
         }
         Err(_) if director.active_match.is_none() => {
-            director.status = "Waiting for the Deadlock console log (-condebug).".into();
+            director.status = if bridge.as_deref().is_some_and(|b| b.connected) {
+                "Add -condebug to Deadlock launch options (or enter Match ID).".into()
+            } else {
+                "Waiting for the Deadlock console log (-condebug).".into()
+            };
         }
         Ok(Some(_)) | Err(_) => {}
     }

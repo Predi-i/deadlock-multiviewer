@@ -225,21 +225,25 @@ impl DeadlockBridge {
         let now = Instant::now();
         if let Some(err) = self.server_error.as_deref() {
             self.switch_notice = Some((now, err.to_owned()));
+            crate::session_log::warn("BRIDGE", &format!("switch slot={} failed: {err}", slot + 1));
             bevy::log::warn!("Camera {}: {err}", slot + 1);
             return;
         }
         if self.client_count == 0 {
-            let message = "Deadlock bridge is offline. Load the Panorama mod in the game.";
+            let message = "Deadlock Mod offline — click Setup Bridge or restart Deadlock.";
             self.switch_notice = Some((now, message.into()));
+            crate::session_log::warn("BRIDGE", &format!("switch slot={} failed: no client connected", slot + 1));
             bevy::log::warn!("Camera {}: {message}", slot + 1);
             return;
         }
         if self.client_count > 1 {
             self.switch_notice = Some((now, "Several clients connected; camera unchanged".into()));
+            crate::session_log::warn("BRIDGE", &format!("switch slot={} ignored: {} clients connected", slot + 1, self.client_count));
             return;
         }
         if player.pawn_index <= 0 || player.hero == 0 {
             self.switch_notice = Some((now, format!("Camera {} has no hero pawn", slot + 1)));
+            crate::session_log::warn("BRIDGE", &format!("switch slot={} ignored: pawn={} hero={}", slot + 1, player.pawn_index, player.hero));
             return;
         }
         let spec_slot = if player.controller_index > 0 {
@@ -268,6 +272,16 @@ impl DeadlockBridge {
                 self.pending_switch = Some((slot, player.hero, now));
                 self.switch_notice = Some((now, format!("Switching to camera {}…", slot + 1)));
             }
+            crate::session_log::info(
+                "BRIDGE",
+                &format!(
+                    "spectate slot={} hero={} pawn={} name={}",
+                    slot + 1,
+                    hero_name,
+                    player.pawn_index,
+                    player.name
+                ),
+            );
             bevy::log::info!(
                 "Camera {}: sending spec_target {}",
                 slot + 1,
@@ -281,6 +295,11 @@ impl DeadlockBridge {
             .as_ref()
             .filter(|(at, _)| at.elapsed().as_secs_f32() <= 5.)
             .map(|(_, text)| text.as_str())
+    }
+
+    pub(crate) fn switch_notice_is_error(&self) -> bool {
+        self.switch_notice()
+            .is_some_and(|msg| !msg.starts_with("Switching to camera"))
     }
 
     pub(crate) fn client_match_time(&self, match_id: Option<u64>, now: Instant) -> Option<f64> {
@@ -425,6 +444,10 @@ impl DeadlockBridge {
             self.pending_switch = None;
             self.switch_notice =
                 Some((now, format!("Deadlock did not confirm camera {}", slot + 1)));
+            crate::session_log::warn(
+                "BRIDGE",
+                &format!("switch timeout slot={} hero={hero}", slot + 1),
+            );
             bevy::log::warn!(
                 "Deadlock did not confirm the requested POV for camera {}",
                 slot + 1
@@ -440,6 +463,10 @@ impl DeadlockBridge {
             self.pending_switch = None;
             self.switch_notice = None;
             self.last_switched = Some((slot, now));
+            crate::session_log::info(
+                "BRIDGE",
+                &format!("switch confirmed slot={} hero={hero}", slot + 1),
+            );
             bevy::log::info!("Deadlock confirmed camera {} (hero {hero})", slot + 1);
         }
     }
@@ -476,10 +503,15 @@ pub(crate) fn poll_bridge(
         for evt in pending {
             match evt {
                 BridgeEvent::ServerError(msg) => {
+                    crate::session_log::error("BRIDGE", &msg);
                     bridge.server_error = Some(msg);
                 }
                 BridgeEvent::ClientCount(count) => {
                     if bridge.client_count != count {
+                        crate::session_log::info(
+                            "BRIDGE",
+                            &format!("clients {} -> {count}", bridge.client_count),
+                        );
                         // A return from two clients to one needs a new Sync.
                         // Do not keep the client that happened to speak last.
                         bridge.client_count = count;

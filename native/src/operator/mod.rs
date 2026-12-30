@@ -11,6 +11,7 @@ pub(crate) mod phone;
 mod settings;
 mod watch;
 
+pub(crate) use settings::UiSettings;
 pub(crate) use watch::register as register_watch;
 
 use crate::{
@@ -111,7 +112,13 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
 #[derive(Component)]
 struct MatchField;
 #[derive(Component)]
+struct SetupBridgeButton;
+#[derive(Component)]
+struct HotkeysNoticeGroup;
+#[derive(Component)]
 struct HotkeysNoticeButton;
+#[derive(Component)]
+struct HotkeysNoticeDismissButton;
 #[derive(Component)]
 struct SettingsOpenButton;
 #[derive(Component)]
@@ -196,12 +203,15 @@ struct PhoneUrlRow;
 struct PhoneUrlCopyButton;
 #[derive(Component, Clone, Copy)]
 struct ShowFpsButton(bool); // true=On, false=Off
+#[derive(Component)]
+struct OpenLogsButton;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum HudLabel {
     HeaderStatus,
     HeaderFps,
     MatchValue,
+    SetupBridgeLabel,
     DemoPause,
     DemoSpeed,
     // Settings labels

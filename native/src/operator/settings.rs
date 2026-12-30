@@ -1,8 +1,9 @@
 //! Persistent broadcast settings (`settings.json`), global hotkey state, and alert audio playback.
 
 use crate::{
+    SLOT_COUNT,
     director::Director,
-    dlns::radar::{CuePhase, RadarMode, RadarState},
+    dlns::radar::{CueKind, CuePhase, RadarMode, RadarState},
     perf::{PerformanceSettings, TileCadence},
     platform,
 };
@@ -211,19 +212,22 @@ pub(super) struct HotkeyPoll {
 
 #[derive(Resource)]
 pub(crate) struct UiSettings {
-    pub open: bool,
-    pub tab: SettingsTab,
-    pub rebinding: Option<HotkeyAction>,
-    pub phone_copied_until: Option<std::time::Instant>,
-    pub previous_slot: Option<usize>,
-    pub last_live_slot: Option<usize>,
-    pub last_back_trigger: Option<std::time::Instant>,
-    pub config: PersistedConfig,
-    pub config_path: PathBuf,
+    pub(crate) open: bool,
+    pub(super) tab: SettingsTab,
+    pub(super) rebinding: Option<HotkeyAction>,
+    pub(super) phone_copied_until: Option<std::time::Instant>,
+    pub(super) previous_slot: Option<usize>,
+    pub(super) last_live_slot: Option<usize>,
+    pub(super) last_back_trigger: Option<std::time::Instant>,
+    pub(super) pending_double_click: Option<(usize, std::time::Instant)>,
+    pub(super) config: PersistedConfig,
+    pub(super) config_path: PathBuf,
     prev_global_down: [bool; 4],
     rebind_wait_release: bool,
-    last_alerted_cue: Option<(usize, CuePhase)>,
+    last_sound_cue_id: Option<u64>,
     last_sound_at: Option<std::time::Instant>,
+    last_slot_sound_at: [Option<std::time::Instant>; SLOT_COUNT],
+    last_fight_sound: Option<(u16, std::time::Instant)>,
 }
 
 impl Default for UiSettings {
@@ -246,12 +250,15 @@ impl Default for UiSettings {
             previous_slot: None,
             last_live_slot: None,
             last_back_trigger: None,
+            pending_double_click: None,
             config,
             config_path,
             prev_global_down: [false; 4],
             rebind_wait_release: false,
-            last_alerted_cue: None,
+            last_sound_cue_id: None,
             last_sound_at: None,
+            last_slot_sound_at: [None; SLOT_COUNT],
+            last_fight_sound: None,
         }
     }
 }
@@ -261,6 +268,11 @@ impl UiSettings {
         self.previous_slot = None;
         self.last_live_slot = None;
         self.last_back_trigger = None;
+        self.pending_double_click = None;
+        self.last_sound_cue_id = None;
+        self.last_sound_at = None;
+        self.last_slot_sound_at = [None; SLOT_COUNT];
+        self.last_fight_sound = None;
     }
 
     pub(super) fn save(&self) {
@@ -411,37 +423,103 @@ pub(super) fn apply_saved_settings_on_startup(
     }
 }
 
-/// Fires the configured alert sound once when a cue enters `Prime` (or starts cold in `Active`).
+const AUDIO_GLOBAL_COOLDOWN_SECS: f32 = 5.0;
+const AUDIO_SAME_SLOT_OR_FIGHT_COOLDOWN_SECS: f32 = 12.0;
+
+/// Fires the configured alert sound at most once per `Cue::id`, with unconditional
+/// global (5s) and per-slot / overlapping-fight (12s) deduplication so clock jitter,
+/// low-lead dips, or mid-fight camera replacements can never double- or triple-beep.
 pub(super) fn play_cue_audio_on_transition(
     director: Res<Director>,
     radar: Res<RadarState>,
     mut settings: ResMut<UiSettings>,
 ) {
-    let cur_key = radar.primary.map(|c| (c.slot, c.phase));
-    if cur_key != settings.last_alerted_cue {
-        let prev = settings.last_alerted_cue;
-        if let Some((slot, phase)) = cur_key {
-            let entering_prime = phase == CuePhase::Prime;
-            let entering_cold_active = phase == CuePhase::Active
-                && prev.is_none_or(|(prev_slot, prev_phase)| {
-                    prev_slot != slot || prev_phase == CuePhase::HeadsUp
-                });
-            // Avoid double-chime when the radar swaps to a replacement POV mid-fight.
-            let was_already_prime_or_active = prev
-                .is_some_and(|(_, p)| matches!(p, CuePhase::Prime | CuePhase::Active));
-            let recently_played = settings
-                .last_sound_at
-                .is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
-            if (entering_prime || entering_cold_active)
-                && !radar.muted
-                && !(was_already_prime_or_active && recently_played)
-            {
-                settings.play_cue_sound(&director.assets);
-                settings.last_sound_at = Some(std::time::Instant::now());
-            }
-        }
-        settings.last_alerted_cue = cur_key;
+    let Some(cue) = radar.primary else {
+        return;
+    };
+    if !matches!(cue.phase, CuePhase::Prime | CuePhase::Active) {
+        return;
     }
+    if settings.last_sound_cue_id == Some(cue.id) {
+        return;
+    }
+    // Record cue id on first Prime/Active sighting so we evaluate/log each cue once.
+    settings.last_sound_cue_id = Some(cue.id);
+
+    if radar.muted || settings.config.sound_preset == SoundPreset::Off || settings.config.sound_volume == 0 {
+        return;
+    }
+
+    let now = std::time::Instant::now();
+    if let Some(last) = settings.last_sound_at
+        && now.duration_since(last).as_secs_f32() < AUDIO_GLOBAL_COOLDOWN_SECS
+    {
+        crate::session_log::info(
+            "AUDIO",
+            &format!(
+                "SUPPRESSED(global_cooldown) id={} slot={} kind={} phase={:?}",
+                cue.id,
+                cue.slot + 1,
+                cue.kind.label(),
+                cue.phase
+            ),
+        );
+        return;
+    }
+
+    let is_major_objective = matches!(cue.kind, CueKind::Boss | CueKind::Patron);
+    if !is_major_objective {
+        if let Some(slot_last) = settings.last_slot_sound_at.get(cue.slot).and_then(|t| *t)
+            && now.duration_since(slot_last).as_secs_f32() < AUDIO_SAME_SLOT_OR_FIGHT_COOLDOWN_SECS
+        {
+            crate::session_log::info(
+                "AUDIO",
+                &format!(
+                    "SUPPRESSED(same_slot_12s) id={} slot={} kind={} phase={:?}",
+                    cue.id,
+                    cue.slot + 1,
+                    cue.kind.label(),
+                    cue.phase
+                ),
+            );
+            return;
+        }
+        if let Some((prev_mask, fight_last)) = settings.last_fight_sound
+            && (prev_mask & cue.participants) != 0
+            && now.duration_since(fight_last).as_secs_f32() < AUDIO_SAME_SLOT_OR_FIGHT_COOLDOWN_SECS
+        {
+            crate::session_log::info(
+                "AUDIO",
+                &format!(
+                    "SUPPRESSED(same_fight_12s) id={} slot={} kind={} mask=0x{:03x}",
+                    cue.id,
+                    cue.slot + 1,
+                    cue.kind.label(),
+                    cue.participants
+                ),
+            );
+            return;
+        }
+    }
+
+    settings.play_cue_sound(&director.assets);
+    settings.last_sound_at = Some(now);
+    if cue.slot < SLOT_COUNT {
+        settings.last_slot_sound_at[cue.slot] = Some(now);
+    }
+    settings.last_fight_sound = Some((cue.participants, now));
+    crate::session_log::info(
+        "AUDIO",
+        &format!(
+            "PLAYED id={} slot={} kind={} phase={:?} preset={} vol={}",
+            cue.id,
+            cue.slot + 1,
+            cue.kind.label(),
+            cue.phase,
+            settings.config.sound_preset.label(),
+            settings.config.sound_volume
+        ),
+    );
 }
 
 fn default_config_path() -> PathBuf {

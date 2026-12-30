@@ -10,7 +10,7 @@ use bevy::{
     },
     prelude::*,
     transform::TransformSystems,
-    window::{CursorMoved, WindowFocused, WindowResized},
+    window::{CursorMoved, PrimaryWindow, WindowFocused, WindowResized},
 };
 use std::{
     sync::OnceLock,
@@ -300,6 +300,7 @@ struct FramePacer {
     prof_vis_us: u64,
     prof_late_us: u64,
     prof_total_us: u64,
+    last_health_log: Instant,
 }
 
 impl Default for FramePacer {
@@ -323,6 +324,7 @@ impl Default for FramePacer {
             prof_vis_us: 0,
             prof_late_us: 0,
             prof_total_us: 0,
+            last_health_log: now,
         }
     }
 }
@@ -385,6 +387,8 @@ fn pace_frame(
     mut settings: ResMut<PerformanceSettings>,
     mut pacer: ResMut<FramePacer>,
     director: Option<Res<Director>>,
+    ui_settings: Option<Res<crate::operator::UiSettings>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut keys: MessageReader<KeyboardInput>,
     mut mouse_btn: MessageReader<MouseButtonInput>,
     mut mouse_motion: MessageReader<MouseMotion>,
@@ -426,12 +430,16 @@ fn pace_frame(
     } else {
         (0, 0, 0, 0, 0)
     };
-    let empty_idle = director.as_deref().is_some_and(|d| {
-        d.timeline.last_tick.is_none()
-            && d.active_match.is_none()
-            && d.demo_stream.is_none()
-            && d.timeline.rehearsal_frames().is_empty()
-    }) && now.saturating_duration_since(pacer.last_interaction).as_secs_f64() >= IDLE_GRACE_SECS;
+    let settings_open = ui_settings.as_deref().is_some_and(|s| s.open);
+    let has_active_feed = director.as_deref().is_some_and(|d| {
+        d.timeline.last_tick.is_some()
+            || d.active_match.is_some()
+            || d.demo_stream.is_some()
+            || !d.timeline.rehearsal_frames().is_empty()
+    });
+    let empty_idle = !has_active_feed
+        && !settings_open
+        && now.saturating_duration_since(pacer.last_interaction).as_secs_f64() >= IDLE_GRACE_SECS;
 
     let effective_cap = settings.fps_cap.filter(|&c| c > 0).map(|cap| {
         if empty_idle {
@@ -512,6 +520,20 @@ fn pace_frame(
         } else {
             settings.live_fps * 0.90 + inst_fps * 0.10
         };
+    }
+    if has_active_feed && finished.saturating_duration_since(pacer.last_health_log).as_secs() >= 60 {
+        pacer.last_health_log = finished;
+        let is_focused = windows.single().ok().is_some_and(|w| w.focused);
+        crate::session_log::info(
+            "HEALTH",
+            &format!(
+                "fps={:.1} focused={} cadence={} cap={:?}",
+                settings.live_fps,
+                is_focused,
+                settings.cadence.label(),
+                settings.fps_cap,
+            ),
+        );
     }
 }
 
