@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>MV_INIT</title></head>
+<body>
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const port = Number(params.get('port')) || 47821;
+  const wsUrl = 'ws://127.0.0.1:' + port + '/ws';
+  let ws = null;
+  let seq = 0;
+  let reconnectTimer = null;
+
+  function emit(obj) {
+    const payload = 'MV:' + JSON.stringify({ seq: ++seq, ...obj });
+    if (payload.length <= 4096) document.title = payload;
+  }
+
+  function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    try { ws = new WebSocket(wsUrl); } catch (_) { scheduleReconnect(); return; }
+    ws.onopen = () => emit({ cmd: 'bridge_ready', port });
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        emit(msg);
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      emit({ cmd: 'bridge_closed' });
+      scheduleReconnect();
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch (_) {}
+    };
+  }
+
+  function scheduleReconnect() {
+    if (!reconnectTimer) reconnectTimer = setTimeout(connect, 1500);
+  }
+
+  function forwardHash() {
+    const raw = location.hash ? location.hash.slice(1) : '';
+    if (!raw || !ws || ws.readyState !== 1) return;
+    try {
+      const text = decodeURIComponent(raw);
+      ws.send(text);
+    } catch (_) {}
+  }
+
+  window.addEventListener('hashchange', forwardHash);
+  connect();
+})();
+</script>
+</body>
+</html>
