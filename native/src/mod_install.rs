@@ -182,6 +182,21 @@ impl ModInstaller {
                     self.next_restart_check = None;
                 }
             }
+        } else if let ModState::Error {
+            installed: Some(name),
+            message,
+        } = &self.state
+            && message.contains("Close Deadlock")
+        {
+            let now = Instant::now();
+            if self.next_restart_check.is_none_or(|t| now >= t) {
+                self.next_restart_check = Some(now + Duration::from_secs(2));
+                if !crate::platform::is_deadlock_running() {
+                    let name = name.clone();
+                    self.state = ModState::NeedsUpdate(name);
+                    self.next_restart_check = None;
+                }
+            }
         }
 
         let Some(rx) = &self.rx else {
@@ -352,6 +367,14 @@ impl ModInstaller {
         {
             return Some(("Restart Deadlock", ModStatusTone::Accent));
         }
+        if let ModState::Error { message, .. } = &self.state {
+            let label = if message.contains("Close Deadlock") {
+                "Close Deadlock to Update"
+            } else {
+                "Bridge Setup Error"
+            };
+            return Some((label, ModStatusTone::Warn));
+        }
         if bridge_connected {
             return None;
         }
@@ -360,8 +383,8 @@ impl ModInstaller {
                 Some(("Setup Bridge", ModStatusTone::Warn))
             }
             ModState::NeedsGameInfoPatch(_) => Some(("Repair Bridge", ModStatusTone::Warn)),
-            ModState::Error { .. } => Some(("Bridge Setup Error", ModStatusTone::Warn)),
-            ModState::Scanning
+            ModState::Error { .. }
+            | ModState::Scanning
             | ModState::Installed(_)
             | ModState::NeedsUpdate(_)
             | ModState::Busy { .. }
@@ -397,6 +420,12 @@ impl ModInstaller {
                 format!("Bridge update available ({name}) — click Update"),
                 ModStatusTone::Warn,
             );
+        }
+        if let ModState::Error { message, .. } = &self.state {
+            return (message.clone(), ModStatusTone::Warn);
+        }
+        if let ModState::Done { message, .. } = &self.state {
+            return (message.clone(), ModStatusTone::Accent);
         }
         if bridge_connected && let Some(name) = self.installed_name() && !self.is_busy() {
             return (
@@ -1346,5 +1375,24 @@ mod tests {
             extract_release_vpk_url(json).as_deref(),
             Some("https://example.com/multiviewer_bridge.vpk")
         );
+    }
+
+    #[test]
+    fn locked_update_error_stays_visible_while_bridge_is_connected() {
+        let installer = ModInstaller {
+            state: ModState::Error {
+                installed: Some("pak02_dir.vpk".to_owned()),
+                message: "Close Deadlock first, then click Update".to_owned(),
+            },
+            rx: None,
+            next_restart_check: None,
+        };
+        assert_eq!(
+            installer.header_pill(true, false),
+            Some(("Close Deadlock to Update", ModStatusTone::Warn))
+        );
+        let (status, tone) = installer.status_display(true);
+        assert_eq!(status, "Close Deadlock first, then click Update");
+        assert_eq!(tone, ModStatusTone::Warn);
     }
 }
