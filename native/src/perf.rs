@@ -303,6 +303,7 @@ struct FramePacer {
     prof_late_us: u64,
     prof_total_us: u64,
     last_health_log: Instant,
+    work_ms_ema: f32,
     monitor_hz: Option<u32>,
     last_monitor_check: Instant,
 }
@@ -329,6 +330,7 @@ impl Default for FramePacer {
             prof_late_us: 0,
             prof_total_us: 0,
             last_health_log: now,
+            work_ms_ema: 0.0,
             monitor_hz: None,
             last_monitor_check: now - Duration::from_secs(10),
         }
@@ -498,6 +500,15 @@ fn pace_frame(
         pacer.next_deadline = now;
     }
 
+    let work_ms = now.saturating_duration_since(pacer.last_frame).as_secs_f32() * 1000.0;
+    if work_ms.is_finite() && work_ms < 2000.0 {
+        pacer.work_ms_ema = if pacer.work_ms_ema <= 0.01 {
+            work_ms
+        } else {
+            pacer.work_ms_ema * 0.90 + work_ms * 0.10
+        };
+    }
+
     let finished = Instant::now();
     let dt_dur = finished.saturating_duration_since(pacer.last_frame);
     let dt = dt_dur.as_secs_f32();
@@ -556,11 +567,18 @@ fn pace_frame(
             .as_deref()
             .is_some_and(|d| d.timeline.following_client);
         let lead = director.as_deref().and_then(|d| d.lead_secs);
+        let present = windows
+            .single()
+            .ok()
+            .map(|w| w.present_mode);
         crate::session_log::info(
             "HEALTH",
             &format!(
-                "fps={:.1} focused={} cadence={} cap={:?} bridge={} sync={} lead={:?}",
+                "fps={:.1} work_ms={:.1} present={:?} hz={:?} focused={} cadence={} cap={:?} bridge={} sync={} lead={:?}",
                 settings.live_fps,
+                pacer.work_ms_ema,
+                present,
+                pacer.monitor_hz,
                 is_focused,
                 settings.cadence.label(),
                 settings.fps_cap,

@@ -214,13 +214,18 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     };
     let mut window = Window {
         title: crate::APP_NAME.into(),
-        // Use DWM-friendly Fifo VSync by default so presenting on monitor 2 never fights
-        // Deadlock's swapchain for Independent Flip / tearing (avoids QueuePresentAndWait stalls).
+        // Use Mailbox (`Present(0, 0)` on DX12 without `ALLOW_TEARING`) by default:
+        // - never contends with Deadlock for Independent Flip / tearing (avoids QueuePresentAndWait stalls),
+        // - never quantizes missed 60 Hz VBlanks down to 30/20 FPS while Deadlock loads the GPU in teamfights,
+        // - lets `perf::pace_frame` pace smoothly at 60 FPS with tear-free DWM composition.
         present_mode: if uncapped || fps_cap_override == Some(None) {
             PresentMode::AutoNoVsync
         } else {
-            PresentMode::Fifo
+            PresentMode::Mailbox
         },
+        // 3 frames of swapchain latency (= 4 DXGI buffers) prevents the waitable object
+        // from stalling CPU submission while Deadlock holds foreground GPU priority.
+        desired_maximum_frame_latency: std::num::NonZero::new(3),
         resolution: WindowResolution::new(1440, 900),
         resize_constraints: bevy::window::WindowResizeConstraints {
             min_width: 850.,
