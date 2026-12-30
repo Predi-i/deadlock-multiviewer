@@ -1663,7 +1663,9 @@ pub(super) fn refresh_tiles(
     } else {
         (&[][..], &[][..])
     };
-    let ranks = compute_topbar_ranks(&director.timeline.shown, topbar_t2, topbar_t3);
+    let ranks = compute_topbar_ranks(&director.timeline.shown, topbar_t2, topbar_t3, |p| {
+        director.hero_name(p)
+    });
     let max_per_team = effective_per_team(&director.timeline.shown);
 
     for (TileFrame(slot), interaction, mut border, mut node) in &mut q.frames {

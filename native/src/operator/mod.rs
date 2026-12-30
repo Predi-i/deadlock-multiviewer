@@ -336,14 +336,18 @@ pub(super) fn effective_per_team(
 /// Computes each internal slot's visual rank (`0..6` within its team bank) to match
 /// Deadlock's TopBar left-to-right order (`1..6` Hidden King, `7..12` Archmother).
 ///
-/// Uses live TopBar Hero ID order reported by `Deadlock-Mod` when connected, falling back
-/// to ascending assigned lane (`1=Yellow`, `4=Blue`, `6=Green`) then lobby slot so offline
-/// `.dem` replays and pre-sync views also match Deadlock's lane-grouped TopBar order.
-pub(super) fn compute_topbar_ranks(
-    shown: &[Option<crate::match_state::Player>; crate::SLOT_COUNT],
-    topbar_team2: &[u32],
-    topbar_team3: &[u32],
-) -> [usize; crate::SLOT_COUNT] {
+/// Uses live TopBar cards reported by `Deadlock-Mod` (sorted by visual screen X in Panorama,
+/// matched by hero ID, player name, or hero name) when connected, falling back to ascending
+/// assigned lane (`1=Yellow`, `4=Blue`, `6=Green`) then lobby slot.
+pub(super) fn compute_topbar_ranks<'a, F>(
+    shown: &'a [Option<crate::match_state::Player>; crate::SLOT_COUNT],
+    topbar_team2: &[crate::bridge::TopBarEntry],
+    topbar_team3: &[crate::bridge::TopBarEntry],
+    hero_name_for: F,
+) -> [usize; crate::SLOT_COUNT]
+where
+    F: Fn(&'a crate::match_state::Player) -> &'a str,
+{
     let mut ranks = [0usize; crate::SLOT_COUNT];
     for team in 0..2 {
         let base = team * 6;
@@ -352,13 +356,37 @@ pub(super) fn compute_topbar_ranks(
         let mut ordered = Vec::with_capacity(6);
 
         // 1. Exact TopBar left-to-right order reported by Deadlock Panorama HUD.
-        for &hero_id in topbar {
-            if hero_id == 0 {
-                continue;
+        for entry in topbar {
+            let matched = if entry.id > 0 {
+                (0..6).find(|&i| {
+                    !used[i] && shown[base + i].as_ref().is_some_and(|p| p.hero == entry.id)
+                })
+            } else {
+                None
             }
-            if let Some(local) = (0..6).find(|&i| {
-                !used[i] && shown[base + i].as_ref().is_some_and(|p| p.hero == hero_id)
-            }) {
+            .or_else(|| {
+                let target = entry.name.trim();
+                (!target.is_empty()).then(|| {
+                    (0..6).find(|&i| {
+                        !used[i]
+                            && shown[base + i]
+                                .as_ref()
+                                .is_some_and(|p| p.name.trim().eq_ignore_ascii_case(target))
+                    })
+                })?
+            })
+            .or_else(|| {
+                let target = entry.hero.trim();
+                (!target.is_empty()).then(|| {
+                    (0..6).find(|&i| {
+                        !used[i]
+                            && shown[base + i]
+                                .as_ref()
+                                .is_some_and(|p| hero_name_for(p).trim().eq_ignore_ascii_case(target))
+                    })
+                })?
+            });
+            if let Some(local) = matched {
                 used[local] = true;
                 ordered.push(local);
             }
@@ -449,8 +477,10 @@ mod tests {
         shown[7] = Some(test_player(8, 10, 3, 1));
         shown[8] = Some(test_player(9, 17, 3, 6));
 
+        let no_hero_name = |_: &crate::match_state::Player| "";
+
         // Without bridge: sorts by lane Yellow(1) -> Blue(4) -> Green(6)
-        let lane_ranks = compute_topbar_ranks(&shown, &[], &[]);
+        let lane_ranks = compute_topbar_ranks(&shown, &[], &[], no_hero_name);
         assert_eq!(lane_ranks[1], 0); // hero 15 (Yellow) -> #1
         assert_eq!(lane_ranks[2], 1); // hero 27 (Blue)   -> #2
         assert_eq!(lane_ranks[0], 2); // hero 13 (Green)  -> #3
@@ -462,13 +492,23 @@ mod tests {
         assert_eq!(display_slot_number(1, lane_ranks[7], 3), 4);
         assert_eq!(display_slot_number(1, lane_ranks[7], 6), 7);
 
-        // With live Panorama TopBar order (e.g. after lane swap): bridge wins verbatim.
-        let bridge_ranks = compute_topbar_ranks(&shown, &[27, 13, 15], &[17, 2, 10]);
-        assert_eq!(bridge_ranks[2], 0); // hero 27 -> #1
+        // With live Panorama TopBar entries (matching by hero ID OR player name when id=0):
+        let e = |id: u32, name: &str| crate::bridge::TopBarEntry {
+            id,
+            name: name.to_owned(),
+            hero: String::new(),
+        };
+        let bridge_ranks = compute_topbar_ranks(
+            &shown,
+            &[e(0, "P3"), e(13, ""), e(0, "P2")],
+            &[e(17, ""), e(0, "P7"), e(10, "")],
+            no_hero_name,
+        );
+        assert_eq!(bridge_ranks[2], 0); // P3 (hero 27) -> #1
         assert_eq!(bridge_ranks[0], 1); // hero 13 -> #2
-        assert_eq!(bridge_ranks[1], 2); // hero 15 -> #3
+        assert_eq!(bridge_ranks[1], 2); // P2 (hero 15) -> #3
         assert_eq!(bridge_ranks[8], 0); // hero 17 -> first on team 3
-        assert_eq!(bridge_ranks[6], 1); // hero 2  -> second on team 3
+        assert_eq!(bridge_ranks[6], 1); // P7 (hero 2) -> second on team 3
         assert_eq!(bridge_ranks[7], 2); // hero 10 -> third on team 3
     }
 

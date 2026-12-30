@@ -41,6 +41,46 @@ pub(crate) enum BridgeCommand {
     },
 }
 
+/// One player card read left-to-right from Deadlock's TopBar (`TeamFriendly` / `TeamEnemy`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TopBarEntry {
+    pub(crate) id: u32,
+    pub(crate) name: String,
+    pub(crate) hero: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawTopBarEntry {
+    HeroId(u32),
+    Detail {
+        #[serde(default)]
+        id: u32,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        hero: String,
+    },
+}
+
+impl RawTopBarEntry {
+    fn into_entry(self) -> Option<TopBarEntry> {
+        let entry = match self {
+            Self::HeroId(id) => TopBarEntry {
+                id,
+                name: String::new(),
+                hero: String::new(),
+            },
+            Self::Detail { id, name, hero } => TopBarEntry {
+                id,
+                name: name.trim().to_owned(),
+                hero: hero.trim().to_owned(),
+            },
+        };
+        (entry.id > 0 || !entry.name.is_empty() || !entry.hero.is_empty()).then_some(entry)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum InboundMessage {
@@ -60,9 +100,9 @@ enum InboundMessage {
         #[serde(default)]
         is_freecam: bool,
         #[serde(default)]
-        topbar_team2: Option<Vec<u32>>,
+        topbar_team2: Option<Vec<RawTopBarEntry>>,
         #[serde(default)]
-        topbar_team3: Option<Vec<u32>>,
+        topbar_team3: Option<Vec<RawTopBarEntry>>,
     },
     Pong {},
 }
@@ -79,8 +119,8 @@ enum BridgeEvent {
         spectating_hero_id: Option<u32>,
         is_spectator: bool,
         is_freecam: bool,
-        topbar_team2: Vec<u32>,
-        topbar_team3: Vec<u32>,
+        topbar_team2: Vec<TopBarEntry>,
+        topbar_team3: Vec<TopBarEntry>,
     },
 }
 
@@ -134,9 +174,9 @@ pub(crate) struct DeadlockBridge {
     pub(crate) spectating_name: Option<String>,
     pub(crate) spectating_hero: Option<String>,
     pub(crate) spectating_hero_id: Option<u32>,
-    /// Left-to-right Hero IDs read directly from Deadlock's TopBar (`TeamFriendly` / `TeamEnemy`).
-    pub(crate) topbar_team2: Vec<u32>,
-    pub(crate) topbar_team3: Vec<u32>,
+    /// Left-to-right cards read directly from Deadlock's TopBar (`TeamFriendly` / `TeamEnemy`).
+    pub(crate) topbar_team2: Vec<TopBarEntry>,
+    pub(crate) topbar_team3: Vec<TopBarEntry>,
     client_clock: Option<ClientClock>,
     active_match: Option<u64>,
     opened_at: Option<Instant>,
@@ -718,7 +758,6 @@ fn allowed_ws_origin(origin: Option<&str>) -> bool {
     let lower = origin.to_ascii_lowercase();
     lower.starts_with("http://127.0.0.1")
         || lower.starts_with("http://localhost")
-        || lower == "https://modding-predi.github.io"
         || lower == "https://predi-i.github.io"
 }
 
@@ -983,10 +1022,10 @@ fn handle_ws_text_at(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>, receive
             let match_secs = game_time
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .or_else(|| clock_text.as_deref().and_then(parse_clock_text));
-            let sanitize_order = |raw: Option<Vec<u32>>| -> Vec<u32> {
+            let sanitize_order = |raw: Option<Vec<RawTopBarEntry>>| -> Vec<TopBarEntry> {
                 raw.unwrap_or_default()
                     .into_iter()
-                    .filter(|&id| id > 0)
+                    .filter_map(RawTopBarEntry::into_entry)
                     .take(6)
                     .collect()
             };
@@ -1528,7 +1567,7 @@ mod tests {
     #[test]
     fn inbound_sync_parses_hero_id_and_clock_from_ws_payload() {
         let (tx, rx) = mpsc::channel();
-        let json = br#"{"type":"sync","clock_text":"17:00","spectating":"Mllxz","spectating_hero":null,"spectating_hero_id":17,"is_spectator":true,"topbar_team2":[15,27,13],"topbar_team3":[2,10,17]}"#;
+        let json = br#"{"type":"sync","clock_text":"17:00","spectating":"Mllxz","spectating_hero":null,"spectating_hero_id":17,"is_spectator":true,"topbar_team2":[{"id":15,"name":"A","hero":"Bebop"},{"id":0,"name":"B","hero":"Yamato"}],"topbar_team3":[2,10,17]}"#;
         handle_ws_text(json, &tx);
         match rx.try_recv().expect("sync event") {
             BridgeEvent::Sync {
@@ -1549,8 +1588,21 @@ mod tests {
                 assert_eq!(spectating_hero_id, Some(17));
                 assert!(is_spectator);
                 assert!(!is_freecam);
-                assert_eq!(topbar_team2, vec![15, 27, 13]);
-                assert_eq!(topbar_team3, vec![2, 10, 17]);
+                assert_eq!(
+                    topbar_team2,
+                    vec![
+                        TopBarEntry { id: 15, name: "A".into(), hero: "Bebop".into() },
+                        TopBarEntry { id: 0, name: "B".into(), hero: "Yamato".into() },
+                    ]
+                );
+                assert_eq!(
+                    topbar_team3,
+                    vec![
+                        TopBarEntry { id: 2, name: String::new(), hero: String::new() },
+                        TopBarEntry { id: 10, name: String::new(), hero: String::new() },
+                        TopBarEntry { id: 17, name: String::new(), hero: String::new() },
+                    ]
+                );
             }
             other => panic!("unexpected event: {other:?}"),
         }

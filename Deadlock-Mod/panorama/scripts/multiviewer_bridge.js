@@ -20,7 +20,7 @@
 
     // Deadlock's SetURL filter only permits valid https:// URLs.
     // Relay source lives in Deadlock-Mod/relay/bridge.html; it opens ws://127.0.0.1:47821/ws locally inside CEF.
-    const BRIDGE_URL = "https://modding-predi.github.io/qollock-relay/mv_bridge.html";
+    const BRIDGE_URL = "https://predi-i.github.io/deadlock-multiviewer/mv_bridge.html";
 
     let hostPanel = null;
     let bridgeReady = false;
@@ -137,42 +137,99 @@
         }
     }
 
-    function readTeamTopBarHeroes(teamPanel) {
-        const heroes = [];
+    function readCardHeroId(card) {
+        const badge = card.FindChildTraverse("HeroBadge");
+        if (badge && badge.IsValid()) {
+            const parsedId = Number(badge.heroid);
+            if (Number.isInteger(parsedId) && parsedId > 0) {
+                return parsedId;
+            }
+        }
+        return 0;
+    }
+
+    function readCardIdentity(card) {
+        const id = readCardHeroId(card);
+        let name = "";
+        let hero = "";
+        const names = card.FindChild("PlayerNameNWContainer") || card.FindChildTraverse?.("PlayerNameNWContainer") || card;
+        const pLabels = names?.FindChildrenWithClassTraverse?.("PlayerName");
+        if (pLabels && pLabels.length > 0 && pLabels[0].text) {
+            name = stripHtml(pLabels[0].text);
+        }
+        const hLabels = names?.FindChildrenWithClassTraverse?.("HeroName");
+        if (hLabels && hLabels.length > 0 && hLabels[0].text) {
+            hero = stripHtml(hLabels[0].text);
+        }
+        return { id, name, hero };
+    }
+
+    function readCardScreenX(card) {
+        try {
+            if (typeof card.GetPositionWithinWindow === "function") {
+                const pos = card.GetPositionWithinWindow();
+                if (pos && Number.isFinite(pos.x)) {
+                    return pos.x;
+                }
+            }
+        } catch (_) {}
+        if (Number.isFinite(card.actualxoffset)) {
+            return card.actualxoffset;
+        }
+        const rawPos = card.style?.position;
+        if (typeof rawPos === "string" && rawPos.length > 0) {
+            const px = parseFloat(rawPos);
+            if (Number.isFinite(px)) {
+                return px;
+            }
+        }
+        return null;
+    }
+
+    function readTeamTopBarEntries(teamPanel, reverseDomFallback) {
+        const items = [];
         if (!teamPanel || !teamPanel.IsValid()) {
-            return heroes;
+            return items;
         }
         const contents = teamPanel.FindChild("PlayerContents");
         const container = contents && contents.IsValid() ? contents.FindChild("PlayersContainer") : null;
         if (!container || !container.IsValid() || !container.GetChildCount) {
-            return heroes;
+            return items;
         }
         const pCount = container.GetChildCount();
         for (let p = 0; p < pCount; p++) {
             const card = container.GetChild(p);
-            if (!card || !card.IsValid() || card.BHasClass("Empty") || card.visible === false) {
+            if (!card || !card.IsValid() || card.visible === false || card.style?.visibility === "collapse") {
                 continue;
             }
-            const badge = card.FindChildTraverse("HeroBadge");
-            if (badge && badge.IsValid()) {
-                const parsedId = Number(badge.heroid);
-                if (Number.isInteger(parsedId) && parsedId > 0) {
-                    heroes.push(parsedId);
-                }
+            // Note: live CitadelHudTopBarPlayer panels can still carry the "Empty" CSS class;
+            // determine populated cards by actual hero/name content instead of checking "Empty".
+            const { id, name, hero } = readCardIdentity(card);
+            if (id <= 0 && !name && !hero) {
+                continue;
+            }
+            items.push({ id, name, hero, x: readCardScreenX(card), domIndex: p });
+        }
+        if (items.length > 1) {
+            const allHaveX = items.every(item => item.x !== null);
+            const minX = allHaveX ? Math.min(...items.map(item => item.x)) : 0;
+            const maxX = allHaveX ? Math.max(...items.map(item => item.x)) : 0;
+            if (allHaveX && maxX - minX > 1) {
+                items.sort((a, b) => (a.x - b.x) || (a.domIndex - b.domIndex));
+            } else if (reverseDomFallback) {
+                items.reverse();
             }
         }
-        return heroes;
+        return items.map(({ id, name, hero }) => ({ id, name, hero }));
     }
 
     function readTopBarOrder(topBar, root) {
-        const team2 = [];
-        const team3 = [];
         if (!topBar || !topBar.IsValid()) {
-            return { team2, team3 };
+            return { team2: [], team3: [] };
         }
         const teams = topBar.FindChild("TeamsContainer") || topBar.FindChildTraverse?.("TeamsContainer");
         if (!teams || !teams.IsValid() || !teams.GetChildCount) {
-            return { team2, team3 };
+            return { team2: [], team3: [] };
         }
         let friendly = teams.FindChild("TeamFriendly");
         let enemy = teams.FindChild("TeamEnemy");
@@ -190,15 +247,12 @@
                 }
             }
         }
-        const t2 = readTeamTopBarHeroes(friendly);
-        const t3 = readTeamTopBarHeroes(enemy);
-        // Street Brawl CSS uses `flow-children: left` on team1's PlayersContainer so child 0 sits rightmost.
-        if (root?.BHasClass("gamemode_streetbrawl") || topBar.BHasClass("gStreetBrawl")) {
-            t2.reverse();
-        }
-        team2.push(...t2);
-        team3.push(...t3);
-        return { team2, team3 };
+        // Street Brawl CSS uses `flow-children: left` on team1's PlayersContainer when screen X is unavailable.
+        const isStreetBrawl = Boolean(root?.BHasClass("gamemode_streetbrawl") || topBar.BHasClass("gStreetBrawl"));
+        return {
+            team2: readTeamTopBarEntries(friendly, isStreetBrawl),
+            team3: readTeamTopBarEntries(enemy, false),
+        };
     }
 
     function findSpectatorCard(topBar) {
@@ -219,7 +273,7 @@
                     const pCount = container.GetChildCount();
                     for (let p = 0; p < pCount; p++) {
                         const card = container.GetChild(p);
-                        if (card && card.IsValid() && !card.BHasClass("Empty") && card.BHasClass("SpectatorTarget")) {
+                        if (card && card.IsValid() && card.visible !== false && card.BHasClass("SpectatorTarget")) {
                             return card;
                         }
                     }
@@ -240,22 +294,12 @@
         if (!isRoaming) {
             const card = findSpectatorCard(topBar);
             if (card) {
-                const badge = card.FindChildTraverse("HeroBadge");
-                if (badge && badge.IsValid()) {
-                    const parsedId = Number(badge.heroid);
-                    if (Number.isInteger(parsedId) && parsedId > 0) {
-                        heroId = parsedId;
-                    }
+                const ident = readCardIdentity(card);
+                if (ident.id > 0) {
+                    heroId = ident.id;
                 }
-                const names = card.FindChild("PlayerNameNWContainer") || card.FindChildTraverse?.("PlayerNameNWContainer");
-                const pLabels = names?.FindChildrenWithClassTraverse("PlayerName");
-                if (pLabels && pLabels.length > 0 && pLabels[0].text) {
-                    playerName = stripHtml(pLabels[0].text);
-                }
-                const hLabels = names?.FindChildrenWithClassTraverse("HeroName");
-                if (hLabels && hLabels.length > 0 && hLabels[0].text) {
-                    heroName = stripHtml(hLabels[0].text);
-                }
+                playerName = ident.name;
+                heroName = ident.hero;
             }
 
             if (!playerName && isSpectatingUnit && specBar && specBar.IsValid()) {
@@ -368,8 +412,9 @@
             return;
         }
 
-        const t2Key = state.topbar_team2 ? state.topbar_team2.join(",") : "";
-        const t3Key = state.topbar_team3 ? state.topbar_team3.join(",") : "";
+        const encodeEntries = list => (list || []).map(e => `${e.id}:${e.name}:${e.hero}`).join(",");
+        const t2Key = encodeEntries(state.topbar_team2);
+        const t3Key = encodeEntries(state.topbar_team3);
         const stateKey = `${state.clock_text || ""}|${state.spectating_hero_id || 0}|${state.spectating || ""}|${state.spectating_hero || ""}|${state.is_spectator ? 1 : 0}|${state.is_freecam ? 1 : 0}|${t2Key}|${t3Key}`;
         const now = Date.now();
         if (!force && stateKey === lastSentKey && now - lastSentMs < HEARTBEAT_INTERVAL_MS) {

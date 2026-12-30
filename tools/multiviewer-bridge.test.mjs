@@ -319,13 +319,34 @@ test("Panorama ignores duplicate bridge_ready HTMLTitle re-emissions on SetURL h
     assert.equal(logs.filter(line => line.includes("Connected to Multiviewer")).length, 2);
 });
 
-test("Panorama reports left-to-right TopBar hero order for both teams (and reverses team1 in Street Brawl)", async () => {
-    const mkCard = (heroId, extraClasses = []) => new Panel("", extraClasses, [
-        Object.assign(new Panel("HeroBadge"), { heroid: heroId }),
-    ]);
+test("Panorama reports left-to-right TopBar hero order (including Empty class and screen X positioning)", async () => {
+    const mkCard = (heroId, name, hero, screenX = null, extraClasses = ["Empty"]) => {
+        const children = [];
+        if (heroId > 0) {
+            children.push(Object.assign(new Panel("HeroBadge"), { heroid: heroId }));
+        }
+        const nameChildren = [];
+        if (name) nameChildren.push(Object.assign(new Panel("", ["PlayerName"]), { text: name }));
+        if (hero) nameChildren.push(Object.assign(new Panel("", ["HeroName"]), { text: hero }));
+        if (nameChildren.length) children.push(new Panel("PlayerNameNWContainer", [], nameChildren));
+        const card = new Panel("", extraClasses, children);
+        if (screenX !== null) {
+            card.GetPositionWithinWindow = () => ({ x: screenX, y: 0 });
+        }
+        return card;
+    };
     const clock = Object.assign(new Panel("GameTime"), { text: "04:00" });
-    const t2Cards = [mkCard(15), mkCard(27), mkCard(13)];
-    const t3Cards = [mkCard(2), mkCard(10), mkCard(17)];
+    // Live Panorama cards can carry "Empty" AND be positioned out of DOM order via x offset.
+    const t2Cards = [
+        mkCard(0, "CelestePlayer", "Celeste", 200, ["Empty"]),
+        mkCard(0, "RemPlayer", "Rem", 100, ["Empty", "SpectatorTarget"]),
+        mkCard(13, "HazePlayer", "Haze", 300, ["Empty"]),
+    ];
+    const t3Cards = [
+        mkCard(2, "DynamoPlayer", "Dynamo", 900, ["Empty"]),
+        mkCard(10, "ParadoxPlayer", "Paradox", 1000, ["Empty"]),
+        mkCard(17, "TalonPlayer", "Grey Talon", 1100, ["Empty"]),
+    ];
     const t2Container = new Panel("PlayersContainer", [], t2Cards);
     const t3Container = new Panel("PlayersContainer", [], t3Cards);
     const topBar = new Panel("TopBar", [], [
@@ -371,18 +392,34 @@ test("Panorama reports left-to-right TopBar hero order for both teams (and rever
     const poll = () => callbacks.splice(callbacks.findIndex(item => item.delay === 0.25), 1)[0].callback();
     callbacks.shift().callback();
     title({ cmd: "bridge_ready", seq: 1 });
-    assert.deepEqual(messages.at(-1).topbar_team2, [15, 27, 13]);
-    assert.deepEqual(messages.at(-1).topbar_team3, [2, 10, 17]);
+    // Rem (x=100) sorts BEFORE Celeste (x=200) despite being child index 1, and SpectatorTarget on "Empty" card works!
+    assert.equal(messages.at(-1).spectating, "RemPlayer");
+    assert.deepEqual(messages.at(-1).topbar_team2, [
+        { id: 0, name: "RemPlayer", hero: "Rem" },
+        { id: 0, name: "CelestePlayer", hero: "Celeste" },
+        { id: 13, name: "HazePlayer", hero: "Haze" },
+    ]);
+    assert.deepEqual(messages.at(-1).topbar_team3, [
+        { id: 2, name: "DynamoPlayer", hero: "Dynamo" },
+        { id: 10, name: "ParadoxPlayer", hero: "Paradox" },
+        { id: 17, name: "TalonPlayer", hero: "Grey Talon" },
+    ]);
 
-    // Lane swap changes TopBar order and pushes immediately even with unchanged clock.
-    t2Container.children = [t2Cards[1], t2Cards[0], t2Cards[2]];
+    // Lane swap moves screen X and pushes immediately even with unchanged clock.
+    t2Cards[0].GetPositionWithinWindow = () => ({ x: 50, y: 0 });
     poll();
-    assert.deepEqual(messages.at(-1).topbar_team2, [27, 15, 13]);
+    assert.deepEqual(
+        messages.at(-1).topbar_team2.map(e => e.name),
+        ["CelestePlayer", "RemPlayer", "HazePlayer"],
+    );
 
-    // Street Brawl reverses TeamFriendly because CSS uses `flow-children: left`.
+    // Without screen X (e.g. Street Brawl before layout), Street Brawl reverses TeamFriendly.
+    for (const c of t2Cards) delete c.GetPositionWithinWindow;
     root.classes.add("gamemode_streetbrawl");
     poll();
-    assert.deepEqual(messages.at(-1).topbar_team2, [13, 15, 27]);
-    assert.deepEqual(messages.at(-1).topbar_team3, [2, 10, 17]);
+    assert.deepEqual(
+        messages.at(-1).topbar_team2.map(e => e.name),
+        ["HazePlayer", "RemPlayer", "CelestePlayer"],
+    );
 });
 

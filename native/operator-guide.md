@@ -2,11 +2,11 @@
 
 ## Setup
 
-1. Keep Steam running with Deadlock installed and add `-condebug` to Deadlock's launch options.
-2. Run `DeadlockMultiviewer.exe` (keep the sibling `assets/` folder next to it; first launch caches Midtown in ~1–2 minutes).
-3. Click **Setup Bridge** in the header (or **Settings → General → Install**) to install `Deadlock-Mod`, then restart Deadlock.
-4. Open any live match in Deadlock **Watch** — it connects automatically, or paste a Match ID / SourceTV URL in the header and press `Enter`.
-5. Bind your hotkeys in **Settings → Hotkeys** (unbound by default; right-click the header notice to hide it).
+1. Launch **Deadlock Multiviewer** (first launch builds the Midtown map cache automatically in ~1–2 minutes).
+2. Click **Setup Bridge** in the top bar (or **Settings → General → Install**) to install `Deadlock-Mod`.
+3. Add `-condebug` to Deadlock's Steam launch options so Multiviewer attaches automatically (or paste a Match ID in the top bar and press `Enter`).
+4. Start Deadlock and spectate any live match — works best on a second monitor, where it alerts you right before off-camera fights break out.
+5. Optionally bind global hotkeys in **Settings → Hotkeys** (unbound by default; click `×` on the header pill to dismiss it).
 
 > Close Multiviewer before updating Deadlock in Steam.
 

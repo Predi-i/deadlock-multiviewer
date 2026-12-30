@@ -262,7 +262,9 @@ pub(super) fn sync_phone(
     } else {
         (&[][..], &[][..])
     };
-    let ranks = super::compute_topbar_ranks(&director.timeline.shown, topbar_t2, topbar_t3);
+    let ranks = super::compute_topbar_ranks(&director.timeline.shown, topbar_t2, topbar_t3, |p| {
+        director.hero_name(p)
+    });
     let per_team = super::effective_per_team(&director.timeline.shown);
     let mut order_by_visual = [0usize; SLOT_COUNT];
     for (slot, &rank) in ranks.iter().enumerate() {
