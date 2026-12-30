@@ -18,6 +18,7 @@ $requiredFiles = @(
     'licenses\haste-BSD-3-Clause.txt',
     'licenses\ValveResourceFormat-MIT.txt',
     'assets\hero-names.json',
+    'assets\app-icon.png',
     'assets\fonts\Barlow-Regular.ttf',
     'assets\fonts\Barlow-SemiBold.ttf',
     'assets\sounds\ping.wav',

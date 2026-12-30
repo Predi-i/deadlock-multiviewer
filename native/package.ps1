@@ -15,7 +15,7 @@ if (-not $NoBuild) {
 $binary = Join-Path $PSScriptRoot 'target\release\deadlock-multiviewer.exe'
 $hasLod = Test-Path -LiteralPath (Join-Path $AssetSource 'heroes-lod')
 $assetFolders = @('demo', 'fonts', 'sounds')
-$assetFiles = @('hero-names.json')
+$assetFiles = @('hero-names.json', 'app-icon.png')
 $requiredAssets = $assetFiles + @(
     'demo\player-poses.ndjson',
     'fonts\Barlow-Regular.ttf',

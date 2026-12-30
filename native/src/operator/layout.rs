@@ -79,13 +79,30 @@ pub(crate) fn setup(
                         ..default()
                     })
                     .with_children(|left| {
-                        let mut title = accesskit::Node::new(accesskit::Role::Heading);
-                        title.set_level(1);
-                        title.set_label(crate::APP_NAME);
-                        left.spawn((
-                            text(crate::APP_NAME, &semibold, 19., TEXT),
-                            AccessibilityNode(title),
-                        ));
+                        left.spawn(Node {
+                            align_items: AlignItems::Center,
+                            column_gap: px(8),
+                            flex_shrink: 0.,
+                            ..default()
+                        })
+                        .with_children(|brand| {
+                            brand.spawn((
+                                ImageNode::new(assets.load("app-icon.png")),
+                                Node {
+                                    width: px(20),
+                                    height: px(20),
+                                    flex_shrink: 0.,
+                                    ..default()
+                                },
+                            ));
+                            let mut title = accesskit::Node::new(accesskit::Role::Heading);
+                            title.set_level(1);
+                            title.set_label(crate::APP_NAME);
+                            brand.spawn((
+                                text(crate::APP_NAME, &semibold, 19., TEXT),
+                                AccessibilityNode(title),
+                            ));
+                        });
                         left.spawn((
                             HudLabel::HeaderStatus,
                             text("IDLE", &regular, 13., MUTED),

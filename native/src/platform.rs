@@ -622,7 +622,69 @@ mod no_activate {
         }
         ORIG_WNDPROC.store(prev, Ordering::Release);
         SUBCLASSED_HWND.store(ctx.found as isize, Ordering::Release);
+        apply_window_icon(ctx.found);
         true
+    }
+
+    fn apply_window_icon(hwnd: HWND) {
+        const IMAGE_ICON: u32 = 1;
+        const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
+        const LR_SHARED: u32 = 0x0000_8000;
+        const WM_SETICON: u32 = 0x0080;
+        const ICON_SMALL: WPARAM = 0;
+        const ICON_BIG: WPARAM = 1;
+        const SM_CXICON: i32 = 11;
+        const SM_CYICON: i32 = 12;
+        const SM_CXSMICON: i32 = 49;
+        const SM_CYSMICON: i32 = 50;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+            fn LoadImageW(
+                h_inst: *mut core::ffi::c_void,
+                name: *const u16,
+                img_type: u32,
+                cx: i32,
+                cy: i32,
+                fu_load: u32,
+            ) -> *mut core::ffi::c_void;
+            fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            if hinst.is_null() {
+                return;
+            }
+            let res_id = 1usize as *const u16;
+            let big = LoadImageW(
+                hinst,
+                res_id,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            if !big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as LPARAM);
+            }
+            let small = LoadImageW(
+                hinst,
+                res_id,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            if !small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as LPARAM);
+            }
+        }
     }
 
     pub(crate) fn update(enabled: bool, header_bottom_px: i32) {

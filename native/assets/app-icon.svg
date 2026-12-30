@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Deadlock Multiviewer">
+  <defs>
+    <mask id="camMask">
+      <rect width="256" height="256" fill="black"/>
+      <g stroke="white"><rect x="24" y="64" width="138" height="128" rx="24" fill="none" stroke-width="20" stroke-linejoin="round" stroke-linecap="round"/><path d="M 164 111 L 222 76 Q 234 69 234 83 L 234 173 Q 234 187 222 180 L 164 145" fill="none" stroke-width="20" stroke-linejoin="round" stroke-linecap="round"/></g>
+    </mask>
+    <linearGradient id="camSky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#BBE6FD"/>
+      <stop offset="100%" stop-color="#73ACEA"/>
+    </linearGradient>
+    <linearGradient id="camOrange" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDDD9E"/>
+      <stop offset="100%" stop-color="#EE9658"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <g mask="url(#camMask)">
+      <polygon fill="url(#camSky)" points="-60,-40 210.8,-40 0.0,300 -60,300"/>
+      <polygon fill="url(#camOrange)" points="210.8,-40 320,-40 320,300 0.0,300"/>
+    </g>
+  </g>
+</svg>
