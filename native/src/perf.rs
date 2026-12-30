@@ -389,6 +389,7 @@ fn pace_frame(
     mut settings: ResMut<PerformanceSettings>,
     mut pacer: ResMut<FramePacer>,
     director: Option<Res<Director>>,
+    bridge: Option<Res<crate::bridge::DeadlockBridge>>,
     ui_settings: Option<Res<crate::operator::UiSettings>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut keys: MessageReader<KeyboardInput>,
@@ -526,14 +527,22 @@ fn pace_frame(
     if has_active_feed && finished.saturating_duration_since(pacer.last_health_log).as_secs() >= 60 {
         pacer.last_health_log = finished;
         let is_focused = windows.single().ok().is_some_and(|w| w.focused);
+        let bridge_conn = bridge.as_deref().is_some_and(|b| b.connected);
+        let sync_follow = director
+            .as_deref()
+            .is_some_and(|d| d.timeline.following_client);
+        let lead = director.as_deref().and_then(|d| d.lead_secs);
         crate::session_log::info(
             "HEALTH",
             &format!(
-                "fps={:.1} focused={} cadence={} cap={:?}",
+                "fps={:.1} focused={} cadence={} cap={:?} bridge={} sync={} lead={:?}",
                 settings.live_fps,
                 is_focused,
                 settings.cadence.label(),
                 settings.fps_cap,
+                bridge_conn,
+                sync_follow,
+                lead,
             ),
         );
     }

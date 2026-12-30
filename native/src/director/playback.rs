@@ -102,11 +102,27 @@ pub(crate) fn read_feed(
             let now = Instant::now();
             #[cfg(test)]
             let now = sim.as_deref().map_or(now, |s| s.0);
-            d.timeline.advance_with_client_clock(
-                delta,
-                map_ready,
-                bridge.client_match_time(d.active_match, now),
-            );
+            let client_secs = bridge.client_match_time(d.active_match, now);
+            let was_following = d.timeline.following_client;
+            d.timeline
+                .advance_with_client_clock(delta, map_ready, client_secs);
+            if !was_following && d.timeline.following_client {
+                crate::session_log::info(
+                    "SYNC",
+                    &format!(
+                        "locked to Deadlock clock={:.1}s earliest={:?} head={:?} lead={:?}",
+                        client_secs.unwrap_or(0.0),
+                        d.timeline.live_earliest_time(),
+                        d.timeline.live_head_time(),
+                        d.lead_secs,
+                    ),
+                );
+            } else if was_following && !d.timeline.following_client {
+                crate::session_log::warn(
+                    "SYNC",
+                    "lost Deadlock clock (>8s), falling back to autonomous SourceTV pacing",
+                );
+            }
         }
     } else {
         let auditing = bounded_demo.is_some()

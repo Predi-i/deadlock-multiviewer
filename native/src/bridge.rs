@@ -138,6 +138,7 @@ pub(crate) struct DeadlockBridge {
     server_error: Option<String>,
     pub(crate) last_heartbeat: Option<Instant>,
     pub(crate) last_switched: Option<(usize, Instant)>,
+    logged_sync_sig: Option<(bool, bool)>,
 }
 
 impl DeadlockBridge {
@@ -196,6 +197,7 @@ impl DeadlockBridge {
             server_error: None,
             last_heartbeat: None,
             last_switched: None,
+            logged_sync_sig: None,
         }
     }
 
@@ -219,6 +221,7 @@ impl DeadlockBridge {
         self.last_heartbeat = None;
         self.pending_switch = None;
         self.last_switched = None;
+        self.logged_sync_sig = None;
     }
 
     pub(crate) fn spectate_player(&mut self, slot: usize, player: &Player, hero_name: &str) {
@@ -561,6 +564,17 @@ pub(crate) fn poll_bridge(
                     // several seconds of obsolete heartbeats in one update.
                     bridge.last_heartbeat = Some(received);
                     bridge.record_client_clock(match_secs, received);
+                    let has_clock = match_secs.is_some_and(|s| s.is_finite() && s > 0.0);
+                    let sync_sig = (is_spectator, has_clock);
+                    if bridge.logged_sync_sig != Some(sync_sig) {
+                        bridge.logged_sync_sig = Some(sync_sig);
+                        crate::session_log::info(
+                            "BRIDGE",
+                            &format!(
+                                "sync spectator={is_spectator} freecam={is_freecam} clock={match_secs:?} hero_id={spectating_hero_id:?} name={spectating:?}"
+                            ),
+                        );
+                    }
                     if is_spectator && !is_freecam {
                         bridge.spectating_name = spectating.filter(|s| !s.is_empty());
                         bridge.spectating_hero = spectating_hero.filter(|s| !s.is_empty());
@@ -580,6 +594,7 @@ pub(crate) fn poll_bridge(
             .last_heartbeat
             .is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() > HEARTBEAT_TIMEOUT_SECS)
     {
+        crate::session_log::warn("BRIDGE", "heartbeat timeout (>6s), clearing live sync");
         bridge.connected = false;
         bridge.clear_live_state();
     }

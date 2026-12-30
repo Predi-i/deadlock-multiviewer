@@ -27,12 +27,12 @@
     let reloadDelaySec = RELOAD_MIN_SEC;
     let lastTitle = "";
     let lastSeq = 0;
-    let lastReadyMs = 0;
     let outSeq = 0;
     let lastSentKey = "";
     let lastSentMs = 0;
     let hudBinding = null;
     let bindingCheckMs = 0;
+    let loggedObserveState = "";
 
     $.Msg(`${TAG} Panorama script loaded`);
 
@@ -80,6 +80,12 @@
         if (panel !== hostPanel || !context.IsValid()) {
             return;
         }
+        if (title === "MV_INIT") {
+            bridgeReady = false;
+            lastTitle = "";
+            lastSeq = 0;
+            return;
+        }
         if (typeof title !== "string" || !title.startsWith(TITLE_PREFIX)) {
             return;
         }
@@ -97,13 +103,13 @@
         const seq = typeof msg.seq === "number" ? msg.seq : null;
 
         if (msg.cmd === "bridge_ready") {
-            const now = Date.now();
-            if (bridgeReady && title === lastTitle && now - lastReadyMs < 250) {
+            // Panorama re-emits HTMLTitle with the unchanged document.title on every
+            // SetURL(BRIDGE_URL + "#" + ...) hash push; ignore duplicate bridge_ready frames.
+            if (bridgeReady && title === lastTitle) {
                 return;
             }
             bridgeReady = true;
             reloadDelaySec = RELOAD_MIN_SEC;
-            lastReadyMs = now;
             lastTitle = title;
             lastSeq = seq ?? 0;
             lastSentKey = "";
@@ -133,7 +139,7 @@
 
     function findSpectatorCard(topBar) {
         if (topBar && topBar.IsValid()) {
-            const teams = topBar.FindChild("TeamsContainer");
+            const teams = topBar.FindChild("TeamsContainer") || topBar.FindChildTraverse?.("TeamsContainer");
             if (teams && teams.IsValid() && teams.GetChildCount) {
                 const teamCount = teams.GetChildCount();
                 for (let t = 0; t < teamCount; t++) {
@@ -177,7 +183,7 @@
                         heroId = parsedId;
                     }
                 }
-                const names = card.FindChild("PlayerNameNWContainer");
+                const names = card.FindChild("PlayerNameNWContainer") || card.FindChildTraverse?.("PlayerNameNWContainer");
                 const pLabels = names?.FindChildrenWithClassTraverse("PlayerName");
                 if (pLabels && pLabels.length > 0 && pLabels[0].text) {
                     playerName = stripHtml(pLabels[0].text);
@@ -214,18 +220,32 @@
             return null;
         }
         const now = Date.now();
-        if (hudBinding?.root === root
-            && hudBinding.topBar?.IsValid()
-            && (!hudBinding.clockLabel || hudBinding.clockLabel.IsValid())
-            && (!hudBinding.specBar || hudBinding.specBar.IsValid())
-            && now - bindingCheckMs < 1000) {
-            return hudBinding;
+        if (hudBinding?.root === root) {
+            const topOk = Boolean(hudBinding.topBar?.IsValid());
+            const clockOk = Boolean(hudBinding.clockLabel?.IsValid());
+            const specOk = Boolean(hudBinding.specBar?.IsValid());
+            if (topOk && clockOk && specOk) {
+                return hudBinding;
+            }
+            if (now - bindingCheckMs < 1000
+                && (!hudBinding.topBar || topOk)
+                && (!hudBinding.clockLabel || clockOk)
+                && (!hudBinding.specBar || specOk)) {
+                return hudBinding;
+            }
         }
         const core = findChildByClass(root, "HudCore");
-        const topBar = core?.FindChild("TopBar");
+        // Other HUD mods (e.g. QOLLOCK's QOLRateSrc_top wrapper) may reparent TopBar under HudCore.
+        const topBar = core?.FindChild("TopBar")
+            || core?.FindChildTraverse?.("TopBar")
+            || null;
         const gameClock = topBar && findChildByClass(topBar, "GameClock");
-        const clockLabel = gameClock?.FindChild("GameTime");
-        const specBar = core?.FindChild("gameplay_hud")?.FindChild("spectate_container")?.FindChild("spectate_bar");
+        const clockLabel = gameClock?.FindChild("GameTime")
+            || topBar?.FindChildTraverse?.("GameTime")
+            || null;
+        const specBar = core?.FindChild("gameplay_hud")?.FindChild("spectate_container")?.FindChild("spectate_bar")
+            || core?.FindChildTraverse?.("spectate_bar")
+            || null;
         hudBinding = { root, topBar, clockLabel, specBar };
         bindingCheckMs = now;
         return hudBinding;
@@ -238,6 +258,7 @@
         }
         const { root, topBar, clockLabel, specBar } = binding;
         if (!isObserving(root)) {
+            loggedObserveState = "";
             return {
                 type: "sync",
                 clock_text: null,
@@ -253,6 +274,13 @@
             : "";
 
         const { playerName, heroName, heroId, isFreecam } = readSpectatorTarget(topBar, specBar);
+        const observeSig = `${topBar ? 1 : 0}|${clockText ? 1 : 0}`;
+        if (observeSig !== loggedObserveState) {
+            loggedObserveState = observeSig;
+            $.Msg(
+                `${TAG} Observing HUD: topBar=${topBar ? "ok" : "missing"} clock=${clockText || "missing"} hero_id=${heroId || "-"}`
+            );
+        }
         return {
             type: "sync",
             clock_text: clockText || null,

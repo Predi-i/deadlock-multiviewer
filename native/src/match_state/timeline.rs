@@ -225,6 +225,10 @@ impl Timeline {
         (frame.tick == tick).then_some(secs)
     }
 
+    pub(crate) fn live_earliest_time(&self) -> Option<f64> {
+        self.live_clock_samples.front().map(|&(secs, _)| secs)
+    }
+
     pub(crate) fn live_head_time(&self) -> Option<f64> {
         self.live_clock_samples.back().map(|&(secs, _)| secs)
     }

@@ -193,3 +193,129 @@ test("Panorama clears spectated hero and reports is_freecam in spectateModeRoami
     assert.equal(messages.at(-1).spectating_hero_id, null);
     assert.equal(messages.at(-1).spectating, null);
 });
+
+test("Panorama finds TopBar and GameTime when wrapped by HUD mods (e.g. QOLRateSrc_top)", async () => {
+    const clock = Object.assign(new Panel("GameTime"), { text: "12:34" });
+    const badge = Object.assign(new Panel("HeroBadge"), { heroid: 19 });
+    const playerName = Object.assign(new Panel("", ["PlayerName"]), { text: "tovrust" });
+    const card = new Panel("", ["SpectatorTarget"], [
+        badge,
+        new Panel("PlayerNameNWContainer", [], [playerName]),
+    ]);
+    const topBar = new Panel("TopBar", [], [
+        new Panel("", ["GameClock"], [clock]),
+        new Panel("TeamsContainer", [], [
+            new Panel("TeamFriendly", [], [
+                new Panel("PlayerContents", [], [new Panel("PlayersContainer", [], [card])]),
+            ]),
+        ]),
+    ]);
+    const wrappedTopBar = new Panel("QOLRateSrc_top", ["QOLRateSrc"], [topBar]);
+    const context = new Panel("CitadelHudCombatLog");
+    const root = new Panel("Hud", ["watching_broadcast"], [
+        new Panel("", ["HudCore"], [wrappedTopBar]),
+        context,
+        Object.assign(new Panel("GameTime"), { text: "99:59" }),
+    ]);
+    const callbacks = [];
+    const messages = [];
+    let title;
+    let host;
+    const script = await readFile(
+        new URL("../Deadlock-Mod/panorama/scripts/multiviewer_bridge.js", import.meta.url),
+        "utf8",
+    );
+    runInNewContext(script, {
+        $: {
+            GetContextPanel: () => context,
+            Schedule: (delay, callback) => callbacks.push({ delay, callback }),
+            CreatePanel: (_type, _parent, id) => {
+                host = new Panel(id);
+                host.SetURL = url => {
+                    const hash = new URL(url).hash;
+                    if (hash) messages.push(JSON.parse(decodeURIComponent(hash.slice(1))));
+                };
+                return host;
+            },
+            RegisterEventHandler: (_event, _panel, listener) => {
+                title = (msg, sender = host) => listener(sender, `MV:${JSON.stringify(msg)}`);
+            },
+            DispatchEvent() {},
+            Msg() {},
+        },
+    });
+
+    const poll = () => callbacks.splice(callbacks.findIndex(item => item.delay === 0.25), 1)[0].callback();
+    callbacks.shift().callback();
+    title({ cmd: "bridge_ready", seq: 1 });
+    assert.equal(messages.at(-1).clock_text, "12:34");
+    assert.equal(messages.at(-1).spectating_hero_id, 19);
+    assert.equal(messages.at(-1).spectating, "tovrust");
+
+    clock.text = "12:35";
+    poll();
+    assert.equal(messages.at(-1).clock_text, "12:35");
+});
+
+test("Panorama ignores duplicate bridge_ready HTMLTitle re-emissions on SetURL hash updates", async () => {
+    const clock = Object.assign(new Panel("GameTime"), { text: "05:00" });
+    const topBar = new Panel("TopBar", [], [new Panel("", ["GameClock"], [clock])]);
+    const context = new Panel("CitadelHudCombatLog");
+    const root = new Panel("Hud", ["watching_broadcast"], [
+        new Panel("", ["HudCore"], [topBar]),
+        context,
+    ]);
+    const callbacks = [];
+    const messages = [];
+    const logs = [];
+    let currentTitle = "MV_INIT";
+    let emitRawTitle;
+    let host;
+    const script = await readFile(
+        new URL("../Deadlock-Mod/panorama/scripts/multiviewer_bridge.js", import.meta.url),
+        "utf8",
+    );
+    runInNewContext(script, {
+        $: {
+            GetContextPanel: () => context,
+            Schedule: (delay, callback) => callbacks.push({ delay, callback }),
+            CreatePanel: (_type, _parent, id) => {
+                host = new Panel(id);
+                host.SetURL = url => {
+                    const hash = new URL(url).hash;
+                    if (hash) {
+                        messages.push(JSON.parse(decodeURIComponent(hash.slice(1))));
+                        // Simulate CEF/Panorama re-emitting the unchanged document.title on SetURL.
+                        emitRawTitle(currentTitle);
+                    }
+                };
+                return host;
+            },
+            RegisterEventHandler: (_event, _panel, listener) => {
+                emitRawTitle = raw => {
+                    currentTitle = raw;
+                    listener(host, raw);
+                };
+            },
+            DispatchEvent() {},
+            Msg: line => logs.push(line),
+        },
+    });
+
+    const poll = () => callbacks.splice(callbacks.findIndex(item => item.delay === 0.25), 1)[0].callback();
+    callbacks.shift().callback();
+    emitRawTitle(`MV:${JSON.stringify({ cmd: "bridge_ready", seq: 1, port: 47821 })}`);
+    clock.text = "05:01";
+    poll();
+    clock.text = "05:02";
+    poll();
+    const connectLogs = logs.filter(line => line.includes("Connected to Multiviewer"));
+    assert.equal(connectLogs.length, 1);
+    assert.equal(messages.length, 3);
+
+    // Full page reload emits MV_INIT then bridge_ready(seq=1) again and reconnects cleanly.
+    emitRawTitle("MV_INIT");
+    emitRawTitle(`MV:${JSON.stringify({ cmd: "bridge_ready", seq: 1, port: 47821 })}`);
+    assert.equal(logs.filter(line => line.includes("Connected to Multiviewer")).length, 2);
+});
+
