@@ -793,72 +793,155 @@ pub(crate) fn ensure_gameinfo_addons(citadel_dir: &Path) -> Result<bool> {
 }
 
 /// Pure string transformation for `gameinfo.gi`.
-/// Returns `Ok(None)` when `citadel/addons` is already enabled in `SearchPaths`,
-/// or `Ok(Some(updated))` when `Game\t\tcitadel/addons` was inserted.
+///
+/// Source 2 `FileSystem` rules (documented directly in Valve's `gameinfo.gi`):
+/// - When no `Mod` key is present, the first `Game` path becomes `MOD`.
+/// - When no `Write` key is present, the first `Game` path becomes `DEFAULT_WRITE_PATH`
+///   (where Deadlock writes `console.log`, configs, and screenshots).
+///
+/// Therefore inserting `Game citadel/addons` above `Game citadel` on a vanilla `gameinfo.gi`
+/// MUST also declare `Mod citadel` and `Write citadel` so `MOD` and `DEFAULT_WRITE_PATH`
+/// stay pointed at `citadel` (matching Deadlock Mod Manager's safe layout).
+///
+/// Returns `Ok(None)` without modifying a single byte when `citadel/addons` is already
+/// mounted before `Game citadel` and both `Mod` and `Write` search paths are declared.
 fn patch_gameinfo_text(raw: &str) -> Result<Option<String>> {
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = raw.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
 
+    let mut in_filesystem = false;
+    let mut awaiting_fs_brace = false;
+    let mut fs_depth = 0i32;
+
     let mut search_paths_header: Option<usize> = None;
     let mut open_brace_line: Option<usize> = None;
     let mut close_brace_line: Option<usize> = None;
-    let mut depth = 0i32;
+    let mut sp_depth = 0i32;
 
     for (idx, line) in lines.iter().enumerate() {
         let code = strip_line_comment(line);
+        let trimmed = code.trim();
+        let key_token = trimmed.split_whitespace().next().map(|k| k.trim_matches('"'));
+
+        if !in_filesystem {
+            if awaiting_fs_brace {
+                if code.contains('{') {
+                    in_filesystem = true;
+                    awaiting_fs_brace = false;
+                    fs_depth = count_brace_delta(code);
+                    if fs_depth <= 0 {
+                        in_filesystem = false;
+                    }
+                }
+                continue;
+            }
+            if key_token.is_some_and(|k| k.eq_ignore_ascii_case("FileSystem")) {
+                if code.contains('{') {
+                    in_filesystem = true;
+                    fs_depth = count_brace_delta(code);
+                    if fs_depth <= 0 {
+                        in_filesystem = false;
+                    }
+                } else {
+                    awaiting_fs_brace = true;
+                }
+            }
+            continue;
+        }
+
+        let delta = count_brace_delta(code);
         if search_paths_header.is_none() {
-            let trimmed = code.trim().trim_matches('"');
-            if trimmed.eq_ignore_ascii_case("SearchPaths")
-                || trimmed.to_ascii_lowercase().starts_with("searchpaths")
-                    && trimmed["searchpaths".len()..].trim_start().starts_with('{')
-            {
+            if key_token.is_some_and(|k| {
+                k.eq_ignore_ascii_case("SearchPaths")
+                    || k.to_ascii_lowercase().starts_with("searchpaths{")
+            }) {
                 search_paths_header = Some(idx);
                 if code.contains('{') {
                     open_brace_line = Some(idx);
-                    depth = count_brace_delta(code);
-                    if depth <= 0 {
+                    sp_depth = delta;
+                    if sp_depth <= 0 {
                         close_brace_line = Some(idx);
                         break;
                     }
                 }
             }
+            fs_depth += delta;
+            if fs_depth <= 0 {
+                in_filesystem = false;
+            }
             continue;
         }
+
         if open_brace_line.is_none() {
             if code.contains('{') {
                 open_brace_line = Some(idx);
-                depth = count_brace_delta(code);
-                if depth <= 0 {
+                sp_depth = delta;
+                if sp_depth <= 0 {
                     close_brace_line = Some(idx);
                     break;
                 }
             }
+            fs_depth += delta;
+            if fs_depth <= 0 {
+                break;
+            }
             continue;
         }
-        depth += count_brace_delta(code);
-        if depth <= 0 {
+
+        sp_depth += delta;
+        if sp_depth <= 0 {
             close_brace_line = Some(idx);
             break;
         }
     }
 
     let (Some(open_idx), Some(close_idx)) = (open_brace_line, close_brace_line) else {
-        bail!("Could not locate SearchPaths block in gameinfo.gi");
+        bail!("Could not locate FileSystem SearchPaths block in gameinfo.gi");
     };
+    ensure!(
+        close_idx > open_idx,
+        "Unsupported single-line SearchPaths block in gameinfo.gi"
+    );
 
-    for line in &lines[open_idx..=close_idx] {
+    let mut addons_idx: Option<usize> = None;
+    let mut citadel_idx: Option<usize> = None;
+    let mut has_mod = false;
+    let mut has_write = false;
+
+    for (rel, line) in lines[open_idx..=close_idx].iter().enumerate() {
+        let idx = open_idx + rel;
         let code = strip_line_comment(line);
-        if line_mounts_citadel_addons(code) {
-            return Ok(None);
+        if let Some((key, val)) = parse_search_path_entry(code) {
+            if key.eq_ignore_ascii_case("Game") {
+                if val.eq_ignore_ascii_case("citadel/addons") && addons_idx.is_none() {
+                    addons_idx = Some(idx);
+                } else if val.eq_ignore_ascii_case("citadel") && citadel_idx.is_none() {
+                    citadel_idx = Some(idx);
+                }
+            } else if key.eq_ignore_ascii_case("Mod") {
+                has_mod = true;
+            } else if key.eq_ignore_ascii_case("Write") {
+                has_write = true;
+            }
         }
     }
 
-    // Match indentation of the first non-empty line inside SearchPaths, falling back to 3 tabs.
+    let addons_mounted_first = match (addons_idx, citadel_idx) {
+        (Some(a), Some(c)) => a < c,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    if addons_mounted_first && has_mod && has_write {
+        return Ok(None);
+    }
+
+    // Match indentation of the first non-empty entry line inside SearchPaths, falling back to 3 tabs.
     let indent = lines[open_idx + 1..close_idx]
         .iter()
         .find_map(|l| {
             let trimmed = l.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.starts_with("//") {
                 None
             } else {
                 let ws_len = l.len() - l.trim_start().len();
@@ -867,11 +950,23 @@ fn patch_gameinfo_text(raw: &str) -> Result<Option<String>> {
         })
         .unwrap_or("\t\t\t");
 
-    let insert_line = format!("{indent}Game\t\tcitadel/addons");
-    let mut out = Vec::with_capacity(lines.len() + 1);
+    let addons_line = format!("{indent}Game\t\tcitadel/addons");
+    let mod_line = format!("{indent}Mod\t\t\tcitadel");
+    let write_line = format!("{indent}Write\t\tcitadel");
+
+    let mut out = Vec::with_capacity(lines.len() + 3);
     out.extend_from_slice(&lines[..=open_idx]);
-    out.push(&insert_line);
-    out.extend_from_slice(&lines[open_idx + 1..]);
+    if !addons_mounted_first {
+        out.push(addons_line.as_str());
+    }
+    out.extend_from_slice(&lines[open_idx + 1..close_idx]);
+    if !has_mod {
+        out.push(mod_line.as_str());
+    }
+    if !has_write {
+        out.push(write_line.as_str());
+    }
+    out.extend_from_slice(&lines[close_idx..]);
     Ok(Some(out.join(newline)))
 }
 
@@ -894,17 +989,14 @@ fn count_brace_delta(code: &str) -> i32 {
     delta
 }
 
-fn line_mounts_citadel_addons(code: &str) -> bool {
+fn parse_search_path_entry(code: &str) -> Option<(&str, String)> {
     let mut parts = code.split_whitespace();
-    let Some(key) = parts.next() else {
-        return false;
-    };
-    let Some(val) = parts.next() else {
-        return false;
-    };
-    let key = key.trim_matches('"');
-    let val = val.trim_matches('"').replace('\\', "/");
-    key.eq_ignore_ascii_case("Game") && val.eq_ignore_ascii_case("citadel/addons")
+    let key = parts.next()?.trim_matches('"');
+    let val = parts.next()?.trim_matches('"').replace('\\', "/");
+    if key.is_empty() || val.is_empty() || key == "{" || key == "}" {
+        return None;
+    }
+    Some((key, val))
 }
 
 #[cfg(test)]
@@ -932,12 +1024,18 @@ mod tests {
     }
 
     #[test]
-    fn patch_gameinfo_inserts_addons_and_is_idempotent() {
+    fn patch_gameinfo_inserts_addons_plus_mod_write_and_is_idempotent() {
         let vanilla = "\"GameInfo\"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\tSearchPaths\r\n\t\t{\r\n\t\t\t// Game\t\tcitadel/addons\r\n\t\t\tGame_UILanguage\t\tcitadel_*LANGUAGE*\r\n\t\t\tGame\t\t\t\tcitadel\r\n\t\t\tGame\t\t\t\tcore\r\n\t\t}\r\n\t}\r\n}\r\n";
         let patched = patch_gameinfo_text(vanilla)
             .unwrap()
             .expect("should patch vanilla gameinfo");
         assert!(patched.contains("\t\t\tGame\t\tcitadel/addons\r\n"));
+        assert!(patched.contains("\t\t\tMod\t\t\tcitadel\r\n"));
+        assert!(patched.contains("\t\t\tWrite\t\tcitadel\r\n"));
+        // addons must come before `Game citadel`
+        assert!(
+            patched.find("citadel/addons").unwrap() < patched.find("Game\t\t\t\tcitadel").unwrap()
+        );
         // Preserves CRLF endings.
         assert!(patched.contains("\r\n"));
         // Second pass must be a no-op.
@@ -945,9 +1043,30 @@ mod tests {
     }
 
     #[test]
-    fn patch_gameinfo_recognizes_existing_quoted_or_backslash_entry() {
-        let already = "FileSystem\n{\n\tSearchPaths\n\t{\n\t\t\"Game\" \"citadel\\addons\"\n\t\tGame citadel\n\t}\n}\n";
-        assert_eq!(patch_gameinfo_text(already).unwrap(), None);
+    fn patch_gameinfo_leaves_mod_manager_config_untouched() {
+        // Real Deadlock Mod Manager + Grimoire layout must not be modified by a single byte.
+        let dmm = "\"GameInfo\"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\tSearchPaths\r\n\t\t{\r\n\t\t\tGame\t\tcitadel/grimoire\r\n\t\t\tGame\t\tcitadel/addons\r\n\t\t\tGame_UILanguage\t\tcitadel_*LANGUAGE*\r\n\t\t\tGame_LowViolence\tcitadel_lv\r\n\t\t\tGame\t\t\t\tcitadel\r\n\t\t\tGame\t\t\t\tcore\r\n\t\t\tMod\t\tcitadel\r\n\t\t\tWrite\t\tcitadel\r\n\t\t\tMod\t\tcore\r\n\t\t\tWrite\t\tcore\r\n\t\t}\r\n\t}\r\n}\r\n";
+        assert_eq!(patch_gameinfo_text(dmm).unwrap(), None);
+    }
+
+    #[test]
+    fn patch_gameinfo_repairs_missing_mod_write_or_misordered_addons() {
+        let missing_mod_write = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\t\"Game\" \"citadel\\addons\"\n\t\t\tGame citadel\n\t\t}\n\t}\n}\n";
+        let repaired = patch_gameinfo_text(missing_mod_write)
+            .unwrap()
+            .expect("must add missing Mod/Write so DEFAULT_WRITE_PATH stays citadel");
+        assert!(repaired.contains("Mod\t\t\tcitadel"));
+        assert!(repaired.contains("Write\t\tcitadel"));
+        // Must not duplicate citadel/addons since it was already mounted first.
+        assert_eq!(repaired.matches("addons").count(), 1);
+        assert_eq!(patch_gameinfo_text(&repaired).unwrap(), None);
+
+        let after_citadel = "FileSystem\n{\n\tSearchPaths\n\t{\n\t\tGame\tcitadel\n\t\tGame\tcitadel/addons\n\t\tMod\tcitadel\n\t\tWrite\tcitadel\n\t}\n}\n";
+        let fixed_order = patch_gameinfo_text(after_citadel)
+            .unwrap()
+            .expect("addons after Game citadel must be mounted before Game citadel");
+        assert!(fixed_order.find("citadel/addons").unwrap() < fixed_order.find("Game\tcitadel\n").unwrap());
+        assert_eq!(patch_gameinfo_text(&fixed_order).unwrap(), None);
     }
 
     #[test]
@@ -966,6 +1085,8 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("gameinfo.gi.dmv.bak")).unwrap(), vanilla);
         let updated = fs::read_to_string(dir.join("gameinfo.gi")).unwrap();
         assert!(updated.contains("Game\t\tcitadel/addons"));
+        assert!(updated.contains("Mod\t\t\tcitadel"));
+        assert!(updated.contains("Write\t\tcitadel"));
         assert!(!ensure_gameinfo_addons(&dir).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
