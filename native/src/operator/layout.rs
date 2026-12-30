@@ -175,6 +175,61 @@ pub(crate) fn setup(
                                 ));
                             });
 
+                        // Dismissible app update pill (only shown when idle and a newer GitHub Release exists)
+                        right
+                            .spawn((
+                                AppUpdateNoticeGroup,
+                                Node {
+                                    display: Display::None,
+                                    height: px(28),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    overflow: Overflow::clip(),
+                                    ..default()
+                                },
+                                BorderColor::all(Color::srgba_u8(56, 189, 248, 110)),
+                                BackgroundColor(Color::srgba_u8(56, 189, 248, 22)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    AppUpdateNoticeButton,
+                                    Interaction::None,
+                                    Node {
+                                        height: percent(100),
+                                        padding: UiRect::new(px(10), px(6), px(0), px(0)),
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        FocusPolicy::Pass,
+                                        HudLabel::AppUpdatePillLabel,
+                                        text("Update available", &semibold, 12.5, Color::srgb_u8(186, 230, 253)),
+                                    ));
+                                });
+                                pill.spawn((
+                                    AppUpdateDismissButton,
+                                    Interaction::None,
+                                    Node {
+                                        width: px(22),
+                                        height: percent(100),
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        FocusPolicy::Pass,
+                                        text("×", &regular, 14., Color::srgb_u8(186, 230, 253)),
+                                    ));
+                                });
+                            });
+
                         // One-click Bridge / Deadlock-Mod setup pill (auto-hides once installed & mounted)
                         right
                             .spawn((
@@ -803,8 +858,42 @@ fn spawn_settings_modal(
                                     Some(HudLabel::AutoAttachStatus),
                                     regular,
                                     semibold,
-                                    false,
+                                    true,
                                     |_| {},
+                                );
+
+                                flat_row(
+                                    body,
+                                    "App Updates",
+                                    None,
+                                    Some(HudLabel::AppUpdateStatus),
+                                    regular,
+                                    semibold,
+                                    false,
+                                    |ctrl| {
+                                        ctrl.spawn((
+                                            AppUpdateActionButton,
+                                            Interaction::None,
+                                            Node {
+                                                height: px(28),
+                                                padding: UiRect::horizontal(px(11)),
+                                                border: UiRect::all(px(1)),
+                                                border_radius: BorderRadius::all(px(4)),
+                                                align_items: AlignItems::Center,
+                                                justify_content: JustifyContent::Center,
+                                                ..default()
+                                            },
+                                            BorderColor::all(EDGE),
+                                            BackgroundColor(BUTTON_BG),
+                                        ))
+                                        .with_children(|btn| {
+                                            btn.spawn((
+                                                FocusPolicy::Pass,
+                                                HudLabel::AppUpdateBtnLabel,
+                                                text("Check", regular, 12.5, TEXT),
+                                            ));
+                                        });
+                                    },
                                 );
                             });
 
@@ -1631,10 +1720,10 @@ fn camera_tile(
             BorderColor::all(CUE_PRIME),
             BackgroundColor(Color::NONE),
         ));
-        // Secondary inner luminous halo shown during Prime/Active
+        // Secondary inner luminous halo (kept hidden for a clean single-border tally)
         frame.spawn((
             FocusPolicy::Pass,
-            TileCueInnerGlow(slot),
+            TileCueInnerGlow,
             Visibility::Hidden,
             Node {
                 position_type: PositionType::Absolute,
@@ -1775,7 +1864,7 @@ fn camera_tile(
                     text("", font, 15., TEXT),
                 ));
             });
-        // High-visibility bottom spatial progress bar
+        // Clean inner cue progress bar tucked strictly inside the 5px cue border on all sides
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -1783,13 +1872,15 @@ fn camera_tile(
                 Visibility::Hidden,
                 Node {
                     position_type: PositionType::Absolute,
-                    left: px(0),
-                    right: px(0),
-                    bottom: px(0),
-                    height: px(9),
+                    left: px(5),
+                    right: px(5),
+                    bottom: px(5),
+                    height: px(4),
+                    border_radius: BorderRadius::all(px(2)),
+                    overflow: Overflow::clip(),
                     ..default()
                 },
-                BackgroundColor(Color::srgba_u8(10, 11, 14, 210)),
+                BackgroundColor(Color::srgba_u8(10, 11, 14, 150)),
             ))
             .with_children(|track| {
                 track.spawn((
@@ -1798,7 +1889,7 @@ fn camera_tile(
                     Node {
                         position_type: PositionType::Absolute,
                         left: px(0),
-                        top: px(1),
+                        top: px(0),
                         bottom: px(0),
                         width: percent(0),
                         ..default()

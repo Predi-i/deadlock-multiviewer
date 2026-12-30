@@ -542,26 +542,22 @@ pub(super) fn play_cue_audio_on_transition(
 }
 
 fn default_config_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    let data_dir = platform::user_data_dir();
+    let target = data_dir.join("settings.json");
+    // One-time migration: preserve settings/keybinds from older builds that saved
+    // `settings.json` beside the executable when moving to `%LOCALAPPDATA%\DeadlockMultiviewer`.
+    if !target.is_file()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && exe_dir != data_dir
     {
-        let sibling = dir.join("settings.json");
-        if sibling.is_file() {
-            return sibling;
-        }
-        // Check if sibling directory is writable (avoid silent write failure in Program Files).
-        let probe = dir.join(".dmv_write_probe");
-        if std::fs::write(&probe, b"").is_ok() {
-            let _ = std::fs::remove_file(&probe);
-            return sibling;
+        let legacy = exe_dir.join("settings.json");
+        if legacy.is_file() {
+            let _ = std::fs::create_dir_all(&data_dir);
+            let _ = std::fs::copy(&legacy, &target);
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local)
-            .join("DeadlockMultiviewer")
-            .join("settings.json");
-    }
-    PathBuf::from("settings.json")
+    target
 }
 
 fn load_config(path: &Path) -> Option<PersistedConfig> {

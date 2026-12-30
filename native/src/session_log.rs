@@ -185,19 +185,5 @@ fn writer_loop(path: &Path, rx: mpsc::Receiver<LogEntry>) {
 }
 
 fn default_log_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let probe = dir.join(".dmv_log_probe");
-        if fs::write(&probe, b"").is_ok() {
-            let _ = fs::remove_file(&probe);
-            return dir.join("logs");
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local)
-            .join("DeadlockMultiviewer")
-            .join("logs");
-    }
-    PathBuf::from("logs")
+    crate::platform::user_data_dir().join("logs")
 }

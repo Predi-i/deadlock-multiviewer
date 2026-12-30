@@ -720,6 +720,76 @@ pub(crate) fn is_deadlock_running() -> bool {
     false
 }
 
+/// Returns the per-user writable data directory (`%LOCALAPPDATA%\DeadlockMultiviewer`),
+/// or the executable's own directory when portable mode (`portable.txt` next to the `.exe`)
+/// is explicitly enabled.
+pub(crate) fn user_data_dir() -> std::path::PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    resolve_user_data_dir(
+        exe_dir.as_deref(),
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).as_deref(),
+    )
+}
+
+fn resolve_user_data_dir(
+    exe_dir: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(dir) = exe_dir
+        && (dir.join("portable.txt").is_file() || dir.join(".portable").is_file())
+    {
+        return dir.to_path_buf();
+    }
+    if let Some(local) = local_app_data
+        && !local.as_os_str().is_empty()
+    {
+        return local.join("DeadlockMultiviewer");
+    }
+    exe_dir
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Opens an `https://` or `http://` URL in the user's default browser.
+#[cfg(windows)]
+pub(crate) fn open_url(url: &str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false;
+    }
+    use std::ptr;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    res > 32
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_url(_url: &str) -> bool {
+    false
+}
+
 #[cfg(all(test, windows))]
 mod process_tests {
     use super::*;
@@ -734,5 +804,25 @@ mod process_tests {
         assert!(!is_process_running_by_names(&[
             "definitely_not_a_real_process_dmv_99999.exe"
         ]));
+    }
+
+    #[test]
+    fn user_data_dir_defaults_to_localappdata_and_honors_portable_marker() {
+        let base = std::env::temp_dir().join(format!("dmv_data_dir_{}", std::process::id()));
+        let exe_dir = base.join("app");
+        let local = base.join("local");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+
+        assert_eq!(
+            resolve_user_data_dir(Some(&exe_dir), Some(&local)),
+            local.join("DeadlockMultiviewer")
+        );
+
+        std::fs::write(exe_dir.join("portable.txt"), b"").unwrap();
+        assert_eq!(resolve_user_data_dir(Some(&exe_dir), Some(&local)), exe_dir);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

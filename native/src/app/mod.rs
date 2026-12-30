@@ -214,10 +214,12 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     };
     let mut window = Window {
         title: crate::APP_NAME.into(),
-        present_mode: if report.is_some() && !uncapped && fps_cap_override.is_none() {
-            PresentMode::Fifo
-        } else {
+        // Use DWM-friendly Fifo VSync by default so presenting on monitor 2 never fights
+        // Deadlock's swapchain for Independent Flip / tearing (avoids QueuePresentAndWait stalls).
+        present_mode: if uncapped || fps_cap_override == Some(None) {
             PresentMode::AutoNoVsync
+        } else {
+            PresentMode::Fifo
         },
         resolution: WindowResolution::new(1440, 900),
         resize_constraints: bevy::window::WindowResizeConstraints {
@@ -350,7 +352,7 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     scene::register(&mut app);
     scene::warmup::register(&mut app, launched_at, report.is_some());
     animation::register(&mut app);
-    operator::register(&mut app, phone);
+    operator::register(&mut app, phone, report.is_none() && screenshot.is_none());
     if follow_watch {
         operator::register_watch(&mut app, ingest::watch_log::path()?);
     } else if auto_watch && let Ok(path) = ingest::watch_log::path() {

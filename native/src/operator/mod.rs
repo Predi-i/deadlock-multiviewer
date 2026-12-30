@@ -59,7 +59,7 @@ const CUE_GLOW_INNER: Color = Color::srgba_u8(255, 176, 0, 145);
 const CUE_SECONDARY: Color = Color::srgba_u8(255, 176, 32, 210);
 const STATUS_WARN: Color = Color::srgb_u8(245, 158, 11);
 
-pub(crate) fn register(app: &mut App, start_phone: bool) {
+pub(crate) fn register(app: &mut App, start_phone: bool, enable_update_check: bool) {
     let mut phone_mirror = phone::PhoneMirror::default();
     if start_phone {
         phone_mirror.start();
@@ -68,6 +68,7 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
         .init_resource::<settings::UiSettings>()
         .init_resource::<watch::WatchHealth>()
         .insert_resource(crate::mod_install::ModInstaller::spawn_initial_scan())
+        .insert_resource(crate::app_update::AppUpdater::spawn_startup(enable_update_check))
         .insert_resource(phone_mirror)
         .init_resource::<input::Search>()
         .init_resource::<input::FpsInput>()
@@ -115,6 +116,12 @@ struct MatchField;
 #[derive(Component)]
 struct RetryFeedButton;
 #[derive(Component)]
+struct AppUpdateNoticeGroup;
+#[derive(Component)]
+struct AppUpdateNoticeButton;
+#[derive(Component)]
+struct AppUpdateDismissButton;
+#[derive(Component)]
 struct SetupBridgeButton;
 #[derive(Component)]
 struct CondebugNoticeGroup;
@@ -158,6 +165,8 @@ struct SettingsTabBody(settings::SettingsTab);
 struct ModInstallButton;
 #[derive(Component)]
 struct ModUninstallButton;
+#[derive(Component)]
+struct AppUpdateActionButton;
 #[derive(Component, Clone, Copy)]
 struct TileClickModeButton(bool); // false=Single, true=Double
 #[derive(Component, Clone, Copy)]
@@ -235,6 +244,7 @@ enum HudLabel {
     HeaderStatus,
     HeaderFps,
     MatchValue,
+    AppUpdatePillLabel,
     SetupBridgeLabel,
     DemoPause,
     DemoSpeed,
@@ -243,6 +253,8 @@ enum HudLabel {
     TabLabel(settings::SettingsTab),
     ModInstallStatus,
     ModInstallBtnLabel,
+    AppUpdateStatus,
+    AppUpdateBtnLabel,
     AutoAttachStatus,
     FightBehaviorDesc,
     VolumeValue,
@@ -268,8 +280,8 @@ struct TileFrame(usize);
 struct TileScrim(usize);
 #[derive(Component, Clone, Copy)]
 struct TileCueRing(usize);
-#[derive(Component, Clone, Copy)]
-struct TileCueInnerGlow(usize);
+#[derive(Component)]
+struct TileCueInnerGlow;
 #[derive(Component, Clone, Copy)]
 struct TileTimerTrack(usize);
 #[derive(Component, Clone, Copy)]

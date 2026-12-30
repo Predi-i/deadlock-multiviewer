@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     SLOT_COUNT,
+    app_update::AppUpdater,
     bridge::DeadlockBridge,
     director::Director,
     dlns::radar::{RadarMode, RadarState},
@@ -21,6 +22,7 @@ use crate::{
     scene::map::{AsyncMapLoader, MidtownReady, PendingStartSource},
 };
 use bevy::{
+    app::AppExit,
     ecs::system::SystemParam,
     input::{
         ButtonState,
@@ -107,6 +109,8 @@ pub(super) struct ButtonQueries<'w, 's> {
     tiles: Query<'w, 's, (&'static TileFrame, &'static Interaction)>,
     match_field: Query<'w, 's, (Entity, &'static Interaction), With<MatchField>>,
     retry_feed_btn: Query<'w, 's, &'static Interaction, With<RetryFeedButton>>,
+    app_update_notice_btn: Query<'w, 's, &'static Interaction, With<AppUpdateNoticeButton>>,
+    app_update_dismiss_btn: Query<'w, 's, &'static Interaction, With<AppUpdateDismissButton>>,
     setup_bridge_btn: Query<'w, 's, &'static Interaction, With<SetupBridgeButton>>,
     condebug_notice_btn: Query<'w, 's, &'static Interaction, With<CondebugNoticeButton>>,
     condebug_dismiss_btn: Query<'w, 's, &'static Interaction, With<CondebugNoticeDismissButton>>,
@@ -126,6 +130,7 @@ pub(super) struct ButtonQueries<'w, 's> {
 pub(super) struct AlertsHotkeyQueries<'w, 's> {
     mod_install_btn: Query<'w, 's, &'static Interaction, With<ModInstallButton>>,
     mod_uninstall_btn: Query<'w, 's, &'static Interaction, With<ModUninstallButton>>,
+    app_update_action_btn: Query<'w, 's, &'static Interaction, With<AppUpdateActionButton>>,
     tile_click_btns: Query<'w, 's, (&'static TileClickModeButton, &'static Interaction)>,
     always_on_top_btns: Query<'w, 's, (&'static AlwaysOnTopButton, &'static Interaction)>,
     alerts_enable: Query<'w, 's, (&'static AlertsEnableButton, &'static Interaction)>,
@@ -171,6 +176,8 @@ pub(super) struct InputStateParams<'w> {
     radar: ResMut<'w, RadarState>,
     settings: ResMut<'w, UiSettings>,
     mod_installer: ResMut<'w, ModInstaller>,
+    app_updater: ResMut<'w, AppUpdater>,
+    app_exit: MessageWriter<'w, AppExit>,
     phone: ResMut<'w, PhoneMirror>,
     perf: Option<ResMut<'w, PerformanceSettings>>,
     map: Res<'w, MidtownReady>,
@@ -221,12 +228,18 @@ pub(super) fn input(
     let radar = &mut st.radar;
     let settings = &mut st.settings;
     let mod_installer = &mut st.mod_installer;
+    let app_updater = &mut st.app_updater;
     let phone = &mut st.phone;
     let perf = &mut st.perf;
     let map = &st.map;
     let map_loader = &mut st.map_loader;
 
     mod_installer.poll();
+    app_updater.poll();
+    if app_updater.exit_requested {
+        st.app_exit.write(AppExit::Success);
+        return;
+    }
 
     // Poll non-blocking file picker dialogs so live feeds & bridge never freeze.
     if let Some(rx) = &local.demo_pick_rx
@@ -401,14 +414,25 @@ pub(super) fn input(
             radar.clear();
             settings.clear_camera_history();
             director.retry_active();
+        } else if btns.app_update_dismiss_btn.iter().any(|i| *i == Interaction::Pressed) {
+            app_updater.dismissed_header = true;
+            focus.0 = None;
+        } else if btns.app_update_notice_btn.iter().any(|i| *i == Interaction::Pressed) {
+            settings.open = true;
+            settings.tab = settings::SettingsTab::General;
+            settings.rebinding = None;
+            focus.0 = None;
         } else if btns.setup_bridge_btn.iter().any(|i| *i == Interaction::Pressed) {
             focus.0 = None;
             if mod_installer.is_busy() {
                 settings.open = true;
                 settings.tab = settings::SettingsTab::General;
                 settings.rebinding = None;
-            } else if mod_installer.needs_repair() || mod_installer.installed_name().is_none() {
-                // One-click install/repair straight from the header pill.
+            } else if mod_installer.needs_repair()
+                || mod_installer.needs_update()
+                || mod_installer.installed_name().is_none()
+            {
+                // One-click install/repair/update straight from the header pill.
                 mod_installer.start_primary_action();
             } else {
                 settings.open = true;
@@ -469,6 +493,10 @@ pub(super) fn input(
                 }
                 if !handled_ui && ah.mod_uninstall_btn.iter().any(|i| *i == Interaction::Pressed) {
                     mod_installer.start_uninstall();
+                    handled_ui = true;
+                }
+                if !handled_ui && ah.app_update_action_btn.iter().any(|i| *i == Interaction::Pressed) {
+                    app_updater.trigger_primary_action();
                     handled_ui = true;
                 }
                 if !handled_ui {

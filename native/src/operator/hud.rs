@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     SLOT_COUNT,
+    app_update::{AppUpdater, UpdateStatusTone},
     bridge::DeadlockBridge,
     director::{Director, Source},
     dlns::radar::{CuePhase, RadarMode, RadarState},
@@ -55,6 +56,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             With<SettingsOpenButton>,
             Without<MatchField>,
             Without<RetryFeedButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<SetupBridgeButton>,
             Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
@@ -68,6 +70,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             With<RetryFeedButton>,
             Without<MatchField>,
             Without<SettingsOpenButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<SetupBridgeButton>,
             Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
@@ -76,6 +79,24 @@ pub(super) struct HeaderQueries<'w, 's> {
             Without<HudLabel>,
         ),
     >,
+    app_update_group: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<AppUpdateNoticeGroup>,
+            Without<MatchField>,
+            Without<SettingsOpenButton>,
+            Without<RetryFeedButton>,
+            Without<SetupBridgeButton>,
+            Without<CondebugNoticeGroup>,
+            Without<HotkeysNoticeGroup>,
+            Without<DemoControlChip>,
+            Without<MapLoadingBanner>,
+            Without<HudLabel>,
+        ),
+    >,
+    app_update_notice_interaction: Query<'w, 's, &'static Interaction, With<AppUpdateNoticeButton>>,
     setup_bridge: Query<
         'w,
         's,
@@ -85,6 +106,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             Without<MatchField>,
             Without<SettingsOpenButton>,
             Without<RetryFeedButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
             Without<DemoControlChip>,
@@ -101,6 +123,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             Without<MatchField>,
             Without<SettingsOpenButton>,
             Without<RetryFeedButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<SetupBridgeButton>,
             Without<HotkeysNoticeGroup>,
             Without<DemoControlChip>,
@@ -118,6 +141,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             Without<MatchField>,
             Without<SettingsOpenButton>,
             Without<RetryFeedButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<SetupBridgeButton>,
             Without<CondebugNoticeGroup>,
             Without<DemoControlChip>,
@@ -135,6 +159,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             With<DemoControlChip>,
             Without<HudLabel>,
             Without<RetryFeedButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<SetupBridgeButton>,
             Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
@@ -149,6 +174,7 @@ pub(super) struct HeaderQueries<'w, 's> {
             With<MapLoadingBanner>,
             Without<HudLabel>,
             Without<RetryFeedButton>,
+            Without<AppUpdateNoticeGroup>,
             Without<SetupBridgeButton>,
             Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
@@ -175,6 +201,7 @@ pub(super) fn refresh(
     radar: Res<RadarState>,
     settings: Res<UiSettings>,
     mod_installer: Res<ModInstaller>,
+    app_updater: Res<AppUpdater>,
     watch_health: Option<Res<WatchHealth>>,
     phone: Res<PhoneMirror>,
     perf: Res<PerformanceSettings>,
@@ -255,7 +282,48 @@ pub(super) fn refresh(
         border.set_if_neq(BorderColor::all(bdr_col));
     }
 
-    let bridge_pill = mod_installer.header_pill(bridge_connected);
+    let app_update_pill = if !is_demo && director.active_match.is_none() {
+        app_updater.header_pill()
+    } else {
+        None
+    };
+    if let Ok((mut node, mut bg, mut border)) = header.app_update_group.single_mut() {
+        let want = if app_update_pill.is_some() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != want {
+            node.display = want;
+        }
+        let interaction = header
+            .app_update_notice_interaction
+            .single()
+            .copied()
+            .unwrap_or(Interaction::None);
+        let (bg_col, bdr_col) = match interaction {
+            Interaction::Pressed => (
+                Color::srgba_u8(56, 189, 248, 60),
+                Color::srgba_u8(56, 189, 248, 185),
+            ),
+            Interaction::Hovered => (
+                Color::srgba_u8(56, 189, 248, 40),
+                Color::srgba_u8(56, 189, 248, 150),
+            ),
+            Interaction::None => (
+                Color::srgba_u8(56, 189, 248, 22),
+                Color::srgba_u8(56, 189, 248, 110),
+            ),
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
+    }
+
+    let in_synced_live_match = !is_demo
+        && director.active_match.is_some()
+        && director.signal_ok()
+        && director.timeline.following_client;
+    let bridge_pill = mod_installer.header_pill(bridge_connected, in_synced_live_match);
     if let Ok((interaction, mut node, mut bg, mut border)) = header.setup_bridge.single_mut() {
         let want = if bridge_pill.is_some() {
             Display::Flex
@@ -581,6 +649,17 @@ pub(super) fn refresh(
     };
     let mod_btn_label = mod_installer.action_button_label();
     let mod_btn_col = if mod_installer.is_busy() { MUTED } else { TEXT };
+    let (app_update_status_text, app_update_tone) = app_updater.status_display();
+    let app_update_status_col = match app_update_tone {
+        UpdateStatusTone::Normal => SUBTLE,
+        UpdateStatusTone::Accent => ON_AIR_BLUE,
+        UpdateStatusTone::Warn => STATUS_WARN,
+    };
+    let app_update_btn_label = app_updater.action_button_label();
+    let app_update_btn_col = if app_updater.is_busy() { MUTED } else { TEXT };
+    let app_update_pill_text = app_update_pill
+        .as_deref()
+        .unwrap_or("Update available");
 
     let fps_shown = if fps_input.dirty {
         let (a, b) = fps_input.value.split_at(fps_input.caret.min(fps_input.value.len()));
@@ -612,6 +691,11 @@ pub(super) fn refresh(
                     txt.0 = match_shown.clone();
                 }
                 col.set_if_neq(TextColor(match_col));
+            }
+            HudLabel::AppUpdatePillLabel => {
+                if txt.0 != app_update_pill_text {
+                    txt.0 = app_update_pill_text.into();
+                }
             }
             HudLabel::SetupBridgeLabel => {
                 if txt.0 != setup_bridge_text {
@@ -669,6 +753,18 @@ pub(super) fn refresh(
                     txt.0 = mod_btn_label.into();
                 }
                 col.set_if_neq(TextColor(mod_btn_col));
+            }
+            HudLabel::AppUpdateStatus => {
+                if txt.0 != app_update_status_text {
+                    txt.0 = app_update_status_text.clone();
+                }
+                col.set_if_neq(TextColor(app_update_status_col));
+            }
+            HudLabel::AppUpdateBtnLabel => {
+                if txt.0 != app_update_btn_label {
+                    txt.0 = app_update_btn_label.into();
+                }
+                col.set_if_neq(TextColor(app_update_btn_col));
             }
             HudLabel::AutoAttachStatus => {
                 if txt.0 != auto_attach_text {
@@ -837,6 +933,7 @@ type ChromeButtonsParam<'w, 's> = ParamSet<
                 With<OpenLogsButton>,
                 With<ModInstallButton>,
                 With<ModUninstallButton>,
+                With<AppUpdateActionButton>,
             )>,
         >,
         Query<
@@ -845,6 +942,7 @@ type ChromeButtonsParam<'w, 's> = ParamSet<
             (&'static Interaction, &'static mut BackgroundColor),
             Or<(
                 With<HotkeyClearButton>,
+                With<AppUpdateDismissButton>,
                 With<HotkeysNoticeDismissButton>,
                 With<CondebugNoticeDismissButton>,
             )>,
@@ -1617,9 +1715,9 @@ pub(super) fn refresh_tiles(
         if let Some(cue) = primary.filter(|c| c.slot == *slot) {
             vis.set_if_neq(Visibility::Inherited);
             let (thick, base, flash_alpha) = if cue.phase == CuePhase::HeadsUp {
-                (4.0, CUE_AMBER, bloom_ease * 0.12)
+                (4.0, CUE_AMBER, bloom_ease * 0.10)
             } else {
-                (6.0, CUE_PRIME, bloom_ease * 0.24)
+                (5.0, CUE_PRIME, bloom_ease * 0.22)
             };
             let desired_border = UiRect::all(px(thick));
             if node.border != desired_border {
@@ -1650,20 +1748,9 @@ pub(super) fn refresh_tiles(
         }
     }
 
-    for (TileCueInnerGlow(slot), mut vis, mut border) in &mut q.inner_glows {
-        if let Some(cue) = primary.filter(|c| c.slot == *slot && c.phase != CuePhase::HeadsUp) {
-            vis.set_if_neq(Visibility::Inherited);
-            let col = if bloom_ease > 0.01 {
-                CUE_GLOW_INNER.mix(&CUE_BLOOM, bloom_ease * 0.65)
-            } else if cue.phase == CuePhase::Prime {
-                CUE_GLOW_INNER
-            } else {
-                CUE_GLOW_INNER.with_alpha(0.45)
-            };
-            border.set_if_neq(BorderColor::all(col));
-        } else {
-            vis.set_if_neq(Visibility::Hidden);
-        }
+    // Keep a single crisp broadcast cue border (no double orange-inside-yellow halo).
+    for (_, mut vis, _) in &mut q.inner_glows {
+        vis.set_if_neq(Visibility::Hidden);
     }
 
     for (TileTimerTrack(slot), mut vis) in &mut q.tracks {

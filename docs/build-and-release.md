@@ -25,11 +25,14 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 ## Packaging a Release
 
 ```powershell
-# Stage a clean portable folder in dist/Deadlock Multiviewer
+# Stage a clean folder in dist/Deadlock Multiviewer
 ./native/package.ps1 -NoBuild
 
 # Offline layout, asset, and license notice check
 ./native/verify-package.ps1 -Offline
+
+# Build Setup.exe (Inno Setup 6), portable .zip, multiviewer_bridge.vpk, and SHA256SUMS.txt in dist/release/
+./native/release.ps1 -NoBuild
 
 # Optional GPU benchmark smoke-test against the packaged exe
 ./native/verify-package.ps1 -MinimumFps 30 -MinimumCameraFps 30
@@ -38,8 +41,10 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 `package.ps1` always starts from a clean destination directory and bundles:
 - `DeadlockMultiviewer.exe` and `Start Here.md`
 - `LICENSE` (GPL-3.0) and `licenses/` (`haste` BSD-3-Clause, ValveResourceFormat MIT)
-- `Deadlock-Mod/` (`panorama/` and `relay/` bridge sources)
-- `assets/` (Grid hero LODs, Grid world-models/pickups, fonts, synthesized alert sounds, hero names, rehearsal demo — no local caches or `settings.json`)
+- `Deadlock-Mod/` (`panorama/`, `relay/`, and compiled `multiviewer_bridge.vpk` if present)
+- `assets/` (Grid hero LODs, Grid world-models/pickups, fonts, alert sounds, hero names, rehearsal demo — no local caches or `settings.json`)
+
+User settings (`settings.json`), session logs (`logs/`), and the Midtown map cache (`cache/dl_midtown/`) are stored per-user under `%LOCALAPPDATA%\DeadlockMultiviewer` so updates never overwrite hotkeys or config. Place an empty `portable.txt` next to `DeadlockMultiviewer.exe` to keep settings and logs beside the executable.
 
 > **Note on public distribution:** `DeadlockMultiviewer.exe` and this repository's code are licensed under GPL-3.0. Pre-extracted Valve 3D hero/world assets in `native/assets/` are gitignored and belong to Valve — do not redistribute them as GPL-3.0 code.
 

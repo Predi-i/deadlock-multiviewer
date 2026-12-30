@@ -2,6 +2,7 @@
 
 mod animation;
 mod app;
+mod app_update;
 mod bridge;
 mod camera_clip;
 mod cameras;

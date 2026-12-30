@@ -48,6 +48,7 @@ enum ModJobResult {
         deadlock_found: bool,
         installed: Option<String>,
         gameinfo_mounted: bool,
+        needs_update: bool,
     },
     Installed {
         result: Result<InstallOutcome, String>,
@@ -69,6 +70,7 @@ enum ModState {
     DeadlockNotFound,
     NotInstalled,
     NeedsGameInfoPatch(String),
+    NeedsUpdate(String),
     Installed(String),
     Busy {
         installed: Option<String>,
@@ -111,6 +113,9 @@ impl ModInstaller {
     }
 
     fn spawn_scan_thread(&mut self) {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         let (tx, rx) = mpsc::channel();
         self.rx = Some(Mutex::new(rx));
         let _ = thread::Builder::new()
@@ -120,15 +125,22 @@ impl ModInstaller {
                     Ok(root) => {
                         let citadel = root.join("game/citadel");
                         let addons = citadel.join("addons");
-                        let installed = detect_installed_slots(&addons)
-                            .into_iter()
-                            .next()
+                        let installed_path = detect_installed_slots(&addons).into_iter().next();
+                        let installed = installed_path
+                            .as_ref()
                             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
                         let gameinfo_mounted = is_gameinfo_addons_enabled(&citadel);
+                        let needs_update = if let Some(path) = installed_path.as_deref()
+                            && let Some(bundled) = find_local_bundled_vpk(exe_dir.as_deref())
+                        {
+                            is_installed_bridge_outdated(path, &bundled)
+                        } else {
+                            false
+                        };
                         crate::session_log::info(
                             "MOD",
                             &format!(
-                                "scan root={} installed={:?} gameinfo_mounted={gameinfo_mounted}",
+                                "scan root={} installed={:?} gameinfo_mounted={gameinfo_mounted} needs_update={needs_update}",
                                 root.display(),
                                 installed
                             ),
@@ -137,6 +149,7 @@ impl ModInstaller {
                             deadlock_found: true,
                             installed,
                             gameinfo_mounted,
+                            needs_update,
                         }
                     }
                     Err(err) => {
@@ -145,6 +158,7 @@ impl ModInstaller {
                             deadlock_found: false,
                             installed: None,
                             gameinfo_mounted: false,
+                            needs_update: false,
                         }
                     }
                 };
@@ -187,13 +201,21 @@ impl ModInstaller {
             ModJobResult::Scanned {
                 deadlock_found: true,
                 installed: Some(name),
-                gameinfo_mounted: true,
-            } => ModState::Installed(name),
+                gameinfo_mounted: false,
+                ..
+            } => ModState::NeedsGameInfoPatch(name),
             ModJobResult::Scanned {
                 deadlock_found: true,
                 installed: Some(name),
-                gameinfo_mounted: false,
-            } => ModState::NeedsGameInfoPatch(name),
+                gameinfo_mounted: true,
+                needs_update: true,
+            } => ModState::NeedsUpdate(name),
+            ModJobResult::Scanned {
+                deadlock_found: true,
+                installed: Some(name),
+                gameinfo_mounted: true,
+                needs_update: false,
+            } => ModState::Installed(name),
             ModJobResult::Scanned {
                 deadlock_found: true,
                 installed: None,
@@ -306,8 +328,30 @@ impl ModInstaller {
         matches!(self.state, ModState::NeedsGameInfoPatch(_))
     }
 
-    /// True when the header should show a clickable `Setup Bridge` / `Repair Bridge` pill.
-    pub(crate) fn header_pill(&self, bridge_connected: bool) -> Option<(&'static str, ModStatusTone)> {
+    pub(crate) fn needs_update(&self) -> bool {
+        matches!(self.state, ModState::NeedsUpdate(_))
+    }
+
+    /// Returns a clickable header pill (`Setup Bridge` / `Repair Bridge` / `Update Bridge` / `Restart Deadlock`).
+    pub(crate) fn header_pill(
+        &self,
+        bridge_connected: bool,
+        in_synced_live_match: bool,
+    ) -> Option<(&'static str, ModStatusTone)> {
+        if let ModState::NeedsUpdate(_) = &self.state {
+            return (!in_synced_live_match).then_some(("Update Bridge", ModStatusTone::Accent));
+        }
+        if let ModState::Busy { .. } = &self.state {
+            return Some(("Updating Bridge...", ModStatusTone::Accent));
+        }
+        if let ModState::Done {
+            installed: Some(_),
+            needs_restart: true,
+            ..
+        } = &self.state
+        {
+            return Some(("Restart Deadlock", ModStatusTone::Accent));
+        }
         if bridge_connected {
             return None;
         }
@@ -316,22 +360,20 @@ impl ModInstaller {
                 Some(("Setup Bridge", ModStatusTone::Warn))
             }
             ModState::NeedsGameInfoPatch(_) => Some(("Repair Bridge", ModStatusTone::Warn)),
-            ModState::Busy { .. } => Some(("Installing Bridge...", ModStatusTone::Accent)),
-            ModState::Done {
-                installed: Some(_),
-                needs_restart: true,
-                ..
-            } => Some(("Restart Deadlock", ModStatusTone::Accent)),
             ModState::Error { .. } => Some(("Bridge Setup Error", ModStatusTone::Warn)),
             ModState::Scanning
             | ModState::Installed(_)
+            | ModState::NeedsUpdate(_)
+            | ModState::Busy { .. }
             | ModState::Done { .. } => None,
         }
     }
 
     pub(crate) fn installed_name(&self) -> Option<&str> {
         match &self.state {
-            ModState::Installed(name) | ModState::NeedsGameInfoPatch(name) => Some(name.as_str()),
+            ModState::Installed(name)
+            | ModState::NeedsGameInfoPatch(name)
+            | ModState::NeedsUpdate(name) => Some(name.as_str()),
             ModState::Busy { installed, .. }
             | ModState::Done { installed, .. }
             | ModState::Error { installed, .. } => installed.as_deref(),
@@ -350,6 +392,12 @@ impl ModInstaller {
     }
 
     pub(crate) fn status_display(&self, bridge_connected: bool) -> (String, ModStatusTone) {
+        if let ModState::NeedsUpdate(name) = &self.state {
+            return (
+                format!("Bridge update available ({name}) — click Update"),
+                ModStatusTone::Warn,
+            );
+        }
         if bridge_connected && let Some(name) = self.installed_name() && !self.is_busy() {
             return (
                 format!("Connected to Deadlock ({name})"),
@@ -368,6 +416,10 @@ impl ModInstaller {
             ),
             ModState::NeedsGameInfoPatch(name) => (
                 format!("gameinfo.gi reset by Deadlock update ({name}) — click Repair"),
+                ModStatusTone::Warn,
+            ),
+            ModState::NeedsUpdate(name) => (
+                format!("Bridge update available ({name}) — click Update"),
                 ModStatusTone::Warn,
             ),
             ModState::Installed(name) => (
@@ -487,35 +539,127 @@ fn format_user_error(err: &anyhow::Error) -> String {
 fn install_or_update(exe_dir: Option<&Path>, prefer_remote: bool) -> Result<InstallOutcome> {
     let root = crate::vpk::find_deadlock_root()
         .context("Deadlock not found in Steam. Install Deadlock or set DEADLOCK_DIR.")?;
-    let bytes = acquire_vpk_bytes(exe_dir, prefer_remote)?;
-    install_vpk_bytes(&root, &bytes)
+    let addons = root.join("game/citadel/addons");
+    let installed_hash = detect_installed_slots(&addons)
+        .into_iter()
+        .next()
+        .and_then(|p| read_bridge_script_hash(&p));
+    let (bytes, from_remote) = acquire_vpk_bytes(exe_dir, prefer_remote, installed_hash.as_deref())?;
+    let out = install_vpk_bytes(&root, &bytes)?;
+    let new_hash = read_bridge_script_hash(&addons.join(&out.file_name));
+    let bundled_hash = find_local_bundled_vpk(exe_dir).and_then(|p| read_bridge_script_hash(&p));
+    if from_remote && new_hash.is_some() && new_hash != bundled_hash {
+        save_remote_bridge_hash(new_hash.as_deref());
+    } else {
+        save_remote_bridge_hash(None);
+    }
+    Ok(out)
 }
 
-fn acquire_vpk_bytes(exe_dir: Option<&Path>, prefer_remote: bool) -> Result<Vec<u8>> {
+fn acquire_vpk_bytes(
+    exe_dir: Option<&Path>,
+    prefer_remote: bool,
+    installed_script_hash: Option<&str>,
+) -> Result<(Vec<u8>, bool)> {
     let custom_url = std::env::var("DM_MOD_URL")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
     if let Some(url) = custom_url {
-        return download_from_explicit_url(&url);
+        return Ok((download_from_explicit_url(&url)?, true));
     }
 
     let local_vpk = find_local_bundled_vpk(exe_dir);
+    let local_hash = local_vpk.as_deref().and_then(read_bridge_script_hash);
     if !prefer_remote && let Some(path) = &local_vpk {
-        return fs::read(path).with_context(|| format!("Reading {}", path.display()));
+        return Ok((
+            fs::read(path).with_context(|| format!("Reading {}", path.display()))?,
+            false,
+        ));
     }
 
     match download_from_github_release() {
-        Ok(bytes) => Ok(bytes),
+        Ok(bytes) => {
+            // If GitHub Release still serves the same older bridge that's already installed,
+            // prefer a newer locally bundled VPK (e.g. from a freshly upgraded app package).
+            if let Some(installed) = installed_script_hash
+                && let Some(path) = &local_vpk
+                && local_hash.as_deref() != Some(installed)
+                && vpk_bytes_script_hash(&bytes).as_deref() == Some(installed)
+            {
+                return Ok((
+                    fs::read(path).with_context(|| format!("Reading {}", path.display()))?,
+                    false,
+                ));
+            }
+            Ok((bytes, true))
+        }
         Err(remote_err) => {
             if let Some(path) = local_vpk {
-                fs::read(&path).with_context(|| format!("Reading {}", path.display()))
+                Ok((
+                    fs::read(&path).with_context(|| format!("Reading {}", path.display()))?,
+                    false,
+                ))
             } else {
                 Err(remote_err)
             }
         }
     }
+}
+
+fn remote_bridge_hash_path() -> PathBuf {
+    crate::platform::user_data_dir().join("bridge-remote.sha256")
+}
+
+fn load_remote_bridge_hash() -> Option<String> {
+    fs::read_to_string(remote_bridge_hash_path())
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+}
+
+fn save_remote_bridge_hash(hash: Option<&str>) {
+    let path = remote_bridge_hash_path();
+    match hash {
+        Some(h) => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, h);
+        }
+        None => {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_bridge_script_hash(vpk_path: &Path) -> Option<String> {
+    let archive = VpkArchive::open(vpk_path).ok()?;
+    let bytes = archive.extract_entry(BRIDGE_VPK_ENTRY).ok()?;
+    Some(crate::app_update::sha256_hex(&bytes))
+}
+
+fn vpk_bytes_script_hash(bytes: &[u8]) -> Option<String> {
+    let tmp = std::env::temp_dir().join(format!("dmv_vpk_hash_{}.vpk", std::process::id()));
+    fs::write(&tmp, bytes).ok()?;
+    let hash = read_bridge_script_hash(&tmp);
+    let _ = fs::remove_file(&tmp);
+    hash
+}
+
+fn is_installed_bridge_outdated(installed_vpk: &Path, bundled_vpk: &Path) -> bool {
+    let (Some(inst), Some(bundled)) = (
+        read_bridge_script_hash(installed_vpk),
+        read_bridge_script_hash(bundled_vpk),
+    ) else {
+        return false;
+    };
+    if inst == bundled {
+        return false;
+    }
+    // Never flag a newer GitHub-downloaded bridge as outdated relative to an older bundled copy.
+    load_remote_bridge_hash().as_deref() != Some(inst.as_str())
 }
 
 fn find_local_bundled_vpk(exe_dir: Option<&Path>) -> Option<PathBuf> {
@@ -554,8 +698,8 @@ fn find_local_bundled_vpk(exe_dir: Option<&Path>) -> Option<PathBuf> {
 
 fn build_http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
         .user_agent(USER_AGENT)
         .build()
         .context("Could not initialize HTTPS client")
