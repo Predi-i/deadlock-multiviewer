@@ -2142,7 +2142,6 @@ struct GridAtlasGpu {
     prev_slot_valid: [bool; SLOT_COUNT],
     cluster_candidates: Vec<ClusterCandidateGpu>,
     batch_bases_u32: Vec<u32>,
-    zero_counts_bytes: Vec<u8>,
     hiz_params_bytes: Vec<u8>,
     view_stride: u32,
     view_buf: Option<Buffer>,
@@ -2163,6 +2162,7 @@ struct GridAtlasGpu {
     cluster_bgs: Vec<BindGroup>,
     cluster_pipelines_by_mat: Vec<CachedRenderPipelineId>,
     sky_params_buf: Option<Buffer>,
+    last_sky_params: Option<Vec4>,
     sky_bg: Option<BindGroup>,
     mesh_bg_cache: HashMap<MeshBgKey, usize>,
     mesh_bgs: Vec<BindGroup>,
@@ -2677,9 +2677,13 @@ fn prepare_grid_atlas(
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
+        gpu.last_sky_params = None;
     }
-    if let Some(buf) = &gpu.sky_params_buf {
+    if gpu.last_sky_params != Some(cluster_gpu.skybox_params)
+        && let Some(buf) = &gpu.sky_params_buf
+    {
         render_queue.write_buffer(buf, 0, cast_slice(&cluster_gpu.skybox_params.to_array()));
+        gpu.last_sky_params = Some(cluster_gpu.skybox_params);
     }
     if gpu.sky_bg.is_none()
         && let (Some(sky_pipe), Some(sky_view), Some(sky_sampler), Some(sky_buf)) = (
@@ -3053,13 +3057,6 @@ fn prepare_grid_atlas(
             }
             render_queue.write_buffer(&hiz.params_buf, 0, &gpu.hiz_params_bytes);
             render_queue.write_buffer(&hiz.batch_bases_buf, 0, cast_slice(&gpu.batch_bases_u32));
-
-            let zero_len = total_batches * 4;
-            if gpu.zero_counts_bytes.len() < zero_len {
-                gpu.zero_counts_bytes.resize(zero_len, 0);
-            }
-            render_queue.write_buffer(&hiz.counts_p1_buf, 0, &gpu.zero_counts_bytes[..zero_len]);
-            render_queue.write_buffer(&hiz.counts_p2_buf, 0, &gpu.zero_counts_bytes[..zero_len]);
 
             if let Some(cb) = &hiz.cand_buf {
                 render_queue.write_buffer(cb, 0, cast_slice(&gpu.cluster_candidates));
@@ -3884,6 +3881,13 @@ impl Node for GridAtlasNode {
             )
         {
             let cand_groups = gpu.hiz_candidate_count.div_ceil(64);
+            // Zero indirect draw counts directly on the GPU to avoid per-frame staging allocations.
+            render_context
+                .command_encoder()
+                .clear_buffer(&hiz.counts_p1_buf, 0, None);
+            render_context
+                .command_encoder()
+                .clear_buffer(&hiz.counts_p2_buf, 0, None);
             // 1. Compute Pass 1: compact indirect draws for clusters visible on previous frame.
             {
                 let mut cpass =

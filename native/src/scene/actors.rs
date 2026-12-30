@@ -246,7 +246,7 @@ pub(crate) fn update_actors(
                     has_lod.then(|| fog_range_for(director.preview_distance)),
                     director.preview_distance + 1.5,
                 );
-                if !director.focus && has_lod && has_detail {
+                if !director.focus {
                     commands.entity(entity).insert(GridOnlyRig);
                 }
                 entity

@@ -907,6 +907,115 @@ fn is_process_running_by_names(targets: &[&str]) -> bool {
     }
 }
 
+/// Opts the process out of Windows 11 Efficiency Mode / EcoQoS background throttling
+/// so Multiviewer keeps steady frame pacing on a secondary monitor while Deadlock is focused.
+#[cfg(windows)]
+pub(crate) fn disable_background_power_throttling() {
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(
+            h_process: *mut core::ffi::c_void,
+            process_information_class: u32,
+            process_information: *const core::ffi::c_void,
+            process_information_size: u32,
+        ) -> i32;
+    }
+
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            (&state as *const ProcessPowerThrottlingState).cast(),
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn disable_background_power_throttling() {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuSchedulingPriority {
+    Normal,
+    Boosted,
+}
+
+/// Adjusts the process WDDM GPU scheduling priority class via `gdi32!D3DKMTSetProcessSchedulingPriorityClass`.
+///
+/// Under Windows 10/11 HAGS (`HwSchMode = 2`), a foreground game saturating the GPU at 99%
+/// starves normal-priority background windows on a second monitor down to 5–7 FPS.
+/// Elevating our capped 60 FPS preview process to `REALTIME` (with graceful fallback to
+/// `HIGH` / `ABOVE_NORMAL`) lets the GPU scheduler grant our brief preview slices reliably
+/// while leaving the vast majority of the GPU for Deadlock. Must be called after the GPU
+/// device is initialized (`dxgkrnl` rejects pre-device calls with `STATUS_INVALID_PARAMETER`).
+#[cfg(windows)]
+pub(crate) fn set_gpu_scheduling_priority(target: GpuSchedulingPriority) -> Option<u32> {
+    const D3DKMT_NORMAL: u32 = 2;
+    const D3DKMT_ABOVE_NORMAL: u32 = 3;
+    const D3DKMT_HIGH: u32 = 4;
+    const D3DKMT_REALTIME: u32 = 5;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(
+            h_process: *mut core::ffi::c_void,
+            priority: u32,
+        ) -> u32;
+    }
+
+    let candidates: &[u32] = match target {
+        GpuSchedulingPriority::Normal => &[D3DKMT_NORMAL],
+        GpuSchedulingPriority::Boosted => &[D3DKMT_REALTIME, D3DKMT_HIGH, D3DKMT_ABOVE_NORMAL],
+    };
+    let proc_handle = unsafe { GetCurrentProcess() };
+    for &class in candidates {
+        let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(proc_handle, class) };
+        if status == 0 {
+            return Some(class);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_gpu_scheduling_priority(_target: GpuSchedulingPriority) -> Option<u32> {
+    None
+}
+
+pub(crate) fn gpu_priority_label(class: Option<u32>) -> &'static str {
+    match class {
+        Some(0) => "idle",
+        Some(1) => "below_normal",
+        Some(2) => "normal",
+        Some(3) => "above_normal",
+        Some(4) => "high",
+        Some(5) => "realtime",
+        Some(_) => "custom",
+        None => "default",
+    }
+}
+
 /// Returns true if the Deadlock game client (`deadlock.exe` / legacy `project8.exe`) is running.
 #[cfg(windows)]
 pub(crate) fn is_deadlock_running() -> bool {
@@ -1028,5 +1137,15 @@ mod process_tests {
     fn enum_display_settings_reads_valid_refresh_rate() {
         let hz = primary_monitor_refresh_hz_for_test().expect("primary display Hz");
         assert!((24..=1000).contains(&hz), "unexpected Hz: {hz}");
+    }
+
+    #[test]
+    fn power_throttling_opt_out_and_gpu_priority_do_not_panic() {
+        disable_background_power_throttling();
+        let class = set_gpu_scheduling_priority(GpuSchedulingPriority::Normal);
+        assert!(class.is_none() || class == Some(2));
+        assert_eq!(gpu_priority_label(Some(5)), "realtime");
+        assert_eq!(gpu_priority_label(Some(2)), "normal");
+        assert_eq!(gpu_priority_label(None), "default");
     }
 }

@@ -27,6 +27,7 @@ pub(crate) fn setup(
 ) {
     commands.spawn((
         Camera2d,
+        Msaa::Off,
         bevy::ui::IsDefaultUiCamera,
         bevy::camera::visibility::RenderLayers::layer(31),
     ));

@@ -16,7 +16,9 @@ use bevy::{
 const GRID_ACTOR_SHADER: Handle<Shader> = uuid_handle!("8c1e7130-4f7c-414b-9e87-9f9df8e80101");
 const GRID_UNIT_SHADER: Handle<Shader> = uuid_handle!("8c1e7130-4f7c-414b-9e87-9f9df8e80102");
 
-pub(crate) struct GridMaterialPlugin;
+pub(crate) struct GridMaterialPlugin {
+    pub(crate) enable_pbr: bool,
+}
 
 impl Plugin for GridMaterialPlugin {
     fn build(&self, app: &mut App) {
@@ -27,10 +29,15 @@ impl Plugin for GridMaterialPlugin {
             Shader::from_wgsl
         );
         load_internal_asset!(app, GRID_UNIT_SHADER, "grid_unit.wgsl", Shader::from_wgsl);
-        // GridUnitMaterial is consumed directly by `grid_atlas.rs` from the Main World;
-        // registering only its Asset storage avoids allocating unused Bevy PBR GPU uniform buffers.
-        app.add_plugins(MaterialPlugin::<GridActorMaterial>::default())
-            .init_asset::<GridUnitMaterial>();
+        // GridAtlas reads `Assets<GridActorMaterial>` and `Assets<GridUnitMaterial>` directly from
+        // the Main World. Only Focus mode needs Bevy's PBR `MaterialPlugin<GridActorMaterial>`
+        // pipeline and per-material GPU uniform buffers.
+        if self.enable_pbr {
+            app.add_plugins(MaterialPlugin::<GridActorMaterial>::default());
+        } else {
+            app.init_asset::<GridActorMaterial>();
+        }
+        app.init_asset::<GridUnitMaterial>();
     }
 }
 

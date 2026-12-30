@@ -57,6 +57,7 @@ fn configure_startup_window(
 }
 
 pub(crate) fn run() -> anyhow::Result<AppExit> {
+    crate::platform::disable_background_power_throttling();
     let launched_at = std::time::Instant::now();
     let options::Options {
         assets,
@@ -214,18 +215,12 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     };
     let mut window = Window {
         title: crate::APP_NAME.into(),
-        // Use Mailbox (`Present(0, 0)` on DX12 without `ALLOW_TEARING`) by default:
-        // - never contends with Deadlock for Independent Flip / tearing (avoids QueuePresentAndWait stalls),
-        // - never quantizes missed 60 Hz VBlanks down to 30/20 FPS while Deadlock loads the GPU in teamfights,
-        // - lets `perf::pace_frame` pace smoothly at 60 FPS with tear-free DWM composition.
-        present_mode: if uncapped || fps_cap_override == Some(None) {
-            PresentMode::AutoNoVsync
-        } else {
-            PresentMode::Mailbox
-        },
-        // 3 frames of swapchain latency (= 4 DXGI buffers) prevents the waitable object
-        // from stalling CPU submission while Deadlock holds foreground GPU priority.
-        desired_maximum_frame_latency: std::num::NonZero::new(3),
+        // Use AutoNoVsync with our high-res software FramePacer (`perf::pace_frame`):
+        // - avoids 60 Hz Fifo VBlank halving to 30/20 FPS under heavy Deadlock GPU load,
+        // - avoids NVIDIA Vulkan MAILBOX swapchain pacing stalls on mixed-Hz setups (300 Hz + 60 Hz),
+        // - stays tear-free under Windows DWM composition while keeping 3 swapchain backbuffers
+        //   (default latency = 2) to save 8-14 MiB VRAM on 8 GB GPUs.
+        present_mode: PresentMode::AutoNoVsync,
         resolution: WindowResolution::new(1440, 900),
         resize_constraints: bevy::window::WindowResizeConstraints {
             min_width: 850.,
@@ -311,7 +306,9 @@ pub(crate) fn run() -> anyhow::Result<AppExit> {
     )
     .add_plugins((
         crate::preview_clusters::PreviewClustersPlugin,
-        crate::grid_material::GridMaterialPlugin,
+        crate::grid_material::GridMaterialPlugin {
+            enable_pbr: director.focus,
+        },
         crate::grid_atlas::GridAtlasPlugin,
     ))
     // FramePacer (`perf::pace_frame`) owns pacing with a high-res waitable timer and

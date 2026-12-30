@@ -306,6 +306,11 @@ struct FramePacer {
     work_ms_ema: f32,
     monitor_hz: Option<u32>,
     last_monitor_check: Instant,
+    frames_seen: u32,
+    gpu_prio_target: Option<crate::platform::GpuSchedulingPriority>,
+    gpu_prio_class: Option<u32>,
+    gpu_prio_retry_at: Instant,
+    gpu_prio_retries: u8,
 }
 
 impl Default for FramePacer {
@@ -333,6 +338,11 @@ impl Default for FramePacer {
             work_ms_ema: 0.0,
             monitor_hz: None,
             last_monitor_check: now - Duration::from_secs(10),
+            frames_seen: 0,
+            gpu_prio_target: None,
+            gpu_prio_class: None,
+            gpu_prio_retry_at: now,
+            gpu_prio_retries: 0,
         }
     }
 }
@@ -446,17 +456,59 @@ fn pace_frame(
             || d.demo_stream.is_some()
             || !d.timeline.rehearsal_frames().is_empty()
     });
+    let window_minimized = windows.single().ok().is_some_and(|w| {
+        w.resolution.physical_width() == 0 || w.resolution.physical_height() == 0
+    });
     let empty_idle = !has_active_feed
         && !settings_open
         && now.saturating_duration_since(pacer.last_interaction).as_secs_f64() >= IDLE_GRACE_SECS;
 
     let effective_cap = settings.fps_cap.filter(|&c| c > 0).map(|cap| {
-        if empty_idle {
+        if empty_idle || window_minimized {
             cap.min(IDLE_FPS_CAP)
         } else {
             cap
         }
     });
+
+    // Elevate WDDM GPU scheduling priority only while rendering an active capped preview
+    // in a visible window so 99%-GPU foreground Deadlock + HAGS cannot starve our 60 FPS
+    // secondary display, while uncapped, minimized, or idle states drop back to Normal.
+    pacer.frames_seen = pacer.frames_seen.saturating_add(1);
+    if pacer.frames_seen >= 4 {
+        let desired = if !empty_idle && !window_minimized && settings.fps_cap.is_some_and(|c| c > 0) {
+            crate::platform::GpuSchedulingPriority::Boosted
+        } else {
+            crate::platform::GpuSchedulingPriority::Normal
+        };
+        let target_changed = pacer.gpu_prio_target != Some(desired);
+        let should_retry = pacer.gpu_prio_class.is_none()
+            && pacer.gpu_prio_retries < 4
+            && now >= pacer.gpu_prio_retry_at;
+        if target_changed || should_retry {
+            if target_changed {
+                pacer.gpu_prio_retries = 0;
+            }
+            pacer.gpu_prio_target = Some(desired);
+            let applied = crate::platform::set_gpu_scheduling_priority(desired);
+            if applied.is_some() {
+                if applied != pacer.gpu_prio_class {
+                    crate::session_log::info(
+                        "GPU_PRIO",
+                        &format!(
+                            "target={desired:?} class={} ({:?})",
+                            crate::platform::gpu_priority_label(applied),
+                            applied,
+                        ),
+                    );
+                }
+                pacer.gpu_prio_class = applied;
+            } else {
+                pacer.gpu_prio_retries = pacer.gpu_prio_retries.saturating_add(1);
+                pacer.gpu_prio_retry_at = now + Duration::from_secs(1);
+            }
+        }
+    }
 
     if now.saturating_duration_since(pacer.last_monitor_check).as_secs() >= 2 {
         pacer.last_monitor_check = now;
@@ -574,11 +626,12 @@ fn pace_frame(
         crate::session_log::info(
             "HEALTH",
             &format!(
-                "fps={:.1} work_ms={:.1} present={:?} hz={:?} focused={} cadence={} cap={:?} bridge={} sync={} lead={:?}",
+                "fps={:.1} work_ms={:.1} present={:?} hz={:?} gpu_prio={} focused={} cadence={} cap={:?} bridge={} sync={} lead={:?}",
                 settings.live_fps,
                 pacer.work_ms_ema,
                 present,
                 pacer.monitor_hz,
+                crate::platform::gpu_priority_label(pacer.gpu_prio_class),
                 is_focused,
                 settings.cadence.label(),
                 settings.fps_cap,
