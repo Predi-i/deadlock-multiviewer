@@ -105,7 +105,10 @@ impl FpsInput {
 pub(super) struct ButtonQueries<'w, 's> {
     tiles: Query<'w, 's, (&'static TileFrame, &'static Interaction)>,
     match_field: Query<'w, 's, (Entity, &'static Interaction), With<MatchField>>,
+    retry_feed_btn: Query<'w, 's, &'static Interaction, With<RetryFeedButton>>,
     setup_bridge_btn: Query<'w, 's, &'static Interaction, With<SetupBridgeButton>>,
+    condebug_notice_btn: Query<'w, 's, &'static Interaction, With<CondebugNoticeButton>>,
+    condebug_dismiss_btn: Query<'w, 's, &'static Interaction, With<CondebugNoticeDismissButton>>,
     hotkeys_notice_btn: Query<'w, 's, &'static Interaction, With<HotkeysNoticeButton>>,
     hotkeys_dismiss_btn: Query<'w, 's, &'static Interaction, With<HotkeysNoticeDismissButton>>,
     settings_open_btn: Query<'w, 's, &'static Interaction, With<SettingsOpenButton>>,
@@ -125,6 +128,7 @@ pub(super) struct AlertsHotkeyQueries<'w, 's> {
     tile_click_btns: Query<'w, 's, (&'static TileClickModeButton, &'static Interaction)>,
     always_on_top_btns: Query<'w, 's, (&'static AlwaysOnTopButton, &'static Interaction)>,
     alerts_enable: Query<'w, 's, (&'static AlertsEnableButton, &'static Interaction)>,
+    alert_filters: Query<'w, 's, (&'static AlertFilterButton, &'static Interaction)>,
     fight_behavior: Query<'w, 's, (&'static FightBehaviorButton, &'static Interaction)>,
     sound_presets: Query<'w, 's, (&'static SoundPresetButton, &'static Interaction)>,
     volume_presets: Query<'w, 's, (&'static VolumePresetButton, &'static Interaction)>,
@@ -142,6 +146,7 @@ pub(super) struct GraphicsDevQueries<'w, 's> {
     fps_field: Query<'w, 's, (Entity, &'static Interaction), With<FpsField>>,
     tile_res_btns: Query<'w, 's, (&'static TileResButton, &'static Interaction)>,
     bloom_btns: Query<'w, 's, (&'static BloomOverrideButton, &'static Interaction)>,
+    particles_btns: Query<'w, 's, (&'static ParticlesButton, &'static Interaction)>,
     draw_dist_btns: Query<'w, 's, (&'static DrawDistButton, &'static Interaction)>,
     open_demo_btn: Query<'w, 's, &'static Interaction, With<OpenDemoButton>>,
     phone_btns: Query<'w, 's, (&'static PhoneToggleButton, &'static Interaction)>,
@@ -347,10 +352,18 @@ pub(super) fn input(
     }
 
     // 2. Right-click handling (when settings closed):
-    //    - RMB on `Set up hotkeys` notice -> never show again (persisted)
+    //    - RMB on `Add -condebug` or `Set up hotkeys` notice -> never show again (persisted)
     //    - RMB on any hovered camera tile -> instant Dismiss (15s)
     if !settings.open && mouse.just_pressed(MouseButton::Right) {
         if btns
+            .condebug_notice_btn
+            .iter()
+            .chain(btns.condebug_dismiss_btn.iter())
+            .any(|i| matches!(*i, Interaction::Hovered | Interaction::Pressed))
+        {
+            settings.config.condebug_notice_dismissed = true;
+            settings.save();
+        } else if btns
             .hotkeys_notice_btn
             .iter()
             .chain(btns.hotkeys_dismiss_btn.iter())
@@ -373,7 +386,12 @@ pub(super) fn input(
         let was_fps = fps_entity.is_some() && focus.0 == fps_entity;
         let mut handled_ui = false;
 
-        if btns.setup_bridge_btn.iter().any(|i| *i == Interaction::Pressed) {
+        if btns.retry_feed_btn.iter().any(|i| *i == Interaction::Pressed) {
+            focus.0 = None;
+            radar.clear();
+            settings.clear_camera_history();
+            director.retry_active();
+        } else if btns.setup_bridge_btn.iter().any(|i| *i == Interaction::Pressed) {
             focus.0 = None;
             if mod_installer.is_busy() {
                 settings.open = true;
@@ -388,6 +406,15 @@ pub(super) fn input(
                 settings.rebinding = None;
                 mod_installer.refresh_scan();
             }
+        } else if btns.condebug_dismiss_btn.iter().any(|i| *i == Interaction::Pressed) {
+            settings.config.condebug_notice_dismissed = true;
+            settings.save();
+            focus.0 = None;
+        } else if btns.condebug_notice_btn.iter().any(|i| *i == Interaction::Pressed) {
+            settings.open = true;
+            settings.tab = settings::SettingsTab::General;
+            settings.rebinding = None;
+            focus.0 = None;
         } else if btns.hotkeys_dismiss_btn.iter().any(|i| *i == Interaction::Pressed) {
             settings.config.hotkeys_notice_dismissed = true;
             settings.save();
@@ -469,6 +496,33 @@ pub(super) fn input(
                         if *i == Interaction::Pressed {
                             radar.muted = !*enable;
                             settings.config.radar_muted = radar.muted;
+                            settings.save();
+                            handled_ui = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled_ui {
+                    for (AlertFilterButton(kind), i) in &ah.alert_filters {
+                        if *i == Interaction::Pressed {
+                            match kind {
+                                AlertFilterKind::Fights => {
+                                    radar.filters.fights = !radar.filters.fights;
+                                    settings.config.alert_fights = radar.filters.fights;
+                                }
+                                AlertFilterKind::Urn => {
+                                    radar.filters.urn = !radar.filters.urn;
+                                    settings.config.alert_urn = radar.filters.urn;
+                                }
+                                AlertFilterKind::Patron => {
+                                    radar.filters.patron = !radar.filters.patron;
+                                    settings.config.alert_patron = radar.filters.patron;
+                                }
+                                AlertFilterKind::MidBoss => {
+                                    radar.filters.midboss = !radar.filters.midboss;
+                                    settings.config.alert_midboss = radar.filters.midboss;
+                                }
+                            }
                             settings.save();
                             handled_ui = true;
                             break;
@@ -602,6 +656,18 @@ pub(super) fn input(
                                 perf.bloom_override = *v;
                                 perf.request_full_refresh();
                                 settings.config.bloom_override = *v;
+                                settings.save();
+                                handled_ui = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled_ui {
+                        for (ParticlesButton(want), i) in &gd.particles_btns {
+                            if *i == Interaction::Pressed {
+                                perf.particles_enabled = *want;
+                                perf.request_full_refresh();
+                                settings.config.particles_enabled = *want;
                                 settings.save();
                                 handled_ui = true;
                                 break;

@@ -22,4 +22,4 @@
 - **Left-click a tile** — switch Deadlock camera to that player without stealing focus from Borderless Windowed Deadlock (single or double click in **Settings → General**).
 - **Right-click a tile** — dismiss alerts on that slot for 15 seconds.
 - **Enter** — retry an interrupted feed.
-- **Settings** — General (1-click `Deadlock Mod` install/repair/update/remove, `Click to Switch`, `Always on Top`), Alerts (`Escalate` / `Never Interrupt`, alert sounds), Hotkeys (global keyboard / `Mouse3–5`), Graphics (`Full / Balanced / Low`, FPS cap), and Dev (offline `.dem` replay, FPS counter, session logs).
+- **Settings** — General (1-click `Deadlock Mod` install/repair/update/remove, `Click to Switch`, `Always on Top`, `-condebug` status), Alerts (`Alert Types`, `Escalate` / `Never Interrupt`, alert sounds), Hotkeys (global keyboard / `Mouse3–5`), Graphics (`Full / Balanced / Low`, FPS cap, resolution, bloom, particles, draw distance), and Dev (offline `.dem` replay, FPS counter, session logs).

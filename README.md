@@ -13,7 +13,7 @@ Live 12-camera 3D spectator grid with switch alerts for Deadlock observers.
 Valve's SourceTV relay runs **19–25 seconds ahead** of the in-game spectator client. Deadlock Multiviewer renders all **12 player cameras** on a shared 3D map from that feed and highlights off-camera fights worth cutting to before they happen on broadcast.
 
 - **12 live cameras at once** — Hidden King on the left, Archmother on the right. Dead players dim to monochrome with respawn timers.
-- **Advance switch alerts** — Flags off-camera kills, 1v1s, ganks, teamfights, Mid Boss, Patron, and Urn fights (~3s warning on average) while staying quiet during active fights on your current camera.
+- **Advance switch alerts** — Flags off-camera kills, 1v1s, teamfights, Urn, Patron, and optional Mid Boss fights (~3s warning on average) while staying quiet during active fights on your current camera.
 - **Direct camera control** — Click any tile or press a global hotkey (keyboard or side mouse buttons, works over fullscreen Deadlock) to switch the in-game spectator camera via `Deadlock-Mod`.
 - **Made to run alongside Deadlock + OBS** — Capped at 60 FPS by default, with `Full / Balanced / Low` presets in Settings.
 

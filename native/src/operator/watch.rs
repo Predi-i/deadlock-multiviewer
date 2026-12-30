@@ -1,6 +1,5 @@
 use super::input;
 use crate::{
-    bridge::DeadlockBridge,
     director::Director,
     ingest::{Relay, watch_log},
 };
@@ -15,6 +14,20 @@ use std::{
 /// yesterday's crashed match doesn't auto-open and immediately 404 on startup.
 const STALE_CONSOLE_LOG_SECS: u64 = 600;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CondebugStatus {
+    #[default]
+    Unknown,
+    Active,
+    Missing,
+    Stale,
+}
+
+#[derive(Resource, Default)]
+pub(super) struct WatchHealth {
+    pub(super) status: CondebugStatus,
+}
+
 #[derive(Resource)]
 struct Watch {
     path: PathBuf,
@@ -25,22 +38,27 @@ struct Watch {
 }
 
 pub(crate) fn register(app: &mut App, path: PathBuf) {
-    app.insert_resource(Watch {
-        path,
-        next_poll: Instant::now(),
-        last_relay: None,
-        last_stamp: None,
-        skipped_stale_stamp: None,
-    })
-    .add_systems(Update, poll.after(input::input).before(crate::scene::actors::update_actors));
+    app.init_resource::<WatchHealth>()
+        .insert_resource(Watch {
+            path,
+            next_poll: Instant::now(),
+            last_relay: None,
+            last_stamp: None,
+            skipped_stale_stamp: None,
+        })
+        .add_systems(
+            Update,
+            poll.after(input::input)
+                .before(crate::scene::actors::update_actors),
+        );
 }
 
 fn poll(
     mut watch: ResMut<Watch>,
+    mut health: ResMut<WatchHealth>,
     mut director: ResMut<Director>,
     mut radar: ResMut<crate::dlns::radar::RadarState>,
     mut search: ResMut<input::Search>,
-    bridge: Option<Res<DeadlockBridge>>,
     map: Res<crate::scene::map::MidtownReady>,
 ) {
     if director.demo_stream.is_some() || !map.ready() {
@@ -61,6 +79,9 @@ fn poll(
     let stamp = fs::metadata(&watch.path)
         .ok()
         .map(|meta| (meta.len(), meta.modified().ok()));
+    if stamp.is_none() {
+        health.status = CondebugStatus::Missing;
+    }
     if stamp.is_some() && stamp == watch.last_stamp && director.active_match.is_some() {
         return;
     }
@@ -70,6 +91,7 @@ fn poll(
         .and_then(|m| SystemTime::now().duration_since(m).ok())
         .is_some_and(|age| age.as_secs() > STALE_CONSOLE_LOG_SECS);
     if is_stale && director.active_match.is_none() {
+        health.status = CondebugStatus::Stale;
         if watch.skipped_stale_stamp != stamp {
             watch.skipped_stale_stamp = stamp;
             crate::session_log::info(
@@ -80,13 +102,12 @@ fn poll(
                 ),
             );
         }
-        if bridge.as_deref().is_some_and(|b| b.connected) {
-            director.status = "Add -condebug to Deadlock launch options (or enter Match ID).".into();
-        } else {
-            director.status = "Open a live match in Deadlock Watch.".into();
-        }
+        director.status = "Open a live match in Deadlock Watch.".into();
         watch.last_stamp = stamp;
         return;
+    }
+    if stamp.is_some() && !is_stale {
+        health.status = CondebugStatus::Active;
     }
     watch.last_stamp = stamp;
     watch.skipped_stale_stamp = None;
@@ -113,11 +134,7 @@ fn poll(
             }
         }
         Err(_) if director.active_match.is_none() => {
-            director.status = if bridge.as_deref().is_some_and(|b| b.connected) {
-                "Add -condebug to Deadlock launch options (or enter Match ID).".into()
-            } else {
-                "Waiting for the Deadlock console log (-condebug).".into()
-            };
+            director.status = "Open a live match in Deadlock Watch.".into();
         }
         Ok(Some(_)) | Err(_) => {}
     }

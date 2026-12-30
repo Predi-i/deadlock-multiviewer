@@ -151,6 +151,30 @@ pub(crate) fn setup(
                                 });
                         }
 
+                        // One-click Retry chip shown when a live SourceTV stream stops/errors
+                        right
+                            .spawn((
+                                RetryFeedButton,
+                                Interaction::None,
+                                Node {
+                                    display: Display::None,
+                                    height: px(28),
+                                    padding: UiRect::horizontal(px(10)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    ..default()
+                                },
+                                BorderColor::all(Color::srgba_u8(245, 158, 11, 130)),
+                                BackgroundColor(Color::srgba_u8(245, 158, 11, 24)),
+                            ))
+                            .with_children(|btn| {
+                                btn.spawn((
+                                    FocusPolicy::Pass,
+                                    text("Retry", &semibold, 12.5, STATUS_WARN),
+                                ));
+                            });
+
                         // One-click Bridge / Deadlock-Mod setup pill (auto-hides once installed & mounted)
                         right
                             .spawn((
@@ -174,6 +198,61 @@ pub(crate) fn setup(
                                     HudLabel::SetupBridgeLabel,
                                     text("Setup Bridge", &semibold, 12.5, ON_AIR_BLUE),
                                 ));
+                            });
+
+                        // Dismissible `-condebug` pill shown only when Deadlock bridge is connected
+                        // while `console.log` is missing/stale and no match is open.
+                        right
+                            .spawn((
+                                CondebugNoticeGroup,
+                                Node {
+                                    display: Display::None,
+                                    height: px(28),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(4)),
+                                    align_items: AlignItems::Center,
+                                    overflow: Overflow::clip(),
+                                    ..default()
+                                },
+                                BorderColor::all(Color::srgba_u8(245, 158, 11, 95)),
+                                BackgroundColor(Color::srgba_u8(245, 158, 11, 20)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    CondebugNoticeButton,
+                                    Interaction::None,
+                                    Node {
+                                        height: percent(100),
+                                        padding: UiRect::new(px(10), px(6), px(0), px(0)),
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        FocusPolicy::Pass,
+                                        text("Add -condebug", &regular, 12.5, STATUS_WARN),
+                                    ));
+                                });
+                                pill.spawn((
+                                    CondebugNoticeDismissButton,
+                                    Interaction::None,
+                                    Node {
+                                        width: px(22),
+                                        height: percent(100),
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                ))
+                                .with_children(|btn| {
+                                    btn.spawn((
+                                        FocusPolicy::Pass,
+                                        text("×", &regular, 14., STATUS_WARN),
+                                    ));
+                                });
                             });
 
                         // Subtle clickable notice when no hotkeys have been configured yet
@@ -377,6 +456,7 @@ pub(crate) fn setup(
                             flex_basis: px(0),
                             flex_grow: 1.,
                             min_width: px(0),
+                            min_height: px(0),
                             flex_direction: FlexDirection::Column,
                             row_gap: px(6),
                             ..default()
@@ -485,8 +565,8 @@ fn spawn_settings_modal(
                 Node {
                     width: px(760),
                     max_width: percent(94),
-                    height: px(488),
-                    max_height: percent(90),
+                    height: px(536),
+                    max_height: percent(92),
                     flex_direction: FlexDirection::Row,
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(6)),
@@ -707,13 +787,24 @@ fn spawn_settings_modal(
                                     None,
                                     regular,
                                     semibold,
-                                    false,
+                                    true,
                                     |ctrl| {
                                         segmented_group(ctrl, |seg| {
                                             segment(seg, AlwaysOnTopButton(false), "Off", regular);
                                             segment(seg, AlwaysOnTopButton(true), "On", regular);
                                         });
                                     },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Auto-Attach (-condebug)",
+                                    None,
+                                    Some(HudLabel::AutoAttachStatus),
+                                    regular,
+                                    semibold,
+                                    false,
+                                    |_| {},
                                 );
                             });
 
@@ -741,6 +832,44 @@ fn spawn_settings_modal(
                                         segmented_group(ctrl, |seg| {
                                             segment(seg, AlertsEnableButton(true), "On", regular);
                                             segment(seg, AlertsEnableButton(false), "Off", regular);
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Alert Types",
+                                    Some("Choose which fight and objective categories trigger highlights"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(
+                                                seg,
+                                                AlertFilterButton(AlertFilterKind::Fights),
+                                                "Fights",
+                                                regular,
+                                            );
+                                            segment(
+                                                seg,
+                                                AlertFilterButton(AlertFilterKind::Urn),
+                                                "Urn",
+                                                regular,
+                                            );
+                                            segment(
+                                                seg,
+                                                AlertFilterButton(AlertFilterKind::Patron),
+                                                "Patron",
+                                                regular,
+                                            );
+                                            segment(
+                                                seg,
+                                                AlertFilterButton(AlertFilterKind::MidBoss),
+                                                "Mid Boss",
+                                                regular,
+                                            );
                                         });
                                     },
                                 );
@@ -1074,6 +1203,22 @@ fn spawn_settings_modal(
                                             {
                                                 segment(seg, BloomOverrideButton(v), label, regular);
                                             }
+                                        });
+                                    },
+                                );
+
+                                flat_row(
+                                    body,
+                                    "Particles",
+                                    Some("Ability effects and orbs (turn Off to save CPU/GPU)"),
+                                    None,
+                                    regular,
+                                    semibold,
+                                    true,
+                                    |ctrl| {
+                                        segmented_group(ctrl, |seg| {
+                                            segment(seg, ParticlesButton(true), "On", regular);
+                                            segment(seg, ParticlesButton(false), "Off", regular);
                                         });
                                     },
                                 );
@@ -1518,10 +1663,12 @@ fn camera_tile(
                     position_type: PositionType::Absolute,
                     left: px(10),
                     bottom: px(14),
+                    max_width: percent(68),
                     padding: UiRect::axes(px(7), px(3)),
                     border_radius: BorderRadius::all(px(3)),
                     align_items: AlignItems::Center,
                     column_gap: px(6),
+                    overflow: Overflow::clip_x(),
                     ..default()
                 },
                 Visibility::Hidden,
@@ -1613,8 +1760,28 @@ fn camera_tile(
 pub(super) fn fit_grids(
     director: Res<Director>,
     mut last_per_team: Local<usize>,
-    mut grids: Query<(&ComputedNode, &mut Node), With<CameraGrid>>,
+    mut banks_q: Query<(&ComputedNode, &mut Node), (With<GridBanks>, Without<CameraGrid>)>,
+    mut grids: Query<(&ComputedNode, &mut Node), (With<CameraGrid>, Without<GridBanks>)>,
 ) {
+    // Stack team banks vertically on portrait monitors (e.g. 1080x1920 vertical 2nd display)
+    // so tiles stay landscape instead of crushing into narrow vertical strips.
+    if let Ok((banks_layout, mut banks_node)) = banks_q.single_mut() {
+        let bsize = banks_layout.size();
+        if bsize.y > 0.0 {
+            let portrait = bsize.x < bsize.y * 0.85;
+            let want_dir = if portrait {
+                FlexDirection::Column
+            } else {
+                FlexDirection::Row
+            };
+            if banks_node.flex_direction != want_dir {
+                banks_node.flex_direction = want_dir;
+                banks_node.column_gap = if portrait { px(0) } else { px(14) };
+                banks_node.row_gap = if portrait { px(10) } else { px(0) };
+            }
+        }
+    }
+
     let t0 = (0..6)
         .rev()
         .find(|&s| director.timeline.shown[s].is_some())
@@ -1650,7 +1817,7 @@ pub(super) fn fit_grids(
             }
             4 => (2, 2),
             _ => {
-                // Keep 2x3 landscape tiles on 16:9 and 21:9; switch to 3x2 only on super-ultrawide.
+                // Keep 2x3 landscape tiles on 4:3, 16:9, 21:9, and portrait; switch to 3x2 on super-ultrawide.
                 if size.x >= size.y * 1.65 && size.y > 0. {
                     (3, 2)
                 } else {
@@ -1753,6 +1920,11 @@ pub(super) fn fit_targets(
             && *size != panel
         {
             *size = panel;
+            // Sync aspect ratio directly so 4:3, 16:9, 21:9, 32:9, and portrait tiles
+            // render with zero horizontal/vertical stretching even while `Camera::is_active` is false.
+            if let Projection::Perspective(persp) = projection.as_mut() {
+                persp.aspect_ratio = panel.x as f32 / panel.y.max(1) as f32;
+            }
             projection.set_changed();
             perf.request_full_refresh();
         }

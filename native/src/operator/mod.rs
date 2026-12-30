@@ -66,6 +66,7 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
     }
     app.init_resource::<bevy::input_focus::InputFocus>()
         .init_resource::<settings::UiSettings>()
+        .init_resource::<watch::WatchHealth>()
         .insert_resource(crate::mod_install::ModInstaller::spawn_initial_scan())
         .insert_resource(phone_mirror)
         .init_resource::<input::Search>()
@@ -112,7 +113,15 @@ pub(crate) fn register(app: &mut App, start_phone: bool) {
 #[derive(Component)]
 struct MatchField;
 #[derive(Component)]
+struct RetryFeedButton;
+#[derive(Component)]
 struct SetupBridgeButton;
+#[derive(Component)]
+struct CondebugNoticeGroup;
+#[derive(Component)]
+struct CondebugNoticeButton;
+#[derive(Component)]
+struct CondebugNoticeDismissButton;
 #[derive(Component)]
 struct HotkeysNoticeGroup;
 #[derive(Component)]
@@ -157,6 +166,15 @@ struct AlwaysOnTopButton(bool); // false=Off, true=On
 // Alerts & Audio controls
 #[derive(Component, Clone, Copy)]
 struct AlertsEnableButton(bool); // true=On, false=Off
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AlertFilterKind {
+    Fights,
+    Urn,
+    Patron,
+    MidBoss,
+}
+#[derive(Component, Clone, Copy)]
+struct AlertFilterButton(AlertFilterKind);
 #[derive(Component, Clone, Copy)]
 struct FightBehaviorButton(bool); // false=Escalate, true=Never Interrupt
 #[derive(Component, Clone, Copy)]
@@ -190,6 +208,8 @@ struct TileResButton(Option<u32>);
 #[derive(Component, Clone, Copy)]
 struct BloomOverrideButton(Option<bool>);
 #[derive(Component, Clone, Copy)]
+struct ParticlesButton(bool);
+#[derive(Component, Clone, Copy)]
 struct DrawDistButton(Option<f32>);
 
 // Dev controls
@@ -219,6 +239,7 @@ enum HudLabel {
     TabLabel(settings::SettingsTab),
     ModInstallStatus,
     ModInstallBtnLabel,
+    AutoAttachStatus,
     FightBehaviorDesc,
     CustomSoundName,
     HotkeyValue(settings::HotkeyAction),

@@ -10,12 +10,13 @@ Deadlock Multiviewer receives Valve SourceTV fragments **19–25 seconds ahead**
    - Captures:
      - **3D BVH visibility (`geometry.rs`)**: 5-ray hero frustum checks against Midtown collision geometry (supports 6v6 and 3v3 Street Brawl).
      - **PvP combat**: uncapped HP-fraction hits (`damage / max_hp`), 1.5s burst peaks, and sealed kills.
-     - **Live Source 2 signals**: distinct-player ultimates, low-HP duels & turnarounds (`<25% HP`), PvP parries (`parried_by`) and Spellbreaker reflects (`ReflectedAbility`), Rejuvenator drops, contested Mid Boss pit fights/burns, Weakened Patron attacks, contested Walkers / Phase-1 Patron, contested Soul Urns, and 3D hero positions for geometric roam-gank verification (`≥42m` approach 5–14s pre-onset).
+     - **Live Source 2 signals**: distinct-player ultimates, low-HP duels & turnarounds (`<25% HP`), PvP parries (`parried_by`) and Spellbreaker reflects (`ReflectedAbility`), contested Soul Urns, Weakened Patron attacks, contested Walkers / Phase-1 Patron, and (when enabled in Settings) contested Mid Boss pit fights and Rejuvenator drops.
 
 2. **Causal Episode Clustering & Scoring (`native/src/dlns/radar.rs`)**
    - Scans `[now - 3.0s .. now + 22.0s]` at 4 Hz, merging connected hits/kills/parries/objectives with a `4.0s` (`16`-bin) gap.
    - Scores episodes from kills, single-player multikill streaks, `ln(1 + total_dmg)`, 1.5s burst DPS, fight size, duration, and objective/clutch hooks.
-   - Assigns concise tags: `BOSS`, `PATRON`, `URN`, `1v1`, `GANK`, `TEAM`, `KILL`, `ULT`, `FIGHT`.
+   - Assigns concise tags: `BOSS`, `PATRON`, `URN`, `1v1`, `TEAM`, `KILL`, `ULT`, `FIGHT`.
+   - Category toggles in `Settings → Alerts → Alert Types` (`Fights`, `Urn`, `Patron` on by default; `Mid Boss` off by default).
 
 3. **Observer Continuity & Anti-Ping-Pong**
    - **Mid-fight lull continuity**: checks the 22s lookahead episodes on the observer's current camera so a 3–4s reload/cover pause inside a real fight (proven prior damage + imminent continuation/kill) does not falsely flip the camera to idle.
@@ -31,7 +32,7 @@ Deadlock Multiviewer receives Valve SourceTV fragments **19–25 seconds ahead**
 
 ## 18-Match DLNS Benchmark
 
-Evaluated causally on 18 Deadlock Night Shift broadcasts (6 development + 12 held-out matches). This offline dataset validates the core PvP damage, kill, and 3D visibility scoring; live Source 2 hooks (parry, ultimates, Mid Boss / Rejuvenator, Patron, Urn, roam gank) are covered by unit tests in `native/src/dlns/radar.rs`:
+Evaluated causally on 18 Deadlock Night Shift broadcasts (6 development + 12 held-out matches). This offline dataset validates the core PvP damage, kill, and 3D visibility scoring; live Source 2 hooks (parry, ultimates, Mid Boss / Rejuvenator, Patron, Urn) are covered by unit tests in `native/src/dlns/radar.rs`:
 
 ```powershell
 $env:DM_DLNS_FIXTURES = "<path-to-18-match-fixtures>"

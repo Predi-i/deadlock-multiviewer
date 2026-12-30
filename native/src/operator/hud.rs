@@ -4,6 +4,7 @@ use super::{
     input::{FpsInput, Search},
     phone::PhoneMirror,
     settings::{SoundPreset, UiSettings},
+    watch::{CondebugStatus, WatchHealth},
     *,
 };
 use crate::{
@@ -53,8 +54,26 @@ pub(super) struct HeaderQueries<'w, 's> {
         (
             With<SettingsOpenButton>,
             Without<MatchField>,
+            Without<RetryFeedButton>,
             Without<SetupBridgeButton>,
+            Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
+        ),
+    >,
+    retry_btn: Query<
+        'w,
+        's,
+        (&'static Interaction, &'static mut Node, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<RetryFeedButton>,
+            Without<MatchField>,
+            Without<SettingsOpenButton>,
+            Without<SetupBridgeButton>,
+            Without<CondebugNoticeGroup>,
+            Without<HotkeysNoticeGroup>,
+            Without<DemoControlChip>,
+            Without<MapLoadingBanner>,
+            Without<HudLabel>,
         ),
     >,
     setup_bridge: Query<
@@ -65,12 +84,31 @@ pub(super) struct HeaderQueries<'w, 's> {
             With<SetupBridgeButton>,
             Without<MatchField>,
             Without<SettingsOpenButton>,
+            Without<RetryFeedButton>,
+            Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
             Without<DemoControlChip>,
             Without<MapLoadingBanner>,
             Without<HudLabel>,
         ),
     >,
+    condebug_group: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<CondebugNoticeGroup>,
+            Without<MatchField>,
+            Without<SettingsOpenButton>,
+            Without<RetryFeedButton>,
+            Without<SetupBridgeButton>,
+            Without<HotkeysNoticeGroup>,
+            Without<DemoControlChip>,
+            Without<MapLoadingBanner>,
+            Without<HudLabel>,
+        ),
+    >,
+    condebug_notice_interaction: Query<'w, 's, &'static Interaction, With<CondebugNoticeButton>>,
     hotkeys_group: Query<
         'w,
         's,
@@ -79,7 +117,9 @@ pub(super) struct HeaderQueries<'w, 's> {
             With<HotkeysNoticeGroup>,
             Without<MatchField>,
             Without<SettingsOpenButton>,
+            Without<RetryFeedButton>,
             Without<SetupBridgeButton>,
+            Without<CondebugNoticeGroup>,
             Without<DemoControlChip>,
             Without<MapLoadingBanner>,
             Without<HudLabel>,
@@ -94,7 +134,9 @@ pub(super) struct HeaderQueries<'w, 's> {
         (
             With<DemoControlChip>,
             Without<HudLabel>,
+            Without<RetryFeedButton>,
             Without<SetupBridgeButton>,
+            Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
             Without<MapLoadingBanner>,
         ),
@@ -106,7 +148,9 @@ pub(super) struct HeaderQueries<'w, 's> {
         (
             With<MapLoadingBanner>,
             Without<HudLabel>,
+            Without<RetryFeedButton>,
             Without<SetupBridgeButton>,
+            Without<CondebugNoticeGroup>,
             Without<HotkeysNoticeGroup>,
             Without<DemoControlChip>,
         ),
@@ -131,6 +175,7 @@ pub(super) fn refresh(
     radar: Res<RadarState>,
     settings: Res<UiSettings>,
     mod_installer: Res<ModInstaller>,
+    watch_health: Option<Res<WatchHealth>>,
     phone: Res<PhoneMirror>,
     perf: Res<PerformanceSettings>,
     map: Res<MidtownReady>,
@@ -178,6 +223,38 @@ pub(super) fn refresh(
     }
 
     let bridge_connected = bridge.as_deref().is_some_and(|b| b.connected);
+    let watch_status = watch_health
+        .as_deref()
+        .map_or(CondebugStatus::Unknown, |w| w.status);
+    let show_retry =
+        !is_demo && director.active_match.is_some() && !director.receiving() && map.ready();
+    if let Ok((interaction, mut node, mut bg, mut border)) = header.retry_btn.single_mut() {
+        let want = if show_retry {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != want {
+            node.display = want;
+        }
+        let (bg_col, bdr_col) = match *interaction {
+            Interaction::Pressed => (
+                Color::srgba_u8(245, 158, 11, 58),
+                Color::srgba_u8(245, 158, 11, 185),
+            ),
+            Interaction::Hovered => (
+                Color::srgba_u8(245, 158, 11, 40),
+                Color::srgba_u8(245, 158, 11, 155),
+            ),
+            Interaction::None => (
+                Color::srgba_u8(245, 158, 11, 22),
+                Color::srgba_u8(245, 158, 11, 115),
+            ),
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
+    }
+
     let bridge_pill = mod_installer.header_pill(bridge_connected);
     if let Ok((interaction, mut node, mut bg, mut border)) = header.setup_bridge.single_mut() {
         let want = if bridge_pill.is_some() {
@@ -224,8 +301,53 @@ pub(super) fn refresh(
         border.set_if_neq(BorderColor::all(bdr_col));
     }
 
+    // Priority onboarding pills (show at most one at a time so narrow/4:3 headers never overflow):
+    // 1. Setup/Repair Bridge -> 2. Add -condebug × -> 3. Set up hotkeys ×
+    let show_condebug_pill = bridge_pill.is_none()
+        && !show_retry
+        && bridge_connected
+        && !is_demo
+        && director.active_match.is_none()
+        && !settings.config.condebug_notice_dismissed
+        && matches!(watch_status, CondebugStatus::Missing | CondebugStatus::Stale);
+    if let Ok((mut node, mut bg, mut border)) = header.condebug_group.single_mut() {
+        let want = if show_condebug_pill {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != want {
+            node.display = want;
+        }
+        let interaction = header
+            .condebug_notice_interaction
+            .single()
+            .copied()
+            .unwrap_or(Interaction::None);
+        let (bg_col, bdr_col) = match interaction {
+            Interaction::Pressed => (
+                Color::srgba_u8(245, 158, 11, 52),
+                Color::srgba_u8(245, 158, 11, 170),
+            ),
+            Interaction::Hovered => (
+                Color::srgba_u8(245, 158, 11, 36),
+                Color::srgba_u8(245, 158, 11, 145),
+            ),
+            Interaction::None => (
+                Color::srgba_u8(245, 158, 11, 18),
+                Color::srgba_u8(245, 158, 11, 90),
+            ),
+        };
+        bg.set_if_neq(BackgroundColor(bg_col));
+        border.set_if_neq(BorderColor::all(bdr_col));
+    }
+
     if let Ok((mut node, mut bg, mut border)) = header.hotkeys_group.single_mut() {
-        let want = if !settings.config.has_any_hotkey() && !settings.config.hotkeys_notice_dismissed
+        let want = if bridge_pill.is_none()
+            && !show_condebug_pill
+            && !show_retry
+            && !settings.config.has_any_hotkey()
+            && !settings.config.hotkeys_notice_dismissed
         {
             Display::Flex
         } else {
@@ -322,17 +444,21 @@ pub(super) fn refresh(
         if director.signal_ok() {
             let suffix = if radar.muted {
                 " · Alerts Off"
+            } else if !bridge_connected {
+                " · Bridge offline"
             } else if bridge.as_deref().is_some_and(|b| b.connected && b.is_freecam) {
                 " · Freecam"
             } else {
                 ""
             };
+            let warn = radar.muted || !bridge_connected;
             (
                 format!("LIVE {:02}:{:02}{lead}{suffix}", secs / 60, secs % 60),
-                if radar.muted { STATUS_WARN } else { ON_AIR_BLUE },
+                if warn { STATUS_WARN } else { ON_AIR_BLUE },
             )
         } else if !director.status.is_empty() {
-            (director.status.clone(), MUTED)
+            let col = if !director.receiving() { STATUS_WARN } else { MUTED };
+            (director.status.clone(), col)
         } else {
             ("Connecting...".to_owned(), MUTED)
         }
@@ -375,11 +501,31 @@ pub(super) fn refresh(
         "No bloom"
     };
     let draw_m = perf.effective_preview_distance(director.preview_distance).round() as u32;
+    let particles_suffix = if perf.particles_enabled {
+        ""
+    } else {
+        " · Particles Off"
+    };
     let graphics_desc = format!(
-        "{} cams/frame · {}p · {bloom_str} · {draw_m}m draw",
+        "{} cams/frame · {}p · {bloom_str} · {draw_m}m draw{particles_suffix}",
         perf.cadence.slots_per_frame(),
         tile_w
     );
+
+    let (auto_attach_text, auto_attach_col) = match watch_status {
+        CondebugStatus::Active => (
+            "Active — auto-attaches when you spectate in Deadlock".to_owned(),
+            ON_AIR_BLUE,
+        ),
+        CondebugStatus::Missing | CondebugStatus::Stale => (
+            "Add -condebug to Deadlock Steam Launch Options (or paste Match ID)".to_owned(),
+            STATUS_WARN,
+        ),
+        CondebugStatus::Unknown => (
+            "Waiting for Deadlock console.log (-condebug)".to_owned(),
+            SUBTLE,
+        ),
+    };
 
     let (phone_status, phone_col) = if settings.phone_copied_until.is_some_and(|t| now < t) {
         ("Copied to clipboard".to_owned(), TEXT)
@@ -490,6 +636,12 @@ pub(super) fn refresh(
                     txt.0 = mod_btn_label.into();
                 }
                 col.set_if_neq(TextColor(mod_btn_col));
+            }
+            HudLabel::AutoAttachStatus => {
+                if txt.0 != auto_attach_text {
+                    txt.0 = auto_attach_text.clone();
+                }
+                col.set_if_neq(TextColor(auto_attach_col));
             }
             HudLabel::FightBehaviorDesc => {
                 if txt.0 != fight_desc {
@@ -624,6 +776,8 @@ type SettingsGeneralParam<'w, 's> = ParamSet<
         Query<'static, 'static, &'static mut Node, With<ModUninstallButton>>,
         Query<'static, 'static, (&'static TileClickModeButton, &'static Interaction, &'static mut BackgroundColor)>,
         Query<'static, 'static, (&'static AlwaysOnTopButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static AlertFilterButton, &'static Interaction, &'static mut BackgroundColor)>,
+        Query<'static, 'static, (&'static ParticlesButton, &'static Interaction, &'static mut BackgroundColor)>,
     ),
 >;
 
@@ -649,7 +803,11 @@ type ChromeButtonsParam<'w, 's> = ParamSet<
             'static,
             'static,
             (&'static Interaction, &'static mut BackgroundColor),
-            Or<(With<HotkeyClearButton>, With<HotkeysNoticeDismissButton>)>,
+            Or<(
+                With<HotkeyClearButton>,
+                With<HotkeysNoticeDismissButton>,
+                With<CondebugNoticeDismissButton>,
+            )>,
         >,
         Query<
             'static,
@@ -792,6 +950,8 @@ pub(super) fn refresh_settings_modal(
 pub(super) fn refresh_settings_general(
     settings: Res<UiSettings>,
     mod_installer: Res<ModInstaller>,
+    radar: Res<RadarState>,
+    perf: Res<PerformanceSettings>,
     mut p: SettingsGeneralParam,
 ) {
     if !settings.open {
@@ -809,6 +969,18 @@ pub(super) fn refresh_settings_general(
     }
     for (AlwaysOnTopButton(topmost), interaction, mut bg) in &mut p.p2() {
         style_segment(*topmost == settings.config.always_on_top, *interaction, &mut bg);
+    }
+    for (AlertFilterButton(kind), interaction, mut bg) in &mut p.p3() {
+        let on = match kind {
+            AlertFilterKind::Fights => radar.filters.fights,
+            AlertFilterKind::Urn => radar.filters.urn,
+            AlertFilterKind::Patron => radar.filters.patron,
+            AlertFilterKind::MidBoss => radar.filters.midboss,
+        };
+        style_segment(on, *interaction, &mut bg);
+    }
+    for (ParticlesButton(want), interaction, mut bg) in &mut p.p4() {
+        style_segment(*want == perf.particles_enabled, *interaction, &mut bg);
     }
 }
 

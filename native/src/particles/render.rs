@@ -1335,6 +1335,21 @@ fn update_native_particles(
     }
 
     let focus = director.focus;
+    if !focus && perf.as_deref().is_some_and(|p| !p.particles_enabled) {
+        for (mut vis, _) in &mut batch_query {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+        for (_, mut vis, _, _) in &mut model_query {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+        for slot in engine.batches.values_mut() {
+            slot.was_visible = false;
+        }
+        engine.lights.clear();
+        engine.cadence.last_rebuild_clock = None;
+        engine.cadence.rebuild_stamp = None;
+        return;
+    }
     let timeline = &director.timeline;
     let use_async_vpk = timeline.source == director::Source::Live;
     if use_async_vpk {

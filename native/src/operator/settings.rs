@@ -119,6 +119,10 @@ impl HotkeyAction {
 pub(super) struct PersistedConfig {
     pub radar_calm: bool,
     pub radar_muted: bool,
+    pub alert_fights: bool,
+    pub alert_urn: bool,
+    pub alert_patron: bool,
+    pub alert_midboss: bool,
     pub sound_preset: SoundPreset,
     pub sound_volume: u8,
     pub custom_sound_path: Option<String>,
@@ -128,12 +132,14 @@ pub(super) struct PersistedConfig {
     pub dismiss_cue_vk: u16,
     pub toggle_mute_vk: u16,
     pub hotkeys_notice_dismissed: bool,
+    pub condebug_notice_dismissed: bool,
     pub double_click_switch: bool,
     pub always_on_top: bool,
     pub show_fps: bool,
     pub cadence: String,
     pub fps_cap: Option<u32>,
     pub bloom_override: Option<bool>,
+    pub particles_enabled: bool,
     pub tile_max_width_override: Option<u32>,
     pub draw_distance_override: Option<f32>,
 }
@@ -143,6 +149,10 @@ impl Default for PersistedConfig {
         Self {
             radar_calm: false,
             radar_muted: false,
+            alert_fights: true,
+            alert_urn: true,
+            alert_patron: true,
+            alert_midboss: false,
             sound_preset: SoundPreset::Ping,
             sound_volume: 75,
             custom_sound_path: None,
@@ -152,12 +162,14 @@ impl Default for PersistedConfig {
             dismiss_cue_vk: 0,
             toggle_mute_vk: 0,
             hotkeys_notice_dismissed: false,
+            condebug_notice_dismissed: false,
             double_click_switch: false,
             always_on_top: false,
             show_fps: false,
             cadence: "full".to_owned(),
             fps_cap: Some(crate::perf::DEFAULT_FPS_CAP),
             bloom_override: None,
+            particles_enabled: true,
             tile_max_width_override: None,
             draw_distance_override: None,
         }
@@ -392,6 +404,12 @@ pub(super) fn apply_saved_settings_on_startup(
         .any(|a| a == "--preview-distance" || a.starts_with("--preview-distance="));
 
     radar.muted = settings.config.radar_muted;
+    radar.filters = crate::dlns::radar::AlertFilters {
+        fights: settings.config.alert_fights,
+        urn: settings.config.alert_urn,
+        patron: settings.config.alert_patron,
+        midboss: settings.config.alert_midboss,
+    };
     let desired_mode = if settings.config.radar_calm {
         RadarMode::Calm
     } else {
@@ -414,6 +432,7 @@ pub(super) fn apply_saved_settings_on_startup(
         if settings.config.bloom_override.is_some() {
             perf.bloom_override = settings.config.bloom_override;
         }
+        perf.particles_enabled = settings.config.particles_enabled;
         if settings.config.tile_max_width_override.is_some() {
             perf.tile_max_width_override = settings.config.tile_max_width_override;
         }
