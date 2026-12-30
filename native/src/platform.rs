@@ -629,6 +629,142 @@ mod no_activate {
         HEADER_BOTTOM_PX.store(header_bottom_px.max(0), Ordering::Relaxed);
         ENABLED.store(enabled, Ordering::Relaxed);
     }
+
+    pub(crate) fn hwnd() -> HWND {
+        SUBCLASSED_HWND.load(Ordering::Acquire) as HWND
+    }
+}
+
+/// Returns the refresh rate (Hz) of the display currently hosting the main window,
+/// or `None` if unavailable. Used to avoid VSync + software sleeper harmonic halving
+/// (e.g. dropping to 30 FPS on a 60 Hz monitor under `PresentMode::Fifo`).
+#[cfg(windows)]
+pub(crate) fn window_monitor_refresh_hz() -> Option<u32> {
+    let hwnd = no_activate::hwnd();
+    if hwnd.is_null() {
+        return None;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+    #[repr(C)]
+    struct DevModeW {
+        dm_device_name: [u16; 32],
+        dm_spec_version: u16,
+        dm_driver_version: u16,
+        dm_size: u16,
+        dm_driver_extra: u16,
+        dm_fields: u32,
+        _pad_union: [u8; 16],
+        dm_color: i16,
+        dm_duplex: i16,
+        dm_y_resolution: i16,
+        dm_tt_option: i16,
+        dm_collate: i16,
+        dm_form_name: [u16; 32],
+        dm_log_pixels: u16,
+        dm_bits_per_pel: u32,
+        dm_pels_width: u32,
+        dm_pels_height: u32,
+        dm_display_flags: u32,
+        dm_display_frequency: u32,
+        _tail: [u32; 8],
+    }
+
+    const _: () = assert!(std::mem::size_of::<DevModeW>() == 220);
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromWindow(hwnd: *mut core::ffi::c_void, dw_flags: u32) -> *mut core::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfoExW) -> i32;
+        fn EnumDisplaySettingsW(
+            lpsz_device_name: *const u16,
+            i_mode_num: u32,
+            lp_dev_mode: *mut DevModeW,
+        ) -> i32;
+    }
+
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return None;
+        }
+        let mut info: MonitorInfoExW = std::mem::zeroed();
+        info.cb_size = std::mem::size_of::<MonitorInfoExW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) == 0 {
+            return None;
+        }
+        let mut dm: DevModeW = std::mem::zeroed();
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        if EnumDisplaySettingsW(info.sz_device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+            return None;
+        }
+        (dm.dm_display_frequency >= 24 && dm.dm_display_frequency <= 1000)
+            .then_some(dm.dm_display_frequency)
+    }
+}
+
+#[cfg(all(test, windows))]
+fn primary_monitor_refresh_hz_for_test() -> Option<u32> {
+    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+    #[repr(C)]
+    struct DevModeW {
+        dm_device_name: [u16; 32],
+        dm_spec_version: u16,
+        dm_driver_version: u16,
+        dm_size: u16,
+        dm_driver_extra: u16,
+        dm_fields: u32,
+        _pad_union: [u8; 16],
+        dm_color: i16,
+        dm_duplex: i16,
+        dm_y_resolution: i16,
+        dm_tt_option: i16,
+        dm_collate: i16,
+        dm_form_name: [u16; 32],
+        dm_log_pixels: u16,
+        dm_bits_per_pel: u32,
+        dm_pels_width: u32,
+        dm_pels_height: u32,
+        dm_display_flags: u32,
+        dm_display_frequency: u32,
+        _tail: [u32; 8],
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplaySettingsW(
+            lpsz_device_name: *const u16,
+            i_mode_num: u32,
+            lp_dev_mode: *mut DevModeW,
+        ) -> i32;
+    }
+    unsafe {
+        let mut dm: DevModeW = std::mem::zeroed();
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        (EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+            && dm.dm_display_frequency >= 24)
+            .then_some(dm.dm_display_frequency)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_monitor_refresh_hz() -> Option<u32> {
+    None
 }
 
 /// Subclasses the primary window on Windows so clicks in the camera grid return
@@ -824,5 +960,11 @@ mod process_tests {
         assert_eq!(resolve_user_data_dir(Some(&exe_dir), Some(&local)), exe_dir);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn enum_display_settings_reads_valid_refresh_rate() {
+        let hz = primary_monitor_refresh_hz_for_test().expect("primary display Hz");
+        assert!((24..=1000).contains(&hz), "unexpected Hz: {hz}");
     }
 }

@@ -303,6 +303,8 @@ struct FramePacer {
     prof_late_us: u64,
     prof_total_us: u64,
     last_health_log: Instant,
+    monitor_hz: Option<u32>,
+    last_monitor_check: Instant,
 }
 
 impl Default for FramePacer {
@@ -327,6 +329,8 @@ impl Default for FramePacer {
             prof_late_us: 0,
             prof_total_us: 0,
             last_health_log: now,
+            monitor_hz: None,
+            last_monitor_check: now - Duration::from_secs(10),
         }
     }
 }
@@ -452,7 +456,27 @@ fn pace_frame(
         }
     });
 
-    if let Some(cap) = effective_cap {
+    if now.saturating_duration_since(pacer.last_monitor_check).as_secs() >= 2 {
+        pacer.last_monitor_check = now;
+        pacer.monitor_hz = crate::platform::window_monitor_refresh_hz();
+    }
+
+    let fifo_vsync = windows.single().ok().is_some_and(|w| {
+        matches!(
+            w.present_mode,
+            bevy::window::PresentMode::Fifo | bevy::window::PresentMode::AutoVsync
+        )
+    });
+    let paced_by_vsync = fifo_vsync
+        && effective_cap.is_some_and(|cap| {
+            pacer
+                .monitor_hz
+                .is_some_and(|hz| hz <= cap.saturating_add(2))
+        });
+
+    if let Some(cap) = effective_cap
+        && !paced_by_vsync
+    {
         let interval = Duration::from_secs_f64(1.0 / f64::from(cap));
         let target = pacer.next_deadline + interval;
         let deadline = if target > now {

@@ -415,13 +415,20 @@ pub(super) fn input(
             settings.clear_camera_history();
             director.retry_active();
         } else if btns.app_update_dismiss_btn.iter().any(|i| *i == Interaction::Pressed) {
-            app_updater.dismissed_header = true;
+            if !app_updater.is_busy() {
+                app_updater.dismissed_header = true;
+            }
             focus.0 = None;
         } else if btns.app_update_notice_btn.iter().any(|i| *i == Interaction::Pressed) {
-            settings.open = true;
-            settings.tab = settings::SettingsTab::General;
-            settings.rebinding = None;
             focus.0 = None;
+            if app_updater.is_busy() {
+                settings.open = true;
+                settings.tab = settings::SettingsTab::General;
+                settings.rebinding = None;
+            } else {
+                // One-click update directly from the header notification pill.
+                app_updater.trigger_primary_action();
+            }
         } else if btns.setup_bridge_btn.iter().any(|i| *i == Interaction::Pressed) {
             focus.0 = None;
             if mod_installer.is_busy() {

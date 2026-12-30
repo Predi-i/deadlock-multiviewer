@@ -133,13 +133,22 @@ impl AppUpdater {
         }
     }
 
-    /// Returns a short header pill label (`Update vX.Y.Z`) when a newer release is available.
+    /// Returns a short header pill label (`Update vX.Y.Z` / `Downloading 45%...` / `Restarting...`).
     pub(crate) fn header_pill(&self) -> Option<String> {
-        if self.dismissed_header {
-            return None;
-        }
         match &self.state {
-            UpdateState::Available(r) => Some(format!("Update v{}", r.version)),
+            UpdateState::Available(r) if !self.dismissed_header => {
+                Some(format!("Update v{}", r.version))
+            }
+            UpdateState::Downloading {
+                received, total, ..
+            } => Some(match total.filter(|&t| t > 0) {
+                Some(t) => {
+                    let pct = ((*received as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("Updating {pct:.0}%...")
+                }
+                None => format!("Updating {:.1} MB...", *received as f64 / 1_048_576.0),
+            }),
+            UpdateState::Launching(_) => Some("Restarting...".to_owned()),
             _ => None,
         }
     }
