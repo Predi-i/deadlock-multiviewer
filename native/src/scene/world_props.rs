@@ -252,13 +252,19 @@ fn update_world_props(
         let Some(override_model) = player.model_override else {
             continue;
         };
-        let pos = world(player.position);
+        // Interpolate position and yaw with `pose()` (same 60 FPS Hermite path as `actors.rs`
+        // and `cameras.rs`) so transform forms (Calico Cat, Silver Wolf, etc.) glide smoothly
+        // instead of snapping at raw network tick cadence.
+        let (pos, body_yaw) = match crate::match_state::pose::pose(timeline, slot_idx) {
+            Some(p) => (p.position, p.body_yaw),
+            None => (world(player.position), player.body_yaw),
+        };
         // GLB overrides use VRF axes (facing +Z, requiring model_rotation); VPK RenderModel
         // hero overrides already face +X in `R_S2G` space, so they rotate directly by `body_yaw`.
         let rot = if art.model_path(override_model).is_some() {
-            model_rotation([0.0, player.body_yaw, 0.0])
+            model_rotation([0.0, body_yaw, 0.0])
         } else {
-            Quat::from_rotation_y(player.body_yaw.to_radians())
+            Quat::from_rotation_y(body_yaw.to_radians())
         };
         active_items.push((
             PropKey::Hero {

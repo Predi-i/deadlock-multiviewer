@@ -531,7 +531,15 @@ fn build_decoded_model(
                     MaterialAlphaMode::Opaque => AlphaMode::Opaque,
                     MaterialAlphaMode::Blend => AlphaMode::Blend,
                 };
-                (m.base_color_factor, m.emissive_factor, mode)
+                // Avoid flooding textured models with flat unmasked self-illumination
+                // when a VMAT sets F_SELF_ILLUM without an emissive mask texture
+                // (e.g. Calico's nano_cat_translucent.vmat).
+                let emissive_factor = if emissive_tex.is_some() || base_tex.is_none() {
+                    m.emissive_factor
+                } else {
+                    None
+                };
+                (m.base_color_factor, emissive_factor, mode)
             }
             None => ([1.0, 1.0, 1.0, 1.0], None, AlphaMode::Opaque),
         };
@@ -655,6 +663,51 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 20, "expected >=20 matched wolf bones, got {checked}");
+    }
+
+    #[test]
+    fn calico_cat_vpk_decodes_skinning_and_real_albedo() {
+        let (Some(vpk), Some(vpk_path)) = (shared_pak01(), pak01_path()) else {
+            return;
+        };
+        let canonical = "models/abilities/nano_catform_model.vmdl";
+        let compiled = compiled_path(canonical);
+        if !vpk.contains_entry(&compiled) {
+            return;
+        }
+        let meta = read_vmdl_meta(&vpk, canonical);
+        let render_model = source2_model::decode_model_render_model(&vpk_path, &compiled)
+            .expect("nano_catform_model.vmdl_c should decode");
+        for prim in &render_model.primitives {
+            let m = &render_model.materials[prim.material];
+            let dims = m
+                .base_color_png
+                .as_deref()
+                .and_then(|b| image::load_from_memory(b).ok())
+                .map(|img| (img.width(), img.height()));
+            assert!(
+                dims.is_some_and(|(w, h)| w >= 64 && h >= 64),
+                "Calico cat material {} must resolve real fur texture (not default_color_tga), got dims={dims:?}",
+                m.name
+            );
+        }
+        let mut meshes = Assets::<Mesh>::default();
+        let mut images = Assets::<Image>::default();
+        let mut ibps = Assets::<SkinnedMeshInverseBindposes>::default();
+        let built = build_decoded_model(&render_model, &meta, &mut meshes, &mut images, &mut ibps)
+            .expect("nano_catform_model should build");
+        assert!(built.skeleton.is_some(), "nano_catform_model must include skeleton");
+        assert!(
+            built.parts.iter().any(|p| p.has_skinning),
+            "nano_catform_model must emit skinned parts"
+        );
+        assert!(
+            built
+                .parts
+                .iter()
+                .all(|p| p.emissive_tex.is_some() || p.emissive_factor.is_none()),
+            "textured Calico cat must not get unmasked uniform emissive washout"
+        );
     }
 
     #[test]

@@ -32,14 +32,19 @@ fn texture_param_score(name: &str, path: &str) -> i32 {
         || name.contains("ao")
         || name.contains("illum")
         || name.contains("tint")
+        || name.contains("transmissive")
         || path.contains("normal")
         || path.contains("rough")
         || path.contains("metal")
         || path.contains("mask")
         || path.contains("_ao")
         || path.contains("illum")
+        || path.contains("transmissive")
     {
         score -= 220;
+    }
+    if path.contains("materials/default/default_color") {
+        score -= 150;
     }
     score
 }
