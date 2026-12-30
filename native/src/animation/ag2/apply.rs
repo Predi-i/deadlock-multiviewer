@@ -15,6 +15,14 @@ use std::collections::{HashMap, HashSet};
 /// Exact right-handed basis rotation VRF applies when converting Source 2 Z-up (+X forward, +Y left, +Z up)
 /// to glTF Y-up (+Z forward, +X left, +Y up): `Quat(-0.5, -0.5, -0.5, 0.5)`.
 const R_VRF: Quat = Quat::from_xyzw(-0.5, -0.5, -0.5, 0.5);
+/// Exact basis rotation `source2-model` applies to VPK `RenderModel` meshes and bind matrices
+/// (`(x, y, z)_source -> (x, z, -y)_gltf`, i.e., -90° around X, preserving Source inches).
+const R_S2G: Quat = Quat::from_xyzw(
+    -std::f32::consts::FRAC_1_SQRT_2,
+    0.0,
+    0.0,
+    std::f32::consts::FRAC_1_SQRT_2,
+);
 const METERS_PER_INCH: f32 = 0.0254;
 
 #[inline]
@@ -90,6 +98,9 @@ pub(crate) struct Ag2RigBinding {
     /// Scratch buffers reused each frame to avoid per-frame allocations.
     model_space_scratch: Vec<SourceTransform>,
     gltf_global_scratch: Vec<SourceTransform>,
+    /// Per-VPK-bone right-multiplied rotation offset (`ag2_ref_s2g^-1 * vpk_bind_rot`)
+    /// so `.vmdl_c` bone axis conventions (e.g. `root_motion`) match `.vnmskel_c` exactly.
+    vpk_bind_rot_offsets: Vec<Quat>,
 }
 
 #[cfg(test)]
@@ -776,7 +787,176 @@ impl Ag2RigBinding {
             last_direct_mode: pruned,
             model_space_scratch: Vec::with_capacity(bone_count),
             gltf_global_scratch: Vec::with_capacity(bone_count),
+            vpk_bind_rot_offsets: Vec::new(),
         }
+    }
+
+    /// Creates a direct-skinned binding directly from a VPK `RenderModel` skeleton (used for
+    /// runtime hero transform overrides like Silver Wolf Form or Calico Cat Form).
+    /// Initialized to bind pose so the mesh renders cleanly from Frame 0 even before AG2 fires.
+    pub(crate) fn for_vpk_skeleton(
+        vpk_skel: &crate::scene::vpk_model_cache::VpkSkeletonData,
+    ) -> Self {
+        let bone_count = vpk_skel.bone_names_lower.len();
+        let mut flat_nodes = Vec::with_capacity(bone_count + 1);
+        let mut node_globals = Vec::with_capacity(bone_count + 1);
+        flat_nodes.push(FlatNode {
+            parent_node: 0,
+            skel_idx: None,
+            bind_local: Mat4::IDENTITY,
+        });
+        node_globals.push(Mat4::IDENTITY);
+        for b in 0..bone_count {
+            let p = vpk_skel.bone_parents[b];
+            let parent_node = if p >= 0 && (p as usize) < bone_count {
+                p as usize + 1
+            } else {
+                0
+            };
+            flat_nodes.push(FlatNode {
+                parent_node,
+                skel_idx: None,
+                bind_local: vpk_skel.local_bind_matrices[b],
+            });
+            node_globals.push(vpk_skel.model_bind_matrices[b]);
+        }
+        Self {
+            skeleton_path: String::new(),
+            joints: Vec::new(),
+            diag_joints: Vec::new(),
+            attachment_nodes: Vec::new(),
+            pose_root: None,
+            flat_nodes,
+            node_globals,
+            muzzle_node: None,
+            pruned: true,
+            direct_active: true,
+            pose_version: 1,
+            last_applied_clock: None,
+            last_direct_mode: true,
+            model_space_scratch: Vec::with_capacity(bone_count),
+            gltf_global_scratch: Vec::new(),
+            vpk_bind_rot_offsets: vec![Quat::IDENTITY; bone_count],
+        }
+    }
+
+    /// Evaluates a live AG2 pose directly into `source2-model`'s `R_S2G` inch coordinate space
+    /// for VPK-decoded hero transform overrides. Returns `false` if `skeleton` belongs to a
+    /// different form (e.g., Silver's human skeleton during a 1-frame Wolf handoff).
+    pub(crate) fn apply_vpk_direct(
+        &mut self,
+        pose: &Ag2Pose,
+        skeleton: &Ag2Skeleton,
+        vpk_skel: &crate::scene::vpk_model_cache::VpkSkeletonData,
+        clock: f64,
+    ) -> bool {
+        if let Some(expected) = vpk_skel.ag2_skeleton_ref.as_deref()
+            && expected != skeleton.path
+        {
+            return false;
+        }
+        let n = skeleton.bone_names.len();
+        if pose.transforms.len() != n {
+            return false;
+        }
+        let bone_count = vpk_skel.bone_names_lower.len();
+        if self.flat_nodes.len() != bone_count + 1 {
+            return false;
+        }
+        let r_s2g_inv = R_S2G.conjugate();
+        if self.skeleton_path != skeleton.path {
+            let mut matched = 0usize;
+            for (b, name) in vpk_skel.bone_names_lower.iter().enumerate() {
+                let idx = skeleton.bone_by_lower.get(name).copied();
+                self.flat_nodes[b + 1].skel_idx = idx;
+                if idx.is_some() {
+                    matched += 1;
+                }
+            }
+            if vpk_skel.ag2_skeleton_ref.is_none() {
+                let denom = bone_count.min(n).max(1);
+                if matched < 4 || matched * 4 < denom * 3 {
+                    for node in &mut self.flat_nodes[1..] {
+                        node.skel_idx = None;
+                    }
+                    return false;
+                }
+            }
+            // Precompute each bone's constant bind-frame axis offset between `.vnmskel_c`
+            // and `.vmdl_c` so `node_globals[b + 1] * inverse_bind_matrix[b] == I` at bind pose.
+            self.vpk_bind_rot_offsets.resize(bone_count, Quat::IDENTITY);
+            if skeleton.reference_pose.len() == n {
+                let ref_pose = Ag2Pose {
+                    transforms: skeleton.reference_pose.clone(),
+                    additive: false,
+                };
+                ref_pose.to_model_space(skeleton, &mut self.model_space_scratch);
+                for b in 0..bone_count {
+                    if let Some(k) = self.flat_nodes[b + 1].skel_idx {
+                        let ag2_ref_rot =
+                            (R_S2G * self.model_space_scratch[k].rot * r_s2g_inv).normalize();
+                        let (_, vpk_bind_rot, _) =
+                            vpk_skel.model_bind_matrices[b].to_scale_rotation_translation();
+                        self.vpk_bind_rot_offsets[b] =
+                            (ag2_ref_rot.conjugate() * vpk_bind_rot).normalize();
+                    } else {
+                        self.vpk_bind_rot_offsets[b] = Quat::IDENTITY;
+                    }
+                }
+            }
+            self.skeleton_path = skeleton.path.clone();
+            self.last_applied_clock = None;
+        }
+        if self.direct_active
+            && self.last_applied_clock.is_some_and(|c| (c - clock).abs() < 1e-6)
+        {
+            return true;
+        }
+
+        pose.to_model_space(skeleton, &mut self.model_space_scratch);
+        self.node_globals.resize(bone_count + 1, Mat4::IDENTITY);
+        self.node_globals[0] = Mat4::IDENTITY;
+
+        // First populate all AG2-matched bones directly in `R_S2G` inch space.
+        for i in 1..=bone_count {
+            let node = self.flat_nodes[i];
+            if let Some(skel_idx) = node.skel_idx {
+                let m = self.model_space_scratch[skel_idx];
+                let pos = R_S2G * m.pos;
+                let offset = self
+                    .vpk_bind_rot_offsets
+                    .get(i - 1)
+                    .copied()
+                    .unwrap_or(Quat::IDENTITY);
+                let rot = ((R_S2G * m.rot * r_s2g_inv) * offset).normalize();
+                let s = if m.scale.is_finite() && m.scale > 1e-4 {
+                    m.scale
+                } else {
+                    1.0
+                };
+                if pos.is_finite() && rot.is_finite() {
+                    self.node_globals[i] =
+                        Mat4::from_scale_rotation_translation(Vec3::splat(s), rot, pos);
+                } else {
+                    self.node_globals[i] = self.node_globals[node.parent_node] * node.bind_local;
+                }
+            } else if node.parent_node < i {
+                self.node_globals[i] = self.node_globals[node.parent_node] * node.bind_local;
+            }
+        }
+        // Second pass for any unbound secondary bones (fur/cloth/ears) whose parent appeared later.
+        for i in 1..=bone_count {
+            let node = self.flat_nodes[i];
+            if node.skel_idx.is_none() {
+                self.node_globals[i] = self.node_globals[node.parent_node] * node.bind_local;
+            }
+        }
+
+        self.direct_active = true;
+        self.last_direct_mode = true;
+        self.last_applied_clock = Some(clock);
+        self.pose_version = self.pose_version.wrapping_add(1).max(1);
+        true
     }
 
     fn compute_gltf_globals(&mut self, pose: &Ag2Pose, skeleton: &Ag2Skeleton) -> bool {
@@ -996,6 +1176,7 @@ fn recorded_grid_ag2_window() -> anyhow::Result<()> {
             last_direct_mode: true,
             model_space_scratch: vec![],
             gltf_global_scratch: vec![],
+            vpk_bind_rot_offsets: vec![],
         }
     }
 

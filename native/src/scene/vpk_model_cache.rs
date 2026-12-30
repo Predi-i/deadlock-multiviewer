@@ -16,7 +16,7 @@ use crate::vpk::{
 use bevy::{
     asset::RenderAssetUsages,
     image::ImageSampler,
-    mesh::{Indices, PrimitiveTopology},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues, skinning::SkinnedMeshInverseBindposes},
     prelude::*,
 };
 use source2_model::{
@@ -38,6 +38,17 @@ pub(crate) struct VmdlMeta {
     pub(crate) default_mesh_group_mask: u64,
     /// Lowercase material basenames whose `.vmat_c` sets `F_ALPHA_TEST = 1` without `F_TRANSLUCENT = 1`.
     pub(crate) alpha_test_materials: HashSet<String>,
+    /// Canonical `.vnmskel` path declared by `m_vecNmSkeletonRefs` (exact AG2 skeleton match).
+    pub(crate) ag2_skeleton_ref: Option<String>,
+}
+
+pub(crate) struct VpkSkeletonData {
+    pub(crate) ag2_skeleton_ref: Option<String>,
+    pub(crate) bone_names_lower: Vec<String>,
+    pub(crate) bone_parents: Vec<i32>,
+    pub(crate) local_bind_matrices: Vec<Mat4>,
+    pub(crate) model_bind_matrices: Vec<Mat4>,
+    pub(crate) inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
 }
 
 pub(crate) struct DecodedVpkPart {
@@ -48,10 +59,12 @@ pub(crate) struct DecodedVpkPart {
     pub(crate) emissive_factor: Option<[f32; 3]>,
     pub(crate) alpha_mode: AlphaMode,
     pub(crate) mesh_group_mask: u64,
+    pub(crate) has_skinning: bool,
 }
 
 pub(crate) struct DecodedVpkModel {
     pub(crate) parts: Vec<DecodedVpkPart>,
+    pub(crate) skeleton: Option<Arc<VpkSkeletonData>>,
 }
 
 enum DecodeResult {
@@ -160,6 +173,7 @@ impl VpkModelCache {
         &mut self,
         meshes: &mut Assets<Mesh>,
         images: &mut Assets<Image>,
+        inv_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
         max_per_frame: usize,
     ) {
         let Some(worker) = &self.worker else {
@@ -189,7 +203,8 @@ impl VpkModelCache {
                     meta,
                 } => {
                     self.pending.remove(&model_id);
-                    let built = build_decoded_model(&render_model, &meta, meshes, images);
+                    let built =
+                        build_decoded_model(&render_model, &meta, meshes, images, inv_bindposes);
                     self.meta_cache.insert(model_id, meta);
                     self.models.insert(model_id, built);
                 }
@@ -272,10 +287,19 @@ pub(crate) fn read_vmdl_meta(vpk: &VpkArchive, canonical_vmdl: &str) -> VmdlMeta
         }
     }
 
+    let ag2_skeleton_ref = kv
+        .get("m_vecNmSkeletonRefs")
+        .and_then(KvValue::as_array)
+        .and_then(|arr| match arr {
+            [one] => one.as_string().map(normalize_canonical),
+            _ => None,
+        });
+
     VmdlMeta {
         ref_mesh_group_masks,
         default_mesh_group_mask,
         alpha_test_materials,
+        ag2_skeleton_ref,
     }
 }
 
@@ -329,7 +353,42 @@ fn build_decoded_model(
     meta: &VmdlMeta,
     meshes: &mut Assets<Mesh>,
     images: &mut Assets<Image>,
+    inv_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> Option<DecodedVpkModel> {
+    let skeleton = render_model.skeleton.as_ref().and_then(|skel| {
+        if skel.bones.is_empty() || skel.inverse_bind_matrices.len() != skel.bones.len() {
+            return None;
+        }
+        let ibps: Vec<Mat4> = skel
+            .inverse_bind_matrices
+            .iter()
+            .map(Mat4::from_cols_array)
+            .collect();
+        Some(Arc::new(VpkSkeletonData {
+            ag2_skeleton_ref: meta.ag2_skeleton_ref.clone(),
+            bone_names_lower: skel
+                .bones
+                .iter()
+                .map(|b| b.name.to_ascii_lowercase())
+                .collect(),
+            bone_parents: skel.bones.iter().map(|b| b.parent).collect(),
+            local_bind_matrices: skel
+                .bones
+                .iter()
+                .map(|b| Mat4::from_cols_array(&b.local_bind_matrix))
+                .collect(),
+            model_bind_matrices: skel
+                .bones
+                .iter()
+                .map(|b| Mat4::from_cols_array(&b.model_bind_matrix))
+                .collect(),
+            inverse_bindposes: inv_bindposes.add(SkinnedMeshInverseBindposes::from(ibps)),
+        }))
+    });
+    let bone_count = skeleton
+        .as_ref()
+        .map_or(0, |s| s.bone_names_lower.len());
+
     let mut parts = Vec::new();
     let mut tex_cache = HashMap::new();
 
@@ -369,6 +428,47 @@ fn build_decoded_model(
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        let has_skinning = if bone_count > 0
+            && let (Some(raw_joints), Some(raw_weights)) = (&prim.joints, &prim.weights)
+            && raw_joints.len() == vert_count * 4
+            && raw_weights.len() == vert_count * 4
+        {
+            let mut joints = Vec::with_capacity(vert_count);
+            let mut weights = Vec::with_capacity(vert_count);
+            for v in 0..vert_count {
+                let base = v * 4;
+                let mut j = [0u16; 4];
+                let mut w = [0.0f32; 4];
+                let mut sum = 0.0f32;
+                for k in 0..4 {
+                    let idx = usize::from(raw_joints[base + k]);
+                    let wt = raw_weights[base + k];
+                    if idx < bone_count && wt.is_finite() && wt > 0.0 {
+                        j[k] = idx as u16;
+                        w[k] = wt;
+                        sum += wt;
+                    }
+                }
+                if sum > 1e-6 {
+                    for wt in &mut w {
+                        *wt /= sum;
+                    }
+                } else {
+                    j = [0, 0, 0, 0];
+                    w = [1.0, 0.0, 0.0, 0.0];
+                }
+                joints.push(j);
+                weights.push(w);
+            }
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_JOINT_INDEX,
+                VertexAttributeValues::Uint16x4(joints),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
+            true
+        } else {
+            false
+        };
         mesh.insert_indices(Indices::U32(prim.indices.clone()));
 
         let fallback_solid = mat_info.is_some_and(|mat| {
@@ -446,15 +546,116 @@ fn build_decoded_model(
             // The decoder already mapped mesh -> draw calls. A single mesh
             // can contribute many primitives; their ordinals are not mesh IDs.
             mesh_group_mask: prim.mesh_group_mask,
+            has_skinning,
         });
     }
 
-    (!parts.is_empty()).then_some(DecodedVpkModel { parts })
+    (!parts.is_empty()).then_some(DecodedVpkModel { parts, skeleton })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn werewolf_transform_vpk_decodes_skinning_and_matches_ag2_bind_pose() {
+        let (Some(vpk), Some(vpk_path)) = (shared_pak01(), pak01_path()) else {
+            return;
+        };
+        let canonical = "models/heroes_wip/werewolf/transform/werewolf_transform.vmdl";
+        let compiled = compiled_path(canonical);
+        if !vpk.contains_entry(&compiled) {
+            return;
+        }
+        let meta = read_vmdl_meta(&vpk, canonical);
+        assert_eq!(
+            meta.ag2_skeleton_ref.as_deref(),
+            Some("models/heroes_wip/werewolf/transform/werewolf_transform.vnmskel")
+        );
+        let render_model = source2_model::decode_model_render_model(&vpk_path, &compiled)
+            .expect("werewolf_transform.vmdl_c should decode");
+        let mut meshes = Assets::<Mesh>::default();
+        let mut images = Assets::<Image>::default();
+        let mut ibps = Assets::<SkinnedMeshInverseBindposes>::default();
+        let built = build_decoded_model(&render_model, &meta, &mut meshes, &mut images, &mut ibps)
+            .expect("werewolf_transform should produce decoded model");
+        let vpk_skel = built
+            .skeleton
+            .as_ref()
+            .expect("werewolf_transform must include a VPK skeleton");
+        assert!(vpk_skel.bone_names_lower.len() >= 20);
+        assert!(
+            built.parts.iter().any(|p| p.has_skinning),
+            "werewolf_transform must emit skinned mesh parts"
+        );
+
+        let mut ag2 = crate::animation::ag2::archive::Ag2Archive::from_vpk(Arc::clone(&vpk));
+        let wolf_skel = ag2
+            .skeleton_for_test("models/heroes_wip/werewolf/transform/werewolf_transform.vnmskel")
+            .expect("werewolf_transform.vnmskel should load");
+        let human_skel = ag2
+            .skeleton_for_test("models/heroes_wip/werewolf/werewolf.vnmskel")
+            .expect("werewolf.vnmskel should load");
+
+        let mut binding = crate::animation::ag2::apply::Ag2RigBinding::for_vpk_skeleton(vpk_skel);
+        let human_pose = crate::animation::ag2::eval::Ag2Pose {
+            transforms: human_skel.reference_pose.clone(),
+            additive: false,
+        };
+        assert!(
+            !binding.apply_vpk_direct(&human_pose, &human_skel, vpk_skel, 1.0),
+            "human werewolf skeleton must never drive wolf transform mesh"
+        );
+
+        let wolf_pose = crate::animation::ag2::eval::Ag2Pose {
+            transforms: wolf_skel.reference_pose.clone(),
+            additive: false,
+        };
+        assert!(
+            binding.apply_vpk_direct(&wolf_pose, &wolf_skel, vpk_skel, 2.0),
+            "wolf AG2 skeleton must drive wolf transform mesh"
+        );
+
+        let head_x = vpk_skel
+            .bone_names_lower
+            .iter()
+            .position(|n| n == "head")
+            .map(|i| vpk_skel.model_bind_matrices[i].w_axis.x)
+            .expect("wolf skeleton must have head bone");
+        let pelvis_x = vpk_skel
+            .bone_names_lower
+            .iter()
+            .position(|n| n == "pelvis")
+            .map(|i| vpk_skel.model_bind_matrices[i].w_axis.x)
+            .expect("wolf skeleton must have pelvis bone");
+        assert!(
+            head_x > pelvis_x,
+            "source2-model werewolf_transform faces +X (head_x={head_x}, pelvis_x={pelvis_x})"
+        );
+        let ibp = ibps.get(&vpk_skel.inverse_bindposes).unwrap();
+        let mut checked = 0usize;
+        for (b, name) in vpk_skel.bone_names_lower.iter().enumerate() {
+            if !wolf_skel.bone_by_lower.contains_key(name) {
+                continue;
+            }
+            let skin = binding.node_globals[b + 1] * ibp[b];
+            let diff = skin
+                .to_cols_array()
+                .iter()
+                .zip(Mat4::IDENTITY.to_cols_array().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-2,
+                "bind-pose skin matrix mismatch on wolf bone '{name}' (b={b}): max diff {diff}\n  vpk_bind={:?}\n  ag2_node={:?}\n  ag2_ref={:?}",
+                vpk_skel.model_bind_matrices[b],
+                binding.node_globals[b + 1],
+                wolf_skel.reference_pose[wolf_skel.bone_by_lower[name]],
+            );
+            checked += 1;
+        }
+        assert!(checked >= 20, "expected >=20 matched wolf bones, got {checked}");
+    }
 
     #[test]
     fn vmdl_meta_extracts_patron_and_core_mesh_group_masks_and_sapphire_alpha_test() {
@@ -547,6 +748,8 @@ mod hero_override_tests {
         ))
         .init_asset::<Image>()
         .init_asset::<StandardMaterial>()
+        .init_asset::<crate::grid_material::GridActorMaterial>()
+        .init_asset::<SkinnedMeshInverseBindposes>()
         .init_asset::<bevy::gltf::Gltf>()
         .init_resource::<bevy::scene::SceneSpawner>()
         .init_resource::<Tracks>()
@@ -690,7 +893,13 @@ mod hero_override_tests {
         }
 
         let mut images = Assets::<Image>::default();
-        let parts = build_decoded_model(&render_model, &meta, &mut Assets::default(), &mut images)
+        let parts = build_decoded_model(
+            &render_model,
+            &meta,
+            &mut Assets::default(),
+            &mut images,
+            &mut default(),
+        )
             .unwrap()
             .parts;
         assert_eq!(images.len(), 4);
@@ -1004,7 +1213,13 @@ mod hero_override_tests {
             ..first
         });
         meta.ref_mesh_group_masks = vec![1, 2];
-        let parts = build_decoded_model(&render_model, &meta, &mut default(), &mut default())
+        let parts = build_decoded_model(
+            &render_model,
+            &meta,
+            &mut default(),
+            &mut default(),
+            &mut default(),
+        )
             .unwrap().parts;
         assert_eq!(parts.iter().map(|p| p.mesh_group_mask).collect::<Vec<_>>(), [1, 1, 2]);
     }

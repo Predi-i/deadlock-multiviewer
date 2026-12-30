@@ -15,6 +15,7 @@ use crate::{
     scene::{
         actors::{Actor, GridOnlyRig},
         pickup_visuals::PickupVisual,
+        world_props::VpkSkinnedOverride,
     },
     ziplines::Tracks,
 };
@@ -622,7 +623,12 @@ pub(super) fn apply_ag2_poses(
     perf: Option<Res<crate::perf::PerformanceSettings>>,
     ag2: Res<Ag2Runtime>,
     inv_bindposes: Option<Res<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>>,
-    mut rigs: Query<(&Motion, &Visibility, &mut Ag2RigBinding)>,
+    mut rigs: Query<(
+        Option<&Motion>,
+        Option<&VpkSkinnedOverride>,
+        &Visibility,
+        &mut Ag2RigBinding,
+    )>,
     mut direct_skins: Query<&mut super::ag2::apply::Ag2DirectSkin>,
     mut transforms: Query<&mut Transform>,
 ) {
@@ -634,30 +640,45 @@ pub(super) fn apply_ag2_poses(
     } else {
         crate::perf::ALL_SLOTS_MASK
     };
-    for (motion, visibility, mut binding) in &mut rigs {
-        if *visibility == Visibility::Hidden || !motion.ag2_driven {
-            // Pruned GridOnlyRig meshes have `SkinnedMesh` removed and rely on `Ag2DirectSkin`;
-            // keep `direct_active = true` with their last valid `node_globals` so dead hero
-            // corpses or non-AG2 fallback states stay visible instead of vanishing.
-            if !binding.pruned {
-                binding.direct_active = false;
+    for (motion_opt, vpk_opt, visibility, mut binding) in &mut rigs {
+        if let Some(motion) = motion_opt {
+            if *visibility == Visibility::Hidden || !motion.ag2_driven {
+                // Pruned GridOnlyRig meshes have `SkinnedMesh` removed and rely on `Ag2DirectSkin`;
+                // keep `direct_active = true` with their last valid `node_globals` so dead hero
+                // corpses or non-AG2 fallback states stay visible instead of vanishing.
+                if !binding.pruned {
+                    binding.direct_active = false;
+                }
+                continue;
             }
-            continue;
-        }
-        // In Grid mode under Balanced/Low cadence, skip bone matrix updates for slots not rendered this frame.
-        if use_direct
-            && motion.ag2_slot < 16
-            && (dirty_mask & (1u16 << motion.ag2_slot)) == 0
-        {
-            continue;
-        }
-        if let Some((pose, skeleton)) = ag2.slot_pose(motion.ag2_slot)
-            && binding.matches_skeleton(skeleton)
-        {
-            if use_direct || binding.pruned {
-                binding.apply_direct(pose, skeleton, clock, &mut transforms);
-            } else {
-                binding.apply_ecs(pose, skeleton, clock, &mut transforms);
+            // In Grid mode under Balanced/Low cadence, skip bone matrix updates for slots not rendered this frame.
+            if use_direct
+                && motion.ag2_slot < 16
+                && (dirty_mask & (1u16 << motion.ag2_slot)) == 0
+            {
+                continue;
+            }
+            if let Some((pose, skeleton)) = ag2.slot_pose(motion.ag2_slot)
+                && binding.matches_skeleton(skeleton)
+            {
+                if use_direct || binding.pruned {
+                    binding.apply_direct(pose, skeleton, clock, &mut transforms);
+                } else {
+                    binding.apply_ecs(pose, skeleton, clock, &mut transforms);
+                }
+            }
+        } else if let Some(vpk_override) = vpk_opt {
+            if *visibility == Visibility::Hidden {
+                continue;
+            }
+            if use_direct
+                && vpk_override.slot < 16
+                && (dirty_mask & (1u16 << vpk_override.slot)) == 0
+            {
+                continue;
+            }
+            if let Some((pose, skeleton)) = ag2.slot_pose(vpk_override.slot) {
+                binding.apply_vpk_direct(pose, skeleton, &vpk_override.skeleton, clock);
             }
         }
     }
@@ -668,7 +689,7 @@ pub(super) fn apply_ag2_poses(
             if skin.has_missing_joint {
                 continue;
             }
-            let Ok((_, _, binding)) = rigs.get(skin.root) else {
+            let Ok((_, _, _, binding)) = rigs.get(skin.root) else {
                 continue;
             };
             if !binding.direct_active || skin.cached_version == binding.pose_version {

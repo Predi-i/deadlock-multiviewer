@@ -419,6 +419,11 @@ impl Ag2Archive {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn skeleton_for_test(&mut self, canonical_path: &str) -> Option<Arc<Ag2Skeleton>> {
+        self.skeleton(canonical_path).map(|c| c.rig)
+    }
+
     fn skeleton(&mut self, canonical_path: &str) -> Option<CachedSkeleton> {
         if let Some(cached) = self.skeletons.get(canonical_path) {
             return cached.clone();

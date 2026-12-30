@@ -10,23 +10,40 @@
 
 use super::{
     objectives::ObjectiveArt,
-    vpk_model_cache::{DecodedVpkPart, VpkModelCache},
+    vpk_model_cache::{DecodedVpkPart, VpkModelCache, VpkSkeletonData},
 };
 use crate::{
-    animation::SOURCE_INCHES_PER_METER,
+    animation::{
+        SOURCE_INCHES_PER_METER,
+        ag2::apply::{Ag2DirectNode, Ag2DirectSkin, Ag2RigBinding},
+    },
     director::{self, Director},
+    grid_material::{GridActorMaterial, fog_range_for},
     spatial::{SCALE, model_rotation, world},
 };
 use bevy::{
     camera::visibility::VisibilityRange,
+    ecs::system::SystemParam,
     gltf::Gltf,
+    mesh::skinning::SkinnedMeshInverseBindposes,
     prelude::*,
     scene::{SceneInstance, SceneSpawner},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Component)]
 pub(crate) struct DynamicWorldProp;
+
+/// Marks a VPK-decoded hero transform override (e.g. Silver Wolf Form, Calico Cat Form)
+/// driven directly by live AG2 poses via `Ag2RigBinding::apply_vpk_direct`.
+#[derive(Component)]
+pub(crate) struct VpkSkinnedOverride {
+    pub(crate) slot: usize,
+    pub(crate) skeleton: Arc<VpkSkeletonData>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PropKey {
@@ -76,6 +93,16 @@ struct WorldPropState {
     seen: HashSet<PropKey>,
     gltfs: HashMap<u64, Handle<Gltf>>,
     vpk_materials: HashMap<PropMatKey, Handle<StandardMaterial>>,
+    vpk_actor_materials: HashMap<PropMatKey, Handle<GridActorMaterial>>,
+}
+
+#[derive(SystemParam)]
+struct PropAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    images: ResMut<'w, Assets<Image>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    actor_materials: ResMut<'w, Assets<GridActorMaterial>>,
+    inv_bindposes: ResMut<'w, Assets<SkinnedMeshInverseBindposes>>,
 }
 
 pub(crate) fn register(app: &mut App) {
@@ -89,12 +116,11 @@ pub(crate) fn register(app: &mut App) {
         );
 }
 
-pub(super) fn material_for_vpk_part(
+fn standard_material_for_vpk_part(
     part: &DecodedVpkPart,
     render_color: [u8; 4],
     translucent: bool,
-    materials: &mut Assets<StandardMaterial>,
-) -> Handle<StandardMaterial> {
+) -> StandardMaterial {
     let tint = [
         f32::from(render_color[0]) / 255.0,
         f32::from(render_color[1]) / 255.0,
@@ -118,7 +144,7 @@ pub(super) fn material_for_vpk_part(
         .map(|e| LinearRgba::new(e[0] * tint[0], e[1] * tint[1], e[2] * tint[2], 1.0))
         .unwrap_or(LinearRgba::BLACK);
 
-    materials.add(StandardMaterial {
+    StandardMaterial {
         base_color: Color::srgba(r, g, b, effective_alpha),
         base_color_texture: part.base_tex.clone(),
         emissive,
@@ -133,7 +159,20 @@ pub(super) fn material_for_vpk_part(
         perceptual_roughness: 0.72,
         metallic: 0.08,
         ..default()
-    })
+    }
+}
+
+pub(super) fn material_for_vpk_part(
+    part: &DecodedVpkPart,
+    render_color: [u8; 4],
+    translucent: bool,
+    materials: &mut Assets<StandardMaterial>,
+) -> Handle<StandardMaterial> {
+    materials.add(standard_material_for_vpk_part(
+        part,
+        render_color,
+        translucent,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -144,9 +183,7 @@ fn update_world_props(
     gltfs: Res<Assets<Gltf>>,
     art: Res<ObjectiveArt>,
     mut vpk_cache: ResMut<VpkModelCache>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut prop_assets: PropAssets,
     spawner: Res<SceneSpawner>,
     mut state: Local<WorldPropState>,
     mut overrides: ResMut<HeroOverrides>,
@@ -157,7 +194,12 @@ fn update_world_props(
     mut vis_q: Query<&mut Visibility, (With<Mesh3d>, Without<DynamicWorldProp>)>,
 ) {
     overrides.0.fill(None);
-    vpk_cache.poll_decoded(&mut meshes, &mut images, 4);
+    vpk_cache.poll_decoded(
+        &mut prop_assets.meshes,
+        &mut prop_assets.images,
+        &mut prop_assets.inv_bindposes,
+        4,
+    );
 
     let state = &mut *state;
     let timeline = &director.timeline;
@@ -211,7 +253,13 @@ fn update_world_props(
             continue;
         };
         let pos = world(player.position);
-        let rot = model_rotation([0.0, player.body_yaw, 0.0]);
+        // GLB overrides use VRF axes (facing +Z, requiring model_rotation); VPK RenderModel
+        // hero overrides already face +X in `R_S2G` space, so they rotate directly by `body_yaw`.
+        let rot = if art.model_path(override_model).is_some() {
+            model_rotation([0.0, player.body_yaw, 0.0])
+        } else {
+            Quat::from_rotation_y(player.body_yaw.to_radians())
+        };
         active_items.push((
             PropKey::Hero {
                 slot: slot_idx,
@@ -235,9 +283,11 @@ fn update_world_props(
     });
 
     let vpk_materials = &mut state.vpk_materials;
+    let vpk_actor_materials = &mut state.vpk_actor_materials;
     let gltfs_cache = &mut state.gltfs;
     let entities = &mut state.entities;
     let seen = &mut state.seen;
+    let grid_fog = fog_range_for(director.preview_distance);
 
     for (key, model_id, pos, rot, scale, render_color, translucent, mesh_group_mask) in active_items
     {
@@ -308,9 +358,39 @@ fn update_world_props(
                 .with_rotation(rot)
                 .with_scale(Vec3::splat(SCALE * scale));
             if visual.root.is_none() {
-                let root = commands
-                    .spawn((DynamicWorldProp, pose, initial_visibility))
-                    .id();
+                let hero_slot = match key {
+                    PropKey::Hero { slot, .. } => Some(slot),
+                    PropKey::World { .. } => None,
+                };
+                let skinned_skel = (!director.focus)
+                    .then_some(hero_slot)
+                    .flatten()
+                    .and_then(|slot| {
+                        let skel = decoded.skeleton.as_ref()?;
+                        decoded
+                            .parts
+                            .iter()
+                            .any(|p| p.has_skinning)
+                            .then_some((slot, Arc::clone(skel)))
+                    });
+                let root = if let Some((slot, ref skel)) = skinned_skel {
+                    commands
+                        .spawn((
+                            DynamicWorldProp,
+                            pose,
+                            initial_visibility,
+                            VpkSkinnedOverride {
+                                slot,
+                                skeleton: Arc::clone(skel),
+                            },
+                            Ag2RigBinding::for_vpk_skeleton(skel),
+                        ))
+                        .id()
+                } else {
+                    commands
+                        .spawn((DynamicWorldProp, pose, initial_visibility))
+                        .id()
+                };
                 let mut part_entities = Vec::with_capacity(decoded.parts.len());
                 commands.entity(root).with_children(|parent| {
                     for (part_idx, part) in decoded.parts.iter().enumerate() {
@@ -320,35 +400,77 @@ fn update_world_props(
                             render_color,
                             translucent,
                         };
-                        if vpk_materials.len() > 256 {
-                            vpk_materials.clear();
-                        }
-                        let mat_handle = vpk_materials
-                            .entry(mat_key)
-                            .or_insert_with(|| {
-                                material_for_vpk_part(
-                                    part,
-                                    render_color,
-                                    translucent,
-                                    &mut materials,
-                                )
-                            })
-                            .clone();
                         let visible = (part.mesh_group_mask & mesh_group_mask) != 0;
                         ready |= visible;
-                        let mut child = parent.spawn((
-                            Mesh3d(part.mesh.clone()),
-                            MeshMaterial3d(mat_handle),
-                            if visible {
-                                Visibility::Inherited
+                        let child_vis = if visible {
+                            Visibility::Inherited
+                        } else {
+                            Visibility::Hidden
+                        };
+                        if let Some((_, ref skel)) = skinned_skel {
+                            if vpk_actor_materials.len() > 256 {
+                                vpk_actor_materials.clear();
+                            }
+                            let mat_handle = vpk_actor_materials
+                                .entry(mat_key)
+                                .or_insert_with(|| {
+                                    let std_mat = standard_material_for_vpk_part(
+                                        part,
+                                        render_color,
+                                        translucent,
+                                    );
+                                    prop_assets
+                                        .actor_materials
+                                        .add(GridActorMaterial::from_standard(&std_mat, grid_fog))
+                                })
+                                .clone();
+                            let mut child = parent.spawn((
+                                Mesh3d(part.mesh.clone()),
+                                MeshMaterial3d(mat_handle),
+                                child_vis,
+                            ));
+                            if part.has_skinning {
+                                let bone_count = skel.bone_names_lower.len();
+                                child.insert(Ag2DirectSkin {
+                                    root,
+                                    inverse_bindposes: skel.inverse_bindposes.clone(),
+                                    joint_nodes: (1..=bone_count).map(Some).collect(),
+                                    cached_skin_mats: vec![Mat4::IDENTITY; bone_count],
+                                    cached_version: 0,
+                                    has_missing_joint: false,
+                                });
                             } else {
-                                Visibility::Hidden
-                            },
-                        ));
-                        if let Some(r) = &range {
-                            child.insert(r.clone());
+                                child.insert(Ag2DirectNode { root, node_idx: 0 });
+                            }
+                            if let Some(r) = &range {
+                                child.insert(r.clone());
+                            }
+                            part_entities.push((child.id(), part.mesh_group_mask));
+                        } else {
+                            if vpk_materials.len() > 256 {
+                                vpk_materials.clear();
+                            }
+                            let mat_handle = vpk_materials
+                                .entry(mat_key)
+                                .or_insert_with(|| {
+                                    material_for_vpk_part(
+                                        part,
+                                        render_color,
+                                        translucent,
+                                        &mut prop_assets.materials,
+                                    )
+                                })
+                                .clone();
+                            let mut child = parent.spawn((
+                                Mesh3d(part.mesh.clone()),
+                                MeshMaterial3d(mat_handle),
+                                child_vis,
+                            ));
+                            if let Some(r) = &range {
+                                child.insert(r.clone());
+                            }
+                            part_entities.push((child.id(), part.mesh_group_mask));
                         }
-                        part_entities.push((child.id(), part.mesh_group_mask));
                     }
                 });
                 visual.root = Some(root);
