@@ -179,8 +179,12 @@ struct AlertFilterButton(AlertFilterKind);
 struct FightBehaviorButton(bool); // false=Escalate, true=Never Interrupt
 #[derive(Component, Clone, Copy)]
 struct SoundPresetButton(settings::SoundPreset);
-#[derive(Component, Clone, Copy)]
-struct VolumePresetButton(u8);
+#[derive(Component)]
+struct VolumeSliderTrack;
+#[derive(Component)]
+struct VolumeSliderFill;
+#[derive(Component)]
+struct VolumeSliderThumb;
 #[derive(Component)]
 struct CustomSoundRow;
 #[derive(Component)]
@@ -204,13 +208,13 @@ struct FpsPresetButton(Option<u32>);
 #[derive(Component)]
 struct FpsField;
 #[derive(Component, Clone, Copy)]
-struct TileResButton(Option<u32>);
+struct TileResButton(u32);
 #[derive(Component, Clone, Copy)]
-struct BloomOverrideButton(Option<bool>);
+struct BloomOverrideButton(bool);
 #[derive(Component, Clone, Copy)]
 struct ParticlesButton(bool);
 #[derive(Component, Clone, Copy)]
-struct DrawDistButton(Option<f32>);
+struct DrawDistButton(f32);
 
 // Dev controls
 #[derive(Component)]
@@ -241,6 +245,7 @@ enum HudLabel {
     ModInstallBtnLabel,
     AutoAttachStatus,
     FightBehaviorDesc,
+    VolumeValue,
     CustomSoundName,
     HotkeyValue(settings::HotkeyAction),
     FpsValue,

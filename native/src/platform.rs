@@ -651,3 +651,88 @@ pub(crate) fn set_grid_no_activate(enabled: bool, header_bottom_px: i32) {
 
 #[cfg(not(windows))]
 pub(crate) fn set_grid_no_activate(_enabled: bool, _header_bottom_px: i32) {}
+
+#[cfg(windows)]
+fn is_process_running_by_names(targets: &[&str]) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+    }
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if targets.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+/// Returns true if the Deadlock game client (`deadlock.exe` / legacy `project8.exe`) is running.
+#[cfg(windows)]
+pub(crate) fn is_deadlock_running() -> bool {
+    is_process_running_by_names(&["deadlock.exe", "project8.exe"])
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_deadlock_running() -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+mod process_tests {
+    use super::*;
+
+    #[test]
+    fn toolhelp_process_check_finds_current_exe_and_rejects_nonexistent() {
+        let current = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("current exe name");
+        assert!(is_process_running_by_names(&[current.as_str()]));
+        assert!(!is_process_running_by_names(&[
+            "definitely_not_a_real_process_dmv_99999.exe"
+        ]));
+    }
+}

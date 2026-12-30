@@ -301,15 +301,18 @@ pub(super) fn refresh(
         border.set_if_neq(BorderColor::all(bdr_col));
     }
 
-    // Priority onboarding pills (show at most one at a time so narrow/4:3 headers never overflow):
-    // 1. Setup/Repair Bridge -> 2. Add -condebug × -> 3. Set up hotkeys ×
-    let show_condebug_pill = bridge_pill.is_none()
-        && !show_retry
-        && bridge_connected
-        && !is_demo
+    // Show all relevant onboarding pills side-by-side immediately instead of popping up one after another.
+    // `Add -condebug` only shows when `console.log` is actually missing, or when Deadlock is
+    // connected right now yet `console.log` hasn't been written recently.
+    let condebug_needs_setup = match watch_status {
+        CondebugStatus::Missing => true,
+        CondebugStatus::Stale => bridge_connected,
+        CondebugStatus::Active | CondebugStatus::Ready | CondebugStatus::Unknown => false,
+    };
+    let show_condebug_pill = !is_demo
         && director.active_match.is_none()
         && !settings.config.condebug_notice_dismissed
-        && matches!(watch_status, CondebugStatus::Missing | CondebugStatus::Stale);
+        && condebug_needs_setup;
     if let Ok((mut node, mut bg, mut border)) = header.condebug_group.single_mut() {
         let want = if show_condebug_pill {
             Display::Flex
@@ -343,12 +346,8 @@ pub(super) fn refresh(
     }
 
     if let Ok((mut node, mut bg, mut border)) = header.hotkeys_group.single_mut() {
-        let want = if bridge_pill.is_none()
-            && !show_condebug_pill
-            && !show_retry
-            && !settings.config.has_any_hotkey()
-            && !settings.config.hotkeys_notice_dismissed
-        {
+        let want = !settings.config.has_any_hotkey() && !settings.config.hotkeys_notice_dismissed;
+        let want = if want {
             Display::Flex
         } else {
             Display::None
@@ -442,20 +441,40 @@ pub(super) fn refresh(
             .filter(|&l| l >= 0.5)
             .map_or_else(String::new, |l| format!(" · +{:.0}s", l.round()));
         if director.signal_ok() {
-            let suffix = if radar.muted {
-                " · Alerts Off"
-            } else if !bridge_connected {
-                " · Bridge offline"
-            } else if bridge.as_deref().is_some_and(|b| b.connected && b.is_freecam) {
-                " · Freecam"
+            if director.timeline.following_client && director.timeline.last_tick.is_none() {
+                let wait = bridge
+                    .as_deref()
+                    .and_then(|b| b.client_match_time(director.active_match, now))
+                    .zip(director.timeline.live_earliest_time())
+                    .map(|(client, earliest)| (earliest - client).ceil().max(0.0) as u64)
+                    .filter(|&w| w > 0);
+                let msg = match wait {
+                    Some(w) => format!("Syncing with Deadlock (~{w}s)…"),
+                    None => "Syncing with Deadlock…".to_owned(),
+                };
+                (msg, ON_AIR_BLUE)
             } else {
-                ""
-            };
-            let warn = radar.muted || !bridge_connected;
-            (
-                format!("LIVE {:02}:{:02}{lead}{suffix}", secs / 60, secs % 60),
-                if warn { STATUS_WARN } else { ON_AIR_BLUE },
-            )
+                let unsynced = bridge_connected
+                    && bridge.as_deref().is_some_and(|b| b.is_spectator)
+                    && !director.timeline.following_client
+                    && secs >= 5;
+                let suffix = if radar.muted {
+                    " · Alerts Off"
+                } else if !bridge_connected {
+                    " · Bridge offline"
+                } else if unsynced {
+                    " · Unsynced"
+                } else if bridge.as_deref().is_some_and(|b| b.connected && b.is_freecam) {
+                    " · Freecam"
+                } else {
+                    ""
+                };
+                let warn = radar.muted || !bridge_connected || unsynced;
+                (
+                    format!("LIVE {:02}:{:02}{lead}{suffix}", secs / 60, secs % 60),
+                    if warn { STATUS_WARN } else { ON_AIR_BLUE },
+                )
+            }
         } else if !director.status.is_empty() {
             let col = if !director.receiving() { STATUS_WARN } else { MUTED };
             (director.status.clone(), col)
@@ -517,8 +536,22 @@ pub(super) fn refresh(
             "Active — auto-attaches when you spectate in Deadlock".to_owned(),
             ON_AIR_BLUE,
         ),
-        CondebugStatus::Missing | CondebugStatus::Stale => (
-            "Add -condebug to Deadlock Steam Launch Options (or paste Match ID)".to_owned(),
+        CondebugStatus::Ready => (
+            "Ready (console.log found) — open a match in Deadlock Watch".to_owned(),
+            ON_AIR_BLUE,
+        ),
+        CondebugStatus::Stale if !bridge_connected => (
+            "Ready (console.log found) — open a match in Deadlock Watch".to_owned(),
+            ON_AIR_BLUE,
+        ),
+        CondebugStatus::Stale => (
+            "Deadlock is running without -condebug — add -condebug to Steam Launch Options"
+                .to_owned(),
+            STATUS_WARN,
+        ),
+        CondebugStatus::Missing => (
+            "Not detected — add -condebug to Deadlock Steam Launch Options (or paste Match ID)"
+                .to_owned(),
             STATUS_WARN,
         ),
         CondebugStatus::Unknown => (
@@ -543,8 +576,8 @@ pub(super) fn refresh(
     };
     let (setup_bridge_text, setup_bridge_col) = match bridge_pill {
         Some((lbl, ModStatusTone::Warn)) => (lbl, Color::srgb_u8(252, 165, 165)),
-        Some((lbl, _)) => (lbl, ON_AIR_BLUE),
-        None => ("Setup Bridge", ON_AIR_BLUE),
+        Some((lbl, _)) => (lbl, Color::srgb_u8(186, 230, 253)),
+        None => ("Setup Bridge", Color::srgb_u8(186, 230, 253)),
     };
     let mod_btn_label = mod_installer.action_button_label();
     let mod_btn_col = if mod_installer.is_busy() { MUTED } else { TEXT };
@@ -648,6 +681,12 @@ pub(super) fn refresh(
                     txt.0 = fight_desc.into();
                 }
             }
+            HudLabel::VolumeValue => {
+                let s = format!("{}%", settings.config.sound_volume);
+                if txt.0 != s {
+                    txt.0 = s;
+                }
+            }
             HudLabel::CustomSoundName => {
                 if txt.0 != custom_sound_name {
                     txt.0 = custom_sound_name.clone();
@@ -727,6 +766,8 @@ type SettingsLayoutNodes<'w, 's> = ParamSet<
         Query<'static, 'static, (&'static SettingsTabBody, &'static mut Node)>,
         Query<'static, 'static, &'static mut Node, With<CustomSoundRow>>,
         Query<'static, 'static, &'static mut Node, With<PhoneUrlRow>>,
+        Query<'static, 'static, &'static mut Node, With<VolumeSliderFill>>,
+        Query<'static, 'static, &'static mut Node, With<VolumeSliderThumb>>,
     ),
 >;
 
@@ -739,7 +780,6 @@ type SettingsAlertsParam<'w, 's> = ParamSet<
         Query<'static, 'static, (&'static AlertsEnableButton, &'static Interaction, &'static mut BackgroundColor)>,
         Query<'static, 'static, (&'static FightBehaviorButton, &'static Interaction, &'static mut BackgroundColor)>,
         Query<'static, 'static, (&'static SoundPresetButton, &'static Interaction, &'static mut BackgroundColor)>,
-        Query<'static, 'static, (&'static VolumePresetButton, &'static Interaction, &'static mut BackgroundColor)>,
         Query<'static, 'static, (&'static GlobalHotkeysButton, &'static Interaction, &'static mut BackgroundColor)>,
         Query<
             'static,
@@ -894,6 +934,18 @@ pub(super) fn refresh_settings_modal(
         node.display = phone_url_disp;
     }
 
+    let vol_pct = percent(f32::from(settings.config.sound_volume.min(100)));
+    if let Ok(mut node) = nodes.p4().single_mut()
+        && node.width != vol_pct
+    {
+        node.width = vol_pct;
+    }
+    if let Ok(mut node) = nodes.p5().single_mut()
+        && node.left != vol_pct
+    {
+        node.left = vol_pct;
+    }
+
     for (SettingsTabButton(tab), interaction, mut bg) in &mut p1.p0() {
         let col = if *tab == settings.tab {
             NAV_ACTIVE_BG
@@ -925,13 +977,10 @@ pub(super) fn refresh_settings_modal(
     for (SoundPresetButton(preset), interaction, mut bg) in &mut p1.p4() {
         style_segment(*preset == settings.config.sound_preset, *interaction, &mut bg);
     }
-    for (VolumePresetButton(vol), interaction, mut bg) in &mut p1.p5() {
-        style_segment(*vol == settings.config.sound_volume, *interaction, &mut bg);
-    }
-    for (GlobalHotkeysButton(val), interaction, mut bg) in &mut p1.p6() {
+    for (GlobalHotkeysButton(val), interaction, mut bg) in &mut p1.p5() {
         style_segment(*val == settings.config.global_hotkeys, *interaction, &mut bg);
     }
-    for (HotkeyBindButton(action), interaction, mut bg, mut border) in &mut p1.p7() {
+    for (HotkeyBindButton(action), interaction, mut bg, mut border) in &mut p1.p6() {
         let rebinding = settings.rebinding == Some(*action);
         let (bg_col, bdr_col) = if rebinding {
             (SEGMENT_HOVER, CUE_PRIME)
@@ -985,6 +1034,7 @@ pub(super) fn refresh_settings_general(
 }
 
 pub(super) fn refresh_settings_graphics(
+    director: Res<Director>,
     settings: Res<UiSettings>,
     perf: Res<PerformanceSettings>,
     phone: Res<PhoneMirror>,
@@ -1000,19 +1050,17 @@ pub(super) fn refresh_settings_graphics(
     for (FpsPresetButton(cap), interaction, mut bg) in &mut p2.p1() {
         style_segment(*cap == perf.fps_cap, *interaction, &mut bg);
     }
+    let eff_tile_w = perf.effective_max_tile_size().x;
     for (TileResButton(w), interaction, mut bg) in &mut p2.p2() {
-        style_segment(*w == perf.tile_max_width_override, *interaction, &mut bg);
+        style_segment(*w == eff_tile_w, *interaction, &mut bg);
     }
+    let eff_bloom = perf.effective_bloom();
     for (BloomOverrideButton(v), interaction, mut bg) in &mut p2.p3() {
-        style_segment(*v == perf.bloom_override, *interaction, &mut bg);
+        style_segment(*v == eff_bloom, *interaction, &mut bg);
     }
+    let eff_dist = perf.effective_preview_distance(director.preview_distance);
     for (DrawDistButton(d), interaction, mut bg) in &mut p2.p4() {
-        let eq = match (*d, perf.draw_distance_override) {
-            (None, None) => true,
-            (Some(a), Some(b)) => (a - b).abs() < 0.5,
-            _ => false,
-        };
-        style_segment(eq, *interaction, &mut bg);
+        style_segment((*d - eff_dist).abs() < 0.5, *interaction, &mut bg);
     }
     if let Ok((entity, interaction, mut border)) = p2.p5().single_mut() {
         let focused = focus.0 == Some(entity);

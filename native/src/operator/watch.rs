@@ -13,12 +13,16 @@ use std::{
 /// Ignore a `console.log` that hasn't been touched for >10 minutes on initial attach so
 /// yesterday's crashed match doesn't auto-open and immediately 404 on startup.
 const STALE_CONSOLE_LOG_SECS: u64 = 600;
+/// Only warn that a running Deadlock lacks `-condebug` if `console.log` hasn't been
+/// modified in >4 hours (avoids false alarms when sitting in Deadlock's lobby).
+const WARN_STALE_CONDEBUG_SECS: u64 = 4 * 3600;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CondebugStatus {
     #[default]
     Unknown,
     Active,
+    Ready,
     Missing,
     Stale,
 }
@@ -86,12 +90,17 @@ fn poll(
         return;
     }
 
-    let is_stale = stamp
+    let age_secs = stamp
         .and_then(|(_, modified)| modified)
         .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .is_some_and(|age| age.as_secs() > STALE_CONSOLE_LOG_SECS);
+        .map(|age| age.as_secs());
+    let is_stale = age_secs.is_some_and(|secs| secs > STALE_CONSOLE_LOG_SECS);
     if is_stale && director.active_match.is_none() {
-        health.status = CondebugStatus::Stale;
+        health.status = if age_secs.is_some_and(|secs| secs > WARN_STALE_CONDEBUG_SECS) {
+            CondebugStatus::Stale
+        } else {
+            CondebugStatus::Ready
+        };
         if watch.skipped_stale_stamp != stamp {
             watch.skipped_stale_stamp = stamp;
             crate::session_log::info(

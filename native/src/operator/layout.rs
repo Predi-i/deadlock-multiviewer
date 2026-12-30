@@ -839,7 +839,7 @@ fn spawn_settings_modal(
                                 flat_row(
                                     body,
                                     "Alert Types",
-                                    Some("Choose which fight and objective categories trigger highlights"),
+                                    Some("Fights and objectives that trigger highlights"),
                                     None,
                                     regular,
                                     semibold,
@@ -926,15 +926,72 @@ fn spawn_settings_modal(
                                     semibold,
                                     true,
                                     |ctrl| {
-                                        segmented_group(ctrl, |seg| {
-                                            for vol in [25u8, 50, 75, 100] {
-                                                segment(
-                                                    seg,
-                                                    VolumePresetButton(vol),
-                                                    &format!("{vol}%"),
-                                                    regular,
-                                                );
-                                            }
+                                        ctrl.spawn((
+                                            VolumeSliderTrack,
+                                            Interaction::None,
+                                            Node {
+                                                width: px(152),
+                                                height: px(28),
+                                                align_items: AlignItems::Center,
+                                                ..default()
+                                            },
+                                            BackgroundColor(Color::NONE),
+                                        ))
+                                        .with_children(|slider| {
+                                            slider
+                                                .spawn((
+                                                    FocusPolicy::Pass,
+                                                    Node {
+                                                        width: percent(100),
+                                                        height: px(5),
+                                                        border_radius: BorderRadius::all(px(3)),
+                                                        overflow: Overflow::clip(),
+                                                        ..default()
+                                                    },
+                                                    BackgroundColor(Color::srgb_u8(42, 46, 56)),
+                                                ))
+                                                .with_children(|bar| {
+                                                    bar.spawn((
+                                                        FocusPolicy::Pass,
+                                                        VolumeSliderFill,
+                                                        Node {
+                                                            width: percent(75),
+                                                            height: percent(100),
+                                                            border_radius: BorderRadius::all(px(3)),
+                                                            ..default()
+                                                        },
+                                                        BackgroundColor(ON_AIR_BLUE),
+                                                    ));
+                                                });
+                                            slider.spawn((
+                                                FocusPolicy::Pass,
+                                                VolumeSliderThumb,
+                                                Node {
+                                                    position_type: PositionType::Absolute,
+                                                    left: percent(75),
+                                                    margin: UiRect::left(px(-6)),
+                                                    width: px(12),
+                                                    height: px(12),
+                                                    border: UiRect::all(px(1)),
+                                                    border_radius: BorderRadius::all(px(6)),
+                                                    ..default()
+                                                },
+                                                BorderColor::all(BACKGROUND),
+                                                BackgroundColor(TEXT),
+                                            ));
+                                        });
+                                        ctrl.spawn(Node {
+                                            width: px(36),
+                                            justify_content: JustifyContent::FlexEnd,
+                                            align_items: AlignItems::Center,
+                                            ..default()
+                                        })
+                                        .with_children(|val| {
+                                            val.spawn((
+                                                FocusPolicy::Pass,
+                                                HudLabel::VolumeValue,
+                                                text("75%", regular, 12.5, TEXT),
+                                            ));
                                         });
                                         flat_button(ctrl, SoundTestButton, "Test", regular);
                                     },
@@ -1176,11 +1233,10 @@ fn spawn_settings_modal(
                                     |ctrl| {
                                         segmented_group(ctrl, |seg| {
                                             for (label, w) in [
-                                                ("Auto", None),
-                                                ("640p", Some(640)),
-                                                ("512p", Some(512)),
-                                                ("384p", Some(384)),
-                                                ("256p", Some(256)),
+                                                ("640p", 640),
+                                                ("512p", 512),
+                                                ("384p", 384),
+                                                ("256p", 256),
                                             ] {
                                                 segment(seg, TileResButton(w), label, regular);
                                             }
@@ -1198,11 +1254,8 @@ fn spawn_settings_modal(
                                     true,
                                     |ctrl| {
                                         segmented_group(ctrl, |seg| {
-                                            for (label, v) in
-                                                [("Auto", None), ("On", Some(true)), ("Off", Some(false))]
-                                            {
-                                                segment(seg, BloomOverrideButton(v), label, regular);
-                                            }
+                                            segment(seg, BloomOverrideButton(true), "On", regular);
+                                            segment(seg, BloomOverrideButton(false), "Off", regular);
                                         });
                                     },
                                 );
@@ -1210,7 +1263,7 @@ fn spawn_settings_modal(
                                 flat_row(
                                     body,
                                     "Particles",
-                                    Some("Ability effects and orbs (turn Off to save CPU/GPU)"),
+                                    Some("Ability effects and soul orbs"),
                                     None,
                                     regular,
                                     semibold,
@@ -1234,11 +1287,10 @@ fn spawn_settings_modal(
                                     |ctrl| {
                                         segmented_group(ctrl, |seg| {
                                             for (label, d) in [
-                                                ("Auto", None),
-                                                ("56m", Some(56.0)),
-                                                ("72m", Some(72.0)),
-                                                ("95m", Some(95.0)),
-                                                ("120m", Some(120.0)),
+                                                ("56m", 56.0),
+                                                ("72m", 72.0),
+                                                ("95m", 95.0),
+                                                ("120m", 120.0),
                                             ] {
                                                 segment(seg, DrawDistButton(d), label, regular);
                                             }

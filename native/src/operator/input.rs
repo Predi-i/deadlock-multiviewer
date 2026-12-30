@@ -41,6 +41,7 @@ const DOUBLE_CLICK_WINDOW_MS: u128 = 500;
 #[derive(Default)]
 pub(super) struct InputLocalState {
     synced_match: Option<u64>,
+    volume_dragging: bool,
     demo_pick_rx: Option<Mutex<Receiver<anyhow::Result<Option<PathBuf>>>>>,
     audio_pick_rx: Option<Mutex<Receiver<anyhow::Result<Option<PathBuf>>>>>,
 }
@@ -131,7 +132,12 @@ pub(super) struct AlertsHotkeyQueries<'w, 's> {
     alert_filters: Query<'w, 's, (&'static AlertFilterButton, &'static Interaction)>,
     fight_behavior: Query<'w, 's, (&'static FightBehaviorButton, &'static Interaction)>,
     sound_presets: Query<'w, 's, (&'static SoundPresetButton, &'static Interaction)>,
-    volume_presets: Query<'w, 's, (&'static VolumePresetButton, &'static Interaction)>,
+    volume_slider: Query<
+        'w,
+        's,
+        (&'static Interaction, &'static ComputedNode, &'static UiGlobalTransform),
+        With<VolumeSliderTrack>,
+    >,
     custom_sound_btn: Query<'w, 's, &'static Interaction, With<CustomSoundPickButton>>,
     sound_test_btn: Query<'w, 's, &'static Interaction, With<SoundTestButton>>,
     global_hk_btns: Query<'w, 's, (&'static GlobalHotkeysButton, &'static Interaction)>,
@@ -351,6 +357,10 @@ pub(super) fn input(
         }
     }
 
+    if !settings.open || settings.tab != settings::SettingsTab::Alerts {
+        local.volume_dragging = false;
+    }
+
     // 2. Right-click handling (when settings closed):
     //    - RMB on `Add -condebug` or `Set up hotkeys` notice -> never show again (persisted)
     //    - RMB on any hovered camera tile -> instant Dismiss (15s)
@@ -560,16 +570,14 @@ pub(super) fn input(
                         }
                     }
                 }
-                if !handled_ui {
-                    for (VolumePresetButton(vol), i) in &ah.volume_presets {
-                        if *i == Interaction::Pressed {
-                            settings.config.sound_volume = *vol;
-                            settings.save();
-                            settings.play_cue_sound(&director.assets);
-                            handled_ui = true;
-                            break;
-                        }
-                    }
+                if !handled_ui
+                    && ah
+                        .volume_slider
+                        .iter()
+                        .any(|(i, _, _)| *i == Interaction::Pressed)
+                {
+                    local.volume_dragging = true;
+                    handled_ui = true;
                 }
                 if !handled_ui && ah.sound_test_btn.iter().any(|i| *i == Interaction::Pressed) {
                     settings.play_cue_sound(&director.assets);
@@ -620,7 +628,14 @@ pub(super) fn input(
                     for (CadencePreset(preset), i) in &gd.cadence_btns {
                         if *i == Interaction::Pressed {
                             perf.set_cadence(*preset);
+                            perf.tile_max_width_override = None;
+                            perf.bloom_override = None;
+                            perf.draw_distance_override = None;
+                            perf.request_full_refresh();
                             settings.config.cadence = preset.label().to_ascii_lowercase();
+                            settings.config.tile_max_width_override = None;
+                            settings.config.bloom_override = None;
+                            settings.config.draw_distance_override = None;
                             settings.save();
                             handled_ui = true;
                             break;
@@ -641,9 +656,9 @@ pub(super) fn input(
                     if !handled_ui {
                         for (TileResButton(w), i) in &gd.tile_res_btns {
                             if *i == Interaction::Pressed {
-                                perf.tile_max_width_override = *w;
+                                perf.tile_max_width_override = Some(*w);
                                 perf.request_full_refresh();
-                                settings.config.tile_max_width_override = *w;
+                                settings.config.tile_max_width_override = Some(*w);
                                 settings.save();
                                 handled_ui = true;
                                 break;
@@ -653,9 +668,9 @@ pub(super) fn input(
                     if !handled_ui {
                         for (BloomOverrideButton(v), i) in &gd.bloom_btns {
                             if *i == Interaction::Pressed {
-                                perf.bloom_override = *v;
+                                perf.bloom_override = Some(*v);
                                 perf.request_full_refresh();
-                                settings.config.bloom_override = *v;
+                                settings.config.bloom_override = Some(*v);
                                 settings.save();
                                 handled_ui = true;
                                 break;
@@ -677,9 +692,9 @@ pub(super) fn input(
                     if !handled_ui {
                         for (DrawDistButton(d), i) in &gd.draw_dist_btns {
                             if *i == Interaction::Pressed {
-                                perf.draw_distance_override = *d;
+                                perf.draw_distance_override = Some(*d);
                                 perf.request_full_refresh();
-                                settings.config.draw_distance_override = *d;
+                                settings.config.draw_distance_override = Some(*d);
                                 settings.save();
                                 handled_ui = true;
                                 break;
@@ -826,6 +841,27 @@ pub(super) fn input(
             && !fps_input.commit(perf, settings)
         {
             fps_input.sync_from_cap(perf.fps_cap);
+        }
+    }
+
+    // Continuous smooth drag for the Alert Volume slider (`0%..=100%`).
+    if local.volume_dragging {
+        if let Ok((_, computed, ui_gt)) = ah.volume_slider.single()
+            && let Ok(window) = windows.single()
+            && let Some(cursor) = window.physical_cursor_position()
+            && let Some(norm) = computed.normalize_point(*ui_gt, cursor)
+        {
+            let vol = ((norm.x + 0.5).clamp(0.0, 1.0) * 100.0).round() as u8;
+            settings.config.sound_volume = vol;
+        }
+        if !mouse.pressed(MouseButton::Left) {
+            local.volume_dragging = false;
+            settings.save();
+            if settings.config.sound_volume > 0
+                && settings.config.sound_preset != SoundPreset::Off
+            {
+                settings.play_cue_sound(&director.assets);
+            }
         }
     }
 

@@ -17,7 +17,7 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) const BRIDGE_VPK_ENTRY: &str = "panorama/scripts/multiviewer_bridge.vjs_c";
@@ -49,9 +49,18 @@ enum ModJobResult {
         installed: Option<String>,
         gameinfo_mounted: bool,
     },
-    Installed(Result<InstallOutcome, String>),
-    Repaired(Result<String, String>),
-    Uninstalled(Result<Vec<String>, String>),
+    Installed {
+        result: Result<InstallOutcome, String>,
+        deadlock_running: bool,
+    },
+    Repaired {
+        result: Result<String, String>,
+        deadlock_running: bool,
+    },
+    Uninstalled {
+        result: Result<Vec<String>, String>,
+        deadlock_running: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +76,7 @@ enum ModState {
     },
     Done {
         installed: Option<String>,
+        needs_restart: bool,
         message: String,
     },
     Error {
@@ -79,6 +89,7 @@ enum ModState {
 pub(crate) struct ModInstaller {
     state: ModState,
     rx: Option<Mutex<Receiver<ModJobResult>>>,
+    next_restart_check: Option<Instant>,
 }
 
 impl ModInstaller {
@@ -86,6 +97,7 @@ impl ModInstaller {
         let mut installer = Self {
             state: ModState::Scanning,
             rx: None,
+            next_restart_check: None,
         };
         installer.spawn_scan_thread();
         installer
@@ -141,6 +153,23 @@ impl ModInstaller {
     }
 
     pub(crate) fn poll(&mut self) {
+        if let ModState::Done {
+            installed: Some(name),
+            needs_restart: true,
+            ..
+        } = &self.state
+        {
+            let now = Instant::now();
+            if self.next_restart_check.is_none_or(|t| now >= t) {
+                self.next_restart_check = Some(now + Duration::from_secs(2));
+                if !crate::platform::is_deadlock_running() {
+                    let name = name.clone();
+                    self.state = ModState::Installed(name);
+                    self.next_restart_check = None;
+                }
+            }
+        }
+
         let Some(rx) = &self.rx else {
             return;
         };
@@ -148,6 +177,7 @@ impl ModInstaller {
             return;
         };
         self.rx = None;
+        self.next_restart_check = None;
         let prev_installed = self.installed_name().map(str::to_owned);
         self.state = match result {
             ModJobResult::Scanned {
@@ -169,7 +199,10 @@ impl ModInstaller {
                 installed: None,
                 ..
             } => ModState::NotInstalled,
-            ModJobResult::Installed(Ok(out)) => {
+            ModJobResult::Installed {
+                result: Ok(out),
+                deadlock_running,
+            } => {
                 let verb = if out.updated_existing {
                     "Updated"
                 } else {
@@ -180,49 +213,82 @@ impl ModInstaller {
                 } else {
                     ""
                 };
+                let suffix = if deadlock_running {
+                    " — restart Deadlock"
+                } else {
+                    " — ready for Deadlock"
+                };
                 crate::session_log::info(
                     "MOD",
-                    &format!("{verb} {} (patched_gameinfo={})", out.file_name, out.patched_gameinfo),
+                    &format!(
+                        "{verb} {} (patched_gameinfo={}, deadlock_running={deadlock_running})",
+                        out.file_name, out.patched_gameinfo
+                    ),
                 );
                 ModState::Done {
                     installed: Some(out.file_name.clone()),
-                    message: format!("{verb} ({}{gi}) — restart Deadlock", out.file_name),
+                    needs_restart: deadlock_running,
+                    message: format!("{verb} ({}{gi}){suffix}", out.file_name),
                 }
             }
-            ModJobResult::Installed(Err(err)) => {
+            ModJobResult::Installed {
+                result: Err(err), ..
+            } => {
                 crate::session_log::warn("MOD", &format!("install failed: {err}"));
                 ModState::Error {
                     installed: prev_installed,
                     message: err,
                 }
             }
-            ModJobResult::Repaired(Ok(name)) => {
-                crate::session_log::info("MOD", &format!("repaired gameinfo.gi for {name}"));
+            ModJobResult::Repaired {
+                result: Ok(name),
+                deadlock_running,
+            } => {
+                let suffix = if deadlock_running {
+                    " — restart Deadlock"
+                } else {
+                    " — ready for Deadlock"
+                };
+                crate::session_log::info(
+                    "MOD",
+                    &format!("repaired gameinfo.gi for {name} (deadlock_running={deadlock_running})"),
+                );
                 ModState::Done {
                     installed: Some(name.clone()),
-                    message: format!("Repaired gameinfo.gi ({name}) — restart Deadlock"),
+                    needs_restart: deadlock_running,
+                    message: format!("Repaired gameinfo.gi ({name}){suffix}"),
                 }
             }
-            ModJobResult::Repaired(Err(err)) => {
+            ModJobResult::Repaired {
+                result: Err(err), ..
+            } => {
                 crate::session_log::warn("MOD", &format!("repair failed: {err}"));
                 ModState::Error {
                     installed: prev_installed,
                     message: err,
                 }
             }
-            ModJobResult::Uninstalled(Ok(removed)) => {
+            ModJobResult::Uninstalled {
+                result: Ok(removed),
+                deadlock_running,
+            } => {
                 crate::session_log::info("MOD", &format!("removed {:?}", removed));
                 let msg = if removed.is_empty() {
                     "Mod was not installed".to_owned()
-                } else {
+                } else if deadlock_running {
                     format!("Removed {} — restart Deadlock", removed.join(", "))
+                } else {
+                    format!("Removed {}", removed.join(", "))
                 };
                 ModState::Done {
                     installed: None,
+                    needs_restart: false,
                     message: msg,
                 }
             }
-            ModJobResult::Uninstalled(Err(err)) => {
+            ModJobResult::Uninstalled {
+                result: Err(err), ..
+            } => {
                 crate::session_log::warn("MOD", &format!("remove failed: {err}"));
                 ModState::Error {
                     installed: prev_installed,
@@ -253,14 +319,13 @@ impl ModInstaller {
             ModState::Busy { .. } => Some(("Installing Bridge...", ModStatusTone::Accent)),
             ModState::Done {
                 installed: Some(_),
+                needs_restart: true,
                 ..
             } => Some(("Restart Deadlock", ModStatusTone::Accent)),
             ModState::Error { .. } => Some(("Bridge Setup Error", ModStatusTone::Warn)),
             ModState::Scanning
             | ModState::Installed(_)
-            | ModState::Done {
-                installed: None, ..
-            } => None,
+            | ModState::Done { .. } => None,
         }
     }
 
@@ -338,11 +403,15 @@ impl ModInstaller {
         let _ = thread::Builder::new()
             .name("mod-repair".to_owned())
             .spawn(move || {
-                let res = crate::vpk::find_deadlock_root()
+                let result = crate::vpk::find_deadlock_root()
                     .and_then(|root| ensure_gameinfo_addons(&root.join("game/citadel")))
                     .map(|_| name)
                     .map_err(|e| format_user_error(&e));
-                let _ = tx.send(ModJobResult::Repaired(res));
+                let deadlock_running = crate::platform::is_deadlock_running();
+                let _ = tx.send(ModJobResult::Repaired {
+                    result,
+                    deadlock_running,
+                });
             });
     }
 
@@ -366,9 +435,13 @@ impl ModInstaller {
         let _ = thread::Builder::new()
             .name("mod-install".to_owned())
             .spawn(move || {
-                let res = install_or_update(exe_dir.as_deref(), prefer_remote)
+                let result = install_or_update(exe_dir.as_deref(), prefer_remote)
                     .map_err(|e| format_user_error(&e));
-                let _ = tx.send(ModJobResult::Installed(res));
+                let deadlock_running = crate::platform::is_deadlock_running();
+                let _ = tx.send(ModJobResult::Installed {
+                    result,
+                    deadlock_running,
+                });
             });
     }
 
@@ -386,10 +459,14 @@ impl ModInstaller {
         let _ = thread::Builder::new()
             .name("mod-uninstall".to_owned())
             .spawn(move || {
-                let res = crate::vpk::find_deadlock_root()
+                let result = crate::vpk::find_deadlock_root()
                     .and_then(|root| uninstall_from_root(&root))
                     .map_err(|e| format_user_error(&e));
-                let _ = tx.send(ModJobResult::Uninstalled(res));
+                let deadlock_running = crate::platform::is_deadlock_running();
+                let _ = tx.send(ModJobResult::Uninstalled {
+                    result,
+                    deadlock_running,
+                });
             });
     }
 }
