@@ -65,6 +65,7 @@ pub(crate) fn register(app: &mut App, start_phone: bool, enable_update_check: bo
         phone_mirror.start();
     }
     app.init_resource::<bevy::input_focus::InputFocus>()
+        .init_resource::<GridBankColumns>()
         .init_resource::<settings::UiSettings>()
         .init_resource::<watch::WatchHealth>()
         .insert_resource(crate::mod_install::ModInstaller::spawn_initial_scan())
@@ -268,10 +269,19 @@ enum HudLabel {
 }
 
 // Grid & tile components
+#[derive(Resource)]
+pub(super) struct GridBankColumns(pub(super) [usize; 2]);
+
+impl Default for GridBankColumns {
+    fn default() -> Self {
+        Self([2, 2])
+    }
+}
+
 #[derive(Component)]
 struct MapLoadingBanner;
-#[derive(Component)]
-struct CameraGrid;
+#[derive(Component, Clone, Copy)]
+struct CameraGrid(usize);
 #[derive(Component)]
 struct PreviewImage(usize);
 #[derive(Component, Clone, Copy)]
@@ -297,6 +307,8 @@ struct TileSecondaryDot(usize);
 #[derive(Component, Clone, Copy)]
 struct HeroCaption(usize);
 #[derive(Component, Clone, Copy)]
+struct TileNumberText(usize);
+#[derive(Component, Clone, Copy)]
 struct HeroIconNode(usize);
 #[derive(Component, Clone, Copy)]
 struct HeroName(usize);
@@ -305,9 +317,160 @@ struct TileRespawnBadge(usize);
 #[derive(Component, Clone, Copy)]
 struct TileRespawnText(usize);
 
+/// Computes active team size for the grid layout (6 for standard 6v6, 3 for 3v3 Street Brawl, 4 for 4v4).
+pub(super) fn effective_per_team(
+    shown: &[Option<crate::match_state::Player>; crate::SLOT_COUNT],
+) -> usize {
+    let c0 = shown[0..6].iter().filter(|p| p.is_some()).count();
+    let c1 = shown[6..12].iter().filter(|p| p.is_some()).count();
+    let m = c0.max(c1);
+    if m == 0 || m > 4 {
+        6
+    } else if m <= 3 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Computes each internal slot's visual rank (`0..6` within its team bank) to match
+/// Deadlock's TopBar left-to-right order (`1..6` Hidden King, `7..12` Archmother).
+///
+/// Uses live TopBar Hero ID order reported by `Deadlock-Mod` when connected, falling back
+/// to ascending assigned lane (`1=Yellow`, `4=Blue`, `6=Green`) then lobby slot so offline
+/// `.dem` replays and pre-sync views also match Deadlock's lane-grouped TopBar order.
+pub(super) fn compute_topbar_ranks(
+    shown: &[Option<crate::match_state::Player>; crate::SLOT_COUNT],
+    topbar_team2: &[u32],
+    topbar_team3: &[u32],
+) -> [usize; crate::SLOT_COUNT] {
+    let mut ranks = [0usize; crate::SLOT_COUNT];
+    for team in 0..2 {
+        let base = team * 6;
+        let topbar = if team == 0 { topbar_team2 } else { topbar_team3 };
+        let mut used = [false; 6];
+        let mut ordered = Vec::with_capacity(6);
+
+        // 1. Exact TopBar left-to-right order reported by Deadlock Panorama HUD.
+        for &hero_id in topbar {
+            if hero_id == 0 {
+                continue;
+            }
+            if let Some(local) = (0..6).find(|&i| {
+                !used[i] && shown[base + i].as_ref().is_some_and(|p| p.hero == hero_id)
+            }) {
+                used[local] = true;
+                ordered.push(local);
+            }
+        }
+
+        // 2. Remaining occupied slots sorted by Deadlock lane order (Yellow=1, Blue=4, Green=6) then lobby slot.
+        let mut remaining: Vec<usize> = (0..6)
+            .filter(|&i| !used[i] && shown[base + i].is_some())
+            .collect();
+        remaining.sort_by_key(|&i| {
+            let p = shown[base + i].as_ref().expect("filtered Some");
+            let lane_key = if p.lane > 0 { p.lane } else { u8::MAX };
+            (lane_key, p.slot, i)
+        });
+        for local in remaining {
+            used[local] = true;
+            ordered.push(local);
+        }
+
+        // 3. Unoccupied slots trail at the end in slot order.
+        for local in 0..6 {
+            if !used[local] {
+                ordered.push(local);
+            }
+        }
+
+        for (rank, local) in ordered.into_iter().enumerate() {
+            ranks[base + local] = rank;
+        }
+    }
+    ranks
+}
+
+/// TopBar left-to-right 1-based player number (`1..6` & `7..12` in 6v6; `1..3` & `4..6` in 3v3).
+pub(super) fn display_slot_number(team: usize, rank: usize, per_team: usize) -> usize {
+    if team == 0 {
+        rank + 1
+    } else {
+        per_team + rank + 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_player(slot: u8, hero: u32, team: u8, lane: u8) -> crate::match_state::Player {
+        crate::match_state::Player {
+            slot,
+            controller_index: i32::from(slot),
+            pawn_index: i32::from(slot) + 100,
+            pawn_handle: None,
+            pawn_serial: None,
+            scene_model: None,
+            hero,
+            team,
+            lane,
+            name: format!("P{slot}"),
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            pitch: 0.0,
+            yaw: 0.0,
+            eye_angles: [0.0; 2],
+            body_yaw: 0.0,
+            hp: 500,
+            max_hp: 500,
+            respawn_secs: None,
+            hidden: false,
+            scale: 1.0,
+            model_override: None,
+            flags: Default::default(),
+            animation: Default::default(),
+            pose_recipe: None,
+            soul_bag: None,
+        }
+    }
+
+    #[test]
+    fn topbar_ranks_follow_bridge_order_and_fall_back_to_lane_order() {
+        let mut shown: [Option<crate::match_state::Player>; crate::SLOT_COUNT] =
+            std::array::from_fn(|_| None);
+        // Lobby slots scrambled across lanes:
+        // slot 0 -> hero 13 (Green=6), slot 1 -> hero 15 (Yellow=1), slot 2 -> hero 27 (Blue=4)
+        shown[0] = Some(test_player(1, 13, 2, 6));
+        shown[1] = Some(test_player(2, 15, 2, 1));
+        shown[2] = Some(test_player(3, 27, 2, 4));
+        shown[6] = Some(test_player(7, 2, 3, 4));
+        shown[7] = Some(test_player(8, 10, 3, 1));
+        shown[8] = Some(test_player(9, 17, 3, 6));
+
+        // Without bridge: sorts by lane Yellow(1) -> Blue(4) -> Green(6)
+        let lane_ranks = compute_topbar_ranks(&shown, &[], &[]);
+        assert_eq!(lane_ranks[1], 0); // hero 15 (Yellow) -> #1
+        assert_eq!(lane_ranks[2], 1); // hero 27 (Blue)   -> #2
+        assert_eq!(lane_ranks[0], 2); // hero 13 (Green)  -> #3
+        assert_eq!(lane_ranks[7], 0); // hero 10 (Yellow) -> #4 (3v3) / #7 (6v6)
+        assert_eq!(lane_ranks[6], 1); // hero 2  (Blue)   -> #5 / #8
+        assert_eq!(lane_ranks[8], 2); // hero 17 (Green)  -> #6 / #9
+        assert_eq!(effective_per_team(&shown), 3);
+        assert_eq!(display_slot_number(0, lane_ranks[1], 3), 1);
+        assert_eq!(display_slot_number(1, lane_ranks[7], 3), 4);
+        assert_eq!(display_slot_number(1, lane_ranks[7], 6), 7);
+
+        // With live Panorama TopBar order (e.g. after lane swap): bridge wins verbatim.
+        let bridge_ranks = compute_topbar_ranks(&shown, &[27, 13, 15], &[17, 2, 10]);
+        assert_eq!(bridge_ranks[2], 0); // hero 27 -> #1
+        assert_eq!(bridge_ranks[0], 1); // hero 13 -> #2
+        assert_eq!(bridge_ranks[1], 2); // hero 15 -> #3
+        assert_eq!(bridge_ranks[8], 0); // hero 17 -> first on team 3
+        assert_eq!(bridge_ranks[6], 1); // hero 2  -> second on team 3
+        assert_eq!(bridge_ranks[7], 2); // hero 10 -> third on team 3
+    }
 
     #[test]
     fn operator_systems_have_no_ecs_query_conflicts() {

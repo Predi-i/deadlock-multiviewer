@@ -506,6 +506,7 @@ mod tests {
             pawn_index: i32::from(slot) + 100,
             hero: u32::from(slot),
             team,
+            lane: 0,
             name: format!("P{slot}"),
             position: pos,
             velocity: [0.0; 3],

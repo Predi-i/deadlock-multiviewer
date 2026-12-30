@@ -137,6 +137,70 @@
         }
     }
 
+    function readTeamTopBarHeroes(teamPanel) {
+        const heroes = [];
+        if (!teamPanel || !teamPanel.IsValid()) {
+            return heroes;
+        }
+        const contents = teamPanel.FindChild("PlayerContents");
+        const container = contents && contents.IsValid() ? contents.FindChild("PlayersContainer") : null;
+        if (!container || !container.IsValid() || !container.GetChildCount) {
+            return heroes;
+        }
+        const pCount = container.GetChildCount();
+        for (let p = 0; p < pCount; p++) {
+            const card = container.GetChild(p);
+            if (!card || !card.IsValid() || card.BHasClass("Empty") || card.visible === false) {
+                continue;
+            }
+            const badge = card.FindChildTraverse("HeroBadge");
+            if (badge && badge.IsValid()) {
+                const parsedId = Number(badge.heroid);
+                if (Number.isInteger(parsedId) && parsedId > 0) {
+                    heroes.push(parsedId);
+                }
+            }
+        }
+        return heroes;
+    }
+
+    function readTopBarOrder(topBar, root) {
+        const team2 = [];
+        const team3 = [];
+        if (!topBar || !topBar.IsValid()) {
+            return { team2, team3 };
+        }
+        const teams = topBar.FindChild("TeamsContainer") || topBar.FindChildTraverse?.("TeamsContainer");
+        if (!teams || !teams.IsValid() || !teams.GetChildCount) {
+            return { team2, team3 };
+        }
+        let friendly = teams.FindChild("TeamFriendly");
+        let enemy = teams.FindChild("TeamEnemy");
+        if (!friendly || !enemy) {
+            const count = teams.GetChildCount();
+            for (let t = 0; t < count; t++) {
+                const child = teams.GetChild(t);
+                if (!child || !child.IsValid()) {
+                    continue;
+                }
+                if (!friendly && (child.id === "TeamFriendly" || child.BHasClass("team1") || child.BHasClass("friend"))) {
+                    friendly = child;
+                } else if (!enemy && (child.id === "TeamEnemy" || child.BHasClass("team2") || child.BHasClass("enemy"))) {
+                    enemy = child;
+                }
+            }
+        }
+        const t2 = readTeamTopBarHeroes(friendly);
+        const t3 = readTeamTopBarHeroes(enemy);
+        // Street Brawl CSS uses `flow-children: left` on team1's PlayersContainer so child 0 sits rightmost.
+        if (root?.BHasClass("gamemode_streetbrawl") || topBar.BHasClass("gStreetBrawl")) {
+            t2.reverse();
+        }
+        team2.push(...t2);
+        team3.push(...t3);
+        return { team2, team3 };
+    }
+
     function findSpectatorCard(topBar) {
         if (topBar && topBar.IsValid()) {
             const teams = topBar.FindChild("TeamsContainer") || topBar.FindChildTraverse?.("TeamsContainer");
@@ -274,6 +338,7 @@
             : "";
 
         const { playerName, heroName, heroId, isFreecam } = readSpectatorTarget(topBar, specBar);
+        const { team2, team3 } = readTopBarOrder(topBar, root);
         const observeSig = `${topBar ? 1 : 0}|${clockText ? 1 : 0}`;
         if (observeSig !== loggedObserveState) {
             loggedObserveState = observeSig;
@@ -289,6 +354,8 @@
             spectating_hero_id: heroId,
             is_spectator: true,
             is_freecam: isFreecam,
+            topbar_team2: team2.length > 0 ? team2 : null,
+            topbar_team3: team3.length > 0 ? team3 : null,
         };
     }
 
@@ -301,7 +368,9 @@
             return;
         }
 
-        const stateKey = `${state.clock_text || ""}|${state.spectating_hero_id || 0}|${state.spectating || ""}|${state.spectating_hero || ""}|${state.is_spectator ? 1 : 0}|${state.is_freecam ? 1 : 0}`;
+        const t2Key = state.topbar_team2 ? state.topbar_team2.join(",") : "";
+        const t3Key = state.topbar_team3 ? state.topbar_team3.join(",") : "";
+        const stateKey = `${state.clock_text || ""}|${state.spectating_hero_id || 0}|${state.spectating || ""}|${state.spectating_hero || ""}|${state.is_spectator ? 1 : 0}|${state.is_freecam ? 1 : 0}|${t2Key}|${t3Key}`;
         const now = Date.now();
         if (!force && stateKey === lastSentKey && now - lastSentMs < HEARTBEAT_INTERVAL_MS) {
             return;

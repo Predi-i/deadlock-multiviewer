@@ -319,3 +319,70 @@ test("Panorama ignores duplicate bridge_ready HTMLTitle re-emissions on SetURL h
     assert.equal(logs.filter(line => line.includes("Connected to Multiviewer")).length, 2);
 });
 
+test("Panorama reports left-to-right TopBar hero order for both teams (and reverses team1 in Street Brawl)", async () => {
+    const mkCard = (heroId, extraClasses = []) => new Panel("", extraClasses, [
+        Object.assign(new Panel("HeroBadge"), { heroid: heroId }),
+    ]);
+    const clock = Object.assign(new Panel("GameTime"), { text: "04:00" });
+    const t2Cards = [mkCard(15), mkCard(27), mkCard(13)];
+    const t3Cards = [mkCard(2), mkCard(10), mkCard(17)];
+    const t2Container = new Panel("PlayersContainer", [], t2Cards);
+    const t3Container = new Panel("PlayersContainer", [], t3Cards);
+    const topBar = new Panel("TopBar", [], [
+        new Panel("", ["GameClock"], [clock]),
+        new Panel("TeamsContainer", [], [
+            new Panel("TeamFriendly", ["team1"], [new Panel("PlayerContents", [], [t2Container])]),
+            new Panel("TeamEnemy", ["team2"], [new Panel("PlayerContents", [], [t3Container])]),
+        ]),
+    ]);
+    const context = new Panel("CitadelHudCombatLog");
+    const root = new Panel("Hud", ["watching_broadcast"], [
+        new Panel("", ["HudCore"], [topBar]),
+        context,
+    ]);
+    const callbacks = [];
+    const messages = [];
+    let title;
+    let host;
+    const script = await readFile(
+        new URL("../Deadlock-Mod/panorama/scripts/multiviewer_bridge.js", import.meta.url),
+        "utf8",
+    );
+    runInNewContext(script, {
+        $: {
+            GetContextPanel: () => context,
+            Schedule: (delay, callback) => callbacks.push({ delay, callback }),
+            CreatePanel: (_type, _parent, id) => {
+                host = new Panel(id);
+                host.SetURL = url => {
+                    const hash = new URL(url).hash;
+                    if (hash) messages.push(JSON.parse(decodeURIComponent(hash.slice(1))));
+                };
+                return host;
+            },
+            RegisterEventHandler: (_event, _panel, listener) => {
+                title = (msg, sender = host) => listener(sender, `MV:${JSON.stringify(msg)}`);
+            },
+            DispatchEvent() {},
+            Msg() {},
+        },
+    });
+
+    const poll = () => callbacks.splice(callbacks.findIndex(item => item.delay === 0.25), 1)[0].callback();
+    callbacks.shift().callback();
+    title({ cmd: "bridge_ready", seq: 1 });
+    assert.deepEqual(messages.at(-1).topbar_team2, [15, 27, 13]);
+    assert.deepEqual(messages.at(-1).topbar_team3, [2, 10, 17]);
+
+    // Lane swap changes TopBar order and pushes immediately even with unchanged clock.
+    t2Container.children = [t2Cards[1], t2Cards[0], t2Cards[2]];
+    poll();
+    assert.deepEqual(messages.at(-1).topbar_team2, [27, 15, 13]);
+
+    // Street Brawl reverses TeamFriendly because CSS uses `flow-children: left`.
+    root.classes.add("gamemode_streetbrawl");
+    poll();
+    assert.deepEqual(messages.at(-1).topbar_team2, [13, 15, 27]);
+    assert.deepEqual(messages.at(-1).topbar_team3, [2, 10, 17]);
+});
+

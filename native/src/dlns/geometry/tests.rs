@@ -144,6 +144,7 @@ fn roster(tick: i32) -> Frame {
             body_yaw: 0.,
             hp: 100,
             max_hp: 100,
+            lane: 0,
             respawn_secs: None,
             hidden: false,
             scale: 1.,

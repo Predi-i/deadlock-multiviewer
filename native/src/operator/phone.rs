@@ -50,6 +50,7 @@ pub(crate) struct PhoneSnapshot {
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct PhoneSlot {
     pub slot: usize,
+    pub num: usize,
     pub hero: String,
     pub alive: bool,
     pub hp_pct: u8,
@@ -252,8 +253,30 @@ pub(super) fn sync_phone(
     let secs = director.timeline.match_time_secs().unwrap_or(0.0).max(0.0) as u64;
     let match_time = format!("{:02}:{:02}", secs / 60, secs % 60);
 
-    let heroes = (0..SLOT_COUNT)
-        .map(|slot| {
+    let (topbar_t2, topbar_t3) = if director.demo_stream.is_none()
+        && let Some(b) = bridge.as_deref()
+        && b.connected
+        && b.is_spectator
+    {
+        (b.topbar_team2.as_slice(), b.topbar_team3.as_slice())
+    } else {
+        (&[][..], &[][..])
+    };
+    let ranks = super::compute_topbar_ranks(&director.timeline.shown, topbar_t2, topbar_t3);
+    let per_team = super::effective_per_team(&director.timeline.shown);
+    let mut order_by_visual = [0usize; SLOT_COUNT];
+    for (slot, &rank) in ranks.iter().enumerate() {
+        let team = slot / 6;
+        order_by_visual[team * 6 + rank] = slot;
+    }
+
+    let heroes = order_by_visual
+        .into_iter()
+        .enumerate()
+        .map(|(visual_idx, slot)| {
+            let team = visual_idx / 6;
+            let rank = visual_idx % 6;
+            let num = super::display_slot_number(team, rank, per_team);
             if let Some(p) = director.timeline.shown[slot].as_ref() {
                 let pct = if p.alive() && p.max_hp > 0 {
                     ((p.hp.max(0) as i64 * 100) / p.max_hp as i64).clamp(0, 100) as u8
@@ -262,6 +285,7 @@ pub(super) fn sync_phone(
                 };
                 PhoneSlot {
                     slot,
+                    num,
                     hero: director.hero_name(p).to_owned(),
                     alive: p.alive(),
                     hp_pct: pct,
@@ -269,18 +293,14 @@ pub(super) fn sync_phone(
             } else {
                 PhoneSlot {
                     slot,
-                    hero: format!("#{}", slot + 1),
+                    num,
+                    hero: format!("#{num}"),
                     alive: false,
                     hp_pct: 0,
                 }
             }
         })
         .collect();
-
-    let has_upper_slots = (3..6).any(|s| director.timeline.shown[s].is_some())
-        || (9..12).any(|s| director.timeline.shown[s].is_some());
-    let has_any_player = director.timeline.shown.iter().any(Option::is_some);
-    let per_team = if has_any_player && !has_upper_slots { 3 } else { 6 };
 
     let is_demo = director.demo_stream.is_some();
     let snap = PhoneSnapshot {
@@ -473,8 +493,8 @@ let curCue=null,lastPrimeKey='';
 const order=[0,6,1,7,2,8,3,9,4,10,5,11];
 const tilesBySlot=new Array(12);
 for(const i of order){
-  const d=document.createElement('div');d.className='tile '+(i<6?'t0':'t1');d.dataset.s=i;
-  d.onclick=()=>fetch('/api/jump/'+i,{method:'POST'});
+  const d=document.createElement('div');d.className='tile '+(i<6?'t0':'t1');d.dataset.s=i;d.dataset.target=i;
+  d.onclick=()=>fetch('/api/jump/'+d.dataset.target,{method:'POST'});
   d.innerHTML='<div class="row"><span class="num">'+(i+1)+'</span><span class="r"></span></div><div><div class="hero">#'+(i+1)+'</div><div class="hp"><div class="hpf" style="width:0"></div></div></div><div class="bar" style="width:0"></div>';
   grid.appendChild(d);tilesBySlot[i]=d;
 }
@@ -498,9 +518,13 @@ async function tick(){
     grid.className='grid'+(perTeam===3?' g3':'');
     const dimCls=curCue?(curCue.phase==='heads_up'?'dim1':'dim2'):'';
     for(let i=0;i<12;i++){
-      const el=tilesBySlot[i],h=(s.heroes&&s.heroes[i])||{hero:'#'+(i+1),alive:false,hp_pct:0};
+      const el=tilesBySlot[i],h=(s.heroes&&s.heroes[i])||{slot:i,num:i+1,hero:'#'+(i+1),alive:false,hp_pct:0};
+      const slotId=h.slot!=null?h.slot:i;
+      const dispNum=h.num!=null?h.num:(i+1);
+      el.dataset.target=slotId;
+      el.querySelector('.num').textContent=dispNum;
       const hidden=perTeam===3&&((i>=3&&i<6)||(i>=9));
-      const isLive=s.live_slot===i,isCue=curCue&&curCue.slot===i,isSec=s.secondary===i;
+      const isLive=s.live_slot===slotId,isCue=curCue&&curCue.slot===slotId,isSec=s.secondary===slotId;
       let cls='tile '+(i<6?'t0':'t1');
       if(hidden)cls+=' hide';
       else if(isCue)cls+=(curCue.phase==='heads_up'?' cue1':' cue2');
@@ -522,8 +546,10 @@ async function tick(){
       el.querySelector('.bar').style.width=isCue?Math.round(curCue.progress*100)+'%':'0%';
     }
     if(curCue){
-      const name=(s.heroes&&s.heroes[curCue.slot])?s.heroes[curCue.slot].hero:('#'+(curCue.slot+1));
-      jumpBtn.textContent='JUMP #'+(curCue.slot+1)+' '+name+' · '+curCue.kind;
+      const match=(s.heroes||[]).find(x=>x.slot===curCue.slot);
+      const name=match?match.hero:('#'+(curCue.slot+1));
+      const num=match&&match.num!=null?match.num:(curCue.slot+1);
+      jumpBtn.textContent='JUMP #'+num+' '+name+' · '+curCue.kind;
       actions.className='actions show';
     }else{actions.className='actions';}
   }catch(_){}

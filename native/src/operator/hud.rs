@@ -1451,7 +1451,7 @@ pub(super) struct TileQueries<'w, 's> {
         'w,
         's,
         (&'static TileCueText, &'static mut Text),
-        (Without<HeroName>, Without<TileRespawnText>),
+        (Without<HeroName>, Without<TileRespawnText>, Without<TileNumberText>),
     >,
     sec_dots: Query<
         'w,
@@ -1501,7 +1501,13 @@ pub(super) struct TileQueries<'w, 's> {
         'w,
         's,
         (&'static HeroName, &'static mut Text),
-        (Without<TileCueText>, Without<TileRespawnText>),
+        (Without<TileCueText>, Without<TileRespawnText>, Without<TileNumberText>),
+    >,
+    number_texts: Query<
+        'w,
+        's,
+        (&'static TileNumberText, &'static mut Text),
+        (Without<TileCueText>, Without<HeroName>, Without<TileRespawnText>),
     >,
     hero_icons: Query<
         'w,
@@ -1556,7 +1562,7 @@ pub(super) struct TileQueries<'w, 's> {
         'w,
         's,
         (&'static TileRespawnText, &'static mut Text),
-        (Without<TileCueText>, Without<HeroName>),
+        (Without<TileCueText>, Without<HeroName>, Without<TileNumberText>),
     >,
 }
 
@@ -1567,6 +1573,7 @@ pub(super) fn refresh_tiles(
     bridge: Option<Res<DeadlockBridge>>,
     radar: Res<RadarState>,
     settings: Res<UiSettings>,
+    bank_cols: Res<GridBankColumns>,
     mut icons: Option<ResMut<HeroIcons>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut last_icon_hero: Local<[u32; SLOT_COUNT]>,
@@ -1647,34 +1654,39 @@ pub(super) fn refresh_tiles(
         )));
     }
 
-    let max_per_team = {
-        let t0 = (0..6)
-            .rev()
-            .find(|&s| director.timeline.shown[s].is_some())
-            .map_or(0, |s| s + 1);
-        let t1 = (6..12)
-            .rev()
-            .find(|&s| director.timeline.shown[s].is_some())
-            .map_or(0, |s| s - 5);
-        let m = t0.max(t1);
-        if m == 0 || m > 4 {
-            6
-        } else if m <= 3 {
-            3
-        } else {
-            4
-        }
+    let (topbar_t2, topbar_t3) = if director.demo_stream.is_none()
+        && let Some(b) = bridge.as_deref()
+        && b.connected
+        && b.is_spectator
+    {
+        (b.topbar_team2.as_slice(), b.topbar_team3.as_slice())
+    } else {
+        (&[][..], &[][..])
     };
+    let ranks = compute_topbar_ranks(&director.timeline.shown, topbar_t2, topbar_t3);
+    let max_per_team = effective_per_team(&director.timeline.shown);
 
     for (TileFrame(slot), interaction, mut border, mut node) in &mut q.frames {
-        let local_idx = *slot % 6;
-        let desired_disp = if local_idx < max_per_team {
+        let team = *slot / 6;
+        let rank = ranks[*slot];
+        let desired_disp = if rank < max_per_team {
             Display::Flex
         } else {
             Display::None
         };
         if node.display != desired_disp {
             node.display = desired_disp;
+        }
+        if !director.focus {
+            let cols = bank_cols.0.get(team).copied().unwrap_or(2).max(1);
+            let want_col = GridPlacement::start((rank % cols) as i16 + 1);
+            let want_row = GridPlacement::start((rank / cols) as i16 + 1);
+            if node.grid_column != want_col {
+                node.grid_column = want_col;
+            }
+            if node.grid_row != want_row {
+                node.grid_row = want_row;
+            }
         }
         let is_live = live_slot == Some(*slot);
         let is_sec = secondary == Some(*slot);
@@ -1849,6 +1861,14 @@ pub(super) fn refresh_tiles(
             .map_or("", |p| director.hero_name(p));
         if txt.0 != name {
             txt.0 = name.to_owned();
+        }
+    }
+    for (TileNumberText(slot), mut txt) in &mut q.number_texts {
+        let team = *slot / 6;
+        let num = display_slot_number(team, ranks[*slot], max_per_team);
+        let desired = num.to_string();
+        if txt.0 != desired {
+            txt.0 = desired;
         }
     }
 

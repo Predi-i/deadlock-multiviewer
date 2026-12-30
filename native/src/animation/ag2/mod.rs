@@ -642,6 +642,7 @@ mod tests {
                 pawn_index: 76,
                 hero: 12,
                 team: 2,
+                lane: 0,
                 name: "test".into(),
                 position: [0.; 3],
                 velocity: [0.; 3],

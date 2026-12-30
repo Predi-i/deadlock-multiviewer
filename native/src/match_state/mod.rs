@@ -67,6 +67,8 @@ pub struct Player {
     pub(crate) scene_model: Option<u64>,
     pub hero: u32,
     pub team: u8,
+    /// Assigned lane (`m_nAssignedLane`, e.g. 1=Yellow, 4=Blue, 6=Green; 0=unknown).
+    pub lane: u8,
     pub name: String,
     pub position: [f32; 3],
     pub velocity: [f32; 3],

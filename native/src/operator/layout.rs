@@ -559,7 +559,7 @@ pub(crate) fn setup(
                             });
 
                             bank.spawn((
-                                CameraGrid,
+                                CameraGrid(team),
                                 Node {
                                     display: Display::Grid,
                                     flex_grow: 1.,
@@ -1812,7 +1812,7 @@ fn camera_tile(
             BorderColor::all(Color::srgba_u8(16, 17, 19, 230)),
             BackgroundColor(CUE_AMBER),
         ));
-        // Bottom-left Hero Icon + Name caption
+        // Bottom-left TopBar Number + Hero Icon + Name caption
         frame
             .spawn((
                 FocusPolicy::Pass,
@@ -1821,7 +1821,7 @@ fn camera_tile(
                     position_type: PositionType::Absolute,
                     left: px(10),
                     bottom: px(14),
-                    max_width: percent(68),
+                    max_width: percent(74),
                     padding: UiRect::axes(px(7), px(3)),
                     border_radius: BorderRadius::all(px(3)),
                     align_items: AlignItems::Center,
@@ -1830,9 +1830,38 @@ fn camera_tile(
                     ..default()
                 },
                 Visibility::Hidden,
-                BackgroundColor(FEED.with_alpha(0.68)),
+                BackgroundColor(FEED.with_alpha(0.72)),
             ))
             .with_children(|caption| {
+                // Crisp keycap number badge matching Deadlock TopBar left-to-right order (1..12)
+                caption
+                    .spawn((
+                        FocusPolicy::Pass,
+                        Node {
+                            min_width: px(20),
+                            height: px(20),
+                            padding: UiRect::horizontal(px(4)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(3)),
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            flex_shrink: 0.,
+                            ..default()
+                        },
+                        BorderColor::all(if slot < 6 {
+                            TEAM_HIDDEN_KING.with_alpha(0.78)
+                        } else {
+                            TEAM_ARCHMOTHER.with_alpha(0.78)
+                        }),
+                        BackgroundColor(Color::srgba_u8(12, 14, 18, 225)),
+                    ))
+                    .with_children(|num| {
+                        num.spawn((
+                            FocusPolicy::Pass,
+                            TileNumberText(slot),
+                            text(&(slot + 1).to_string(), font, 12.5, TEXT),
+                        ));
+                    });
                 caption.spawn((
                     FocusPolicy::Pass,
                     HeroIconNode(slot),
@@ -1919,9 +1948,10 @@ fn camera_tile(
 
 pub(super) fn fit_grids(
     director: Res<Director>,
+    mut bank_cols: ResMut<GridBankColumns>,
     mut last_per_team: Local<usize>,
     mut banks_q: Query<(&ComputedNode, &mut Node), (With<GridBanks>, Without<CameraGrid>)>,
-    mut grids: Query<(&ComputedNode, &mut Node), (With<CameraGrid>, Without<GridBanks>)>,
+    mut grids: Query<(&CameraGrid, &ComputedNode, &mut Node), Without<GridBanks>>,
 ) {
     // Stack team banks vertically on portrait monitors (e.g. 1080x1920 vertical 2nd display)
     // so tiles stay landscape instead of crushing into narrow vertical strips.
@@ -1942,26 +1972,11 @@ pub(super) fn fit_grids(
         }
     }
 
-    let t0 = (0..6)
-        .rev()
-        .find(|&s| director.timeline.shown[s].is_some())
-        .map_or(0, |s| s + 1);
-    let t1 = (6..12)
-        .rev()
-        .find(|&s| director.timeline.shown[s].is_some())
-        .map_or(0, |s| s - 5);
-    let m = t0.max(t1);
-    let per_team = if m == 0 || m > 4 {
-        6
-    } else if m <= 3 {
-        3
-    } else {
-        4
-    };
+    let per_team = effective_per_team(&director.timeline.shown);
     let team_changed = *last_per_team != per_team;
     *last_per_team = per_team;
 
-    for (layout, mut grid) in &mut grids {
+    for (CameraGrid(team), layout, mut grid) in &mut grids {
         let size = layout.size();
         if size.y <= 0. && !team_changed {
             continue;
@@ -1985,6 +2000,9 @@ pub(super) fn fit_grids(
                 }
             }
         };
+        if let Some(slot) = bank_cols.0.get_mut(*team) {
+            *slot = cols as usize;
+        }
         let col_tracks = RepeatedGridTrack::flex(cols, 1.);
         let row_tracks = RepeatedGridTrack::flex(rows, 1.);
         if grid.grid_template_columns != col_tracks || grid.grid_template_rows != row_tracks {

@@ -59,6 +59,10 @@ enum InboundMessage {
         is_spectator: bool,
         #[serde(default)]
         is_freecam: bool,
+        #[serde(default)]
+        topbar_team2: Option<Vec<u32>>,
+        #[serde(default)]
+        topbar_team3: Option<Vec<u32>>,
     },
     Pong {},
 }
@@ -75,6 +79,8 @@ enum BridgeEvent {
         spectating_hero_id: Option<u32>,
         is_spectator: bool,
         is_freecam: bool,
+        topbar_team2: Vec<u32>,
+        topbar_team3: Vec<u32>,
     },
 }
 
@@ -128,6 +134,9 @@ pub(crate) struct DeadlockBridge {
     pub(crate) spectating_name: Option<String>,
     pub(crate) spectating_hero: Option<String>,
     pub(crate) spectating_hero_id: Option<u32>,
+    /// Left-to-right Hero IDs read directly from Deadlock's TopBar (`TeamFriendly` / `TeamEnemy`).
+    pub(crate) topbar_team2: Vec<u32>,
+    pub(crate) topbar_team3: Vec<u32>,
     client_clock: Option<ClientClock>,
     active_match: Option<u64>,
     opened_at: Option<Instant>,
@@ -187,6 +196,8 @@ impl DeadlockBridge {
             spectating_name: None,
             spectating_hero: None,
             spectating_hero_id: None,
+            topbar_team2: Vec::new(),
+            topbar_team3: Vec::new(),
             client_clock: None,
             active_match: None,
             opened_at: None,
@@ -217,6 +228,8 @@ impl DeadlockBridge {
         self.spectating_name = None;
         self.spectating_hero = None;
         self.spectating_hero_id = None;
+        self.topbar_team2.clear();
+        self.topbar_team3.clear();
         self.client_clock = None;
         self.last_heartbeat = None;
         self.pending_switch = None;
@@ -530,6 +543,8 @@ pub(crate) fn poll_bridge(
                     spectating_hero_id,
                     is_spectator,
                     is_freecam,
+                    topbar_team2,
+                    topbar_team3,
                 } => {
                     if bridge.client_count != 1
                         || bridge.opened_at.is_some_and(|start| received < start)
@@ -583,6 +598,25 @@ pub(crate) fn poll_bridge(
                         bridge.spectating_name = None;
                         bridge.spectating_hero = None;
                         bridge.spectating_hero_id = None;
+                    }
+                    if is_spectator {
+                        if !topbar_team2.is_empty() && bridge.topbar_team2 != topbar_team2 {
+                            crate::session_log::info(
+                                "BRIDGE",
+                                &format!("topbar team2={topbar_team2:?}"),
+                            );
+                            bridge.topbar_team2 = topbar_team2;
+                        }
+                        if !topbar_team3.is_empty() && bridge.topbar_team3 != topbar_team3 {
+                            crate::session_log::info(
+                                "BRIDGE",
+                                &format!("topbar team3={topbar_team3:?}"),
+                            );
+                            bridge.topbar_team3 = topbar_team3;
+                        }
+                    } else {
+                        bridge.topbar_team2.clear();
+                        bridge.topbar_team3.clear();
                     }
                 }
             }
@@ -943,10 +977,19 @@ fn handle_ws_text_at(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>, receive
             spectating_hero_id,
             is_spectator,
             is_freecam,
+            topbar_team2,
+            topbar_team3,
         } => {
             let match_secs = game_time
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .or_else(|| clock_text.as_deref().and_then(parse_clock_text));
+            let sanitize_order = |raw: Option<Vec<u32>>| -> Vec<u32> {
+                raw.unwrap_or_default()
+                    .into_iter()
+                    .filter(|&id| id > 0)
+                    .take(6)
+                    .collect()
+            };
             let _ = evt_tx.send(BridgeEvent::Sync {
                 received,
                 match_secs,
@@ -955,6 +998,8 @@ fn handle_ws_text_at(payload: &[u8], evt_tx: &mpsc::Sender<BridgeEvent>, receive
                 spectating_hero_id: spectating_hero_id.filter(|&id| id > 0),
                 is_spectator,
                 is_freecam,
+                topbar_team2: sanitize_order(topbar_team2),
+                topbar_team3: sanitize_order(topbar_team3),
             });
         }
         InboundMessage::Pong {} => {}
@@ -1204,6 +1249,7 @@ mod tests {
             pawn_index,
             hero,
             team: if slot <= 6 { 2 } else { 3 },
+            lane: 0,
             name: name.to_owned(),
             position: [0.0; 3],
             velocity: [0.0; 3],
@@ -1360,6 +1406,8 @@ mod tests {
             spectating_hero_id: Some(10),
             is_spectator: true,
             is_freecam: false,
+            topbar_team2: Vec::new(),
+            topbar_team3: Vec::new(),
         };
         let observed = |app: &App| {
             let b = app.world().resource::<DeadlockBridge>();
@@ -1412,7 +1460,8 @@ mod tests {
             .add_systems(Update,poll_bridge);
         let sync=|id,name:Option<&str>,seconds,is_spectator|BridgeEvent::Sync{
             received:Instant::now(), match_secs:Some(seconds), spectating:name.map(str::to_string),
-            spectating_hero:None,spectating_hero_id:Some(id),is_spectator,is_freecam:false
+            spectating_hero:None,spectating_hero_id:Some(id),is_spectator,is_freecam:false,
+            topbar_team2:Vec::new(),topbar_team3:Vec::new()
         };
         let key=|a:&App| a.world().resource::<DeadlockBridge>().camera_epoch(a.world().resource::<Director>());
         tx.send(BridgeEvent::ClientCount(1)).unwrap();
@@ -1479,7 +1528,7 @@ mod tests {
     #[test]
     fn inbound_sync_parses_hero_id_and_clock_from_ws_payload() {
         let (tx, rx) = mpsc::channel();
-        let json = br#"{"type":"sync","clock_text":"17:00","spectating":"Mllxz","spectating_hero":null,"spectating_hero_id":17,"is_spectator":true}"#;
+        let json = br#"{"type":"sync","clock_text":"17:00","spectating":"Mllxz","spectating_hero":null,"spectating_hero_id":17,"is_spectator":true,"topbar_team2":[15,27,13],"topbar_team3":[2,10,17]}"#;
         handle_ws_text(json, &tx);
         match rx.try_recv().expect("sync event") {
             BridgeEvent::Sync {
@@ -1490,6 +1539,8 @@ mod tests {
                 spectating_hero_id,
                 is_spectator,
                 is_freecam,
+                topbar_team2,
+                topbar_team3,
             } => {
                 assert!(received <= Instant::now());
                 assert_eq!(match_secs, Some(1020.0));
@@ -1498,6 +1549,8 @@ mod tests {
                 assert_eq!(spectating_hero_id, Some(17));
                 assert!(is_spectator);
                 assert!(!is_freecam);
+                assert_eq!(topbar_team2, vec![15, 27, 13]);
+                assert_eq!(topbar_team3, vec![2, 10, 17]);
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -1525,6 +1578,8 @@ mod tests {
             spectating_hero_id: Some(14),
             is_spectator: true,
             is_freecam: false,
+            topbar_team2: Vec::new(),
+            topbar_team3: Vec::new(),
         })
         .unwrap();
         app.update();
@@ -1544,6 +1599,8 @@ mod tests {
             spectating_hero_id: Some(14),
             is_spectator: true,
             is_freecam: true,
+            topbar_team2: Vec::new(),
+            topbar_team3: Vec::new(),
         })
         .unwrap();
         app.update();

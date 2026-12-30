@@ -846,6 +846,7 @@ mod hero_override_tests {
             pawn_index: 101,
             hero: 1,
             team: 2,
+            lane: 0,
             name: "test".into(),
             position: [0.; 3],
             velocity: [0.; 3],

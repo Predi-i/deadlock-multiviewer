@@ -305,6 +305,7 @@ fn open_field(focus: bool) -> App {
         pawn_index: 17,
         hero: 27,
         team: 2,
+        lane: 0,
         name: "camera fixture".into(),
         position: [300., -200., 100.],
         velocity: [0.; 3],

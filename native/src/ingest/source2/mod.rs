@@ -786,6 +786,7 @@ mod team_slot_tests {
             scene_model: None,
             hero: ctrl as u32,
             team,
+            lane: 0,
             name: format!("P{ctrl}"),
             position: [0.0; 3],
             velocity: [0.0; 3],

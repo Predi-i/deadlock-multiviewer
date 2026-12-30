@@ -251,6 +251,7 @@ mod collision_regression {
             pawn_index: 11,
             hero: u32::MAX,
             team: 2,
+            lane: 0,
             name: String::new(),
             position,
             velocity: [0.; 3],

@@ -179,6 +179,7 @@ mod pruned_rebind_tests {
             pawn_index: 103,
             hero: 16,
             team: 2,
+            lane: 0,
             name: "test".into(),
             position: [1200., 0., 0.],
             velocity: [0.; 3],

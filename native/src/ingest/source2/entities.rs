@@ -25,6 +25,8 @@ const NPC_SINNERS_SACRIFICE: u64 = fxhash::hash_bytes(b"CNPC_Neutral_SinnersSacr
 const BREAKABLE: u64 = fxhash::hash_bytes(b"CCitadel_BreakableProp");
 
 const SLOT: u64 = fkey_from_path(&["m_unLobbyPlayerSlot"]);
+const ASSIGNED_LANE: u64 = fkey_from_path(&["m_nAssignedLane"]);
+const ORIGINAL_LANE: u64 = fkey_from_path(&["m_nOriginalLaneAssignment"]);
 const NAME: u64 = fkey_from_path(&["m_iszPlayerName"]);
 pub(in crate::ingest) const TEAM: u64 = fkey_from_path(&["m_iTeamNum"]);
 const HERO: u64 = fkey_from_path(&["m_PlayerDataGlobal", "m_nHeroID"]);
@@ -511,6 +513,11 @@ pub(in crate::ingest) fn player_state(
         return None;
     }
     let slot = lobby_slot(controller).filter(|slot| (1..=12).contains(slot))? as u8;
+    let lane = signed(controller, ASSIGNED_LANE)
+        .filter(|&l| l > 0)
+        .or_else(|| signed(controller, ORIGINAL_LANE).filter(|&l| l > 0))
+        .and_then(|l| u8::try_from(l).ok())
+        .unwrap_or(0);
     let position = world.position(pawn)?;
     let velocity = pawn_velocity(pawn);
     let [pitch, yaw] = pawn_angles(pawn, CAMERA_ANGLES, EYE_ANGLES);
@@ -585,6 +592,7 @@ pub(in crate::ingest) fn player_state(
         scene_model: None,
         hero,
         team,
+        lane,
         name,
         position,
         velocity,

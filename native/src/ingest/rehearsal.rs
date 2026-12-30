@@ -289,6 +289,7 @@ pub fn replay_frames(path: &Path) -> Result<Vec<Frame>> {
                 body_yaw: player.eye_angles[1],
                 hp: player.hp,
                 max_hp: player.max_hp,
+                lane: 0,
                 respawn_secs: None,
                 hidden: false,
                 scale: 1.0,
