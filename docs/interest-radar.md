@@ -39,7 +39,7 @@ $env:DM_DLNS_FIXTURES = "<path-to-18-match-fixtures>"
 cargo test --locked --manifest-path native/Cargo.toml -- verify_rust_radar_on_18_dlns_matches --ignored --nocapture
 ```
 
-| Mode | Cues / match | Interrupts | Precision | Median warning | Idle missed kills | Closed-loop rapid `≤8s` | Closed-loop bounce `≤18s` |
+| Mode | Cues / match | Interrupts | Precision | Median warning | Idle-missed kills caught | Closed-loop rapid `≤8s` | Closed-loop bounce `≤18s` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Escalate (Balanced)** | 13.33 | 7.5% | 99.2% | 3.00 s | 78.9% (86/109) | 0.33 / match | 0.39 / match |
 | **Never Interrupt (Calm)** | 12.67 | 0.0% | 99.1% | 2.75 s | 75.2% (82/109) | 0.28 / match | 0.39 / match |

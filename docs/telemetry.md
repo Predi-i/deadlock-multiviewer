@@ -6,11 +6,11 @@ Deadlock Multiviewer decodes Valve's SourceTV HTTP broadcast (`sync`, `/{signup}
 
 | Signal | Source 2 Fields / Messages | Usage |
 | --- | --- | --- |
-| Roster & seats | `CCitadelPlayerController`: `m_unLobbyPlayerSlot`, `m_PlayerDataGlobal.m_nHeroID`, `m_iTeamNum`, `m_iszPlayerName`, `m_hHeroPawn` | Hidden King (`1–6`) vs Archmother (`7–12`); automatically splits 3v3 Street Brawl into `1–3` and `7–9` |
+| Roster & seats | `CCitadelPlayerController`: `m_unLobbyPlayerSlot`, `m_PlayerDataGlobal.m_nHeroID`, `m_iTeamNum`, `m_iszPlayerName`, `m_hHeroPawn` | Hidden King (`1–6`) vs Archmother (`7–12`); splits 3v3 Street Brawl into `1–3` and `7–9`, and reorders tiles to match Deadlock's TopBar when `Deadlock-Mod` is connected |
 | Position & aim | `CBodyComponent` cell + offset (anchored to `CWorld`), `m_angClientCamera` / `m_angEyeAngles` | 3D actor placement, camera rigs, and 5-ray BVH visibility checks |
 | Health & death | `m_PlayerDataGlobal.m_iHealth`, `m_iHealthMax`, `m_flRespawnTime`, `m_lifeState` | Dead monochrome grading, live respawn countdowns, low-HP turnaround scoring |
 | Hero poses | `m_SerializePoseRecipeAG2Slots` + `m_SerializePoseRecipeAG2Dynamic` | Native AnimGraph 2 v3 pose evaluation |
-| Combat events | Damage (`300`), Hero Killed (`319`), Bullet Hit (`323`), Ability Notify (`338`), Important Ability (`365`), Fire Bullets (`450`), Melee Hit | Interest Radar scoring, parry detection, tracers, and combat visuals |
+| Combat events | Damage (`300`), Hero Killed (`319`), Ability Notify (`338`), Melee Hit (`355`), Important Ability (`365`), Fire Bullets (`450`), Remove Bullet (`466`) | Interest Radar scoring, parry detection, tracers, and combat visuals |
 | Particles & projectiles | `ParticleManager` messages + projectile / world entities | Native `.vpcf_c` particle simulation, projectiles, soul orbs, Urn, Rejuvenator, Mid Boss, Walkers, Patron |
 
 ## Live Capture & Lead-Time Tools

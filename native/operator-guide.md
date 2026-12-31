@@ -1,25 +1,34 @@
-# Deadlock Multiviewer — Quick Guide
+# Deadlock Multiviewer — Operator Guide
 
-## Setup
+## First-Time Setup
 
-1. Launch **Deadlock Multiviewer** (first launch builds the Midtown map cache automatically in ~1–2 minutes).
-2. Click **Setup Bridge** in the top bar (or **Settings → General → Install**) to install `Deadlock-Mod`.
-3. Add `-condebug` to Deadlock's Steam launch options so Multiviewer attaches automatically (or paste a Match ID in the top bar and press `Enter`).
-4. Start Deadlock and spectate any live match — works best on a second monitor, where it alerts you right before off-camera fights break out.
-5. Optionally bind global hotkeys in **Settings → Hotkeys** (unbound by default; click `×` on the header pill to dismiss it).
+1. Run **Deadlock Multiviewer**. On the first launch it builds the Midtown map cache from your Deadlock install (takes 1–2 minutes, happens once per map patch).
+2. Click **Setup Bridge** in the top bar. This installs `Deadlock-Mod` so Multiviewer stays synced with your in-game camera and match clock. If Deadlock is already open, restart it once.
+3. Add `-condebug` to Deadlock's Steam launch options so Multiviewer attaches to whichever match you spectate automatically. *(You can also paste a Match ID into the top bar and press `Enter`.)*
+4. Put Multiviewer on your second monitor, open Deadlock, and spectate any live match in Watch to try it out.
 
-> Close Multiviewer before updating Deadlock in Steam.
+> Close Multiviewer before updating Deadlock in Steam so Steam doesn't hit locked VPK files.
 
-## Tile States
+## Switching Cameras
 
-- **Cyan (`LIVE`)** — camera currently shown in Deadlock.
-- **Amber → Gold (`CUE`)** — recommended off-camera fight. Plays your alert sound once when it hits gold and clears automatically when you switch.
-- **Small amber dot** — secondary fight happening at the same time.
-- **Dark monochrome** — dead hero with respawn countdown.
+Each tile has a **`1–12`** badge matching Deadlock's top bar left to right, so your normal in-game spectator keys work as expected. You can also switch from Multiviewer:
 
-## Controls
+- **Click a tile** — switches Deadlock to that player without pulling focus from Borderless Windowed Deadlock *(choose single or double click in **Settings → General**)*.
+- **Global hotkeys** — bind **Jump to Alert**, **Previous Camera**, **Dismiss Alert**, or **Toggle Alerts** in **Settings → Hotkeys** (unbound by default; click `×` on the header reminder to hide it). Mouse side buttons (`Mouse4`/`Mouse5`) or `F1–F4` work best since global keys still pass through to Deadlock.
+- **Right-click a tile** — mutes alerts on that player for 15 seconds if you don't want to cut there.
 
-- **Left-click a tile** — switch Deadlock camera to that player without stealing focus from Borderless Windowed Deadlock (single or double click in **Settings → General**).
-- **Right-click a tile** — dismiss alerts on that slot for 15 seconds.
-- **Enter** — retry an interrupted feed.
-- **Settings** — General (1-click `Deadlock Mod` install/repair/update/remove, `Click to Switch`, `Always on Top`, `-condebug` status, `App Updates`), Alerts (`Alert Types`, `Escalate` / `Never Interrupt`, alert sounds & volume slider), Hotkeys (global keyboard / `Mouse3–5`), Graphics (`Full / Balanced / Low`, FPS cap, resolution, bloom, particles, draw distance), and Dev (offline `.dem` replay, FPS counter, session logs).
+## Reading the Grid
+
+- **Blue (`LIVE`)** — the player currently on your Deadlock screen.
+- **Yellow → Gold highlight** — an off-camera fight or kill is about to happen. Plays the alert sound once when it turns gold and clears as soon as you switch.
+- **Small yellow dot** — a second fight happening at the same time.
+- **Greyed out** — dead player with a respawn timer.
+
+If a live stream drops or stalls, press **Enter** (or click **Retry**) to reconnect.
+
+## Settings Worth Knowing
+
+- **General** — install/update/remove `Deadlock-Mod`, single vs. double click, Always on Top, `-condebug` status, and app updates.
+- **Alerts** — toggle what triggers alerts (`Fights`, `Urn`, `Patron`; `Mid Boss` is off by default), pick **Escalate** vs. **Never Interrupt** during live fights, and choose a built-in or custom `.mp3`/`.wav` sound.
+- **Graphics** — defaults to `Full` at 60 FPS. Switch to `Balanced` or `Low` (or turn off Particles/Bloom) if you want more GPU headroom for Deadlock + OBS.
+- **Dev** — open a local `.dem` replay to practice offline, enable **Phone Mirror (LAN)** to tap cameras from a phone on the same Wi-Fi, show the FPS counter, or open session logs.
